@@ -220,6 +220,7 @@ impl Activity {
 
 #[derive(Default, Deserialize)]
 struct Config {
+    client_id: Option<String>,
     mountpoint: Option<PathBuf>,
     state: Option<PathBuf>,
     drive_id: Option<String>,
@@ -235,7 +236,7 @@ pub fn valid_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-fn private_file(path: &Path) -> Result<String> {
+pub(crate) fn private_file(path: &Path) -> Result<String> {
     let file = File::options()
         .read(true)
         .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32)
@@ -249,6 +250,26 @@ fn private_file(path: &Path) -> Result<String> {
         "Unexpected profile file"
     );
     Ok(io::read_to_string(file)?)
+}
+
+pub(crate) fn profile_client_id(path: &Path) -> Option<String> {
+    let config: Config = toml::from_str(&private_file(path).ok()?).ok()?;
+    if config.local.is_some() {
+        return None;
+    }
+    config.client_id
+}
+
+pub(crate) fn config_home() -> Result<PathBuf> {
+    if let Some(dir) = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+    {
+        return Ok(dir);
+    }
+    Ok(std::env::home_dir()
+        .context("Missing home directory")?
+        .join(".config"))
 }
 
 // Skip full counts on unchanged caches, including stopped profiles. In WAL
@@ -282,10 +303,7 @@ pub struct Paths {
 impl Paths {
     pub fn new() -> Result<Self> {
         let home = std::env::home_dir().context("Missing home directory")?;
-        let config = std::env::var_os("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
-            .unwrap_or_else(|| home.join(".config"));
+        let config = config_home()?;
         let state = home.join(".local/state/onedrive-fuse");
         let override_state = std::env::var_os("ONEDRIVE_FUSE_STATE").map(PathBuf::from);
         Ok(Self {

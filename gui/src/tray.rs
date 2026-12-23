@@ -42,6 +42,9 @@ pub fn profile_actions(
     let mut items = Vec::new();
     if let Some(path) = p.folder(snapshot) {
         items.push(("Open folder", "folder-open", Action::Open(path.clone())));
+        if !p.managed {
+            items.push(("Unmount", "media-eject", Action::Unmount(path.clone())));
+        }
     }
     if p.managed {
         if p.live.is_some() {
@@ -61,9 +64,21 @@ pub fn profile_actions(
                 "media-playback-start",
                 Action::Service(p.name.clone(), "start"),
             ));
+            items.push((
+                "Disable startup…",
+                "system-shutdown",
+                Action::Service(p.name.clone(), "uninstall"),
+            ));
         }
     }
     if p.live.is_none() && p.problem.is_none() {
+        if p.configured && !p.managed && p.mount.is_some() {
+            items.push((
+                "Mount",
+                "media-playback-start",
+                Action::Mount(p.name.clone()),
+            ));
+        }
         if p.can_install && !p.managed {
             items.push((
                 "Install login service…",
@@ -79,7 +94,7 @@ pub fn profile_actions(
                     "Set up profile…"
                 },
                 "preferences-system",
-                Action::Setup(p.name.clone(), None),
+                Action::Setup(p.name.clone()),
             ));
         }
     }
@@ -184,6 +199,11 @@ impl Tray for Indicator {
         );
         items.push(button("Add profile…", "list-add", Action::Add));
         items.push(MenuItem::Separator);
+        items.push(button(
+            "General settings…",
+            "preferences-system",
+            Action::Preferences,
+        ));
         items.push(button("Refresh", "view-refresh", Action::Refresh));
         items.push(button("Quit tray", "application-exit", Action::Quit));
         items
@@ -210,6 +230,10 @@ mod tests {
         }
         assert!(matches!(rx.try_recv(), Ok(Event::Action(Action::Show))));
         assert!(matches!(rx.try_recv(), Ok(Event::Action(Action::Add))));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Event::Action(Action::Preferences))
+        ));
         assert!(matches!(rx.try_recv(), Ok(Event::Action(Action::Refresh))));
         assert!(matches!(rx.try_recv(), Ok(Event::Action(Action::Quit))));
         assert!(rx.is_empty());
@@ -236,10 +260,19 @@ mod tests {
         assert!(
             matches!(&actions(&profile)[0].2, Action::Service(Some(name), "start") if name == "work_team")
         );
+        assert!(matches!(
+            actions(&profile)[1].2,
+            Action::Service(_, "uninstall")
+        ));
         profile.live = Some(Default::default());
         let managed = actions(&profile);
         assert!(matches!(managed[0].2, Action::Service(_, "restart")));
         assert!(matches!(managed[1].2, Action::Service(_, "stop")));
+        assert!(
+            !managed
+                .iter()
+                .any(|(_, _, a)| matches!(a, Action::Service(_, "uninstall")))
+        );
         profile.managed = false;
         assert!(actions(&profile).is_empty());
         assert_eq!(label(profile.label()), "work__team");

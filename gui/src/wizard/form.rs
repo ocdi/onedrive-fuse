@@ -1,0 +1,505 @@
+use super::{Input, Tx};
+use crate::{
+    preferences::{Defaults, valid_id},
+    profiles::valid_name,
+    setup_protocol::{Account, Mode, Options},
+    window::label,
+};
+use anyhow::{Result, ensure};
+use gtk::prelude::*;
+use gtk::{Align, Box, Button, CheckButton, DropDown, Entry, Label, Orientation, SpinButton};
+use std::path::{Path, PathBuf};
+
+pub fn note(text: &str) -> Label {
+    let widget = label(text, "dim-label");
+    widget.set_wrap(true);
+    widget.set_max_width_chars(50);
+    widget
+}
+
+pub fn page(stack: &gtk::Stack, id: &str) -> Box {
+    let body = Box::new(Orientation::Vertical, 14);
+    stack.add_named(&body, Some(id));
+    body
+}
+
+fn field(title: &str, widget: &impl IsA<gtk::Widget>) -> Box {
+    let group = Box::new(Orientation::Vertical, 5);
+    let caption = label(title, "heading");
+    caption.set_mnemonic_widget(Some(widget));
+    group.append(&caption);
+    group.append(widget);
+    group
+}
+
+fn entry(hint: &str) -> Entry {
+    Entry::builder()
+        .placeholder_text(hint)
+        .hexpand(true)
+        .build()
+}
+
+pub struct Form {
+    pub name: Entry,
+    pub kind: DropDown,
+    pub site: Entry,
+    client: Entry,
+    advanced: gtk::Expander,
+    tenant: Entry,
+    mode: DropDown,
+    remember: CheckButton,
+    fresh: CheckButton,
+    pub remote: Entry,
+    pub folders: gtk::ScrolledWindow,
+    pub mountpoint: Entry,
+    cache: SpinButton,
+    pin: CheckButton,
+    pub login: CheckButton,
+    mount: CheckButton,
+    pub review: Label,
+    pub warning: Label,
+}
+
+const ACCESS: [&str; 3] = [
+    "Read only",
+    "Read and write",
+    "Read and write · background uploads",
+];
+
+impl Form {
+    pub fn new(
+        window: &gtk::Window,
+        stack: &gtk::Stack,
+        tx: &Tx,
+        create: bool,
+        defaults: Option<Defaults>,
+    ) -> Self {
+        let configured = defaults.is_none();
+        let defaults = defaults.unwrap_or_default();
+        let account = page(stack, "account");
+        let name = entry("e.g. personal or work");
+        name.set_sensitive(create);
+        name.set_max_length(64);
+        account.append(&field("Profile name", &name));
+        let kind = DropDown::from_strings(&[
+            "OneDrive Personal",
+            "OneDrive for Business",
+            "SharePoint Online",
+        ]);
+        kind.set_sensitive(!configured);
+        account.append(&field("Account type", &kind));
+        let site = entry("https://contoso.sharepoint.com/sites/Team");
+        let site_field = field("SharePoint site URL", &site);
+        site_field.set_visible(false);
+        account.append(&site_field);
+        let client = entry("xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx");
+        client.set_text(defaults.client_id.as_deref().unwrap_or_default());
+        let app = field("Application (client) ID", &client);
+        let link = gtk::LinkButton::with_label(
+            "https://entra.microsoft.com/#view/Microsoft_AAD_RegisteredApps/ApplicationsListBlade",
+            "Find your public client ID in Microsoft Entra",
+        );
+        link.set_halign(Align::Start);
+        link.set_tooltip_text(Some(
+            "Use an app with public client flows enabled. Never enter a client secret.",
+        ));
+        app.append(&link);
+        let tenant = entry("common, organizations or a directory ID");
+        tenant.set_text(&std::env::var("ONEDRIVE_TENANT").unwrap_or_else(|_| "common".into()));
+        let mode = DropDown::from_strings(&ACCESS);
+        account.append(&field("File access", &mode));
+        let remember = CheckButton::with_label("Remember sign-in in the desktop keyring");
+        remember.set_active(defaults.remember);
+        account.append(&remember);
+        let fresh = CheckButton::with_label("Sign in again instead of using the saved account");
+        fresh.set_visible(!create);
+        let advanced = gtk::Expander::new(Some("Sign-in options"));
+        advanced.set_expanded(!configured && !valid_id(&client.text()));
+        let extra = Box::new(Orientation::Vertical, 8);
+        extra.set_margin_top(8);
+        extra.append(&app);
+        extra.append(&field("Microsoft tenant", &tenant));
+        extra.append(&fresh);
+        advanced.set_child(Some(&extra));
+        account.append(&advanced);
+        let directory = tenant.clone();
+        kind.connect_selected_notify(move |k| {
+            site_field.set_visible(k.selected() == 2 && !configured);
+            directory.set_text(if k.selected() == 0 {
+                "common"
+            } else {
+                "organizations"
+            });
+        });
+
+        let folders = page(stack, "folders");
+        let remote = entry("/ or /Documents/Projects");
+        remote.set_text("/");
+        let row = Box::new(Orientation::Horizontal, 6);
+        row.append(&remote);
+        let up = Button::from_icon_name("go-up-symbolic");
+        up.set_tooltip_text(Some("Go to parent folder"));
+        row.append(&up);
+        let browse = Button::with_label("Browse");
+        row.append(&browse);
+        folders.append(&field("Remote folder", &row));
+        let path = remote.clone();
+        let sink = tx.clone();
+        up.connect_clicked(move |_| {
+            let path = PathBuf::from(path.text().as_str());
+            let parent = path.parent().and_then(Path::to_str).unwrap_or("/");
+            let _ = sink.try_send(Input::Browse(parent.into()));
+        });
+        let path = remote.clone();
+        let sink = tx.clone();
+        browse.connect_clicked(move |_| {
+            let _ = sink.try_send(Input::Browse(path.text().into()));
+        });
+        let items = gtk::ScrolledWindow::builder()
+            .has_frame(true)
+            .min_content_height(160)
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .build();
+        let hint = note("Browse to choose a folder or keep / for the entire drive or library.");
+        items.set_child(Some(&hint));
+        let old = items.clone();
+        remote.connect_changed(move |_| old.set_child(Some(&hint)));
+        let sink = tx.clone();
+        remote.connect_activate(move |path| {
+            let _ = sink.try_send(Input::Browse(path.text().into()));
+        });
+        folders.append(&items);
+        let mountpoint = entry("~/OneDrive");
+        let row = Box::new(Orientation::Horizontal, 6);
+        row.append(&mountpoint);
+        let choose = Button::from_icon_name("folder-open-symbolic");
+        choose.set_tooltip_text(Some("Choose local mount folder"));
+        row.append(&choose);
+        let parent = window.downgrade();
+        let destination = mountpoint.clone();
+        choose.connect_clicked(move |_| {
+            let dialog = gtk::FileChooserNative::new(
+                Some("Choose an empty folder"),
+                parent.upgrade().as_ref(),
+                gtk::FileChooserAction::SelectFolder,
+                Some("Select"),
+                Some("Cancel"),
+            );
+            let destination = destination.clone();
+            gtk::glib::spawn_future_local(async move {
+                if dialog.run_future().await == gtk::ResponseType::Accept
+                    && let Some(path) = dialog.file().and_then(|f| f.path())
+                    && let Some(text) = path.to_str()
+                {
+                    destination.set_text(text);
+                }
+                dialog.destroy();
+            });
+        });
+        folders.append(&field("Local mount folder", &row));
+        folders.append(&note(
+            "Choose an empty folder outside other sync folders. Missing folders will be created.",
+        ));
+
+        let preferences = page(stack, "options");
+        let cache = SpinButton::with_range(0., u32::MAX as f64, 128.);
+        cache.set_value(f64::from(defaults.cache_mib));
+        cache.set_numeric(true);
+        preferences.append(&field("Cache limit (MiB)", &cache));
+        preferences.append(&note(
+            "Files download on demand. The cache can evict clean files to make room.",
+        ));
+        let pin = CheckButton::with_label("Download the selected folder for offline use");
+        preferences.append(&pin);
+        preferences.append(&note("This pins all files and subfolders now. Pinned files can exceed the cache limit. Existing pins are kept."));
+        preferences.append(&gtk::Separator::new(Orientation::Horizontal));
+        let mount = CheckButton::with_label("Mount now");
+        mount.set_active(true);
+        let login = CheckButton::with_label("Mount automatically when I log in");
+        preferences.append(&mount);
+        preferences.append(&login);
+        preferences.append(&note(
+            "Login startup uses a systemd user service and requires a remembered sign-in.",
+        ));
+        let review_page = page(stack, "review");
+        let review = label("", "body");
+        review.set_wrap(true);
+        review.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+        review.set_max_width_chars(48);
+        review_page.append(&review);
+        let warning = note("");
+        review_page.append(&warning);
+        Self {
+            name,
+            kind,
+            site,
+            client,
+            advanced,
+            tenant,
+            mode,
+            remember,
+            fresh,
+            remote,
+            folders: items,
+            mountpoint,
+            cache,
+            pin,
+            login,
+            mount,
+            review,
+            warning,
+        }
+    }
+
+    pub fn folder_hint(&self, text: &str) {
+        self.folders.set_child(Some(&note(text)));
+    }
+
+    pub fn folder_list(&self, names: &[String], tx: Tx) {
+        if names.is_empty() {
+            self.folder_hint("No subfolders. Choose Next to use this folder.");
+            return;
+        }
+        // Keep widget count bounded even for libraries with thousands of folders.
+        let names = gtk::StringList::new(&names.iter().map(String::as_str).collect::<Vec<_>>());
+        let model = gtk::NoSelection::new(Some(names.clone()));
+        let factory = gtk::SignalListItemFactory::new();
+        factory.connect_bind(|_, object| {
+            let item = object.downcast_ref::<gtk::ListItem>().unwrap();
+            let name = item.item().and_downcast::<gtk::StringObject>().unwrap();
+            let row = super::padded(Orientation::Horizontal, 8, 6);
+            row.append(&gtk::Image::from_icon_name("folder-symbolic"));
+            let text = label(&name.string(), "body");
+            text.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+            text.set_tooltip_text(Some(&name.string()));
+            row.append(&text);
+            item.set_child(Some(&row));
+        });
+        let view = gtk::ListView::new(Some(model), Some(factory));
+        view.set_single_click_activate(true);
+        let root = self.remote.text();
+        view.connect_activate(move |_, index| {
+            if let Some(name) = names.string(index) {
+                let path = format!("{}/{name}", root.trim_end_matches('/'));
+                let _ = tx.try_send(Input::Browse(path));
+            }
+        });
+        self.folders.set_child(Some(&view));
+    }
+
+    pub fn load(&self, a: Account, o: Options, library: bool, managed: bool, install: bool) {
+        self.kind.set_selected(if library {
+            2
+        } else if matches!(a.tenant.as_str(), "common" | "consumers") {
+            0
+        } else {
+            1
+        });
+        // A saved library is addressed by its stable drive ID.
+        if !self.kind.is_sensitive() {
+            self.client.set_text(&a.client_id);
+            self.advanced.set_expanded(!valid_id(&a.client_id));
+            self.remember.set_active(a.remember);
+            self.cache.set_value(f64::from(o.cache_mib));
+        }
+        self.tenant.set_text(&a.tenant);
+        self.mode.set_selected(a.mode as u32);
+        self.remember.set_sensitive(!managed);
+        self.remote.set_text(&o.folder);
+        self.mountpoint
+            .set_text(o.mountpoint.to_str().unwrap_or_default());
+        self.login.set_active(o.login || install);
+        self.login.set_sensitive(!managed);
+    }
+
+    pub fn account(&self, local: bool) -> Result<Account> {
+        let client_id = self.client.text().trim().to_string();
+        let tenant = self.tenant.text().trim().to_string();
+        if !local {
+            if !valid_id(&client_id) || tenant.is_empty() {
+                self.advanced.set_expanded(true);
+            }
+            ensure!(
+                valid_id(&client_id),
+                "Enter the Application (client) ID from your Microsoft Entra app registration."
+            );
+            ensure!(!tenant.is_empty(), "Enter a tenant under Sign-in options.");
+        }
+        let site = (self.kind.is_sensitive() && self.kind.selected() == 2)
+            .then(|| self.site.text().trim().to_string());
+        if let Some(url) = &site {
+            ensure!(
+                url.starts_with("https://")
+                    && url.contains(".sharepoint.com")
+                    && !url.contains(['?', '#', '@']),
+                "Enter the SharePoint site URL, for example https://contoso.sharepoint.com/sites/Team."
+            );
+        }
+        Ok(Account {
+            client_id,
+            tenant,
+            site,
+            mode: [Mode::ReadOnly, Mode::Write, Mode::WriteBack][self.mode.selected() as usize],
+            remember: self.remember.is_active(),
+            fresh: self.fresh.is_active(),
+        })
+    }
+
+    pub fn options(&self) -> Result<Options> {
+        let folder = self.remote.text().to_string();
+        check_folder(&folder)?;
+        let mountpoint = PathBuf::from(self.mountpoint.text().as_str());
+        ensure!(
+            mountpoint.is_absolute() || mountpoint.starts_with("~"),
+            "Choose a local folder, or enter an absolute path or ~/…"
+        );
+        self.cache.update();
+        Ok(Options {
+            folder,
+            mountpoint,
+            cache_mib: self.cache.value() as u32,
+            pin: self.pin.is_active(),
+            login: self.login.is_active(),
+            mount: self.mount.is_active(),
+        })
+    }
+
+    pub fn preferences(&self, managed: bool) {
+        if !self.remember.is_active() {
+            self.login.set_active(false);
+        }
+        self.login
+            .set_sensitive(!managed && self.remember.is_active());
+    }
+
+    pub fn review(&self, library: Option<String>) -> Result<()> {
+        let o = self.options()?;
+        let yes = |v| if v { "Yes" } else { "No" };
+        let text = format!(
+            "Profile: {}\n\nRemote: {}\nLocal: {}\n\nAccess: {}\nCache: {} MiB\nDownload for offline use: {}\n\nRemember sign-in: {}\nMount now: {}\nStart at login: {}",
+            self.name.text(),
+            o.folder,
+            o.mountpoint.display(),
+            ACCESS[self.mode.selected() as usize],
+            o.cache_mib,
+            yes(o.pin),
+            yes(self.remember.is_active()),
+            yes(o.mount),
+            yes(o.login)
+        );
+        let heading = match library {
+            Some(library) => format!(
+                "SharePoint library: {library}\n{}\n\n",
+                self.site.text().trim()
+            ),
+            None => String::new(),
+        };
+        self.review.set_text(&format!("{heading}{text}"));
+        let mut warning = String::new();
+        if o.pin {
+            warning.push_str("All files under the selected folder will be downloaded. This may take a long time and use significant disk space.\n");
+        }
+        if self.mode.selected() != 0 {
+            warning.push_str("Changes and deletions in this folder also affect the cloud.\n");
+        }
+        if !self.remember.is_active() && !self.name.is_sensitive() {
+            warning.push_str("Any previously saved sign-in will remain in the keyring.\n");
+        }
+        if o.login {
+            warning.push_str("A systemd service will be installed for this profile.");
+        }
+        self.warning.set_text(warning.trim());
+        Ok(())
+    }
+}
+
+pub fn check_name(input: &str, existing: &[String]) -> Result<String> {
+    let name = input.trim();
+    ensure!(
+        valid_name(name),
+        "Use 1–64 letters (A–Z), digits, underscores or hyphens."
+    );
+    ensure!(
+        !existing.iter().any(|s| s == name),
+        "That profile already exists. Choose another name."
+    );
+    Ok(name.into())
+}
+
+pub fn check_folder(folder: &str) -> Result<()> {
+    ensure!(
+        folder == "/"
+            || (folder.starts_with('/')
+                && folder[1..]
+                    .split('/')
+                    .all(|s| !matches!(s, "" | "." | ".."))),
+        "Enter a remote folder such as / or /Documents/Projects."
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_profile_names_and_remote_folders_before_sign_in() {
+        assert_eq!(check_name(" team_docs ", &[]).unwrap(), "team_docs");
+        assert!(check_name("team", &["team".into()]).is_err());
+        assert!(check_name("../escape", &[]).is_err());
+        for folder in ["/", "/My Docs", "/Research & Development/2026"] {
+            assert!(check_folder(folder).is_ok());
+        }
+        for folder in ["", "relative", "//two", "/../escape", "/end/", "/a/./b"] {
+            assert!(check_folder(folder).is_err());
+        }
+    }
+
+    #[test]
+    #[ignore = "needs a GTK display"]
+    fn graphical_choices_preserve_access_and_prevent_unattended_memory_only_sign_in() {
+        gtk::init().unwrap();
+        let window = gtk::Window::new();
+        let stack = gtk::Stack::new();
+        window.set_child(Some(&stack));
+        let (tx, _) = async_channel::unbounded();
+        let id = "00001111-aaaa-2222-bbbb-3333cccc4444";
+        let form = Form::new(
+            &window,
+            &stack,
+            &tx,
+            true,
+            Some(Defaults {
+                client_id: Some(id.into()),
+                cache_mib: 384,
+                remember: false,
+            }),
+        );
+        assert!(!form.advanced.is_expanded());
+        assert_eq!(form.account(false).unwrap().client_id, id);
+        assert!(!form.account(false).unwrap().remember);
+        assert_eq!(form.cache.value(), 384.);
+        assert!(form.account(false).unwrap().mode == Mode::ReadOnly);
+        form.kind.set_selected(2);
+        assert!(form.account(false).is_err());
+        form.site
+            .set_text("https://company.sharepoint.com/sites/Research");
+        form.mode.set_selected(2);
+        let account = form.account(false).unwrap();
+        assert_eq!(account.tenant, "organizations");
+        assert!(account.mode == Mode::WriteBack);
+        assert!(account.site.is_some());
+        form.remote.set_text("/Research");
+        form.mountpoint.set_text("~/My Drive");
+        form.login.set_active(true);
+        form.remember.set_active(false);
+        form.preferences(false);
+        let options = form.options().unwrap();
+        assert!(!options.login && !form.login.is_sensitive());
+        assert!(options.mount && !options.pin);
+        form.review(Some("Documents".into())).unwrap();
+        assert!(form.review.text().contains("Documents"));
+        assert!(form.review.text().contains("/Research"));
+        window.destroy();
+    }
+}

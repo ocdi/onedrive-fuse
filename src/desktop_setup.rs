@@ -1,0 +1,325 @@
+//! A single setup session. The companion can abandon sign-in or browsing by
+//! closing the pipes. Finish saves a profile; Mount uses its existing settings.
+use crate::{
+    mountpoint, separate, serve,
+    service::Service,
+    settings::{self, Mode, Settings},
+    setup_protocol::{Account, Options, Reply, Request},
+    state_path,
+};
+use anyhow::{Context, Result, bail, ensure};
+use onedrive_fuse::{
+    cache::Cache,
+    drive::{Drive, Local},
+    fs::Mount,
+    graph::{Graph, Library, SignIn, Target},
+};
+use std::fs;
+use std::io::{self, Write};
+use std::os::unix::fs::DirBuilderExt;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+fn reply(event: Reply) -> Result<()> {
+    let mut output = io::stdout().lock();
+    serde_json::to_writer(&mut output, &event)?;
+    output.write_all(b"\n")?;
+    output.flush()?;
+    Ok(())
+}
+
+fn request() -> Result<Request> {
+    let mut line = String::new();
+    ensure!(io::stdin().read_line(&mut line)? > 0, "Setup cancelled");
+    serde_json::from_str(&line).map_err(|_| anyhow::anyhow!("Invalid setup request"))
+}
+
+fn choose(libraries: &[Library]) -> Result<usize> {
+    reply(Reply::Libraries {
+        names: libraries.iter().map(|l| l.name.clone()).collect(),
+    })?;
+    let Request::Select { index } = request()? else {
+        bail!("Expected a library selection")
+    };
+    ensure!(index < libraries.len(), "Invalid library selection");
+    Ok(index)
+}
+
+fn sign_in(settings: &mut Settings, state: &Path, account: Account) -> Result<Option<Graph>> {
+    settings.mode = account.mode;
+    if settings.local.is_some() {
+        ensure!(
+            !account.remember && account.site.is_none(),
+            "Local profiles cannot use Microsoft sign-in"
+        );
+        return Ok(None);
+    }
+    let target = match account.site.as_deref() {
+        Some(url) => Target::Site {
+            url,
+            select: choose,
+        },
+        None => settings
+            .drive_id
+            .as_deref()
+            .map_or(Target::OneDrive, Target::Library),
+    };
+    let library = !matches!(target, Target::OneDrive);
+    // Check keyring access before sending the user to the browser. A new
+    // state directory must never inherit a previous profile's sign-in.
+    let existing = if account.remember && state.try_exists()? {
+        Some(state.canonicalize()?)
+    } else {
+        None
+    };
+    let graph = Graph::login_target(
+        account.client_id.clone(),
+        &account.tenant,
+        target,
+        "/",
+        settings.mode != Mode::ReadOnly,
+        account
+            .remember
+            .then_some(existing.as_deref().unwrap_or(state)),
+        SignIn::Desktop {
+            prompt: |code| {
+                reply(Reply::Code {
+                    code: code.to_owned(),
+                })
+            },
+            fresh: account.fresh || existing.is_none(),
+        },
+    )?;
+    if library {
+        settings.drive_id = Some(graph.drive_id().to_owned());
+    }
+    settings.client_id = Some(account.client_id);
+    settings.tenant = account.tenant;
+    settings.remember = account.remember;
+    Ok(Some(graph))
+}
+
+fn prepare(
+    settings: &Settings,
+    graph: Option<&mut Graph>,
+    options: &Options,
+    state: &Path,
+    managed: bool,
+) -> Result<PathBuf> {
+    ensure!(
+        !managed || options.login,
+        "This profile already has a login service"
+    );
+    ensure!(
+        !options.login || settings.remember || settings.local.is_some(),
+        "Login startup needs a remembered sign-in"
+    );
+    let mount = settings::expand(&options.mountpoint)?;
+    separate(&mount, state)?;
+    if graph.is_none() {
+        ensure!(
+            options.folder == "/",
+            "Local profiles use the entire test folder"
+        );
+    }
+    if !mount.try_exists()? {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&mount)
+            .context("Cannot create the mount folder")?;
+    }
+    let mount = mountpoint::prepare(&mount)?;
+    separate(&mount, state)?;
+    if let Some(path) = &settings.local {
+        let local = path.canonicalize()?;
+        ensure!(local.is_dir(), "Expected a local test directory");
+        separate(&local, &mount)?;
+        separate(&local, state)?;
+    }
+    // Keep browsing relative to the drive root on validation failures.
+    if let Some(graph) = graph {
+        graph.select_folder(&options.folder)?;
+    }
+    Ok(mount)
+}
+
+fn session(profile: Option<&str>, create: bool, override_state: Option<PathBuf>) -> Result<()> {
+    let path = settings::path(profile)?;
+    let exists = path.try_exists()?;
+    let service = Service::new(profile)?;
+    let managed = service.managed()?;
+    ensure!(
+        !create || (!exists && !managed && profile.is_some()),
+        "Profile already exists. Choose a new name."
+    );
+    let original = Settings::load(&path)?;
+    let mut settings = original.clone();
+    if !managed && let Some(base) = override_state {
+        settings.state = Some(std::path::absolute(base)?);
+    }
+    let state = state_path(settings.state.clone(), profile)?;
+    ensure!(
+        !create || !state.join("index.sqlite").try_exists()?,
+        "This profile already has a cache. Choose a new name."
+    );
+    let saved = Options {
+        folder: settings.folder.clone(),
+        mountpoint: settings.mountpoint.clone().unwrap_or_default(),
+        cache_mib: settings.cache_mib,
+        pin: false,
+        login: managed,
+        mount: true,
+    };
+    if !create {
+        reply(Reply::Profile {
+            account: Account {
+                client_id: settings
+                    .client_id
+                    .clone()
+                    .or_else(|| std::env::var("ONEDRIVE_CLIENT_ID").ok())
+                    .unwrap_or_default(),
+                tenant: settings.tenant.clone(),
+                site: None,
+                mode: settings.mode,
+                remember: if exists { settings.remember } else { true },
+                fresh: false,
+            },
+            options: saved.clone(),
+            library: settings.drive_id.is_some(),
+            local: settings.local.is_some(),
+            managed,
+        })?;
+    }
+    let Request::Connect(account) = request()? else {
+        bail!("Expected sign-in settings")
+    };
+    ensure!(
+        !exists || account.site.is_none(),
+        "Use a new profile for a different SharePoint library"
+    );
+    let mut graph = sign_in(&mut settings, &state, account)?;
+    reply(Reply::Connected)?;
+    let unchanged = || -> Result<()> {
+        ensure!(
+            path.try_exists()? == exists
+                && Settings::load(&path)? == original
+                && service.managed()? == managed,
+            "The profile changed during setup. Reopen it before saving."
+        );
+        Ok(())
+    };
+    let (options, mount, save) = loop {
+        let command = request()?;
+        let result = match command {
+            Request::Browse { folder } => {
+                let drive = graph.as_ref().context("Expected a Microsoft drive")?;
+                drive
+                    .child_folders(&folder)
+                    .map(|names| Reply::Folders { names })
+            }
+            Request::Mount | Request::Finish(_) => {
+                unchanged()?;
+                let (options, save) = if let Request::Finish(options) = command {
+                    (options, true)
+                } else {
+                    ensure!(
+                        exists && !managed && original.mountpoint.is_some(),
+                        "Reopen the profile to check its mount settings."
+                    );
+                    (saved.clone(), false)
+                };
+                match prepare(&settings, graph.as_mut(), &options, &state, managed) {
+                    Ok(mount) => break (options, mount, save),
+                    Err(e) => Err(e),
+                }
+            }
+            _ => bail!("Unexpected setup request"),
+        };
+        reply(result.unwrap_or_else(|e| Reply::Invalid {
+            message: format!("{e:#}"),
+        }))?;
+    };
+    if options.login {
+        service.check_install()?;
+    }
+    settings.folder = options.folder;
+    settings.mountpoint = Some(mount.clone());
+    settings.cache_mib = options.cache_mib;
+    let write = settings.mode != Mode::ReadOnly;
+    let rules = settings.rules()?;
+    onedrive_fuse::logging::init(settings.verbose, settings.log_file.as_deref())?;
+    let cache = Cache::open(&state, u64::from(settings.cache_mib) * 1024 * 1024)?;
+    let state = state.canonicalize()?;
+    separate(&mount, &state)?;
+    let drive: Box<dyn Drive> = match graph {
+        Some(mut graph) => {
+            cache.bind(&graph)?;
+            unchanged()?;
+            if settings.remember {
+                graph.remember_after_bind(&state, write)?;
+            }
+            Box::new(graph)
+        }
+        None => {
+            let local = settings
+                .local
+                .as_deref()
+                .context("Missing local test folder")?
+                .canonicalize()?;
+            separate(&local, &state)?;
+            let drive = Local(local);
+            cache.bind(&drive)?;
+            Box::new(drive)
+        }
+    };
+    if save && (!exists || settings != original) {
+        unchanged()?;
+        settings.save(&path, !exists)?;
+    }
+    if options.pin {
+        let _ = reply(Reply::Progress {
+            message: "Finding files to keep offline…".into(),
+        });
+        cache
+            .pin_with_progress(&*drive, "/", |i, total, _| {
+                let _ = reply(Reply::Progress {
+                    message: format!("Keeping file {i} of {total} offline…"),
+                });
+            })
+            .context("Profile saved, but the offline download is incomplete")?;
+    }
+    if options.login {
+        drop(cache);
+        service
+            .enable_verified(profile, options.mount)
+            .context("Profile saved, but login service setup failed")?;
+    } else if options.mount {
+        // Stay in this process: even memory-only sign-ins need just one
+        // browser visit. Losing the tray must never tear down the mount.
+        let mut fs = Mount::new(drive, cache, write, Duration::from_secs(settings.ttl))?
+            .with_rules(rules)
+            .with_delta(Duration::from_secs(settings.delta_interval))?;
+        if settings.mode == Mode::WriteBack {
+            fs = fs.with_write_back()?;
+        }
+        return serve(fs, &mount, &state, write, || {
+            let _ = reply(Reply::Done);
+        })
+        .context(if save {
+            "Profile saved, but the mount failed"
+        } else {
+            "Could not mount this profile"
+        });
+    }
+    reply(Reply::Done)
+}
+
+pub fn run(profile: Option<&str>, create: bool, state: Option<PathBuf>) -> Result<()> {
+    if let Err(e) = session(profile, create, state) {
+        reply(Reply::Error {
+            message: format!("{e:#}"),
+        })?;
+    }
+    Ok(())
+}

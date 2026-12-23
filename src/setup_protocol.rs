@@ -1,0 +1,80 @@
+//! Shared by the two binaries. One JSON record per line over private pipes.
+//! Never pass OAuth tokens, device credentials or keyring data to the GUI.
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+#[derive(Clone, Copy, Default, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Mode {
+    #[default]
+    ReadOnly,
+    Write,
+    WriteBack,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct Account {
+    pub client_id: String,
+    pub tenant: String,
+    pub site: Option<String>,
+    pub mode: Mode,
+    pub remember: bool,
+    pub fresh: bool,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub struct Options {
+    pub folder: String,
+    pub mountpoint: PathBuf,
+    pub cache_mib: u32,
+    pub pin: bool,
+    pub login: bool,
+    pub mount: bool,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "request", rename_all = "snake_case")]
+pub enum Request {
+    Connect(Account),
+    Select {
+        index: usize,
+    },
+    Browse {
+        folder: String,
+    },
+    /// Use the saved profile as-is, without rewriting its configuration.
+    Mount,
+    Finish(Options),
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum Reply {
+    Profile {
+        account: Account,
+        options: Options,
+        library: bool,
+        local: bool,
+        managed: bool,
+    },
+    Code {
+        code: String,
+    },
+    Libraries {
+        names: Vec<String>,
+    },
+    Connected,
+    Folders {
+        names: Vec<String>,
+    },
+    Invalid {
+        message: String,
+    },
+    Progress {
+        message: String,
+    },
+    Done,
+    Error {
+        message: String,
+    },
+}

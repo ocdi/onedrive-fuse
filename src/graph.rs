@@ -33,9 +33,32 @@ fn graph_url(url: &str) -> bool {
 #[derive(Deserialize)]
 struct DeviceCode {
     device_code: String,
+    user_code: String,
     message: String,
     interval: u64,
     expires_in: u64,
+}
+
+/// The desktop receives only the short code intended for the user. The
+/// device credential, OAuth responses and refresh tokens stay in this process.
+#[derive(Clone, Copy)]
+pub enum SignIn {
+    Unattended,
+    Terminal,
+    Desktop {
+        prompt: fn(&str) -> Result<()>,
+        fresh: bool,
+    },
+}
+
+impl From<bool> for SignIn {
+    fn from(interactive: bool) -> Self {
+        if interactive {
+            Self::Terminal
+        } else {
+            Self::Unattended
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -86,6 +109,10 @@ fn authority(tenant: &str) -> Result<String> {
 pub fn validate_settings(client_id: &str, tenant: &str, folder: &str) -> Result<()> {
     application_id(client_id)?;
     authority(tenant)?;
+    validate_folder(folder)
+}
+
+fn validate_folder(folder: &str) -> Result<()> {
     ensure!(
         folder == "/" || (folder.starts_with('/') && folder[1..].split('/').all(valid_name)),
         "Use an absolute path within the drive or library"
@@ -193,7 +220,7 @@ impl Auth {
         write: bool,
         scope: &'static str,
         state: Option<&Path>,
-        interactive: bool,
+        sign_in: SignIn,
     ) -> Result<Self> {
         let client_id = application_id(&client_id)?;
         let authority = authority(tenant)?;
@@ -202,13 +229,24 @@ impl Auth {
             _ => "directory",
         };
         event!("auth audience={audience} writable={write}");
+        let desktop = matches!(sign_in, SignIn::Desktop { .. });
         let credential = state.map(|s| Credential::new(s, write)).transpose()?;
         if let Some(store) = &credential
-            && let Some(refresh) = store.load(&client_id, &authority)?
+            && let Some(refresh) = store.load(&client_id, &authority).map_err(|e| {
+                if desktop {
+                    e.context("Check the desktop keyring or clear Remember sign-in to use this session only.")
+                } else {
+                    e
+                }
+            })?
+            && !matches!(sign_in, SignIn::Desktop { fresh: true, .. })
         {
             event!("auth using saved sign-in");
             let tokens = Self::refresh(http, &client_id, &authority, scope, refresh)
-                .context("Saved sign-in could not be refreshed. If expired, run logout for this profile and sign in again.")?;
+                .context(match sign_in {
+                    SignIn::Desktop { .. } => "Saved sign-in could not be refreshed. Under Sign-in options, select Sign in again.",
+                    _ => "Saved sign-in could not be refreshed. If expired, run logout for this profile and sign in again.",
+                })?;
             return Ok(Self {
                 client_id,
                 authority,
@@ -219,7 +257,7 @@ impl Auth {
             });
         }
         ensure!(
-            interactive,
+            !matches!(sign_in, SignIn::Unattended),
             "No remembered sign-in for this profile and access mode. Stop the service and run service install in a terminal."
         );
         let response = http
@@ -228,7 +266,11 @@ impl Auth {
             .send()?;
         let code: DeviceCode =
             serde_json::from_value(auth_response(response, "device code request", false)?)?;
-        eprintln!("{}", code.message);
+        match sign_in {
+            SignIn::Desktop { prompt, .. } => prompt(&code.user_code)?,
+            SignIn::Terminal => eprintln!("{}", code.message),
+            SignIn::Unattended => unreachable!(),
+        }
         let start = Instant::now();
         let mut interval = code.interval.max(1);
         while start.elapsed().as_secs() < code.expires_in {
@@ -565,7 +607,7 @@ impl Graph {
         folder: &str,
         write: bool,
         remember_in: Option<&Path>,
-        interactive: bool,
+        interactive: impl Into<SignIn>,
     ) -> Result<Self> {
         validate_settings(&client_id, tenant, folder)?;
         target.validate(tenant)?;
@@ -575,24 +617,31 @@ impl Graph {
             .connect_timeout(Duration::from_secs(15))
             .timeout(Duration::from_secs(600))
             .build()?;
-        let auth = Mutex::new(Auth::login(
+        let sign_in = interactive.into();
+        let mut auth = Auth::login(
             &http,
             client_id,
             tenant,
             write,
             target.scope(write),
             remember_in,
-            interactive,
-        )?);
+            sign_in,
+        )?;
+        // The wizard can stay open across a token refresh. Do not persist
+        // anything until Finish and successful binding to this profile.
+        if matches!(sign_in, SignIn::Desktop { .. }) {
+            auth.credential = None;
+        }
+        let sessions = Sessions::open(remember_in.filter(|_| write && auth.credential.is_some()))?;
         let mut graph = Self {
             http,
-            auth,
+            auth: Mutex::new(auth),
             sharepoint: Mutex::new(None),
             drive_id: String::new(),
             library_user: None,
             base: String::new(),
             root: String::new(),
-            sessions: Sessions::open(remember_in.filter(|_| write))?,
+            sessions,
             quota: Mutex::new((Instant::now(), None)),
         };
         let (drive, user) = target.resolve(|op, url| graph.get(op, url))?;
@@ -601,18 +650,41 @@ impl Graph {
         graph.drive_id = text(&drive, "id")?.into();
         graph.base = format!("{GRAPH}/drives/{}", encode(&graph.drive_id));
         *graph.quota.get_mut() = (Instant::now(), quota(&drive));
-        graph.root = format!("{}/root", graph.base);
+        graph.select_folder(folder)?;
+        Ok(graph)
+    }
+
+    /// Resolve a path from the drive root, even when changing an earlier choice.
+    pub fn select_folder(&mut self, folder: &str) -> Result<()> {
+        validate_folder(folder)?;
+        let root = format!("{}/root", self.base);
         if folder != "/" {
-            let root = graph
-                .get("resolve_folder", &endpoint(&graph.root, folder, ""))
+            let root = self
+                .get("resolve_folder", &endpoint(&root, folder, ""))
                 .context("Drive opened, but Graph could not resolve the requested --folder")?;
             ensure!(
                 root["folder"].is_object() && root["remoteItem"].is_null(),
                 "Expected a folder in the selected drive or library"
             );
-            graph.root = graph.by_id(text(&root, "id")?);
+            self.root = self.by_id(text(&root, "id")?);
+        } else {
+            self.root = root;
         }
-        Ok(graph)
+        Ok(())
+    }
+
+    /// Folder picker: avoid fetching file versions, sizes and timestamps
+    /// for every item, particularly in large document libraries.
+    pub fn child_folders(&self, folder: &str) -> Result<Vec<String>> {
+        validate_folder(folder)?;
+        folders::children(&self.root, folder, |url| self.get("list_folders", url))
+    }
+
+    /// The setup client calls this only after Cache::bind verifies the drive.
+    pub fn remember_after_bind(&mut self, state: &Path, write: bool) -> Result<()> {
+        self.auth.get_mut().credential = Some(Credential::new(state, write)?);
+        self.sessions = Sessions::open(write.then_some(state))?;
+        self.save_login()
     }
 
     pub fn drive_id(&self) -> &str {

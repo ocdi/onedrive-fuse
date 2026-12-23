@@ -1,10 +1,15 @@
 //! Leave authentication and service management to the installed CLI.
-use crate::{Action, profiles};
+use crate::{
+    Action, profiles,
+    setup_protocol::{Reply, Request},
+};
 use anyhow::{Context, Result, bail, ensure};
 use std::env;
-use std::io;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Child, Command, Stdio};
+use std::thread;
 
 fn client() -> Result<PathBuf> {
     let mut binary = env::current_exe()?;
@@ -28,56 +33,88 @@ fn client() -> Result<PathBuf> {
         .context("Install onedrive-fuse next to the tray application or in PATH.")
 }
 
-fn cli(action: &Action, binary: PathBuf) -> Result<Command> {
-    let (Action::Setup(profile, _) | Action::Service(profile, _)) = action else {
-        bail!("Expected a profile command")
-    };
+fn cli(profile: Option<&str>, binary: PathBuf) -> Result<Command> {
     let mut command = Command::new(binary);
     if let Some(name) = profile {
         ensure!(profiles::valid_name(name), "Invalid profile name");
         command.arg(format!("--profile={name}"));
     }
-    match action {
-        Action::Setup(_, site) => {
-            command.arg("setup");
-            if let Some(url) = site {
-                command.arg("--sharepoint").arg(url);
-            }
-        }
-        Action::Service(_, verb) => {
-            command.args(["service", verb]);
-        }
-        _ => unreachable!(),
-    }
     Ok(command)
 }
 
-fn terminal(command: Command) -> Result<()> {
-    // Pass each argument separately. A site URL can contain shell metacharacters.
-    for (program, args) in [
-        ("xdg-terminal-exec", &["--hold", "--"][..]),
-        ("x-terminal-emulator", &["-e"]),
-        ("gnome-terminal", &["--"]),
-        ("konsole", &["-e"]),
-        ("xterm", &["-e"]),
-    ] {
-        match Command::new(program)
-            .args(args)
-            .arg(command.get_program())
-            .args(command.get_args())
-            .status()
-        {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-            result => {
-                ensure!(
-                    result?.success(),
-                    "The terminal command failed. Check the terminal for details."
-                );
-                return Ok(());
+pub struct Session {
+    child: Option<Child>,
+    pub id: u32,
+    finishing: bool,
+}
+
+impl Session {
+    pub fn start(
+        name: Option<&str>,
+        create: bool,
+        notify: impl Fn(u32, Reply) + Send + 'static,
+    ) -> Result<Self> {
+        let mut cmd = cli(name, client()?)?;
+        cmd.arg("desktop-setup");
+        if create {
+            cmd.arg("--create");
+        }
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn()
+            .context("Cannot open profile setup")?;
+        let id = child.id();
+        let output = child.stdout.take().context("Missing setup output")?;
+        thread::spawn(move || {
+            for line in BufReader::new(output).lines() {
+                let Some(event) = line.ok().and_then(|s| serde_json::from_str(&s).ok()) else {
+                    break;
+                };
+                let done = matches!(event, Reply::Done | Reply::Error { .. });
+                notify(id, event);
+                if done {
+                    return;
+                }
             }
+            notify(id, Reply::Error {message: "Setup stopped unexpectedly. Check that the client and tray are the same version.".into()});
+        });
+        Ok(Self {
+            child: Some(child),
+            id,
+            finishing: false,
+        })
+    }
+
+    pub fn send(&mut self, request: Request) -> Result<()> {
+        let input = self
+            .child
+            .as_mut()
+            .and_then(|c| c.stdin.as_mut())
+            .context("Setup is closed")?;
+        let mut line = serde_json::to_vec(&request)?;
+        line.push(b'\n');
+        input.write_all(&line)?;
+        self.finishing = matches!(request, Request::Finish(_) | Request::Mount);
+        Ok(())
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            // After Finish or Mount the helper may itself be the FUSE process.
+            drop(child.stdin.take());
+            if !self.finishing {
+                let _ = child.kill();
+            }
+            thread::spawn(move || {
+                let _ = child.wait();
+            });
         }
     }
-    bail!("Install xdg-terminal-exec or a supported terminal to run setup.")
 }
 
 pub fn run(action: Action) -> Result<()> {
@@ -93,9 +130,24 @@ pub fn run(action: Action) -> Result<()> {
                 .context("Cannot launch xdg-open")?;
             ensure!(status.success(), "Could not open the mounted folder.");
         }
-        Action::Setup(..) | Action::Service(_, "install") => terminal(cli(&action, client()?)?)?,
-        Action::Service(_, verb) => {
-            let result = cli(&action, client()?)?.output()?;
+        Action::Unmount(path) => {
+            ensure!(
+                profiles::mounted_folders().contains(&path),
+                "This folder is no longer mounted."
+            );
+            let status = Command::new("fusermount3")
+                .args(["-u", "--"])
+                .arg(path)
+                .status()?;
+            ensure!(
+                status.success(),
+                "Close open files and try unmounting again."
+            );
+        }
+        Action::Service(name, verb @ ("start" | "stop" | "restart" | "uninstall")) => {
+            let result = cli(name.as_deref(), client()?)?
+                .args(["service", verb])
+                .output()?;
             ensure!(
                 result.status.success(),
                 "Could not {verb} the service: {}",
@@ -113,21 +165,9 @@ mod tests {
 
     #[test]
     fn cli_keeps_arguments_separate() {
-        let url = "https://company.sharepoint.com/sites/Research & Development";
-        let setup = Action::Setup(Some("-my_team".into()), Some(url.into()));
-        let cmd = cli(&setup, "onedrive-fuse".into()).unwrap();
-        assert!(
-            cmd.get_args()
-                .eq(["--profile=-my_team", "setup", "--sharepoint", url])
-        );
-        let cmd = cli(&Action::Service(None, "start"), "onedrive-fuse".into()).unwrap();
-        assert!(cmd.get_args().eq(["service", "start"]));
-        assert!(
-            cli(
-                &Action::Service(Some("../foo".into()), "stop"),
-                "bin".into()
-            )
-            .is_err()
-        );
+        let cmd = cli(Some("-my_team"), "onedrive-fuse".into()).unwrap();
+        assert!(cmd.get_args().eq(["--profile=-my_team"]));
+        assert_eq!(cli(None, "bin".into()).unwrap().get_args().count(), 0);
+        assert!(cli(Some("../foo"), "bin".into()).is_err());
     }
 }

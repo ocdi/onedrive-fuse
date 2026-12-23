@@ -1,0 +1,231 @@
+//! Exercise the desktop protocol without a real Microsoft account.
+use anyhow::Result;
+use serde_json::{Value, json};
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+fn client(home: &Path) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_onedrive-fuse"));
+    cmd.env("HOME", home)
+        .env("XDG_CONFIG_HOME", home.join("config"))
+        .env_remove("ONEDRIVE_FUSE_STATE")
+        .env_remove("ONEDRIVE_TENANT")
+        .env_remove("ONEDRIVE_CLIENT_ID")
+        .args(["--profile=team", "desktop-setup"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped());
+    cmd
+}
+
+fn run(cmd: &mut Command, requests: &[Value]) -> Result<Vec<Value>> {
+    let mut child = cmd.spawn()?;
+    let mut input = child.stdin.take().unwrap();
+    for request in requests {
+        writeln!(input, "{request}")?;
+    }
+    drop(input);
+    let result = child.wait_with_output()?;
+    assert!(result.status.success());
+    String::from_utf8(result.stdout)?
+        .lines()
+        .map(|line| Ok(serde_json::from_str(line)?))
+        .collect()
+}
+
+fn local(home: &Path) -> Result<std::path::PathBuf> {
+    let config = home.join("config/onedrive-fuse/profiles/team.toml");
+    fs::create_dir_all(config.parent().unwrap())?;
+    fs::create_dir(home.join("remote"))?;
+    fs::write(home.join("remote/example"), "test content")?;
+    fs::write(
+        &config,
+        "local = '~/remote'\nmountpoint = '~/My Drive'\nttl = 45\nlocal_only = ['build']\n",
+    )?;
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o600))?;
+    Ok(config)
+}
+
+fn connect() -> Value {
+    json!({"request":"connect","mode":"read-only","remember":false,"fresh":false,
+           "client_id":"","tenant":"common","site":null})
+}
+
+fn finish() -> Value {
+    json!({"request":"finish","folder":"/","mountpoint":"~/My Drive","cache_mib":256,
+           "mount":false,"login":false,"pin":false})
+}
+
+#[test]
+fn cancelled_or_duplicate_setup_leaves_the_original_profile_alone() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let config = local(tmp.path())?;
+    let before = fs::read(&config)?;
+    let duplicate = run(client(tmp.path()).arg("--create"), &[])?;
+    assert_eq!(duplicate[0]["event"], "error");
+    let events = run(&mut client(tmp.path()), &[connect()])?;
+    assert_eq!(events[0]["event"], "profile");
+    assert_eq!(events[0]["local"], true);
+    assert_eq!(events[1]["event"], "connected");
+    assert_eq!(events[2]["event"], "error");
+    assert_eq!(fs::read(config)?, before);
+    assert!(!tmp.path().join(".local").exists());
+    assert!(!tmp.path().join("My Drive").exists());
+    Ok(())
+}
+
+#[test]
+fn concurrent_config_edit_is_not_overwritten() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let config = local(tmp.path())?;
+    let mut child = client(tmp.path()).spawn()?;
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    output.read_line(&mut line)?;
+    assert_eq!(serde_json::from_str::<Value>(&line)?["event"], "profile");
+    let updated = "local = '~/remote'\nttl = 31\n";
+    fs::write(&config, updated)?;
+    writeln!(child.stdin.as_mut().unwrap(), "{}\n{}", connect(), finish())?;
+    drop(child.stdin.take());
+    let result = output.lines().last().unwrap()?;
+    assert!(child.wait()?.success());
+    assert!(result.contains("profile changed"));
+    assert_eq!(fs::read_to_string(config)?, updated);
+    assert!(!tmp.path().join("My Drive").exists());
+    Ok(())
+}
+
+#[test]
+fn leave_unmanaged_login_units_and_profile_untouched() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let config = local(tmp.path())?;
+    let before = fs::read(&config)?;
+    let unit = tmp
+        .path()
+        .join("config/systemd/user/onedrive-fuse@team.service");
+    fs::create_dir_all(unit.parent().unwrap())?;
+    fs::write(&unit, "# custom service\n")?;
+    let events = run(&mut client(tmp.path()), &[])?;
+    assert_eq!(events[0]["event"], "error");
+    assert!(events[0]["message"].as_str().unwrap().contains("unmanaged"));
+    assert_eq!(fs::read_to_string(unit)?, "# custom service\n");
+    assert_eq!(fs::read(config)?, before);
+    Ok(())
+}
+
+#[test]
+fn invalid_sharepoint_site_fails_before_login_or_saving() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let mut account = connect();
+    account["client_id"] = json!("00001111-aaaa-2222-bbbb-3333cccc4444");
+    account["site"] = json!("https://example.sharepoint.com.invalid/sites/Team");
+    let events = run(client(tmp.path()).arg("--create"), &[account])?;
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["event"], "error");
+    assert!(events[0]["message"].as_str().unwrap().contains("site URL"));
+    assert_eq!(fs::read_dir(tmp.path())?.count(), 0);
+    Ok(())
+}
+
+#[test]
+fn retry_invalid_mount_and_pin_without_losing_other_settings() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let config = local(tmp.path())?;
+    let mut bad = finish();
+    bad["mountpoint"] = json!("~/remote");
+    let mut pin = finish();
+    pin["pin"] = json!(true);
+    let events = run(&mut client(tmp.path()), &[connect(), bad, pin])?;
+    assert_eq!(events[2]["event"], "invalid");
+    assert!(events.iter().any(|e| e["event"] == "progress"));
+    assert_eq!(events.last().unwrap()["event"], "done", "{events:?}");
+    let settings: toml::Value = toml::from_str(&fs::read_to_string(&config)?)?;
+    assert_eq!(settings["ttl"].as_integer(), Some(45));
+    assert_eq!(settings["local_only"][0].as_str(), Some("build"));
+    assert_eq!(settings["cache_mib"].as_integer(), Some(256));
+    assert_eq!(config.metadata()?.permissions().mode() & 0o777, 0o600);
+    let db = rusqlite::Connection::open(
+        tmp.path()
+            .join(".local/state/onedrive-fuse/profiles/team/index.sqlite"),
+    )?;
+    assert_eq!(
+        db.query_row("SELECT complete FROM pins WHERE path='/'", [], |r| r
+            .get::<_, i64>(0))?,
+        1
+    );
+    Ok(())
+}
+
+#[test]
+fn login_service_can_be_enabled_without_mounting_now() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    local(tmp.path())?;
+    let ctl = tmp.path().join("systemctl");
+    fs::write(
+        &ctl,
+        "#!/bin/sh\necho 'unrelated output'\necho \"$@\" >> \"$HOME/calls\"\n",
+    )?;
+    fs::set_permissions(ctl, fs::Permissions::from_mode(0o700))?;
+    let mut login = finish();
+    login["login"] = json!(true);
+    let events = run(
+        client(tmp.path()).env("PATH", tmp.path()),
+        &[connect(), login],
+    )?;
+    assert_eq!(events.last().unwrap()["event"], "done", "{events:?}");
+    let calls = fs::read_to_string(tmp.path().join("calls"))?;
+    assert!(calls.contains("enable onedrive-fuse@team.service"));
+    assert!(!calls.contains("--now"));
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires FUSE"]
+fn immediate_mount_survives_closing_the_wizard() -> Result<()> {
+    let mut setup = finish();
+    setup["mount"] = json!(true);
+    check_mount(setup, true)
+}
+
+#[test]
+#[ignore = "requires FUSE"]
+fn mount_saved_profile_never_rewrites_settings_with_environment_overrides() -> Result<()> {
+    check_mount(json!({"request":"mount"}), false)
+}
+
+fn check_mount(request: Value, saving: bool) -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = local(tmp.path())?;
+    let before = fs::read(&path)?;
+    let mount = tmp.path().join("My Drive");
+    let mut child = client(tmp.path())
+        .env("ONEDRIVE_FUSE_STATE", tmp.path().join("other"))
+        .spawn()?;
+    writeln!(child.stdin.as_mut().unwrap(), "{}\n{request}", connect())?;
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    for expected in ["profile", "connected", "done"] {
+        let mut line = String::new();
+        output.read_line(&mut line)?;
+        assert_eq!(
+            serde_json::from_str::<Value>(&line)?["event"],
+            expected,
+            "{line}"
+        );
+    }
+    drop(child.stdin.take());
+    drop(output);
+    let text = fs::read_to_string(mount.join("example"));
+    assert!(
+        Command::new("fusermount3")
+            .args(["-u", "--"])
+            .arg(mount)
+            .status()?
+            .success()
+    );
+    assert!(child.wait()?.success());
+    assert_eq!(text?, "test content");
+    assert_eq!(fs::read(path)? != before, saving);
+    Ok(())
+}

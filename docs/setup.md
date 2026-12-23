@@ -12,9 +12,10 @@ If your organization already supplies a public client ID for this use,
 check the permissions below with your administrator. Otherwise:
 
 1. In the [Microsoft Entra admin center](https://entra.microsoft.com/),
-   open **App registrations → New registration**. To support personal and
+   open **App registrations → New registration** and give the app a name
+   you will recognize at sign-in, such as `OneDrive Fuse`. To support personal and
    work accounts, choose **Accounts in any organizational directory and
-   personal Microsoft accounts**.
+   personal Microsoft accounts**, then select **Register**.
 2. Under **Authentication**, enable **Allow public client flows** for
    [device code sign-in](https://learn.microsoft.com/en-us/entra/identity-platform/v2-oauth2-device-code).
    You do not need a client secret.
@@ -40,8 +41,13 @@ global Microsoft Graph endpoint and signs in independently of
 
 ## Set up a OneDrive profile
 
-Open **OneDrive Activity → Add profile** in the [desktop app](../gui/README.md),
-or use the terminal:
+In **OneDrive Activity → Add profile**, enter the application ID under
+**Sign-in options** if prompted. The [desktop wizard](../gui/README.md#set-up-a-profile)
+can reuse the ID from your default profile. Set a different default in
+[General settings](../gui/README.md#general-settings) or override it for
+one account in **Sign-in options**. Each account signs in separately.
+
+For terminal setup, run:
 
 ```sh
 onedrive-fuse setup

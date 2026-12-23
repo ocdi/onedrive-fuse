@@ -1,0 +1,342 @@
+//! Desktop defaults are copied into new profiles. The mount and login service
+//! always use the individual profile, even after the defaults change.
+use crate::profiles::{config_home, private_file, profile_client_id, valid_name};
+use crate::window::{label, padded};
+use anyhow::{Context, Result, ensure};
+use gtk::prelude::*;
+use gtk::{Orientation, ResponseType, gio, glib};
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::io::Write;
+use std::os::unix::fs::DirBuilderExt;
+use std::path::{Path, PathBuf};
+use tempfile::NamedTempFile;
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Defaults {
+    pub client_id: Option<String>,
+    pub cache_mib: u32,
+    pub remember: bool,
+}
+
+impl Default for Defaults {
+    fn default() -> Self {
+        Self {
+            client_id: None,
+            cache_mib: 1024,
+            remember: true,
+        }
+    }
+}
+
+pub fn valid_id(id: &str) -> bool {
+    id.len() == 36
+        && id.bytes().enumerate().all(|(i, c)| match i {
+            8 | 13 | 18 | 23 => c == b'-',
+            _ => c.is_ascii_hexdigit(),
+        })
+}
+
+fn usable_id(value: Option<String>) -> Option<String> {
+    value.map(|s| s.trim().to_owned()).filter(|s| valid_id(s))
+}
+
+fn detect(dir: &Path, env_id: Option<String>) -> Option<(String, &'static str)> {
+    if let Some(id) = usable_id(env_id) {
+        return Some((id, "ONEDRIVE_CLIENT_ID"));
+    }
+    if let Some(id) = usable_id(profile_client_id(&dir.join("config.toml"))) {
+        return Some((id, "your default profile"));
+    }
+    // Without a default profile, only infer a registration if all the
+    // configured named profiles with usable IDs agree.
+    let mut found: Option<String> = None;
+    for entry in fs::read_dir(dir.join("profiles")).ok()?.flatten() {
+        let path = entry.path();
+        if !path
+            .file_name()?
+            .to_str()
+            .and_then(|s| s.strip_suffix(".toml"))
+            .is_some_and(valid_name)
+        {
+            continue;
+        }
+        if let Some(id) = usable_id(profile_client_id(&path)) {
+            if found
+                .as_ref()
+                .is_some_and(|old| !old.eq_ignore_ascii_case(&id))
+            {
+                return None;
+            }
+            found = Some(id);
+        }
+    }
+    found.map(|id| (id, "your saved profiles"))
+}
+
+pub struct Preferences {
+    path: PathBuf,
+    original: Option<String>,
+    saved: Defaults,
+    detected: Option<(String, &'static str)>,
+}
+
+fn read(path: &Path) -> Result<Option<String>> {
+    match path.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+        Ok(_) => Ok(Some(private_file(path)?)),
+    }
+}
+
+impl Preferences {
+    fn load(dir: &Path, env_id: Option<String>) -> Result<Self> {
+        let path = dir.join("gui.toml");
+        let original = read(&path).with_context(|| format!("Cannot read {}", path.display()))?;
+        let saved = match &original {
+            Some(text) => toml::from_str::<Defaults>(text)
+                .map_err(|_| anyhow::anyhow!("Invalid desktop settings in {}", path.display()))?,
+            None => Defaults::default(),
+        };
+        Ok(Self {
+            path,
+            original,
+            saved,
+            detected: detect(dir, env_id),
+        })
+    }
+
+    pub async fn current() -> Result<Self> {
+        gio::spawn_blocking(|| {
+            Self::load(
+                &config_home()?.join("onedrive-fuse"),
+                std::env::var("ONEDRIVE_CLIENT_ID").ok(),
+            )
+        })
+        .await
+        .map_err(|_| anyhow::anyhow!("Could not load general settings"))?
+    }
+
+    pub fn defaults(&self) -> Defaults {
+        let mut defaults = self.saved.clone();
+        if defaults.client_id.is_none() {
+            defaults.client_id = self.detected.as_ref().map(|(id, _)| id.clone());
+        }
+        defaults
+    }
+
+    fn save(&self, defaults: &Defaults) -> Result<()> {
+        ensure!(
+            defaults.client_id.as_deref().is_none_or(valid_id),
+            "Enter a public application ID or clear the field to use automatic detection."
+        );
+        let dir = self
+            .path
+            .parent()
+            .context("Missing configuration directory")?;
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)?;
+        let mut file = NamedTempFile::new_in(dir)?;
+        file.write_all(toml::to_string_pretty(defaults)?.as_bytes())?;
+        file.as_file().sync_all()?;
+        ensure!(
+            read(&self.path)? == self.original,
+            "General settings changed while this window was open. Reopen it before saving."
+        );
+        if self.original.is_some() {
+            file.persist(&self.path)?;
+        } else {
+            file.persist_noclobber(&self.path)?;
+        }
+        fs::File::open(dir)?.sync_all()?;
+        Ok(())
+    }
+
+    pub fn open(self, parent: &gtk::ApplicationWindow) -> gtk::Window {
+        let dialog = gtk::Dialog::builder()
+            .title("General settings")
+            .transient_for(parent)
+            .modal(true)
+            .destroy_with_parent(true)
+            .default_width(470)
+            .build();
+        dialog.add_button("Cancel", ResponseType::Cancel);
+        dialog
+            .add_button("Save", ResponseType::Accept)
+            .add_css_class("suggested-action");
+        dialog.set_default_response(ResponseType::Accept);
+        let body = padded(Orientation::Vertical, 12, 22);
+        dialog.content_area().append(&body);
+        body.append(&label("Defaults for new profiles", "title-3"));
+        body.append(&label(
+            "Existing profiles keep their own settings.",
+            "dim-label",
+        ));
+        body.append(&label("Application (client) ID", "heading"));
+        let client = gtk::Entry::new();
+        client.set_text(self.saved.client_id.as_deref().unwrap_or_default());
+        let hint = if let Some((id, source)) = &self.detected {
+            client.set_placeholder_text(Some(id));
+            format!("Leave blank to use the ID from {source}.")
+        } else {
+            client.set_placeholder_text(Some("xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"));
+            "Enter the public ID from Microsoft Entra or supply it when adding a profile.".into()
+        };
+        body.append(&client);
+        let help = label(&hint, "dim-label");
+        help.set_wrap(true);
+        help.set_max_width_chars(48);
+        body.append(&help);
+        body.append(&label("Cache limit per profile (MiB)", "heading"));
+        let cache = gtk::SpinButton::with_range(0., u32::MAX as f64, 128.);
+        cache.set_numeric(true);
+        cache.set_value(f64::from(self.saved.cache_mib));
+        body.append(&cache);
+        let remember = gtk::CheckButton::with_label("Remember sign-in in the desktop keyring");
+        remember.set_active(self.saved.remember);
+        body.append(&remember);
+        let error = label("", "error");
+        error.set_visible(false);
+        error.set_wrap(true);
+        error.set_max_width_chars(48);
+        body.append(&error);
+        dialog.present();
+        let window = dialog.clone().upcast();
+        let prefs = std::sync::Arc::new(self);
+        glib::spawn_future_local(async move {
+            while dialog.run_future().await == ResponseType::Accept {
+                cache.update();
+                let id = client.text().trim().to_owned();
+                let defaults = Defaults {
+                    client_id: (!id.is_empty()).then_some(id),
+                    cache_mib: cache.value() as u32,
+                    remember: remember.is_active(),
+                };
+                dialog.set_sensitive(false);
+                dialog.set_deletable(false);
+                let store = prefs.clone();
+                let result = gio::spawn_blocking(move || store.save(&defaults))
+                    .await
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("Could not save general settings")));
+                let Err(e) = result else { break };
+                dialog.set_sensitive(true);
+                dialog.set_deletable(true);
+                error.set_text(&format!("{e:#}"));
+                error.set_visible(true);
+            }
+            dialog.destroy();
+        });
+        window
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use tempfile::tempdir;
+
+    const PERSONAL: &str = "00001111-aaaa-2222-bbbb-3333cccc4444";
+    const WORK: &str = "11112222-bbbb-3333-cccc-4444dddd5555";
+
+    fn profile(path: &Path, id: &str) {
+        fs::write(
+            path,
+            format!("client_id = '{id}'\nmode = 'write-back'\ncache_mib = 4\nremember = false\n"),
+        )
+        .unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    #[test]
+    fn only_public_id_is_inferred_and_overrides_do_not_change_profiles() -> Result<()> {
+        let dir = tempdir()?;
+        let root = dir.path();
+        let default = root.join("config.toml");
+        profile(&default, PERSONAL);
+        let before = fs::read(&default)?;
+        let prefs = Preferences::load(root, None)?;
+        let automatic = prefs.defaults();
+        assert_eq!(automatic.client_id.as_deref(), Some(PERSONAL));
+        assert!(automatic.remember);
+        assert_eq!(automatic.cache_mib, 1024);
+        assert!(!prefs.path.exists());
+        assert_eq!(
+            Preferences::load(root, Some(WORK.into()))?
+                .defaults()
+                .client_id
+                .as_deref(),
+            Some(WORK)
+        );
+        let custom = Defaults {
+            client_id: Some(WORK.into()),
+            cache_mib: 512,
+            remember: false,
+        };
+        prefs.save(&custom)?;
+        assert_eq!(prefs.path.metadata()?.permissions().mode() & 0o777, 0o600);
+        let edited = Preferences::load(root, Some(PERSONAL.into()))?;
+        assert_eq!(edited.defaults().client_id.as_deref(), Some(WORK));
+        assert!(!edited.defaults().remember);
+        assert_eq!(edited.defaults().cache_mib, 512);
+        assert!(prefs.save(&custom).is_err());
+        edited.save(&Defaults::default())?;
+        assert_eq!(
+            Preferences::load(root, None)?
+                .defaults()
+                .client_id
+                .as_deref(),
+            Some(PERSONAL)
+        );
+        assert!(!fs::read_to_string(&prefs.path)?.contains("client_id"));
+        assert_eq!(fs::read(&default)?, before);
+        Ok(())
+    }
+
+    #[test]
+    fn only_reuse_a_named_registration_when_unambiguous() -> Result<()> {
+        let dir = tempdir()?;
+        let root = dir.path();
+        let profiles = root.join("profiles");
+        fs::create_dir(&profiles)?;
+        let inferred = || detect(root, None).map(|v| v.0);
+        assert_eq!(inferred(), None);
+        profile(&profiles.join("work.toml"), WORK);
+        profile(&profiles.join("docs.toml"), &WORK.to_uppercase());
+        profile(&profiles.join("broken.toml"), "invalid");
+        assert!(inferred().unwrap().eq_ignore_ascii_case(WORK));
+        profile(&profiles.join("personal.toml"), PERSONAL);
+        assert_eq!(inferred(), None);
+        profile(&root.join("config.toml"), PERSONAL);
+        assert_eq!(inferred().as_deref(), Some(PERSONAL));
+        Ok(())
+    }
+
+    #[test]
+    fn reject_secrets_and_unsafe_files() -> Result<()> {
+        let dir = tempdir()?;
+        let root = dir.path();
+        let prefs = Preferences::load(root, None)?;
+        assert!(
+            prefs
+                .save(&Defaults {
+                    client_id: Some("invalid".into()),
+                    ..Defaults::default()
+                })
+                .is_err()
+        );
+        assert!(!prefs.path.exists());
+        let other = root.join("other.toml");
+        profile(&other, PERSONAL);
+        symlink(&other, root.join("config.toml"))?;
+        assert!(detect(root, None).is_none());
+        symlink(&other, &prefs.path)?;
+        assert!(Preferences::load(root, None).is_err());
+        assert!(prefs.save(&Defaults::default()).is_err());
+        assert!(fs::read_to_string(&other)?.contains(PERSONAL));
+        Ok(())
+    }
+}

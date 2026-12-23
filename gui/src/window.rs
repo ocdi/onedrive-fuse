@@ -1,7 +1,7 @@
-use crate::profiles::{Paths, Profile, Snapshot, valid_name};
-use crate::{Action, Event, Sender, commands, icon, tray};
+use crate::profiles::{Paths, Profile, Snapshot};
+use crate::{Action, Event, Sender, commands, icon, preferences::Preferences, tray, wizard};
 use gtk::prelude::*;
-use gtk::{Align, Box, Button, Label, Orientation, ResponseType, gdk, glib};
+use gtk::{Align, Box, Button, Label, Orientation, gdk, glib};
 use ksni::blocking::TrayMethods;
 use std::sync::mpsc;
 use std::thread;
@@ -16,7 +16,7 @@ fn on_click(button: &Button, events: &Sender, action: Action) {
     button.connect_clicked(move |_| send(&events, action.clone()));
 }
 
-fn padded(direction: Orientation, gap: i32, padding: i32) -> Box {
+pub(crate) fn padded(direction: Orientation, gap: i32, padding: i32) -> Box {
     let container = Box::new(direction, gap);
     container.set_margin_start(padding);
     container.set_margin_end(padding);
@@ -25,7 +25,7 @@ fn padded(direction: Orientation, gap: i32, padding: i32) -> Box {
     container
 }
 
-fn label(text: &str, class: &str) -> Label {
+pub(crate) fn label(text: &str, class: &str) -> Label {
     let label = Label::new(Some(text));
     label.add_css_class(class);
     label.set_xalign(0.);
@@ -85,96 +85,21 @@ fn profile_row(p: &Profile, state: &Snapshot, events: &Sender) -> gtk::Frame {
     }
     let actions = tray::profile_actions(p, state);
     if !actions.is_empty() {
-        let controls = Box::new(Orientation::Horizontal, 8);
+        let controls = gtk::FlowBox::builder()
+            .selection_mode(gtk::SelectionMode::None)
+            .min_children_per_line(1)
+            .column_spacing(4)
+            .row_spacing(4)
+            .build();
         controls.set_margin_top(6);
         for (title, _, action) in actions {
             let button = Button::with_label(title);
             on_click(&button, events, action);
-            controls.append(&button);
+            controls.insert(&button, -1);
         }
         body.append(&controls);
     }
     card
-}
-
-fn add_profile(window: &gtk::ApplicationWindow, state: &Snapshot, events: &Sender) {
-    let dialog = gtk::Dialog::builder()
-        .title("Add profile")
-        .transient_for(window)
-        .modal(true)
-        .destroy_with_parent(true)
-        .default_width(410)
-        .build();
-    dialog.add_button("Cancel", ResponseType::Cancel);
-    let next = dialog.add_button("Continue in terminal", ResponseType::Accept);
-    next.add_css_class("suggested-action");
-    dialog.set_default_response(ResponseType::Accept);
-    let form = padded(Orientation::Vertical, 10, 20);
-    dialog.content_area().append(&form);
-    form.append(&label("Profile name", "heading"));
-    let name = gtk::Entry::builder()
-        .placeholder_text("e.g. work")
-        .activates_default(true)
-        .build();
-    form.append(&name);
-    let sharepoint = gtk::CheckButton::with_label("SharePoint document library");
-    form.append(&sharepoint);
-    let site = gtk::Entry::builder()
-        .placeholder_text("https://contoso.sharepoint.com/sites/Team")
-        .activates_default(true)
-        .visible(false)
-        .build();
-    form.append(&site);
-    sharepoint.bind_property("active", &site, "visible").build();
-    let hint = label(
-        "Finish sign-in and choose a mount folder in the terminal.",
-        "dim-label",
-    );
-    hint.set_wrap(true);
-    form.append(&hint);
-    let events = events.clone();
-    let names: Vec<_> = state
-        .profiles
-        .iter()
-        .filter_map(|p| p.name.clone())
-        .collect();
-    dialog.connect_response(move |dialog, response| {
-        if response == ResponseType::Accept {
-            let profile = name.text().trim().to_string();
-            let url = sharepoint
-                .is_active()
-                .then(|| site.text().trim().to_string());
-            if !valid_name(&profile) {
-                hint.set_text("Use 1–64 letters (A–Z), digits, underscores or hyphens.");
-                return;
-            }
-            if names.contains(&profile) {
-                hint.set_text("That profile already exists. Choose another name.");
-                return;
-            }
-            if url
-                .as_ref()
-                .is_some_and(|s| !s.starts_with("https://") || s.contains(['?', '#', '@']))
-            {
-                hint.set_text("Enter the HTTPS site address, without a sharing link or query.");
-                return;
-            }
-            send(&events, Action::Setup(Some(profile), url));
-        }
-        dialog.close();
-    });
-    dialog.present();
-}
-
-fn confirm_install(window: &gtk::ApplicationWindow, name: Option<&str>) -> gtk::MessageDialog {
-    gtk::MessageDialog::builder()
-        .transient_for(window)
-        .modal(true)
-        .destroy_with_parent(true)
-        .text(format!("Install the login service for {}?", name.unwrap_or("Default")))
-        .secondary_text("A terminal will open to check sign-in. The service will mount this profile now and each time you log in.")
-        .buttons(gtk::ButtonsType::OkCancel)
-        .build()
 }
 
 fn dispatch(action: Action, events: &Sender) {
@@ -237,6 +162,10 @@ impl View {
         refresh.set_tooltip_text(Some("Refresh activity"));
         on_click(&refresh, events, Action::Refresh);
         bar.pack_start(&refresh);
+        let settings = Button::from_icon_name("preferences-system-symbolic");
+        settings.set_tooltip_text(Some("General settings"));
+        on_click(&settings, events, Action::Preferences);
+        bar.pack_end(&settings);
         window.set_titlebar(Some(&bar));
         let body = Box::new(Orientation::Vertical, 0);
         window.set_child(Some(&body));
@@ -353,6 +282,7 @@ pub fn run(app: &gtk::Application, show: bool) {
     glib::spawn_future_local(async move {
         let mut current = Snapshot::default();
         let mut initialized = false;
+        let setup = glib::WeakRef::<gtk::Window>::new();
         while let Ok(event) = rx.recv().await {
             match event {
                 Event::Update(state) => {
@@ -396,23 +326,81 @@ pub fn run(app: &gtk::Application, show: bool) {
                     let _ = wake.try_send(());
                 }
                 Event::Action(Action::Show) => window.present(),
-                Event::Action(Action::Add) => {
+                Event::Action(Action::Service(name, "uninstall")) => {
                     window.present();
-                    add_profile(&window, &current, &events);
-                }
-                Event::Action(Action::Service(name, "install")) => {
-                    window.present();
-                    let dialog = confirm_install(&window, name.as_deref());
+                    if let Some(dialog) = setup.upgrade() {
+                        dialog.present();
+                        continue;
+                    }
+                    let dialog = gtk::MessageDialog::builder()
+                        .transient_for(&window)
+                        .modal(true)
+                        .destroy_with_parent(true)
+                        .text(format!("Disable login startup for {}?", name.as_deref().unwrap_or("Default")))
+                        .secondary_text("This removes the profile’s systemd user service. Your profile, saved sign-in, cached files and pending edits will stay on this computer.")
+                        .build();
+                    dialog.add_button("Cancel", gtk::ResponseType::Cancel);
+                    dialog.add_button("Disable startup", gtk::ResponseType::Accept);
+                    dialog.set_default_response(gtk::ResponseType::Cancel);
                     let events = events.clone();
                     dialog.connect_response(move |dialog, response| {
-                        if response == ResponseType::Ok {
-                            dispatch(Action::Service(name.clone(), "install"), &events);
+                        if response == gtk::ResponseType::Accept {
+                            dispatch(Action::Service(name.clone(), "uninstall"), &events);
                         }
                         dialog.close();
                     });
+                    setup.set(Some(dialog.upcast_ref()));
                     dialog.present();
                 }
+                Event::Action(
+                    action @ (Action::Add
+                    | Action::Preferences
+                    | Action::Setup(_)
+                    | Action::Mount(_)
+                    | Action::Service(_, "install")),
+                ) => {
+                    window.present();
+                    if let Some(dialog) = setup.upgrade() {
+                        dialog.present();
+                        continue;
+                    }
+                    let new_profile = match &action {
+                        Action::Add | Action::Preferences => true,
+                        Action::Setup(name) => !current
+                            .profiles
+                            .iter()
+                            .any(|p| p.name == *name && p.configured),
+                        _ => false,
+                    };
+                    let defaults = if new_profile {
+                        let prefs = match Preferences::current().await {
+                            Ok(prefs) => prefs,
+                            Err(e) => {
+                                let _ = events.try_send(Event::Error(format!("{e:#}")));
+                                continue;
+                            }
+                        };
+                        if matches!(action, Action::Preferences) {
+                            setup.set(Some(&prefs.open(&window)));
+                            continue;
+                        }
+                        Some(prefs.defaults())
+                    } else {
+                        None
+                    };
+                    setup.set(Some(&wizard::open(
+                        &window,
+                        action,
+                        &current,
+                        events.clone(),
+                        defaults,
+                    )));
+                }
                 Event::Action(Action::Quit) => {
+                    if let Some(dialog) = setup.upgrade() {
+                        dialog.present();
+                        continue;
+                    }
                     if let Some(tray) = &handle {
                         // Drain the menu callback before closing its D-Bus connection.
                         // Otherwise some hosts see NoReply on the final click.

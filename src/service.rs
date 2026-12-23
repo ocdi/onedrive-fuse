@@ -32,14 +32,19 @@ pub enum Action {
     Status,
 }
 
-struct Service {
+pub(crate) struct Service {
     unit: String,
     file: PathBuf,
     binary: PathBuf,
 }
 
 fn systemctl(args: &[&str]) -> Result<()> {
-    let status = Command::new("systemctl")
+    let mut command = Command::new("systemctl");
+    if args.first() != Some(&"status") {
+        // The desktop setup protocol owns stdout while enabling a service.
+        command.stdout(std::process::Stdio::null());
+    }
+    let status = command
         .args(["--user", "--no-pager"])
         .args(args)
         .status()
@@ -70,7 +75,7 @@ fn install_file(path: &Path, mode: u32, source: &mut impl io::Read) -> Result<()
 }
 
 impl Service {
-    fn new(profile: Option<&str>) -> Result<Self> {
+    pub(crate) fn new(profile: Option<&str>) -> Result<Self> {
         let name = match profile {
             Some(name) => format!("onedrive-fuse@{name}"),
             None => "onedrive-fuse".to_owned(),
@@ -113,7 +118,7 @@ WantedBy=default.target
         )
     }
 
-    fn managed(&self) -> Result<bool> {
+    pub(crate) fn managed(&self) -> Result<bool> {
         match self.file.symlink_metadata() {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
             Err(e) => Err(e.into()),
@@ -141,13 +146,18 @@ WantedBy=default.target
         fallback.to_owned()
     }
 
-    fn install(&self, profile: Option<&str>) -> Result<()> {
+    pub(crate) fn check_install(&self) -> Result<()> {
         let managed = self.managed()?;
         ensure!(
             managed || !self.binary.try_exists()?,
             "Refusing to replace an unmanaged executable: {}",
             self.binary.display()
         );
+        Ok(())
+    }
+
+    fn install(&self, profile: Option<&str>) -> Result<()> {
+        self.check_install()?;
         let settings = Settings::load(&settings::path(profile)?)?;
         let path = settings.mountpoint.as_deref().with_context(|| {
             format!(
@@ -178,6 +188,18 @@ WantedBy=default.target
             )?;
             cache.bind(&*drive)?;
         }
+        self.enable_verified(profile, true)?;
+        println!(
+            "Enabled {} for this user. Check startup with systemctl --user status {}",
+            self.unit, self.unit
+        );
+        Ok(())
+    }
+
+    /// Both setup paths have already bound the account to the cache and
+    /// saved its credentials. Never start an interactive login in systemd.
+    pub(crate) fn enable_verified(&self, profile: Option<&str>, now: bool) -> Result<()> {
+        self.check_install()?;
         install_file(&self.file, 0o600, &mut self.definition(profile).as_bytes())?;
         install_file(
             &self.binary,
@@ -185,12 +207,11 @@ WantedBy=default.target
             &mut File::open(std::env::current_exe()?)?,
         )?;
         systemctl(&["daemon-reload"])?;
-        systemctl(&["enable", "--now", &self.unit])?;
-        println!(
-            "Enabled {} for this user. Check startup with systemctl --user status {}",
-            self.unit, self.unit
-        );
-        Ok(())
+        if now {
+            systemctl(&["enable", "--now", &self.unit])
+        } else {
+            systemctl(&["enable", &self.unit])
+        }
     }
 }
 

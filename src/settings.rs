@@ -9,16 +9,9 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use tempfile::NamedTempFile;
 
-#[derive(Clone, Copy, Default, PartialEq, Deserialize, Serialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum Mode {
-    #[default]
-    ReadOnly,
-    Write,
-    WriteBack,
-}
+pub use crate::setup_protocol::Mode;
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, PartialEq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
     pub mountpoint: Option<PathBuf>,
@@ -81,7 +74,7 @@ pub fn path(profile: Option<&str>) -> Result<PathBuf> {
     })
 }
 
-fn expand(p: &Path) -> Result<PathBuf> {
+pub(crate) fn expand(p: &Path) -> Result<PathBuf> {
     if let Ok(rest) = p.strip_prefix("~") {
         return Ok(home()?.join(rest));
     }
@@ -142,7 +135,7 @@ impl Settings {
         onedrive_fuse::local_only::Rules::new(self.local_only.clone(), self.ignore_file.as_deref())
     }
 
-    fn save(&self, path: &Path) -> Result<()> {
+    pub(crate) fn save(&self, path: &Path, create_only: bool) -> Result<()> {
         let parent = path.parent().context("Missing configuration directory")?;
         fs::DirBuilder::new()
             .recursive(true)
@@ -151,7 +144,11 @@ impl Settings {
         let mut tmp = NamedTempFile::new_in(parent)?;
         tmp.write_all(toml::to_string_pretty(self)?.as_bytes())?;
         tmp.as_file().sync_all()?;
-        tmp.persist(path)?;
+        if create_only {
+            tmp.persist_noclobber(path)?;
+        } else {
+            tmp.persist(path)?;
+        }
         File::open(parent)?.sync_all()?;
         Ok(())
     }
@@ -280,7 +277,7 @@ impl Settings {
             self.drive_id = Some(graph.drive_id().to_owned());
         }
         self.mountpoint = Some(mount);
-        self.save(path)?;
+        self.save(path, false)?;
         println!("Saved {}", path.display());
         Ok(())
     }

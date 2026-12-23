@@ -19,6 +19,19 @@ impl Cache {
     }
 
     pub fn pin(&self, drive: &dyn Drive, path: &str) -> Result<()> {
+        let count = self.pin_with_progress(drive, path, |i, count, size| {
+            eprintln!("Pinning file {i}/{count} ({size} bytes)");
+        })?;
+        println!("Pinned {count} file(s).");
+        Ok(())
+    }
+
+    pub fn pin_with_progress(
+        &self,
+        drive: &dyn Drive,
+        path: &str,
+        mut progress: impl FnMut(usize, usize, u64),
+    ) -> Result<usize> {
         self.bind(drive)?;
         let absolute = scope::absolute(self.root(), path)?;
         ensure!(
@@ -74,7 +87,7 @@ impl Cache {
         }
         let count = files.len();
         for (i, (name, item)) in files.into_iter().enumerate() {
-            eprintln!("Pinning file {}/{} ({} bytes)", i + 1, count, item.size);
+            progress(i + 1, count, item.size);
             ensure!(
                 self.unsynced(&name)?.is_none(),
                 "Resolve outstanding edits before pinning"
@@ -91,8 +104,7 @@ impl Cache {
         self.db
             .lock()
             .execute("UPDATE pins SET complete=1 WHERE path=?", [&absolute])?;
-        println!("Pinned {count} file(s).");
-        Ok(())
+        Ok(count)
     }
 
     pub fn offline(&self) -> Result<Box<dyn Drive>> {

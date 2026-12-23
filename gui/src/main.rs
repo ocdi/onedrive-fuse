@@ -1,8 +1,12 @@
 mod commands;
 mod icon;
+mod preferences;
 mod profiles;
+#[path = "../../src/setup_protocol.rs"]
+mod setup_protocol;
 mod tray;
 mod window;
+mod wizard;
 
 use gtk::prelude::*;
 use std::path::PathBuf;
@@ -13,7 +17,10 @@ enum Action {
     Refresh,
     Open(PathBuf),
     Add,
-    Setup(Option<String>, Option<String>),
+    Preferences,
+    Setup(Option<String>),
+    Mount(Option<String>),
+    Unmount(PathBuf),
     Service(Option<String>, &'static str),
     Quit,
 }

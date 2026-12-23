@@ -33,9 +33,11 @@ after upgrading the package.
    with public client flows enabled. For read-only OneDrive access, use the
    delegated `Files.Read` permission. [SharePoint libraries](docs/setup.md#sharepoint-online)
    need additional permissions.
-2. As your regular user, open [**OneDrive Activity → Add profile**](gui/README.md) or run
-   `onedrive-fuse setup` in a terminal. Choose an empty local folder such as
-   `~/OneDriveMount` and start with `read-only`.
+2. As your regular user, open [**OneDrive Activity → Add profile**](gui/README.md#set-up-a-profile).
+   The wizard opens Microsoft sign-in in your browser and lets you choose a
+   library, folders, permissions, offline downloads and login startup.
+   For terminal setup, run `onedrive-fuse setup`. Choose an empty local
+   folder such as `~/OneDriveMount` and start with `read-only`.
 3. To mount at login, choose remembered sign-in and install the user
    service. For a foreground mount after terminal setup, skip the service
    and run `onedrive-fuse mount`. Complete Microsoft sign-in in your browser

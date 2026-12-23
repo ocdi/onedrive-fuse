@@ -25,6 +25,62 @@ Plasma and Ubuntu's AppIndicators support StatusNotifierItem. On stock
 GNOME, enable [AppIndicator and KStatusNotifierItem Support](https://extensions.gnome.org/extension/615/appindicator-support/)
 if you want the panel icon.
 
+## General settings
+
+Use the gear in Activity or choose **General settings** in the tray. Set
+the public Microsoft application ID, cache limit per profile and whether
+to remember sign-in. These defaults apply to new profiles created from the
+desktop. Existing profiles and the CLI retain their own settings.
+
+Leave the application ID blank for automatic detection. The wizard checks
+`ONEDRIVE_CLIENT_ID`, then `client_id` in the default profile (`config.toml`).
+If neither is available, it reuses an ID only when the named profiles
+with valid IDs agree. No sign-in, tenant or file permissions are copied
+from other profiles. Override the ID for a single profile under **Sign-in
+options**, for example when a work account requires a different registration.
+
+The desktop saves explicit preferences to `~/.config/onedrive-fuse/gui.toml`
+(or `$XDG_CONFIG_HOME/onedrive-fuse/gui.toml`). The detected ID stays in
+the original configuration until you finish creating a profile.
+
+## Set up a profile
+
+Choose **Add profile** in the menu or the Activity window. Both binaries
+must be from the same build. The wizard runs entirely on the desktop and
+uses your default web browser for Microsoft sign-in.
+
+1. Give the profile a unique name. Choose OneDrive Personal, OneDrive for
+   Business or SharePoint Online. For SharePoint, enter the **site** URL,
+   for example `https://contoso.sharepoint.com/sites/Design`. Check the
+   [SharePoint permissions](../docs/setup.md#sharepoint-online) for site discovery.
+2. Choose file access. If prompted, enter the public
+   [Application (client) ID](../docs/setup.md#register-a-microsoft-application)
+   under **Sign-in options**. The app registration must allow public client
+   flows. Never enter a password or client secret here. **Sign-in options**
+   lets you set a specific Microsoft tenant. Access defaults to read-only
+   and determines which permissions the browser will ask for.
+3. Select **Sign in**. Enter the short code on Microsoft's device login page
+   and complete sign-in in your browser. The wizard continues automatically.
+   Choose a document library if prompted. An existing profile can reuse its
+   saved sign-in. To replace an expired sign-in, select **Sign in again**
+   under **Sign-in options**.
+4. Browse the remote folders or enter a path such as `/Documents`. Keep `/`
+   to mount the entire drive or library. Choose an empty local folder.
+5. Set the cache limit and startup options, review your choices and select
+   **Finish**. **Download the selected folder for offline use** recursively
+   pins its current contents, which can exceed the cache limit. Leave it
+   unchecked to fetch files on demand. Existing pins are preserved. Choose
+   **Continue in background** during an offline download to close the wizard.
+   If you selected **Mount now**, the mount starts when the download finishes.
+
+**Mount now** works without a saved login. **Mount automatically when I log
+in** requires a remembered sign-in in the Secret Service keyring and installs
+a systemd user service. Clear **Mount now** to save the profile for later.
+Clearing **Remember sign-in** skips the keyring. To delete existing saved
+credentials, unmount and run `onedrive-fuse --profile NAME logout`.
+Cancelling before Finish leaves the profile unchanged. To edit a profile,
+stop its service or unmount it, then choose **Configure profile**.
+
 ## Menu and status
 
 - The cloud shows a gray dash for stopped, a green check for mounted, a blue
@@ -34,12 +90,11 @@ if you want the panel icon.
 - **Open folder** opens a mounted directory in the default file manager.
   The profile menu offers start, stop and restart for installed user services.
   For a stopped profile with a saved mountpoint and keyring sign-in, **Install
-  login service** offers to start it now and at login.
-- **Add profile** accepts a new profile name and optionally a SharePoint site
-  URL. Setup, Microsoft sign-in and library selection continue in the CLI
-  in a terminal. Have your [application ID](../docs/setup.md#register-a-microsoft-application)
-  ready. The tray tries `xdg-terminal-exec`, `x-terminal-emulator`,
-  `gnome-terminal`, `konsole` and `xterm`.
+  login service** offers to start it now and at login. Choose **Stop service**
+  followed by **Disable startup** to remove the service and keep the profile,
+  saved sign-in and cache.
+- Profiles without a service have **Mount** and **Unmount** controls. Close
+  files before unmounting. The tray never stops a mount when it exits.
 
 The app discovers default and named profiles using the CLI's configuration
 and state directories. It reads `activity.sock` and counts unsynced edits in
@@ -74,5 +129,6 @@ autostart or install any mount services.
 cargo test --locked --manifest-path gui/Cargo.toml
 ```
 
-The tests use temporary profiles, SQLite journals and local sockets. They
-require neither a graphical session nor a Microsoft account.
+The default tests use temporary profiles, SQLite journals and local sockets.
+To include the GTK form test, use `-- --include-ignored --test-threads=1`
+on a desktop or under `xvfb-run -a`. No Microsoft account is needed.

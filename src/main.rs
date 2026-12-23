@@ -1,6 +1,8 @@
+mod desktop_setup;
 mod mountpoint;
 mod service;
 mod settings;
+mod setup_protocol;
 
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Parser, Subcommand};
@@ -39,6 +41,12 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Private pipe protocol for the matching desktop companion.
+    #[command(hide = true)]
+    DesktopSetup {
+        #[arg(long)]
+        create: bool,
+    },
     /// Configure this profile interactively.
     Setup {
         /// Choose a document library from a SharePoint Online site.
@@ -231,6 +239,9 @@ fn state_path(base: Option<PathBuf>, profile: Option<&str>) -> Result<PathBuf> {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     let profile = cli.profile.as_deref();
+    if let Command::DesktopSetup { create } = cli.command {
+        return desktop_setup::run(profile, create, cli.state);
+    }
     if let Command::Service(action) = cli.command {
         return action.run(profile);
     }
@@ -365,7 +376,8 @@ fn main() -> Result<()> {
             cache.pin(&*drive, &path)?;
         }
         Command::Cache(CacheCommand::Unpin { path }) => cache.unpin(&path)?,
-        Command::Setup { .. }
+        Command::DesktopSetup { .. }
+        | Command::Setup { .. }
         | Command::Preview { .. }
         | Command::Status { .. }
         | Command::Service(_)
@@ -462,30 +474,34 @@ fn main() -> Result<()> {
             } else {
                 fs
             };
-            let mut config = Config::default();
-            config.n_threads = Some(8);
-            config.mount_options = vec![
-                MountOption::FSName(mountpoint::NAME.into()),
-                MountOption::NoDev,
-                MountOption::NoSuid,
-                MountOption::NoExec,
-                MountOption::DefaultPermissions,
-                if write {
-                    MountOption::RW
-                } else {
-                    MountOption::RO
-                },
-            ];
-            // Authentication can take minutes. Check again before covering the directory.
-            mountpoint::check_empty(&mount)?;
-            eprintln!(
-                "Mounting {} ({})",
-                mount.display(),
-                if write { "read/write" } else { "read-only" }
-            );
-            let _activity = onedrive_fuse::activity::Server::start(&state)?;
-            onedrive_fuse::shutdown::run(fs, &mount, &config)?;
+            serve(fs, &mount, &state, write, || {})?;
         }
     }
     Ok(())
+}
+
+fn serve(fs: Mount, mount: &Path, state: &Path, write: bool, ready: impl FnOnce()) -> Result<()> {
+    let mut config = Config::default();
+    config.n_threads = Some(8);
+    config.mount_options = vec![
+        MountOption::FSName(mountpoint::NAME.into()),
+        MountOption::NoDev,
+        MountOption::NoSuid,
+        MountOption::NoExec,
+        MountOption::DefaultPermissions,
+        if write {
+            MountOption::RW
+        } else {
+            MountOption::RO
+        },
+    ];
+    // Authentication can take minutes. Check again before covering the directory.
+    mountpoint::check_empty(mount)?;
+    eprintln!(
+        "Mounting {} ({})",
+        mount.display(),
+        if write { "read/write" } else { "read-only" }
+    );
+    let _activity = onedrive_fuse::activity::Server::start(state)?;
+    onedrive_fuse::shutdown::run_with_ready(fs, mount, &config, ready)
 }

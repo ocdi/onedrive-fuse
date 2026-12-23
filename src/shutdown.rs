@@ -18,7 +18,16 @@ pub(crate) enum Event {
     Finished(bool),
 }
 
-pub fn run(mut fs: Mount, path: &Path, config: &Config) -> Result<()> {
+pub fn run(fs: Mount, path: &Path, config: &Config) -> Result<()> {
+    run_with_ready(fs, path, config, || {})
+}
+
+pub fn run_with_ready(
+    mut fs: Mount,
+    path: &Path,
+    config: &Config,
+    ready: impl FnOnce(),
+) -> Result<()> {
     let (tx, rx) = mpsc::channel();
     fs.shutdown = Some(tx.clone());
     let cache = fs.cache.clone();
@@ -35,6 +44,7 @@ pub fn run(mut fs: Mount, path: &Path, config: &Config) -> Result<()> {
     let monitor = std::thread::Builder::new()
         .name("onedrive-stop".into())
         .spawn(move || monitor(rx, unmount, id, &cache))?;
+    ready();
     // run() includes dropping the filesystem and joining its upload worker.
     let result = session.run();
     let _ = tx.send(Event::Finished(result.is_ok()));

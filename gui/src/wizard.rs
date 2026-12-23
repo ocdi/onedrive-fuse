@@ -1,0 +1,555 @@
+//! Graphical profile setup. All Microsoft, keyring and FUSE operations run
+//! in the client child. Replacing a session invalidates its outstanding replies.
+mod form;
+
+use crate::{
+    Action, Event, Sender,
+    commands::Session,
+    preferences::Defaults,
+    profiles::Snapshot,
+    setup_protocol::{Reply, Request},
+    window::{label, padded},
+};
+use anyhow::{Context, Result};
+use form::{Form, note, page};
+use gtk::prelude::*;
+use gtk::{Align, Box, Button, Label, Orientation, glib};
+
+const LOGIN_URL: &str = "https://microsoft.com/devicelogin";
+
+enum Input {
+    Next,
+    Back,
+    Cancel,
+    Browse(String),
+    Message(u32, Reply),
+}
+
+type Tx = async_channel::Sender<Input>;
+
+#[derive(PartialEq, Clone, Copy)]
+enum Step {
+    Loading,
+    Account,
+    SigningIn,
+    Library,
+    Folders,
+    Options,
+    Review,
+    Saving,
+    Downloading,
+    Done,
+    Failed,
+}
+
+struct Wizard {
+    window: gtk::Window,
+    title: Label,
+    step: Step,
+    stack: gtk::Stack,
+    progress: gtk::ProgressBar,
+    status: Label,
+    spinner: gtk::Spinner,
+    code: Label,
+    challenge: Box,
+    library: gtk::DropDown,
+    error: Label,
+    form: Form,
+    next: Button,
+    back: Button,
+    cancel: Button,
+    session: Option<Session>,
+    tx: Tx,
+    name: Option<String>,
+    existing: Vec<String>,
+    create: bool,
+    install: bool,
+    quick_mount: bool,
+    managed: bool,
+    local: bool,
+}
+
+fn control(text: &str, tx: &Tx, input: fn() -> Input) -> Button {
+    let button = Button::with_label(text);
+    let events = tx.clone();
+    button.connect_clicked(move |_| {
+        let _ = events.try_send(input());
+    });
+    button
+}
+
+impl Wizard {
+    fn new(
+        parent: &gtk::ApplicationWindow,
+        action: Action,
+        state: &Snapshot,
+        tx: Tx,
+        defaults: Option<Defaults>,
+    ) -> Self {
+        let create = matches!(action, Action::Add);
+        let install = matches!(action, Action::Service(_, "install"));
+        let quick_mount = matches!(action, Action::Mount(_));
+        let name = match action {
+            Action::Setup(name) | Action::Service(name, _) | Action::Mount(name) => name,
+            _ => None,
+        };
+        let window = gtk::Window::builder()
+            .transient_for(parent)
+            .modal(true)
+            .destroy_with_parent(true)
+            .title(if create {
+                "Add profile"
+            } else if quick_mount {
+                "Mount profile"
+            } else {
+                "Configure profile"
+            })
+            .default_width(500)
+            .default_height(660)
+            .build();
+        let body = Box::new(Orientation::Vertical, 0);
+        window.set_child(Some(&body));
+        let progress = gtk::ProgressBar::new();
+        body.append(&progress);
+        let header = padded(Orientation::Horizontal, 12, 20);
+        let icon = gtk::Image::from_icon_name("folder-remote-symbolic");
+        icon.set_pixel_size(26);
+        header.append(&icon);
+        let title = label("Opening profile…", "title-2");
+        header.append(&title);
+        body.append(&header);
+        let stack = gtk::Stack::builder()
+            .vhomogeneous(false)
+            .hhomogeneous(false)
+            .build();
+        stack.set_margin_start(22);
+        stack.set_margin_end(22);
+        stack.set_margin_bottom(12);
+        body.append(
+            &gtk::ScrolledWindow::builder()
+                .vexpand(true)
+                .child(&stack)
+                .hscrollbar_policy(gtk::PolicyType::Never)
+                .build(),
+        );
+        let form = Form::new(&window, &stack, &tx, create, defaults);
+        if !create {
+            form.name.set_text(name.as_deref().unwrap_or("Default"));
+        }
+        let waiting = page(&stack, "waiting");
+        let row = Box::new(Orientation::Horizontal, 10);
+        let spinner = gtk::Spinner::new();
+        row.append(&spinner);
+        let status = note("");
+        row.append(&status);
+        waiting.append(&row);
+        let challenge = Box::new(Orientation::Vertical, 16);
+        waiting.append(&challenge);
+        challenge.append(&label(
+            "Enter this code on the Microsoft sign-in page:",
+            "heading",
+        ));
+        let code = label("", "title-1");
+        code.set_selectable(true);
+        let code_row = padded(Orientation::Horizontal, 18, 12);
+        code_row.set_halign(Align::Center);
+        code_row.append(&code);
+        let copy = Button::from_icon_name("edit-copy-symbolic");
+        copy.set_tooltip_text(Some("Copy code"));
+        let text = code.clone();
+        copy.connect_clicked(move |button| button.clipboard().set_text(&text.text()));
+        code_row.append(&copy);
+        challenge.append(&code_row);
+        challenge.append(&gtk::LinkButton::with_label(
+            LOGIN_URL,
+            "Open microsoft.com/devicelogin",
+        ));
+        challenge.append(&note("Only use this code for the sign-in you just started. Return here when you finish in your browser."));
+        let choice = page(&stack, "library");
+        choice.append(&note("Select a document library from your SharePoint site. The profile will remember your selection."));
+        let library = gtk::DropDown::from_strings(&[]);
+        library.set_enable_search(true);
+        choice.append(&library);
+        let error = note("");
+        error.add_css_class("error");
+        error.set_margin_start(22);
+        error.set_margin_end(22);
+        error.set_margin_bottom(12);
+        body.append(&error);
+        body.append(&gtk::Separator::new(Orientation::Horizontal));
+        let buttons = padded(Orientation::Horizontal, 8, 16);
+        let cancel = control("Cancel", &tx, || Input::Cancel);
+        buttons.append(&cancel);
+        let spacer = Box::new(Orientation::Horizontal, 0);
+        spacer.set_hexpand(true);
+        buttons.append(&spacer);
+        let back = control("Back", &tx, || Input::Back);
+        buttons.append(&back);
+        let next = control("Next", &tx, || Input::Next);
+        next.add_css_class("suggested-action");
+        buttons.append(&next);
+        body.append(&buttons);
+        window.set_default_widget(Some(&next));
+        let close = tx.clone();
+        window.connect_close_request(move |_| {
+            let _ = close.try_send(Input::Cancel);
+            glib::Propagation::Stop
+        });
+        Self {
+            window,
+            title,
+            step: Step::Loading,
+            stack,
+            progress,
+            status,
+            spinner,
+            code,
+            challenge,
+            library,
+            error,
+            form,
+            next,
+            back,
+            cancel,
+            session: None,
+            tx,
+            name,
+            existing: state
+                .profiles
+                .iter()
+                .filter_map(|p| p.name.clone())
+                .collect(),
+            create,
+            install,
+            quick_mount,
+            managed: false,
+            local: false,
+        }
+    }
+
+    fn show(&mut self, step: Step) {
+        use Step::*;
+        let (id, title, next, index) = match step {
+            Loading => ("waiting", "Opening profile", "", 1),
+            Account if self.install => ("account", "Set up login startup", "Sign in", 1),
+            Account => ("account", "Connect your account", "Sign in", 1),
+            SigningIn => ("waiting", "Sign in to Microsoft", "", 2),
+            Library => ("library", "Choose a library", "Continue", 2),
+            Folders => ("folders", "Choose folders", "Next", 3),
+            Options => ("options", "Storage and startup", "Review", 4),
+            Review => ("review", "Review your profile", "Finish", 5),
+            Saving if self.quick_mount => ("waiting", "Mounting folder", "", 5),
+            Saving => ("waiting", "Setting up your profile", "", 5),
+            Downloading => (
+                "waiting",
+                "Keeping files offline",
+                "Continue in background",
+                5,
+            ),
+            Done => ("waiting", "Profile ready", "Done", 5),
+            Failed => ("waiting", "Setup could not finish", "Close", 5),
+        };
+        self.step = step;
+        self.title.set_text(title);
+        self.progress.set_fraction(index as f64 / 5.);
+        self.stack.set_visible_child_name(id);
+        self.stack.set_sensitive(true);
+        self.error.set_visible(false);
+        self.next.set_visible(!next.is_empty());
+        self.next.set_sensitive(true);
+        self.next.set_label(next);
+        self.back.set_visible(
+            matches!(step, SigningIn | Library | Folders | Options | Review) && !self.local,
+        );
+        self.cancel
+            .set_visible(!matches!(step, Saving | Downloading | Done | Failed));
+        self.window.set_deletable(step != Saving);
+        self.spinner
+            .set_spinning(matches!(step, Loading | SigningIn | Saving | Downloading));
+        self.spinner.set_visible(self.spinner.is_spinning());
+        self.code.set_text("");
+        self.challenge.set_visible(false);
+        self.status.set_text(match step {
+            SigningIn => "Connecting to Microsoft…",
+            Saving if self.quick_mount => "Checking the mount folder…",
+            Saving => "Verifying the folder and saving the profile…",
+            Done if self.quick_mount => "The folder is mounted and ready to use.",
+            Done => "Your profile has been saved. View its status in Activity.",
+            _ => "",
+        });
+    }
+
+    fn start(&mut self) -> Result<()> {
+        let tx = self.tx.clone();
+        self.session = Some(Session::start(
+            self.name.as_deref(),
+            self.create,
+            move |id, event| {
+                let _ = tx.try_send(Input::Message(id, event));
+            },
+        )?);
+        Ok(())
+    }
+
+    fn send(&mut self, request: Request) -> Result<()> {
+        self.session
+            .as_mut()
+            .context("The setup session has ended")?
+            .send(request)
+    }
+
+    fn connect(&mut self) -> Result<()> {
+        if self.create {
+            self.name = Some(form::check_name(&self.form.name.text(), &self.existing)?);
+        }
+        let account = self.form.account(self.local)?;
+        if self.form.mountpoint.text().is_empty() {
+            let kind = if account.site.is_some() {
+                "SharePoint"
+            } else {
+                "OneDrive"
+            };
+            self.form.mountpoint.set_text(&format!(
+                "~/{kind} - {}",
+                self.name.as_deref().unwrap_or("Default")
+            ));
+        }
+        if self.session.is_none() {
+            self.start()?;
+        }
+        self.send(Request::Connect(account))?;
+        self.show(Step::SigningIn);
+        Ok(())
+    }
+
+    fn save(&mut self) -> Result<()> {
+        let options = self.form.options()?;
+        self.send(Request::Finish(options))?;
+        self.show(Step::Saving);
+        Ok(())
+    }
+
+    fn back(&mut self) {
+        match self.step {
+            Step::Review => self.show(Step::Options),
+            Step::Options => self.show(Step::Folders),
+            _ => {
+                self.session = None;
+                self.quick_mount = false;
+                self.library.set_model(None::<&gtk::StringList>);
+                self.form.folder_hint("Browse to choose a folder.");
+                if self.create {
+                    self.form.remote.set_text("/");
+                    self.form.mountpoint.set_text("");
+                }
+                self.show(Step::Account);
+            }
+        }
+    }
+
+    fn message(&mut self, event: Reply) -> Result<()> {
+        match event {
+            Reply::Profile {
+                account,
+                options,
+                library,
+                local,
+                managed,
+            } => {
+                // On Back we start a new child but keep the edited fields.
+                if self.step != Step::Loading {
+                    return Ok(());
+                }
+                self.local = local;
+                self.managed = managed;
+                self.form
+                    .load(account, options, library, managed, self.install);
+                self.show(Step::Account);
+                if self.quick_mount || local {
+                    self.connect()?;
+                }
+            }
+            Reply::Code { code } => {
+                self.status
+                    .set_text("Waiting for you to finish in your browser…");
+                self.code.set_text(&code);
+                self.challenge.set_visible(true);
+                gtk::show_uri(Some(&self.window), LOGIN_URL, 0);
+            }
+            Reply::Libraries { names } => {
+                let items: Vec<_> = names.iter().map(String::as_str).collect();
+                self.library.set_model(Some(&gtk::StringList::new(&items)));
+                self.library.set_selected(0);
+                self.show(Step::Library);
+            }
+            Reply::Connected if self.quick_mount => {
+                self.send(Request::Mount)?;
+                self.show(Step::Saving);
+            }
+            Reply::Connected if self.local => {
+                self.form.review(None)?;
+                self.show(Step::Review);
+            }
+            Reply::Connected => self.show(Step::Folders),
+            Reply::Folders { names } => {
+                self.stack.set_sensitive(true);
+                self.next.set_sensitive(true);
+                self.form.folder_list(&names, self.tx.clone());
+            }
+            Reply::Invalid { message } => {
+                if self.local {
+                    self.failure(&message);
+                    return Ok(());
+                } else if self.step == Step::Saving {
+                    self.quick_mount = false;
+                    self.show(Step::Folders);
+                } else {
+                    self.form
+                        .folder_hint("Check the folder path and try browsing again.");
+                }
+                self.stack.set_sensitive(true);
+                self.next.set_sensitive(true);
+                self.error.set_text(&message);
+                self.error.set_visible(true);
+            }
+            Reply::Progress { message } => {
+                if self.step == Step::Saving {
+                    self.show(Step::Downloading);
+                }
+                self.status.set_text(&message);
+            }
+            Reply::Done => {
+                self.session = None;
+                self.show(Step::Done);
+            }
+            Reply::Error { message } => self.failure(&message),
+        }
+        Ok(())
+    }
+
+    fn failure(&mut self, message: &str) {
+        self.session = None;
+        if matches!(self.step, Step::Loading | Step::Saving | Step::Downloading) || self.local {
+            self.show(Step::Failed);
+        } else {
+            self.quick_mount = false;
+            self.show(Step::Account);
+        }
+        self.error.set_text(message);
+        self.error.set_visible(true);
+    }
+
+    fn handle(&mut self, input: Input) -> Result<bool> {
+        match input {
+            Input::Cancel => return Ok(self.step != Step::Saving),
+            Input::Back => self.back(),
+            Input::Next => match self.step {
+                Step::Account => self.connect()?,
+                Step::Library => {
+                    self.send(Request::Select {
+                        index: self.library.selected() as usize,
+                    })?;
+                    self.show(Step::SigningIn);
+                    self.status.set_text("Opening the document library…");
+                }
+                Step::Folders => {
+                    self.form.options()?;
+                    self.form.preferences(self.managed);
+                    self.show(Step::Options);
+                }
+                Step::Options => {
+                    let library = self
+                        .library
+                        .selected_item()
+                        .and_then(|item| item.downcast::<gtk::StringObject>().ok())
+                        .map(|item| item.string().to_string());
+                    self.form.review(library)?;
+                    self.show(Step::Review);
+                }
+                Step::Review => self.save()?,
+                Step::Downloading | Step::Done | Step::Failed => return Ok(true),
+                _ => (),
+            },
+            Input::Browse(folder) => {
+                form::check_folder(&folder)?;
+                self.form.remote.set_text(&folder);
+                self.form.folder_hint("Loading subfolders…");
+                self.send(Request::Browse { folder })?;
+                self.stack.set_sensitive(false);
+                self.next.set_sensitive(false);
+                self.error.set_visible(false);
+            }
+            Input::Message(id, reply) => {
+                if self
+                    .session
+                    .as_ref()
+                    .is_some_and(|session| session.id == id)
+                {
+                    self.message(reply)?;
+                }
+            }
+        }
+        Ok(false)
+    }
+}
+
+pub fn open(
+    parent: &gtk::ApplicationWindow,
+    action: Action,
+    state: &Snapshot,
+    events: Sender,
+    defaults: Option<Defaults>,
+) -> gtk::Window {
+    let (tx, rx) = async_channel::unbounded();
+    let mut wizard = Wizard::new(parent, action, state, tx, defaults);
+    let window = wizard.window.clone();
+    if wizard.create {
+        wizard.show(Step::Account);
+        wizard.form.name.grab_focus();
+    } else {
+        wizard.show(Step::Loading);
+        if let Err(e) = wizard.start() {
+            wizard.failure(&format!("{e:#}"));
+        }
+    }
+    window.present();
+    glib::spawn_future_local(async move {
+        while let Ok(input) = rx.recv().await {
+            match wizard.handle(input) {
+                Ok(true) => break,
+                Ok(false) => (),
+                Err(e) => {
+                    if matches!(wizard.step, Step::Account | Step::Folders | Step::Options) {
+                        wizard.error.set_text(&format!("{e:#}"));
+                        wizard.error.set_visible(true);
+                    } else {
+                        wizard.failure(&format!("{e:#}"));
+                    }
+                }
+            }
+            if matches!(wizard.step, Step::Done | Step::Failed) {
+                let _ = events.try_send(Event::Action(Action::Refresh));
+            }
+        }
+        wizard.window.destroy();
+        let _ = events.try_send(Event::Action(Action::Refresh));
+        if wizard.step == Step::Downloading {
+            // Release all widgets, but still report failures after the user
+            // chooses to let the client finish downloading in the background.
+            let id = wizard.session.as_ref().map(|s| s.id);
+            drop(wizard);
+            while let Ok(input) = rx.recv().await {
+                match input {
+                    Input::Message(pid, Reply::Done) if Some(pid) == id => break,
+                    Input::Message(pid, Reply::Error { message }) if Some(pid) == id => {
+                        let _ = events.try_send(Event::Error(message));
+                        break;
+                    }
+                    _ => (),
+                }
+            }
+            let _ = events.try_send(Event::Action(Action::Refresh));
+        }
+    });
+    window
+}
