@@ -1,10 +1,10 @@
 //! Remote-only directory snapshots. Local edits are overlaid at read time.
 use crate::{
     cache::Cache,
-    drive::{Listing, split},
+    drive::{Item, Listing, split},
 };
-use anyhow::Result;
-use rusqlite::{Connection, OptionalExtension, params};
+use anyhow::{Context, Result};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub(crate) fn init(db: &Connection) -> Result<()> {
@@ -54,10 +54,16 @@ impl Cache {
     }
 
     pub(crate) fn store_directory(&self, path: &str, entries: &Listing) -> Result<()> {
-        let bytes = serde_json::to_vec(entries)?;
         let mut db = self.db.lock();
         let tx = db.transaction()?;
-        crate::scope::reconcile_listing(&tx, path, entries)?;
+        Self::store_listing(&tx, path, entries)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn store_listing(tx: &Transaction<'_>, path: &str, entries: &Listing) -> Result<()> {
+        let bytes = serde_json::to_vec(entries)?;
+        crate::scope::reconcile_listing(tx, path, entries)?;
         tx.execute(
             "INSERT OR REPLACE INTO directories VALUES(?,?,?)",
             params![
@@ -75,7 +81,31 @@ impl Cache {
                 }
             }
         }
-        tx.commit()?;
+        Ok(())
+    }
+
+    /// An individual successful write updates an existing snapshot. Never
+    /// turn a partial view of an unvisited directory into a full listing.
+    pub(crate) fn store_member(tx: &Transaction<'_>, path: &str, item: &Item) -> Result<()> {
+        let (dir, name) = split(path);
+        let v = item.version.as_ref().context("Missing member version")?;
+        if let Some(bytes) = tx
+            .query_row("SELECT listing FROM directories WHERE path=?", [dir], |r| {
+                r.get::<_, Vec<u8>>(0)
+            })
+            .optional()?
+        {
+            let mut listing: Listing = serde_json::from_slice(&bytes)?;
+            listing.insert(name.into(), item.clone());
+            tx.execute(
+                "UPDATE directories SET listing=? WHERE path=?",
+                params![serde_json::to_vec(&listing)?, dir],
+            )?;
+            tx.execute(
+                "INSERT OR REPLACE INTO members VALUES(?,?,?,?)",
+                params![dir, name, v.id, item.folder],
+            )?;
+        }
         Ok(())
     }
 

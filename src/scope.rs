@@ -156,6 +156,7 @@ fn upgrade(tx: &Transaction<'_>, prefix: &str) -> Result<()> {
         ("ranges", "path"),
         ("directories", "path"),
         ("members", "parent"),
+        ("pending_dirs", "path"),
         ("pins", "path"),
         ("local_dirs", "path"),
     ] {
@@ -167,10 +168,12 @@ fn upgrade(tx: &Transaction<'_>, prefix: &str) -> Result<()> {
             [prefix],
         )?;
     }
-    tx.execute(
-        "UPDATE files SET parent=?1||CASE parent WHEN '/' THEN '' ELSE parent END",
-        [prefix],
-    )?;
+    for table in ["files", "pending_dirs"] {
+        tx.execute(
+            &format!("UPDATE {table} SET parent=?1||CASE parent WHEN '/' THEN '' ELSE parent END"),
+            [prefix],
+        )?;
+    }
     Ok(())
 }
 
@@ -218,7 +221,7 @@ impl Cache {
         if previous.is_some_and(|old| old != &identity) || last.is_some_and(|(_, old)| old != path)
         {
             let dirty: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM files WHERE state!='clean')",
+                "SELECT EXISTS(SELECT 1 FROM files WHERE state!='clean' UNION ALL SELECT 1 FROM pending_dirs)",
                 [],
                 |r| r.get(0),
             )?;
@@ -273,7 +276,8 @@ impl Cache {
         self.scope.get().map_or("/", String::as_str)
     }
 
-    pub(crate) fn relative<'a>(&self, path: &'a str) -> Result<&'a str> {
+    /// Translate a drive-relative journal key to the selected mount's path.
+    pub fn relative<'a>(&self, path: &'a str) -> Result<&'a str> {
         relative(self.root(), path)
     }
 }

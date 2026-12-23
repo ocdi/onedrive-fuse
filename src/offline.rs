@@ -21,6 +21,13 @@ impl Cache {
     pub fn pin(&self, drive: &dyn Drive, path: &str) -> Result<()> {
         self.bind(drive)?;
         let absolute = scope::absolute(self.root(), path)?;
+        ensure!(
+            self.pending_folders()?.iter().all(|(folder, _)| {
+                !Path::new(folder).starts_with(&absolute)
+                    && !Path::new(&absolute).starts_with(folder)
+            }),
+            "Sync pending folders before pinning this path"
+        );
         self.db
             .lock()
             .execute("INSERT OR REPLACE INTO pins VALUES(?,0)", [&absolute])?;

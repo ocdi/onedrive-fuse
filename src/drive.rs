@@ -127,6 +127,19 @@ pub trait Drive: Send + Sync {
     /// None means create exclusively. Some means replace only this version.
     fn upload(&self, path: &str, version: Option<&Version>, source: &Path) -> Result<Item>;
     fn mkdir(&self, path: &str) -> Result<()>;
+    /// Create exclusively and return the new directory's identity. Graph can
+    /// use the POST response directly, without listing the parent again.
+    fn create_folder(&self, path: &str) -> Result<Item> {
+        self.mkdir(path)?;
+        self.existing_folder(path)
+    }
+    fn existing_folder(&self, path: &str) -> Result<Item> {
+        let (parent, name) = split(path);
+        self.list(parent)?
+            .remove(name)
+            .filter(|item| item.folder && item.version.is_some())
+            .ok_or_else(|| error(libc::EEXIST))
+    }
     /// Without a replacement, fail if another item occupies the destination.
     fn rename(
         &self,
@@ -245,6 +258,14 @@ impl Drive for Local {
 
     fn mkdir(&self, path: &str) -> Result<()> {
         Ok(fs::create_dir(self.path(path)?)?)
+    }
+
+    fn existing_folder(&self, path: &str) -> Result<Item> {
+        let item = Self::item(&self.path(path)?)?;
+        if !item.folder {
+            bail!(error(libc::EEXIST));
+        }
+        Ok(item)
     }
 
     fn rename(

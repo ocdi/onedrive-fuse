@@ -267,6 +267,7 @@ mod tests {
         }
         let file = cache.acquire(&drive, "/a/new", None, false, true)?;
         cache.enqueue("/a/new", &file, None)?;
+        cache.queue_folder("/a/copy")?;
         let folders = drive.list("/")?;
         let children = drive.list("/a")?;
         let id = &children["note"].version.as_ref().unwrap().id;
@@ -303,6 +304,7 @@ mod tests {
         assert!(dirty.contains("/a/sub") && dirty.contains("/"));
         assert!(cache.directory("/untouched", Duration::MAX)?.is_some());
         assert!(cache.queued("/a/new")?.is_some());
+        assert!(cache.unsynced("/a/copy")?.unwrap().folder);
         drop(cache);
         assert_eq!(Cache::open(&state, 0)?.cursor()?.as_deref(), Some("done"));
         Ok(())

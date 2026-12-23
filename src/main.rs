@@ -80,7 +80,7 @@ enum Command {
         #[arg(long,conflicts_with_all=["local","folder","remember","drive_id"])]
         offline: bool,
     },
-    /// Show unsynced files without signing in, including while mounted.
+    /// Show unsynced files and folders without signing in, including while mounted.
     Status {
         /// Include live transfers and cache statistics.
         #[arg(long)]
@@ -92,7 +92,7 @@ enum Command {
     /// Inspect or clear the profile's cached contents.
     #[command(subcommand)]
     Cache(CacheCommand),
-    /// Retry completed edits whose upload failed (unmount first).
+    /// Reconcile queued folders and retry saved files (unmount first).
     Sync(Source),
     /// Remove this profile's saved read and write credentials (unmount first).
     Logout,
@@ -305,7 +305,7 @@ fn main() -> Result<()> {
     }
     if let Command::Status { details, watch } = cli.command {
         loop {
-            let edits = Cache::live_status(&state)?;
+            let report = Cache::live_report(&state)?;
             if details || watch {
                 println!(
                     "{}",
@@ -314,8 +314,19 @@ fn main() -> Result<()> {
                 );
                 print!("{}", Cache::stats(&state)?);
             }
-            println!("{} unsynced file(s)", edits.len());
-            for entry in edits {
+            if report.folders.is_empty() {
+                println!("{} unsynced file(s)", report.files.len());
+            } else {
+                println!(
+                    "{} unsynced file(s), {} unsynced folder(s)",
+                    report.files.len(),
+                    report.folders.len()
+                );
+            }
+            for (path, state) in report.folders {
+                println!("folder-{state}\t{path:?}");
+            }
+            for entry in report.files {
                 println!("{}\t{:?}", entry.state, entry.path);
             }
             if !watch {
@@ -357,16 +368,22 @@ fn main() -> Result<()> {
         Command::Sync(source) => {
             let drive = source.connect(&settings, &state, None, true)?;
             cache.bind(&*drive)?;
+            // Absolute paths sort parents before their descendants.
+            for (path, _) in cache.pending_folders()? {
+                if let Err(e) = cache.sync_folder(&*drive, &path) {
+                    eprintln!("{:?}: {e:#}", cache.relative(&path)?);
+                }
+            }
             for entry in cache.pending()? {
                 if matches!(entry.state.as_str(), "pending" | "queued")
                     && let Err(e) = cache.upload(&*drive, &entry.path)
                 {
-                    eprintln!("{:?}: {e:#}", entry.path);
+                    eprintln!("{:?}: {e:#}", cache.relative(&entry.path)?);
                 }
             }
             cache.evict()?;
             ensure!(
-                cache.pending()?.is_empty(),
+                cache.pending()?.is_empty() && cache.pending_folders()?.is_empty(),
                 "Unsynced edits remain; see status"
             );
         }

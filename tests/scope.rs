@@ -11,6 +11,7 @@ use rusqlite::Connection;
 use std::{
     fs::{self, File},
     path::Path,
+    sync::{Mutex, mpsc},
     time::Duration,
 };
 
@@ -21,6 +22,7 @@ const LIMIT: u64 = 1024 * 1024;
 struct View {
     local: Local,
     path: &'static str,
+    gate: Option<(mpsc::Sender<()>, Mutex<mpsc::Receiver<()>>)>,
 }
 
 impl View {
@@ -28,6 +30,7 @@ impl View {
         Self {
             local: Local(root.join(&path[1..])),
             path,
+            gate: None,
         }
     }
 }
@@ -67,6 +70,11 @@ impl Drive for View {
         ])
     }
     fn list(&self, path: &str) -> Result<Listing> {
+        if self.gate.is_some() {
+            // The stalled-create fixture pins the destination first. It
+            // must finish the entire copy without refreshing any listing.
+            anyhow::bail!("Unexpected remote listing during tree copy");
+        }
         let mut listing = self.local.list(path)?;
         if self.path == "/" {
             for (parent, name, id) in [
@@ -93,7 +101,19 @@ impl Drive for View {
         self.local.upload(path, v, file)
     }
     fn mkdir(&self, path: &str) -> Result<()> {
+        if path == "/parent"
+            && let Some((started, release)) = &self.gate
+        {
+            started.send(())?;
+            release
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(15))?;
+        }
         self.local.mkdir(path)
+    }
+    fn existing_folder(&self, path: &str) -> Result<Item> {
+        self.local.existing_folder(path)
     }
     fn rename(
         &self,
@@ -260,6 +280,106 @@ fn sibling_mounts_keep_same_named_files_and_pins_separate() -> Result<()> {
     cache.bind(&second)?;
     let mut file = cache.cached(&other, Some(item), false)?.unwrap();
     assert_eq!(std::io::read_to_string(&mut file)?, SIBLING);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires /dev/fuse and fusermount3"]
+fn empty_pending_folder_blocks_scope_changes_and_resumes_on_remount() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let state = tmp.path().join("state");
+    let remote = tmp.path().join("remote");
+    let m = tmp.path().join("mnt");
+    fs::create_dir(&m)?;
+    let folder = remote.join(&VIEW[1..]);
+    fs::create_dir_all(&folder)?;
+    let open = || Cache::open(&state, LIMIT);
+    let drive = || View::new(&remote, VIEW);
+    open()?.pin(&drive(), "/")?;
+    let cache = open()?;
+    let mount = Mount::new(cache.offline()?, cache, true, Duration::MAX)?.with_write_back()?;
+    let session = fuser::Session::new(mount, &m, &fuser::Config::default())?.spawn()?;
+    fs::create_dir(m.join("empty"))?;
+    session.umount_and_join()?;
+    assert!(!folder.join("empty").exists());
+    assert!(open()?.bind(&View::new(&remote, "/")).is_err());
+    let report = Cache::live_report(&state)?;
+    assert!(report.files.is_empty());
+    assert_eq!(report.folders, [("/empty".into(), "queued".into())]);
+
+    let mount =
+        Mount::new(Box::new(drive()), open()?, true, Duration::from_secs(60))?.with_write_back()?;
+    let session = fuser::Session::new(mount, &m, &fuser::Config::default())?.spawn()?;
+    assert!(m.join("empty").is_dir());
+    session.umount_and_join()?;
+    assert!(folder.join("empty").is_dir());
+    assert!(!remote.join("empty").exists());
+    open()?.bind(&View::new(&remote, "/"))?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires /dev/fuse and fusermount3"]
+fn nested_copy_can_finish_while_folder_creation_is_blocked() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let state = tmp.path().join("state");
+    let remote = tmp.path().join("remote");
+    let mut drive = View::new(&remote, VIEW);
+    let parent = drive.local.0.join("parent");
+    let m = tmp.path().join("mnt");
+    fs::create_dir(&m)?;
+    fs::create_dir_all(&drive.local.0)?;
+    let (started, request) = mpsc::channel();
+    let (release, wait) = mpsc::channel();
+    let cache = Cache::open(&state, LIMIT)?;
+    cache.pin(&drive, "/")?;
+    drive.gate = Some((started, Mutex::new(wait)));
+    let mount =
+        Mount::new(Box::new(drive), cache, true, Duration::from_secs(3600))?.with_write_back()?;
+    let session = fuser::Session::new(mount, &m, &fuser::Config::default())?.spawn()?;
+    fs::create_dir(m.join("parent"))?;
+    request.recv_timeout(Duration::from_secs(8))?;
+    // The parent POST is still waiting. Any request to list or write
+    // remote children would fail: the remote directory doesn't exist.
+    fs::create_dir_all(m.join("parent/nested/empty"))?;
+    fs::create_dir(m.join("parent/cancel"))?;
+    fs::remove_dir(m.join("parent/cancel"))?;
+    for i in 0..20 {
+        fs::write(
+            m.join(format!("parent/nested/file{i}")),
+            format!("data {i}"),
+        )?;
+    }
+    assert_eq!(fs::read_dir(m.join("parent/nested"))?.count(), 21);
+    assert_eq!(fs::read(m.join("parent/nested/file5"))?, b"data 5");
+    assert!(fs::remove_dir(m.join("parent/nested")).is_err());
+    assert!(fs::rename(m.join("parent"), m.join("other")).is_err());
+    let report = Cache::live_report(&state)?;
+    assert_eq!(report.folders.len(), 3);
+    assert_eq!(report.folders[0], ("/parent".into(), "creating".into()));
+    assert_eq!(report.files.len(), 20);
+    assert!(report.files.iter().all(|e| e.state == "queued"));
+    fs::create_dir_all(m.join("sibling/empty"))?;
+    assert!(!parent.exists());
+    release.send(())?;
+    session.umount_and_join()?;
+    assert!(parent.join("nested/empty").is_dir());
+    assert!(parent.with_file_name("sibling").join("empty").is_dir());
+    assert!(!parent.join("cancel").exists());
+    for i in 0..20 {
+        assert_eq!(
+            fs::read_to_string(parent.join(format!("nested/file{i}")))?,
+            format!("data {i}")
+        );
+    }
+    let cache = Cache::open(&state, LIMIT)?;
+    assert!(cache.pending()?.is_empty() && cache.pending_folders()?.is_empty());
+    // Parallel siblings must all be in the on-disk directory snapshot.
+    let mount = Mount::new(cache.offline()?, cache, false, Duration::MAX)?;
+    let session = fuser::Session::new(mount, &m, &fuser::Config::default())?.spawn()?;
+    assert_eq!(fs::read_dir(m.join("parent/nested"))?.count(), 21);
+    assert_eq!(fs::read(m.join("parent/nested/file5"))?, b"data 5");
+    session.umount_and_join()?;
     Ok(())
 }
 

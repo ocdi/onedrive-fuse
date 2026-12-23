@@ -46,9 +46,9 @@ pub fn run(mut fs: Mount, path: &Path, config: &Config) -> Result<()> {
 
 fn summary(cache: &Cache) -> String {
     match cache.shutdown_counts() {
-        Ok((0, _, _)) => "0 unsynced files".into(),
-        Ok((total, queued, pending)) => format!(
-            "{total} unsynced file(s): {queued} queued, {pending} pending, {} other",
+        Ok((0, _, _, 0)) => "0 unsynced files".into(),
+        Ok((total, queued, pending, folders)) => format!(
+            "{total} unsynced file(s): {queued} queued, {pending} pending, {} other; {folders} unsynced folder(s)",
             total - queued - pending
         ),
         Err(_) => "sync status unavailable".into(),
@@ -88,11 +88,14 @@ fn monitor(rx: Receiver<Event>, mut unmount: SessionUnmounter, id: Option<u64>, 
             Ok(Event::Finished(success)) => {
                 let outcome = if success { "stopped" } else { "session failed" };
                 match cache.shutdown_counts() {
-                    Ok((0, _, _)) => {
+                    Ok((0, _, _, 0)) => {
                         progress!("OneDrive {outcome}: 0 unsynced files.")
                     }
-                    Ok((count, _, _)) => progress!(
+                    Ok((count, _, _, 0)) => progress!(
                         "OneDrive {outcome}: {count} unsynced file(s) remain. Check `status` before continuing."
+                    ),
+                    Ok((count, _, _, folders)) => progress!(
+                        "OneDrive {outcome}: {count} unsynced file(s) and {folders} folder(s) remain. Check `status` before continuing."
                     ),
                     Err(_) => progress!(
                         "OneDrive {outcome}: could not verify unsynced files. Check `status`."

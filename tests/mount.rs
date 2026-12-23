@@ -358,6 +358,77 @@ fn pin_offline_edit_reconnect_and_unpin() -> Result<()> {
 
 #[test]
 #[ignore = "requires /dev/fuse and fusermount3"]
+fn offline_folders_merge_safely_and_block_children_on_conflict() -> Result<()> {
+    let tmp = write_back_fixture()?;
+    let root = tmp.path();
+    let remote = root.join("remote");
+    let mount = root.join("mnt");
+    let command = |args: &[&str]| {
+        let mut cmd = client(root);
+        cmd.arg("--state").arg(root.join("state")).args(args);
+        cmd
+    };
+    {
+        let _session = start_cached(root)?;
+    }
+    let offline = || {
+        let mut cmd = command(&["mount", "--offline", "--write", "--write-back"]);
+        cmd.arg(&mount);
+        start_command(cmd, mount.clone())
+    };
+    {
+        let _session = offline()?;
+        fs::create_dir_all(mount.join("merge/sub"))?;
+        fs::create_dir_all(mount.join("blocked/inner"))?;
+        fs::write(mount.join("merge/sub/added"), "new")?;
+        fs::write(mount.join("merge/same"), "local")?;
+        fs::write(mount.join("blocked/inner/draft"), "protected")?;
+    }
+    assert!(status(root)?.contains("4 unsynced folder(s)"));
+    assert!(command(&["cache", "clear"]).status()?.success());
+    {
+        let _session = offline()?;
+        assert!(mount.join("merge/sub").is_dir());
+        assert_eq!(fs::read(mount.join("blocked/inner/draft"))?, b"protected");
+    }
+    fs::create_dir(remote.join("merge"))?;
+    fs::write(remote.join("merge/other"), "unrelated")?;
+    fs::write(remote.join("merge/same"), "theirs")?;
+    fs::write(remote.join("blocked"), "remote file")?;
+    let sync = || command(&["sync", "--local"]).arg(&remote).output();
+    assert!(!sync()?.status.success());
+    let report = status(root)?;
+    assert!(report.contains("folder-conflict\t\"/blocked\""), "{report}");
+    assert!(report.contains("folder-queued\t\"/blocked/inner\""));
+    assert!(report.contains("queued\t\"/blocked/inner/draft\""));
+    assert!(report.contains("conflict\t\"/merge/same\""));
+    assert_eq!(fs::read(remote.join("blocked"))?, b"remote file");
+    assert_eq!(fs::read(remote.join("merge/same"))?, b"theirs");
+    assert_eq!(fs::read(remote.join("merge/other"))?, b"unrelated");
+    assert_eq!(fs::read(remote.join("merge/sub/added"))?, b"new");
+    {
+        let _session = offline()?;
+        assert_eq!(fs::read_dir(mount.join("merge"))?.count(), 3);
+        assert_eq!(fs::read(mount.join("merge/same"))?, b"local");
+        assert_eq!(fs::read(mount.join("blocked/inner/draft"))?, b"protected");
+    }
+    let rescue = root.join("rescued");
+    assert!(
+        command(&["rescue", "/merge/same"])
+            .arg(&rescue)
+            .status()?
+            .success()
+    );
+    assert_eq!(fs::read(rescue)?, b"local");
+    fs::rename(remote.join("blocked"), remote.join("moved"))?;
+    assert!(sync()?.status.success());
+    assert_eq!(fs::read(remote.join("blocked/inner/draft"))?, b"protected");
+    assert_eq!(status(root)?, "0 unsynced file(s)\n");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires /dev/fuse and fusermount3"]
 fn offline_conflict_preserves_both_versions_after_clear_and_rescue() -> Result<()> {
     let tmp = write_back_fixture()?;
     let root = tmp.path();

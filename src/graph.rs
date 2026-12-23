@@ -336,6 +336,18 @@ fn item(row: &Value) -> Result<Item> {
     })
 }
 
+fn matching_folder(row: &Value, name: &str) -> Result<Item> {
+    // Don't send children to a shortcut, a renamed item or a case alias.
+    if row["name"].as_str() != Some(name)
+        || !row["folder"].is_object()
+        || !row["remoteItem"].is_null()
+        || !row["deleted"].is_null()
+    {
+        bail!(error(libc::EEXIST));
+    }
+    item(row)
+}
+
 fn encode(s: &str) -> String {
     url::form_urlencoded::byte_serialize(s.as_bytes())
         .collect::<String>()
@@ -1034,14 +1046,24 @@ impl Drive for Graph {
     }
 
     fn mkdir(&self, path: &str) -> Result<()> {
+        self.create_folder(path).map(drop)
+    }
+
+    fn create_folder(&self, path: &str) -> Result<Item> {
         let (parent, name) = split(path);
         let url = endpoint(&self.root, parent, "/children");
-        send(
+        let response = send(
             "create_folder",
             self.request(Method::POST, &url)?
                 .json(&json!({"name":name,"folder":{},"@microsoft.graph.conflictBehavior":"fail"})),
         )?;
-        Ok(())
+        let row = response.json().map_err(reqwest::Error::without_url)?;
+        matching_folder(&row, name)
+    }
+
+    fn existing_folder(&self, path: &str) -> Result<Item> {
+        let row = self.get("reconcile_folder", &endpoint(&self.root, path, ""))?;
+        matching_folder(&row, split(path).1)
     }
 
     fn rename(
@@ -1200,6 +1222,25 @@ mod tests {
                     break;
                 }
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn folder_reconciliation_requires_an_exact_ordinary_directory() -> Result<()> {
+        let row = json!({"id":"id","eTag":"v","folder":{},"name":"Work",
+            "size":0,"lastModifiedDateTime":"2026-01-01T00:00:00Z"});
+        assert!(matching_folder(&row, "Work")?.folder);
+        assert!(matching_folder(&row, "work").is_err());
+        for (field, value) in [
+            ("folder", Value::Null),
+            ("remoteItem", json!({"id":"shortcut"})),
+            ("deleted", json!({})),
+            ("id", Value::Null),
+        ] {
+            let mut other = row.clone();
+            other[field] = value;
+            assert!(matching_folder(&other, "Work").is_err());
         }
         Ok(())
     }

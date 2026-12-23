@@ -70,7 +70,7 @@ startup later, stop the foreground mount and run `service install`.
 ```sh
 target/debug/onedrive-fuse --profile personal service install
 target/debug/onedrive-fuse --profile personal service status
-target/debug/onedrive-fuse --profile personal status          # unsynced files
+target/debug/onedrive-fuse --profile personal status          # unsynced files and folders
 target/debug/onedrive-fuse --profile personal status --details
 target/debug/onedrive-fuse --profile personal status --watch  # every two seconds
 target/debug/onedrive-fuse --profile personal cache stats
@@ -196,7 +196,8 @@ The client still checks the file ID and eTag. Newly visible directories
 load on demand; switching folders does not trigger a full sync.
 
 1. Unmount and check `status`. Sync or rescue outstanding edits using the
-   previous folder first. The client refuses to switch with unsynced files.
+   previous folder first. The client refuses to switch with unsynced files
+   or folders, including empty folders.
 2. Use `mount --folder /` to override a configured subfolder, or set
    `folder = "/"` in the profile. If the subfolder came only from a CLI
    option, simply omit it. Switch back with `--folder /Projects`.
@@ -441,9 +442,9 @@ target/debug/onedrive-fuse --profile personal cache unpin /Documents
 `--offline` uses the selected state's last known metadata and makes no Graph
 requests. Unavailable directories and byte ranges return a network error.
 Offline mounts default to read-only even for a writable profile. With the two
-write flags you can edit cached files, create files and save via a temporary
-file in known directories. Deletion of remote files, moving existing items
-and directory changes require connectivity. Reconnect with `sync` or an
+write flags you can edit cached files, create files and folder trees under
+known directories, and save via a temporary file. Deleting or moving
+existing remote items requires connectivity. Reconnect with `sync` or an
 online write-back remount. Conflicting edits stay in the journal. A pin is a
 snapshot; newly added or remotely modified files require another pin to
 guarantee their availability offline.
@@ -463,23 +464,33 @@ through the mount. Other devices see the change after OneDrive accepts it.
 Keep the state directory on reliable local storage with room for unsynced
 files and a working copy when editing an already queued file.
 
-- Each mount uploads up to three independent files in parallel. Each file
-  waits for two seconds of inactivity before its upload starts.
+- `mkdir` records a new folder in the journal. You can immediately create
+  subfolders, save files and browse the pending tree, even while OneDrive
+  is responding to the first request. Linux can still ask for a listing
+  of an **existing** destination directory before `mkdir` if its metadata
+  is missing or stale. A name already visible there gives “File exists”.
+- Up to three workers per mount sync independent files and folders in
+  parallel. A parent folder must sync before any of its children. Workers
+  wait two seconds before creating a folder or uploading a file.
   Rapid saves can share one upload. If an editor renames a new temporary
   file over a document before upload starts, the journal switches to the
   final name and keeps the document's original ID and eTag. Only the final
   contents need uploading. Removing a new file before upload cancels it.
+- `rmdir` cancels an empty queued folder locally. It returns “Device or
+  resource busy” while the creation request is in flight. Wait for the
+  folder and its contents to sync before renaming it.
 - Access to a file can wait for an upload already in progress on that file.
-  Metadata requests, downloads, folder creation, and operations such as
-  moving an existing remote file still use the network synchronously.
+  Metadata refreshes, downloads and operations such as moving an existing
+  remote file still use the network synchronously.
 - Check progress **while mounted** from another terminal with
   `target/debug/onedrive-fuse --profile personal status`. Look for
-  `0 unsynced file(s)` after closing documents. A normal shutdown skips
+  `0 unsynced file(s)` and no outstanding folders. A normal shutdown skips
   the delay and waits for queued uploads to finish. Wait for the foreground
   client to exit and check `status` for any failures.
 - After a crash the next `--write --write-back` mount of the same profile
-  resumes queued saves. Uploads interrupted after they started require
-  manual review. Keep `--write` alone for synchronous upload errors.
+  resumes queued saves and reconciles interrupted folder creations. File
+  uploads interrupted after they started require manual review. Keep
+  `--write` alone for synchronous upload errors.
 
 ### Renaming, saving and removing files
 
@@ -551,6 +562,19 @@ target/debug/onedrive-fuse rescue /notes.txt "$HOME/notes-recovered.txt"
 - `conflict`: the server version changed or another file took the name.
 - `interrupted`: a write failed or the mount stopped during an edit. The
   local copy may be partial.
+
+Folders appear as `folder-queued`, `folder-creating`, `folder-pending`
+(failed or uncertain) or `folder-conflict`. Workers request exclusive
+creation. If another device already created an ordinary folder with the
+exact name, the client merges the listing and keeps local edits visible.
+New files still require an unused remote name.
+
+A file, shortcut or different spelling at the folder's path blocks that
+branch. Its contents stay local. Move the conflicting item on OneDrive
+and run `sync` after unmounting. To abandon the local creation, first
+copy out or rescue the files you need, then remove the empty pending
+folders from the write-back mount, starting with the deepest. Cancelling
+a pending folder leaves any remote item untouched.
 
 Graph reads retry transient request failures up to three times. Throttled
 requests honor `Retry-After` (waits over 30 seconds are left for a later

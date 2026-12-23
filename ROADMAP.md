@@ -57,6 +57,9 @@ maintenance.
 
 ## 4. Filesystem and developer workflows
 
+- [x] Journal new folders in write-back mode. Allow local tree copies while
+  Graph is busy, reconcile parents before children and sync up to three
+  independent items in parallel.
 - [x] Support safe removal of empty folders. Check remote contents and
   outstanding local changes before recycling anything.
 - [x] Report OneDrive quota and available space in Nautilus and `df`;

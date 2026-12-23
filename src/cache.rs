@@ -41,6 +41,11 @@ pub struct Entry {
     pub(crate) version: Option<Version>,
 }
 
+pub struct Status {
+    pub files: Vec<Entry>,
+    pub folders: Vec<(String, String)>,
+}
+
 impl Entry {
     fn row(row: &Row) -> rusqlite::Result<Self> {
         let version = match row.get("id")? {
@@ -115,6 +120,7 @@ impl Cache {
         db.pragma_update(None, "synchronous", "FULL")?;
         crate::metadata::init(&db)?;
         scope::init(&db)?;
+        crate::folders::init(&db)?;
         event!("cache opened limit_bytes={limit}");
         db.execute_batch(
             "
@@ -269,18 +275,22 @@ impl Cache {
     }
 
     /// Read a shutdown snapshot without waiting for the journal writer.
-    pub(crate) fn shutdown_counts(&self) -> Result<(i64, i64, i64)> {
+    pub(crate) fn shutdown_counts(&self) -> Result<(i64, i64, i64, i64)> {
         let db = self.lookup.try_lock().context("Lookup busy")?;
         Ok(db.query_row(
             "SELECT count(*), count(*) FILTER (WHERE state='queued'),
-                    count(*) FILTER (WHERE state='pending')
+                    count(*) FILTER (WHERE state='pending'), (SELECT count(*) FROM pending_dirs)
              FROM files WHERE state!='clean'",
             [],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )?)
     }
     /// Inspect a live mount without acquiring the writer lock or running recovery.
     pub fn live_status(root: &Path) -> Result<Vec<Entry>> {
+        Ok(Self::live_report(root)?.files)
+    }
+
+    pub fn live_report(root: &Path) -> Result<Status> {
         let db = Connection::open_with_flags(
             root.join("index.sqlite"),
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
@@ -291,7 +301,14 @@ impl Cache {
         for entry in &mut entries {
             entry.path = scope::relative(&selected, &entry.path)?.to_owned();
         }
-        Ok(entries)
+        let mut folders = crate::folders::pending(&tx)?;
+        for (path, _) in &mut folders {
+            *path = scope::relative(&selected, path)?.into();
+        }
+        Ok(Status {
+            files: entries,
+            folders,
+        })
     }
 
     fn list_pending(db: &Connection) -> Result<Vec<Entry>> {
@@ -403,7 +420,8 @@ impl Cache {
     pub(crate) fn require_clean(&self, path: &str) -> Result<()> {
         let busy: bool = self.db.lock().query_row(
             "SELECT EXISTS(SELECT 1 FROM files WHERE state!='clean'
-               AND (path=?1 OR instr(path, ?1 || '/')=1))",
+               AND (path=?1 OR instr(path, ?1 || '/')=1)
+               UNION ALL SELECT 1 FROM pending_dirs WHERE path=?1 OR instr(path,?1||'/')=1)",
             [path],
             |r| r.get(0),
         )?;
@@ -460,6 +478,9 @@ impl Cache {
 
     pub fn unsynced(&self, path: &str) -> Result<Option<Item>> {
         let db = self.lookup.lock();
+        if let Some(folder) = crate::folders::lookup(&db, path)? {
+            return Ok(Some(folder));
+        }
         let Some(entry) = Self::get(&db, path)?.filter(|e| e.state != "clean") else {
             return Ok(None);
         };
@@ -469,6 +490,7 @@ impl Cache {
 
     pub fn overlay(&self, parent: &str, entries: &mut Listing) -> Result<()> {
         let db = self.db.lock();
+        crate::folders::overlay(&db, parent, entries)?;
         let mut stmt = db.prepare("SELECT * FROM files WHERE parent=? AND state!='clean'")?;
         for row in stmt.query_map([parent], Entry::row)? {
             let e = row?;
@@ -751,6 +773,7 @@ impl Cache {
 
     pub(crate) fn transfer(&self, drive: &dyn Drive, path: &str) -> Result<Item> {
         let relative = self.relative(path)?;
+        self.require_parent(path)?;
         let entry = Self::get(&self.db.lock(), path)?.context("Missing upload")?;
         ensure!(
             matches!(entry.state.as_str(), "editing" | "pending" | "queued"),
@@ -786,24 +809,7 @@ impl Cache {
             "UPDATE files SET state='clean',id=?,etag=?,size=?,touched=? WHERE path=?",
             params![v.id, v.etag, i64::try_from(item.size)?, now(), path],
         )?;
-        let (dir, name) = split(path);
-        if let Some(bytes) = tx
-            .query_row("SELECT listing FROM directories WHERE path=?", [dir], |r| {
-                r.get::<_, Vec<u8>>(0)
-            })
-            .optional()?
-        {
-            let mut listing: Listing = serde_json::from_slice(&bytes)?;
-            listing.insert(name.into(), item.clone());
-            tx.execute(
-                "UPDATE directories SET listing=? WHERE path=?",
-                params![serde_json::to_vec(&listing)?, dir],
-            )?;
-            tx.execute(
-                "INSERT OR REPLACE INTO members VALUES(?,?,?,0)",
-                params![dir, name, v.id],
-            )?;
-        }
+        Self::store_member(&tx, path, item)?;
         tx.commit()?;
         event!("upload committed");
         Ok(())

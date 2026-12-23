@@ -211,14 +211,43 @@ impl Mount {
 
     pub fn with_write_back(mut self) -> Result<Self> {
         self.writable()?;
+        if self.drive.offline() {
+            self.uploads = Some(WriteBack::default());
+            return Ok(self);
+        }
         let (drive, cache) = (self.drive.clone(), self.cache.clone());
         let (namespace, index) = (self.namespace.clone(), self.index.clone());
         self.uploads = Some(WriteBack::start(move |path| {
-            if drive.offline() {
-                return Ok(());
-            }
             let names = namespace.read();
             let (dir, name) = split(path);
+            if cache.pending_folder(dir)? {
+                // A parent failed or conflicted. Keep its children queued
+                // for a later sync instead of racing it or creating orphans.
+                return Ok(());
+            }
+            if cache.pending_folder(path)? {
+                if !cache.claim_folder(path)? {
+                    return Ok(());
+                }
+                drop(names);
+                return cache.reconcile_folder(&*drive, path, |item, children| {
+                    // Publish under the two listing locks, in parent-first
+                    // order. Unrelated FUSE operations can keep running.
+                    let _names = namespace.read();
+                    let (node, parent) = {
+                        let mut index = index.lock();
+                        (index.register(path.into()), index.register(dir.into()))
+                    };
+                    let mut cached = parent.listing.lock();
+                    let mut contents = node.listing.lock();
+                    cache.publish_folder(path, &item, &children)?;
+                    if let Some((_, listing)) = cached.as_mut() {
+                        listing.insert(name.into(), item);
+                    }
+                    *contents = Some((Instant::now(), children));
+                    Ok(())
+                });
+            }
             let (node, parent) = {
                 let mut index = index.lock();
                 (index.register(path.into()), index.register(dir.into()))
@@ -301,6 +330,11 @@ impl Mount {
         if let Some(path) = self.local.path(&dir.path)? {
             return Ok(f(&Local(path).list("/")?));
         }
+        if self.cache.pending_folder(&dir.path)? {
+            // There is no confirmed remote listing yet. readdir overlays
+            // the file and folder journals, and lookup checks them first.
+            return Ok(f(&Listing::new()));
+        }
         let ttl = if self.delta.as_ref().is_some_and(|w| w.healthy()) {
             self.ttl.max(Duration::from_secs(3600))
         } else {
@@ -360,8 +394,12 @@ impl Mount {
             Some(Contents::Complete(file)) => Item::local(file)?,
             None => self.lookup_item(n)?.ok_or_else(|| error(libc::ENOENT))?,
         };
+        Ok(self.item_attr(n, item))
+    }
+
+    fn item_attr(&self, n: &Node, item: Item) -> FileAttr {
         let t = item.modified;
-        Ok(FileAttr {
+        FileAttr {
             ino: n.ino,
             size: item.size,
             blocks: item.size.div_ceil(512),
@@ -381,7 +419,7 @@ impl Mount {
             rdev: 0,
             blksize: 4096,
             flags: 0,
-        })
+        }
     }
 
     fn begin(&self, n: &Node, flags: OpenFlags, create: bool) -> Result<FileHandle> {
@@ -395,6 +433,9 @@ impl Mount {
         }
         let mut guard = n.live.lock();
         let native = self.local.path(&n.path)?;
+        if write && native.is_none() && self.uploads.is_none() {
+            self.cache.require_parent(&n.path)?;
+        }
         if write
             && native.is_none()
             && self.cache.unsynced(&n.path)?.is_some()
@@ -756,6 +797,7 @@ impl Mount {
         if self.drive.offline() {
             bail!(error(libc::ENETDOWN));
         }
+        self.cache.require_parent(to)?;
         let source = self
             .mutation_item(src, false)?
             .ok_or_else(|| error(libc::ENOENT))?;
@@ -939,6 +981,11 @@ impl Filesystem for Mount {
             if self.local.contains_root(&n.path) {
                 bail!(error(libc::ENOTEMPTY));
             }
+            if self.uploads.is_some() && self.cache.cancel_folder(&n.path)? {
+                *self.parent(&n).listing.lock() = None;
+                self.index.lock().relocate(&n.path, None);
+                return Ok(());
+            }
             if self.drive.offline() {
                 bail!(error(libc::ENETDOWN));
             }
@@ -973,7 +1020,14 @@ impl Filesystem for Mount {
 
     fn init(&mut self, _: &Request, config: &mut KernelConfig) -> io::Result<()> {
         let _ = config.add_capabilities(InitFlags::FUSE_ATOMIC_O_TRUNC);
-        if let Some(uploads) = &self.uploads {
+        if let Some(uploads) = &self.uploads
+            && !self.drive.offline()
+        {
+            for (path, state) in self.cache.pending_folders().map_err(io::Error::other)? {
+                if state != "conflict" {
+                    uploads.schedule(&path);
+                }
+            }
             for entry in self.cache.pending().map_err(io::Error::other)? {
                 if entry.state == "queued" {
                     uploads.schedule(&entry.path);
@@ -1077,11 +1131,17 @@ impl Filesystem for Mount {
     ) {
         let _guard = self.namespace.read();
         let result = self.node(ino).and_then(|n| {
-            let mut items = self.with_listing(&n, Listing::clone)?;
-            if self.local.path(&n.path)?.is_none() {
-                self.cache.overlay(&n.path, &mut items)?;
-                self.local.merge(&n.path, &mut items)?;
-            }
+            // Keep the listing locked through the overlay. A worker may
+            // otherwise move a name from the journal to the listing in
+            // between and leave it out of this directory read.
+            let items = self.with_listing(&n, |listing| -> Result<_> {
+                let mut items = listing.clone();
+                if self.local.path(&n.path)?.is_none() {
+                    self.cache.overlay(&n.path, &mut items)?;
+                    self.local.merge(&n.path, &mut items)?;
+                }
+                Ok(items)
+            })??;
             if offset == 0 && reply.add(ino, 1, FileType::Directory, ".") {
                 return Ok(());
             }
@@ -1154,26 +1214,52 @@ impl Filesystem for Mount {
         _: &[SecurityContext<'_>],
         reply: ReplyEntry,
     ) {
-        let _guard = self.namespace.write();
+        let _guard = self.namespace.read();
         let result = self.child(parent, name).and_then(|n| {
             self.writable()?;
+            // Serialize creation of this name with file opens. A slow read
+            // elsewhere in the drive must not hold up an entire tree copy.
+            let live = n.live.lock();
+            if live.is_some() {
+                bail!(error(libc::EEXIST));
+            }
+            if let Some(uploads) = &self.uploads
+                && self.local.path(&n.path)?.is_none()
+                && !self.local.rules.matches(self.cache.relative(&n.path)?)
+            {
+                // Linux normally issued LOOKUP already. Use only known
+                // children here: don't refresh a directory to confirm a miss.
+                let parent = self.parent(&n);
+                if !self.cache.pending_folder(&parent.path)?
+                    && let Some(listing) = parent.listing.try_lock()
+                    && listing
+                        .as_ref()
+                        .is_some_and(|(_, entries)| entries.contains_key(split(&n.path).1))
+                {
+                    bail!(error(libc::EEXIST));
+                }
+                let mut listing = n.listing.lock();
+                let item = self.cache.queue_folder(&n.path)?;
+                *listing = None;
+                uploads.schedule(&n.path);
+                return Ok(self.item_attr(&n, item));
+            }
             if self.lookup_item(&n)?.is_some() {
                 bail!(error(libc::EEXIST));
             }
             if let Some(path) = self.local.path(&n.path)? {
                 std::fs::create_dir(path)?;
-                return self.attr(&n);
-            }
-            if self.local.rules.matches(self.cache.relative(&n.path)?) {
+            } else if self.local.rules.matches(self.cache.relative(&n.path)?) {
                 self.local.create(&self.cache, &n.path)?;
-                return self.attr(&n);
-            }
-            if self.drive.offline() {
+            } else if self.drive.offline() {
                 bail!(error(libc::ENETDOWN));
+            } else {
+                self.cache.require_parent(&n.path)?;
+                self.cache.invalidate(&n.path)?;
+                self.drive.mkdir(self.cache.relative(&n.path)?)?;
+                *self.parent(&n).listing.lock() = None;
             }
-            self.cache.invalidate(&n.path)?;
-            self.drive.mkdir(self.cache.relative(&n.path)?)?;
-            *self.parent(&n).listing.lock() = None;
+            drop(live);
             self.attr(&n)
         });
         match result {
@@ -1214,10 +1300,13 @@ impl Filesystem for Mount {
         _: Option<LockOwner>,
         reply: ReplyData,
     ) {
-        let _guard = self.namespace.read();
+        let names = self.namespace.read();
         let mut buf = vec![0; size as usize];
         let result = self.node(ino).and_then(|n| {
             let mut guard = n.live.lock();
+            // Relocation also takes live. A thumbnail download needn't
+            // delay namespace changes elsewhere in the mount.
+            drop(names);
             let live = guard.as_mut().ok_or_else(|| error(libc::EBADF))?;
             match &mut live.contents {
                 Contents::Complete(file) => Ok(file.read_at(&mut buf, offset)?),

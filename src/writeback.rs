@@ -39,7 +39,14 @@ impl Queue {
             let next = state
                 .deadlines
                 .iter()
-                .filter(|(path, _)| !state.running.contains(*path))
+                .filter(|(path, _)| {
+                    // mkdir is scheduled before its name is returned to
+                    // FUSE. Release children only after its worker finishes.
+                    let parent = crate::drive::split(path).0;
+                    !state.running.contains(*path)
+                        && !state.running.contains(parent)
+                        && !state.deadlines.contains_key(parent)
+                })
                 .min_by_key(|(_, when)| **when);
             match next {
                 Some((path, when)) if state.stopping || *when <= Instant::now() => {
@@ -87,6 +94,10 @@ impl WriteBack {
     }
 
     pub fn schedule(&self, path: &str) {
+        if self.workers.is_empty() {
+            // An offline mount only needs the durable journal.
+            return;
+        }
         self.queue
             .state
             .lock()

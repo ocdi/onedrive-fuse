@@ -1,0 +1,322 @@
+//! A local mkdir is durable before the kernel sees success. Pending folders
+//! overlay remote snapshots, even if Graph or delta reports a name collision.
+use crate::{
+    cache::Cache,
+    drive::{Drive, Item, Listing, error, split},
+};
+use anyhow::{Result, bail, ensure};
+use rusqlite::{Connection, OptionalExtension};
+use std::{
+    io,
+    time::{Duration, UNIX_EPOCH},
+};
+
+pub(crate) fn init(db: &Connection) -> Result<()> {
+    db.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS pending_dirs (
+            path TEXT PRIMARY KEY, parent TEXT NOT NULL,
+            created INTEGER NOT NULL, state TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS pending_dir_parent ON pending_dirs(parent);
+        UPDATE pending_dirs SET state='pending' WHERE state='creating';
+    ",
+    )?;
+    Ok(())
+}
+
+fn folder(created: i64) -> Item {
+    Item {
+        folder: true,
+        version: None,
+        size: 0,
+        modified: UNIX_EPOCH + Duration::from_secs(created.max(0) as u64),
+    }
+}
+
+pub(crate) fn lookup(db: &Connection, path: &str) -> Result<Option<Item>> {
+    Ok(db
+        .query_row(
+            "SELECT created FROM pending_dirs WHERE path=?",
+            [path],
+            |r| Ok(folder(r.get(0)?)),
+        )
+        .optional()?)
+}
+
+pub(crate) fn overlay(db: &Connection, parent: &str, entries: &mut Listing) -> Result<()> {
+    let mut stmt = db.prepare("SELECT path,created FROM pending_dirs WHERE parent=?")?;
+    for row in stmt.query_map([parent], |r| {
+        Ok((r.get::<_, String>(0)?, folder(r.get(1)?)))
+    })? {
+        let (path, item) = row?;
+        entries.insert(split(&path).1.into(), item);
+    }
+    Ok(())
+}
+
+pub(crate) fn pending(db: &Connection) -> Result<Vec<(String, String)>> {
+    // A status command can be reading a database held by an older client.
+    if !db.table_exists(None, "pending_dirs")? {
+        return Ok(Vec::new());
+    }
+    Ok(db
+        .prepare("SELECT path,state FROM pending_dirs ORDER BY path")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+impl Cache {
+    pub fn pending_folders(&self) -> Result<Vec<(String, String)>> {
+        pending(&self.lookup.lock())
+    }
+
+    pub(crate) fn pending_folder(&self, path: &str) -> Result<bool> {
+        Ok(lookup(&self.lookup.lock(), path)?.is_some())
+    }
+
+    /// Also enforce this at the transfer boundary: sync, synchronous renames
+    /// and recovered timers must all respect an unresolved ancestor.
+    pub(crate) fn require_parent(&self, path: &str) -> Result<()> {
+        // Probe the primary key for each ancestor, not every queued sibling.
+        let db = self.lookup.lock();
+        let mut pending = db.prepare_cached("SELECT 1 FROM pending_dirs WHERE path=?")?;
+        let mut parent = split(path).0;
+        while parent != "/" {
+            if pending.exists([parent])? {
+                bail!(error(libc::EBUSY).context("Parent folder hasn't synced yet"));
+            }
+            parent = split(parent).0;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn queue_folder(&self, path: &str) -> Result<Item> {
+        ensure!(self.relative(path)? != "/", "Cannot queue the mount root");
+        let mut db = self.db.lock();
+        let tx = db.transaction()?;
+        let item = tx
+            .query_row(
+                "INSERT OR IGNORE INTO pending_dirs SELECT ?1,?2,unixepoch(),'queued'
+             WHERE NOT EXISTS(SELECT 1 FROM files WHERE path=?1 AND state!='clean')
+             RETURNING created",
+                [path, split(path).0],
+                |r| Ok(folder(r.get(0)?)),
+            )
+            .optional()?
+            .ok_or_else(|| error(libc::EEXIST))?;
+        // Invalidate a previous occupant's snapshots. The binary range covers
+        // the literal path/ prefix and lets SQLite use the path index.
+        tx.execute(
+            "UPDATE directories SET checked=-2 WHERE path=?1 OR (path>=?1||'/' AND path<?1||'0')",
+            [path],
+        )?;
+        tx.commit()?;
+        event!("write-back folder queued");
+        Ok(item)
+    }
+
+    /// Cancel an empty local directory without recycling a remote item. An
+    /// in-flight POST must finish before its outcome can be acted upon.
+    pub(crate) fn cancel_folder(&self, path: &str) -> Result<bool> {
+        let mut db = self.db.lock();
+        let tx = db.transaction()?;
+        let Some(state) = tx
+            .query_row("SELECT state FROM pending_dirs WHERE path=?", [path], |r| {
+                r.get::<_, String>(0)
+            })
+            .optional()?
+        else {
+            return Ok(false);
+        };
+        if state == "creating" {
+            bail!(error(libc::EBUSY));
+        }
+        let busy: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM files WHERE state!='clean' AND instr(path,?1||'/')=1
+             UNION ALL SELECT 1 FROM pending_dirs WHERE parent=?1
+             UNION ALL SELECT 1 FROM local_dirs WHERE instr(path,?1||'/')=1)",
+            [path],
+            |r| r.get(0),
+        )?;
+        if busy {
+            bail!(error(libc::ENOTEMPTY));
+        }
+        tx.execute("DELETE FROM pending_dirs WHERE path=?", [path])?;
+        if state != "queued" {
+            tx.execute(
+                "UPDATE directories SET checked=-1 WHERE path=? AND checked>=0",
+                [split(path).0],
+            )?;
+        }
+        tx.commit()?;
+        event!("write-back folder cancelled");
+        Ok(true)
+    }
+
+    /// Reserve this name before releasing the namespace lock. An rmdir
+    /// followed by another mkdir must not redirect an earlier worker.
+    pub(crate) fn claim_folder(&self, path: &str) -> Result<bool> {
+        self.relative(path)?;
+        self.require_parent(path)?;
+        Ok(self.db.lock().execute(
+            "UPDATE pending_dirs SET state='creating' WHERE path=? AND state!='creating'",
+            [path],
+        )? == 1)
+    }
+
+    /// A lost POST response can mean the folder already exists. Always
+    /// create exclusively; on a collision verify the exact folder and merge
+    /// its remote listing underneath the local changes.
+    pub(crate) fn reconcile_folder(
+        &self,
+        drive: &dyn Drive,
+        path: &str,
+        publish: impl FnOnce(Item, Listing) -> Result<()>,
+    ) -> Result<()> {
+        let result = (|| -> Result<()> {
+            let relative = self.relative(path)?;
+            let (item, children) = match drive.create_folder(relative) {
+                Ok(item) => (item, Listing::new()),
+                Err(e) if errno(&e) == Some(libc::EEXIST) => {
+                    let item = drive.existing_folder(relative)?;
+                    let children = drive.list(relative)?;
+                    event!("write-back merging existing folder");
+                    (item, children)
+                }
+                Err(e) => return Err(e),
+            };
+            ensure!(
+                item.folder && item.version.is_some(),
+                "Missing remote folder identity"
+            );
+            publish(item, children)
+        })();
+        if let Err(e) = &result {
+            let state = if matches!(
+                errno(e),
+                Some(libc::EEXIST | libc::ENOTDIR | libc::ESTALE | libc::ELOOP)
+            ) {
+                "conflict"
+            } else {
+                "pending"
+            };
+            self.db.lock().execute(
+                "UPDATE pending_dirs SET state=? WHERE path=? AND state='creating'",
+                [state, path],
+            )?;
+            event!("write-back folder {state}; children retained");
+        }
+        result
+    }
+
+    pub(crate) fn publish_folder(&self, path: &str, item: &Item, children: &Listing) -> Result<()> {
+        let mut db = self.db.lock();
+        let tx = db.transaction()?;
+        Self::store_member(&tx, path, item)?;
+        Self::store_listing(&tx, path, children)?;
+        let removed = tx.execute(
+            "DELETE FROM pending_dirs WHERE path=? AND state='creating'",
+            [path],
+        )?;
+        ensure!(removed == 1, "Missing folder creation");
+        tx.commit()?;
+        event!("write-back folder committed");
+        Ok(())
+    }
+
+    pub fn sync_folder(&self, drive: &dyn Drive, path: &str) -> Result<()> {
+        if !self.claim_folder(path)? {
+            return Ok(());
+        }
+        self.reconcile_folder(drive, path, |item, children| {
+            self.publish_folder(path, &item, &children)
+        })
+    }
+}
+
+fn errno(err: &anyhow::Error) -> Option<i32> {
+    err.downcast_ref::<io::Error>()
+        .and_then(io::Error::raw_os_error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::drive::Local;
+    use std::fs;
+
+    #[test]
+    fn lost_folder_response_recovers_by_merging_once() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let state = tmp.path().join("state");
+        let drive = Local(tmp.path().join("remote"));
+        fs::create_dir(&drive.0)?;
+        let open = || -> Result<Cache> {
+            let cache = Cache::open(&state, 0)?;
+            cache.bind(&drive)?;
+            Ok(cache)
+        };
+        let cache = open()?;
+        cache.store_directory("/", &Listing::new())?;
+        cache.queue_folder("/new")?;
+        assert!(cache.claim_folder("/new")?);
+        assert!(!cache.claim_folder("/new")?);
+        assert_eq!(
+            errno(&cache.cancel_folder("/new").unwrap_err()),
+            Some(libc::EBUSY)
+        );
+        // Graph created it, but the client exited before recording success.
+        drive.mkdir("/new")?;
+        fs::write(drive.0.join("new/other"), "other device")?;
+        cache.queue_folder("/new/sub")?;
+        assert!(cache.sync_folder(&drive, "/new/sub").is_err());
+        assert!(!drive.0.join("new/sub").exists());
+        drop(cache);
+
+        let cache = open()?;
+        assert_eq!(cache.pending_folders()?[0].1, "pending");
+        assert!(cache.pin(&drive, "/").is_err());
+        for (path, _) in cache.pending_folders()? {
+            cache.sync_folder(&drive, &path)?;
+        }
+        assert!(cache.pending_folders()?.is_empty());
+        assert!(cache.directory("/", Duration::MAX)?.unwrap().1["new"].folder);
+        let children = cache.directory("/new", Duration::MAX)?.unwrap().1;
+        assert!(children["sub"].folder);
+        assert_eq!(children["other"].size, 12);
+        assert_eq!(fs::read(drive.0.join("new/other"))?, b"other device");
+        Ok(())
+    }
+
+    #[test]
+    fn queue_only_replaces_its_own_subtree_and_survives_failed_create() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let drive = Local(tmp.path().join("remote"));
+        let cache = Cache::open(&tmp.path().join("state"), 0)?;
+        cache.bind(&drive)?;
+        for path in ["/a%_", "/a%_/old", "/a%_2", "/axx/old"] {
+            cache.store_directory(path, &Listing::new())?;
+        }
+        cache.queue_folder("/a%_")?;
+        assert!(cache.directory("/a%_", Duration::MAX)?.is_none());
+        assert!(cache.directory("/a%_/old", Duration::MAX)?.is_none());
+        assert!(cache.directory("/a%_2", Duration::MAX)?.is_some());
+        assert!(cache.directory("/axx/old", Duration::MAX)?.is_some());
+        assert!(cache.sync_folder(&drive, "/a%_").is_err());
+        assert!(cache.unsynced("/a%_")?.unwrap().folder);
+        assert_eq!(cache.pending_folders()?[0].1, "pending");
+        fs::create_dir(&drive.0)?;
+        cache.sync_folder(&drive, "/a%_")?;
+        assert!(drive.0.join("a%_").is_dir());
+        assert!(
+            cache
+                .directory("/a%_", Duration::MAX)?
+                .unwrap()
+                .1
+                .is_empty()
+        );
+        assert!(cache.directory("/", Duration::MAX)?.is_none());
+        Ok(())
+    }
+}
