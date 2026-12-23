@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 use url::Url;
 
 mod folders;
+mod move_parents;
 mod target;
 mod transfer;
 pub use target::{Library, Target};
@@ -24,6 +25,7 @@ pub use target::{Library, Target};
 const GRAPH: &str = "https://graph.microsoft.com/v1.0";
 const CHUNK: usize = 10 * 320 * 1024;
 const CHECK_NEW_UPLOAD: &str = "check_new_upload";
+const MOVE_PARENT: &str = "move_parent";
 
 fn graph_url(url: &str) -> bool {
     url.strip_prefix(GRAPH)
@@ -365,6 +367,7 @@ pub struct Graph {
     base: String,
     root: String,
     sessions: Option<Sessions>,
+    move_parents: move_parents::MoveParents,
     quota: Mutex<(Instant, Option<(u64, u64)>)>,
 }
 
@@ -403,11 +406,15 @@ fn encode(s: &str) -> String {
         .replace('+', "%20")
 }
 
+fn encoded_path(path: &str) -> String {
+    path.split('/').map(encode).collect::<Vec<_>>().join("/")
+}
+
 fn endpoint(root: &str, path: &str, action: &str) -> String {
     if path == "/" {
         return format!("{root}{action}");
     }
-    let path = path.split('/').map(encode).collect::<Vec<_>>().join("/");
+    let path = encoded_path(path);
     let colon = if action.is_empty() { "" } else { ":" };
     format!("{root}:{path}{colon}{action}")
 }
@@ -545,8 +552,9 @@ fn send(operation: &'static str, mut request: RequestBuilder) -> Result<Response
     };
     let status = response.status();
     let elapsed_ms = start.elapsed().as_millis();
+    let unmodified = operation == MOVE_PARENT && status == StatusCode::NOT_MODIFIED;
     let mut body = Value::Null;
-    if !status.is_success() && graph_url(response.url().as_str()) {
+    if !status.is_success() && !unmodified && graph_url(response.url().as_str()) {
         body = serde_json::from_reader(response.by_ref().take(16 * 1024)).unwrap_or_default();
         if expected_absence(operation, status, &body) {
             event!(
@@ -559,7 +567,7 @@ fn send(operation: &'static str, mut request: RequestBuilder) -> Result<Response
         "graph operation={operation} http={} elapsed_ms={elapsed_ms}",
         status.as_u16(),
     );
-    if status.is_success() {
+    if status.is_success() || unmodified {
         return Ok(response);
     }
     Err(graph_error(status, &body))
@@ -651,6 +659,7 @@ impl Graph {
             base: String::new(),
             root: String::new(),
             sessions,
+            move_parents: move_parents::MoveParents::default(),
             quota: Mutex::new((Instant::now(), None)),
         };
         let (drive, user) = target.resolve(|op, url| graph.get(op, url))?;
@@ -667,6 +676,7 @@ impl Graph {
     /// Resolve a path from the drive root, even when changing an earlier choice.
     pub fn select_folder(&mut self, folder: &str) -> Result<()> {
         validate_folder(folder)?;
+        self.move_parents.clear();
         let root = format!("{}/root", self.base);
         if folder != "/" {
             let root = self
@@ -729,6 +739,22 @@ impl Graph {
             bail!(error(libc::ESTALE));
         }
         Ok(current)
+    }
+
+    fn move_parent(&self, path: &str, expected: Option<&str>) -> Result<String> {
+        self.move_parents.get(path, expected, |tag| {
+            let url =
+                endpoint(&self.root, path, "") + "?$select=id,name,eTag,folder,remoteItem,deleted";
+            let mut request = self.request(Method::GET, &url)?;
+            if let Some(tag) = tag {
+                request = request.header("If-None-Match", tag);
+            }
+            let response = send(MOVE_PARENT, request)?;
+            if response.status() == StatusCode::NOT_MODIFIED {
+                return Ok(None);
+            }
+            Ok(Some(response.json().map_err(reqwest::Error::without_url)?))
+        })
     }
 
     fn resume_offset(&self, url: &str, size: u64) -> Result<u64> {
@@ -840,8 +866,10 @@ impl Drive for Graph {
         let delete = self
             .request(Method::DELETE, &url)?
             .header("If-Match", content_tag);
+        let result = send("recycle_folder", delete);
+        self.move_parents.forget(path);
         ensure!(
-            send("recycle_folder", delete)?.status() == StatusCode::NO_CONTENT,
+            result?.status() == StatusCode::NO_CONTENT,
             "Unexpected folder recycle response"
         );
         Ok(())
@@ -888,7 +916,12 @@ impl Drive for Graph {
         let page = send("delta", request)?
             .json()
             .map_err(reqwest::Error::without_url)?;
-        parse_delta(&page)
+        let page = parse_delta(&page)?;
+        if link.is_none() || !page.changes.is_empty() {
+            // The feed can report a renamed ancestor without its descendants.
+            self.move_parents.clear();
+        }
+        Ok(page)
     }
     fn save_login(&self) -> Result<()> {
         self.auth.lock().save()
@@ -922,6 +955,7 @@ impl Drive for Graph {
             }
             next = page["@odata.nextLink"].as_str().map(str::to_owned);
         }
+        self.move_parents.listed(path);
         Ok(entries)
     }
 
@@ -1141,6 +1175,7 @@ impl Drive for Graph {
 
     fn create_folder(&self, path: &str) -> Result<Item> {
         let (parent, name) = split(path);
+        self.move_parents.forget(path);
         let url = endpoint(&self.root, parent, "/children");
         let response = send(
             "create_folder",
@@ -1152,6 +1187,7 @@ impl Drive for Graph {
     }
 
     fn existing_folder(&self, path: &str) -> Result<Item> {
+        self.move_parents.forget(path);
         let row = self.get("reconcile_folder", &endpoint(&self.root, path, ""))?;
         matching_folder(&row, split(path).1)
     }
@@ -1204,34 +1240,40 @@ impl Drive for Graph {
         version: &Version,
         parent_id: Option<&str>,
     ) -> Result<Item> {
-        self.verify_path(from, version)?;
+        let source = self.verify_path(from, version)?;
         let (parent, name) = split(to);
         let folder = if parent == split(from).0 {
             None
         } else {
             // Even the drive root requires its actual item ID.
-            let row = self.get("move_parent", &endpoint(&self.root, parent, ""))?;
-            if !row["folder"].is_object() || !row["remoteItem"].is_null() {
-                bail!(error(libc::ENOTDIR));
-            }
-            let id = text(&row, "id")?;
-            if parent_id.is_some_and(|expected| expected != id) {
-                bail!(error(libc::ESTALE));
-            }
-            Some(id.to_owned())
+            Some(self.move_parent(parent, parent_id)?)
         };
         let patch = self
             .request(Method::PATCH, &self.by_id(&version.id))?
             .header("If-Match", &version.etag)
             .json(&move_body(name, folder.as_deref()));
-        let row: Value = send("rename", patch)?
-            .json()
-            .map_err(reqwest::Error::without_url)?;
-        ensure!(
-            text(&row, "id")? == version.id && text(&row, "name")? == name,
-            "Unexpected OneDrive move result"
-        );
-        item(&row)
+        let result = (|| {
+            let row: Value = send("rename", patch)?
+                .json()
+                .map_err(reqwest::Error::without_url)?;
+            ensure!(
+                text(&row, "id")? == version.id && text(&row, "name")? == name,
+                "Unexpected OneDrive move result"
+            );
+            let moved = item(&row)?;
+            if let Some(id) = &folder
+                && !move_parents::confirmed(&row["parentReference"], parent, id)?
+            {
+                self.verify_path(to, moved.version.as_ref().context("Missing moved version")?)?;
+            }
+            Ok(moved)
+        })();
+        if source.folder {
+            self.move_parents.clear();
+        } else if result.is_err() && folder.is_some() {
+            self.move_parents.forget(parent);
+        }
+        result
     }
 
     fn remove_file(&self, path: &str, version: &Version) -> Result<()> {

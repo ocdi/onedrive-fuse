@@ -63,9 +63,17 @@ and performs the moves in the background.
 
 You can read the file at its new location. Both names are reserved until
 sync finishes; wait before editing, deleting, moving it again or reusing
-the old name. Other devices can still show the original. The remote move
-checks the source version and asks OneDrive to fail on a duplicate.
+the old name. Other devices can still show the original. Each remote move
+checks the source path and eTag and asks OneDrive to fail on a duplicate.
 An unexpected collision stays in [conflict review](recovery.md#review-file-conflicts).
+
+Workers share a destination folder check for up to five seconds. They use
+the recorded folder ID, so a new folder with the same name cannot take its
+place. A refresh checks the path again, using the folder eTag when available.
+Graph cannot check both eTags in the move request. If someone moves the
+folder during that window, an in-flight file can follow it. The client
+checks the returned parent ID and verifies the new path if the response
+omits the ID or suggests the folder moved.
 
 Folder moves, same-directory renames, open writers and explicit replacement
 of an existing file can still wait for OneDrive. A synchronous move into a

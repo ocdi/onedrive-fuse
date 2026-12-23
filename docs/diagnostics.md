@@ -92,6 +92,10 @@ systemd journal can also expose private paths. Avoid forwarding all stderr.
 - `write-back move queued` means the new location is visible locally.
   `write-back move committed` confirms the remote move. `rename waiting
   for destination folder` identifies a synchronous move.
+- `move parent verification reused` means a worker skipped a destination
+  lookup. `operation=move_parent http=304` means Graph confirmed that the
+  folder eTag still matches. Each file still has its own `check_path` and
+  `rename` requests.
 - `range miss` means a download; `range hit` means disk reuse. The events
   include offsets and byte counts. Repeated reads inside the current open
   block need no new event.
