@@ -2,7 +2,7 @@
 //! reserve names while uploading, without holding the queue lock over I/O.
 use anyhow::Result;
 use parking_lot::{Condvar, Mutex};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -12,9 +12,58 @@ const WORKERS: usize = 3;
 
 #[derive(Default)]
 struct State {
+    // Each scheduled path has one deadline and is either in timers or
+    // waiting for a specific job. Avoid scanning the queue under the lock
+    // shared with foreground fsync, especially during a large tree copy.
     deadlines: HashMap<String, Instant>,
+    timers: BTreeSet<(Instant, String)>,
+    waiting: HashMap<String, Vec<String>>,
     running: HashSet<String>,
     stopping: bool,
+}
+
+impl State {
+    fn schedule(&mut self, path: String, when: Instant) {
+        if let Some(old) = self.deadlines.insert(path.clone(), when)
+            && !self.timers.remove(&(old, path.clone()))
+        {
+            // Already waiting. Completion will use the latest deadline.
+            return;
+        }
+        self.timers.insert((when, path));
+    }
+
+    fn take_due(&mut self) -> Option<String> {
+        while let Some((when, _)) = self.timers.first() {
+            if !self.stopping && *when > Instant::now() {
+                break;
+            }
+            let (_, path) = self.timers.pop_first().unwrap();
+            let parent = crate::drive::split(&path).0;
+            // A second save may arrive while this name is still uploading.
+            // A child can also become due before its parent finishes.
+            let blocker = if self.running.contains(&path) {
+                path.as_str()
+            } else if self.running.contains(parent) || self.deadlines.contains_key(parent) {
+                parent
+            } else {
+                self.deadlines.remove(&path);
+                self.running.insert(path.clone());
+                return Some(path);
+            };
+            self.waiting.entry(blocker.into()).or_default().push(path);
+        }
+        None
+    }
+
+    fn finish(&mut self, path: &str) {
+        self.running.remove(path);
+        if let Some(waiters) = self.waiting.remove(path) {
+            for waiter in waiters {
+                self.timers.insert((self.deadlines[&waiter], waiter));
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -27,7 +76,7 @@ struct Reservation<'a>(&'a Queue, String);
 
 impl Drop for Reservation<'_> {
     fn drop(&mut self) {
-        self.0.state.lock().running.remove(&self.1);
+        self.0.state.lock().finish(&self.1);
         self.0.changed.notify_all();
     }
 }
@@ -36,27 +85,11 @@ impl Queue {
     fn next(&self) -> Option<Reservation<'_>> {
         let mut state = self.state.lock();
         loop {
-            let next = state
-                .deadlines
-                .iter()
-                .filter(|(path, _)| {
-                    // mkdir is scheduled before its name is returned to
-                    // FUSE. Release children only after its worker finishes.
-                    let parent = crate::drive::split(path).0;
-                    !state.running.contains(*path)
-                        && !state.running.contains(parent)
-                        && !state.deadlines.contains_key(parent)
-                })
-                .min_by_key(|(_, when)| **when);
-            match next {
-                Some((path, when)) if state.stopping || *when <= Instant::now() => {
-                    let path = path.clone();
-                    state.deadlines.remove(&path);
-                    state.running.insert(path.clone());
-                    return Some(Reservation(self, path));
-                }
-                Some((_, when)) => {
-                    let until = *when;
+            if let Some(path) = state.take_due() {
+                return Some(Reservation(self, path));
+            }
+            match state.timers.first() {
+                Some(&(until, _)) => {
                     self.changed.wait_until(&mut state, until);
                 }
                 None if state.stopping && state.deadlines.is_empty() => return None,
@@ -101,8 +134,7 @@ impl WriteBack {
         self.queue
             .state
             .lock()
-            .deadlines
-            .insert(path.into(), Instant::now() + DELAY);
+            .schedule(path.into(), Instant::now() + DELAY);
         self.queue.changed.notify_one();
     }
 }
@@ -123,6 +155,31 @@ impl Drop for WriteBack {
 mod tests {
     use super::*;
     use std::sync::mpsc;
+
+    #[test]
+    fn a_busy_parent_only_blocks_its_branch_and_keeps_the_latest_save() {
+        let mut state = State::default();
+        let now = Instant::now();
+        for path in ["/a", "/a/b", "/a/b/c", "/z"] {
+            state.schedule(path.into(), now);
+        }
+        assert_eq!(state.take_due().as_deref(), Some("/a"));
+        assert_eq!(state.take_due().as_deref(), Some("/z"));
+        assert!(state.take_due().is_none());
+        state.schedule("/a/b/c".into(), now + Duration::from_secs(60));
+        state.finish("/a");
+        assert_eq!(state.take_due().as_deref(), Some("/a/b"));
+        state.finish("/a/b");
+        assert!(state.take_due().is_none());
+        // Shutdown skips the delay, while preserving same-name exclusion.
+        state.stopping = true;
+        state.schedule("/z".into(), now);
+        assert_eq!(state.take_due().as_deref(), Some("/a/b/c"));
+        assert!(state.take_due().is_none());
+        state.finish("/z");
+        assert_eq!(state.take_due().as_deref(), Some("/z"));
+        assert!(state.deadlines.is_empty() && state.waiting.is_empty());
+    }
 
     #[test]
     fn unrelated_uploads_overlap_and_shutdown_drains_once_per_name() -> Result<()> {
