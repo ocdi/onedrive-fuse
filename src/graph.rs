@@ -245,13 +245,41 @@ fn endpoint(root: &str, path: &str, action: &str) -> String {
     format!("{root}:{path}{colon}{action}")
 }
 
-// Signed transfer URLs are credentials. Suppress them in errors, and use
-// separate requests without Authorization for the actual file bytes.
-fn send(request: RequestBuilder) -> Result<Response> {
-    let response = request.send().map_err(reqwest::Error::without_url)?;
-    let status = response.status();
-    if status.is_success() {
-        return Ok(response);
+fn graph_error(status: StatusCode, body: &Value) -> anyhow::Error {
+    let mut detail = format!("OneDrive HTTP {status}");
+    let mut node = &body["error"];
+    while node.is_object() {
+        if let Some(code) = node["code"].as_str().filter(|s| {
+            !s.is_empty()
+                && s.len() <= 80
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
+        }) {
+            detail.push_str(&format!(" [{code}]"));
+        }
+        node = node.get("innerError").unwrap_or(&node["innererror"]);
+    }
+    // Read only the error fields. Do not echo raw payloads, links or tokens.
+    if let Some(message) = body["error"]["message"].as_str() {
+        let lower = message.to_ascii_lowercase();
+        if ![
+            "://",
+            "bearer ",
+            "access_token",
+            "refresh_token",
+            "authkey=",
+            "sig=",
+        ]
+        .iter()
+        .any(|pattern| lower.contains(pattern))
+        {
+            let line: String = message
+                .chars()
+                .take(400)
+                .filter(|c| !c.is_control())
+                .collect();
+            detail.push_str(&format!(": {line}"));
+        }
     }
     let code = match status.as_u16() {
         400 => libc::EINVAL,
@@ -264,7 +292,26 @@ fn send(request: RequestBuilder) -> Result<Response> {
         507 => libc::ENOSPC,
         _ => libc::EIO,
     };
-    Err(error(code)).context(format!("OneDrive HTTP {status}"))
+    error(code).context(detail)
+}
+
+// Signed transfer URLs are credentials. Suppress them in errors, and use
+// separate requests without Authorization for the actual file bytes.
+fn send(request: RequestBuilder) -> Result<Response> {
+    let response = request.send().map_err(reqwest::Error::without_url)?;
+    let status = response.status();
+    if status.is_success() {
+        return Ok(response);
+    }
+    let mut body = Value::Null;
+    if response
+        .url()
+        .as_str()
+        .starts_with("https://graph.microsoft.com/v1.0/")
+    {
+        body = serde_json::from_reader(response.take(16 * 1024)).unwrap_or_default();
+    }
+    Err(graph_error(status, &body))
 }
 
 impl Graph {
@@ -286,11 +333,14 @@ impl Graph {
             base: String::new(),
             root: String::new(),
         };
-        let drive = graph.get(&format!("{GRAPH}/me/drive?$select=id"))?;
+        let drive = graph.get(&format!("{GRAPH}/me/drive"))
+            .context("Signed in, but Microsoft Graph could not open the account's default OneDrive (GET /me/drive)")?;
         graph.base = format!("{GRAPH}/drives/{}", encode(text(&drive, "id")?));
         graph.root = format!("{}/root", graph.base);
         if folder != "/" {
-            let root = graph.get(&endpoint(&graph.root, folder, ""))?;
+            let root = graph
+                .get(&endpoint(&graph.root, folder, ""))
+                .context("OneDrive opened, but Graph could not resolve the requested --folder")?;
             ensure!(
                 root["folder"].is_object() && root["remoteItem"].is_null(),
                 "Expected a folder in your own drive"
@@ -493,6 +543,40 @@ mod tests {
         assert!(message.contains("AADSTS7000218"));
         assert!(message.contains("Allow public client flows"));
         assert!(!message.contains("private details"));
+    }
+
+    #[test]
+    fn graph_failure_preserves_diagnostics_and_filesystem_errno() {
+        let body = json!({"error":{
+            "code":"BadRequest",
+            "message":"Tenant does not have a SPO license.",
+            "innerError":{"code":"serviceUnavailable","request-id":"private"}
+        }});
+        let err = graph_error(StatusCode::BAD_REQUEST, &body);
+        assert!(
+            err.to_string()
+                .contains("[BadRequest] [serviceUnavailable]")
+        );
+        assert!(err.to_string().contains("SPO license"));
+        assert!(!err.to_string().contains("private"));
+        assert_eq!(
+            err.downcast_ref::<io::Error>().unwrap().raw_os_error(),
+            Some(libc::EINVAL)
+        );
+    }
+
+    #[test]
+    fn graph_failure_hides_signed_links_and_handles_empty_responses() {
+        let body =
+            json!({"error":{"code":"invalidRequest","message":"URL https://example.org/?secret"}});
+        let err = graph_error(StatusCode::BAD_REQUEST, &body);
+        assert!(!err.to_string().contains("secret"));
+        assert!(err.to_string().contains("invalidRequest"));
+        let err = graph_error(StatusCode::NOT_FOUND, &Value::Null);
+        assert_eq!(
+            err.downcast_ref::<io::Error>().unwrap().raw_os_error(),
+            Some(libc::ENOENT)
+        );
     }
 
     #[test]
