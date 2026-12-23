@@ -61,9 +61,6 @@ contents:
   - src: share/applications/io.github.ocdi.OneDriveFuse.desktop
     dst: /usr/share/applications/io.github.ocdi.OneDriveFuse.desktop
     file_info: { mode: 0644 }
-  - src: share/doc/onedrive-fuse/README.md
-    dst: /usr/share/doc/onedrive-fuse/README.md
-    file_info: { mode: 0644 }
-  - src: share/doc/onedrive-fuse/GUI.md
-    dst: /usr/share/doc/onedrive-fuse/GUI.md
-    file_info: { mode: 0644 }
+  - src: share/doc/onedrive-fuse/
+    dst: /usr/share/doc/onedrive-fuse/
+    type: tree

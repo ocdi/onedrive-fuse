@@ -12,6 +12,31 @@ a delta cursor round trip have been observed live. The write-back cache has been
 with the local backend. SharePoint discovery and transfer authentication have
 local tests and still need verification with a real Microsoft 365 tenant.
 
+## Install a Linux package
+
+[Releases](https://github.com/ocdi/onedrive-fuse/releases) and
+[Actions builds](https://github.com/ocdi/onedrive-fuse/actions/workflows/build.yml)
+include the CLI, the [GTK tray application](gui/README.md) and the
+**OneDrive Activity** launcher together. Choose the `.deb`, `.rpm`,
+`.pkg.tar.zst` or `.tar.gz` for `uname -m`. See
+[Linux packages](packaging/README.md) for checksums and local builds.
+
+On Ubuntu, in a directory containing just the desired build:
+
+```sh
+sudo apt install ./onedrive-fuse-*-linux-"$(uname -m)".deb
+```
+
+For a new installation, run `onedrive-fuse setup` as your regular user.
+In the examples below, use `onedrive-fuse` in place of `target/debug/onedrive-fuse`
+when using the installed CLI.
+
+Upgrades preserve your configuration and keyring. Existing login services
+have their own executable copies. To update one, close files and tabs on
+that mount, then run `/usr/bin/onedrive-fuse service stop` followed by
+`/usr/bin/onedrive-fuse service install`, adding `--profile NAME` before
+`service` only for a named profile.
+
 ## Build and try it locally
 
 Use Linux, Rust 1.89 or later, Cargo, a C compiler for bundled SQLite, and
