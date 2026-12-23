@@ -308,6 +308,21 @@ mod tests {
         time::{Duration, Instant},
     };
 
+    async fn until(mut ready: impl FnMut() -> bool) {
+        let start = Instant::now();
+        while !ready() {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            glib::timeout_future(Duration::from_millis(10)).await;
+        }
+    }
+
+    fn confirmation() -> Option<Dialog> {
+        gtk::Window::list_toplevels()
+            .into_iter()
+            .filter_map(|w| w.downcast::<Dialog>().ok())
+            .find(|d| d.is_visible() && d.title().as_deref() == Some("Confirm overwrite"))
+    }
+
     #[gtk::test]
     #[ignore = "needs a GTK display"]
     async fn notification_and_dialog_apply_only_reviewed_tickets() {
@@ -327,29 +342,36 @@ mod tests {
         let dir = File::open(tmp.path()).unwrap();
         let listener = UnixListener::bind(crate::conflict_protocol::socket(&dir)).unwrap();
         let server = std::thread::spawn(move || {
-            for n in 0..2 {
+            for n in 0..4 {
                 let (mut stream, _) = listener.accept().unwrap();
                 let mut bytes = Vec::new();
                 stream.read_to_end(&mut bytes).unwrap();
                 let request = serde_json::from_slice::<Request>(&bytes).unwrap();
-                let reply = if n == 0 {
+                let reply = if n % 2 == 0 {
                     assert!(matches!(request, Request::Review));
-                    let files = ["a", "b"]
+                    let files = ["a", "b", "c"]
                         .into_iter()
+                        .take(if n == 0 { 2 } else { 3 })
                         .map(|id| Conflict {
                             ticket: id.into(),
                             path: format!("/{id}"),
                             size: 42,
                             source: None,
                             alternative: format!("/{id} (2)"),
-                            overwrite_size: Some(51),
+                            overwrite_size: (n != 0 || id != "b").then_some(51),
                         })
                         .collect();
                     Reply::Review { files, manual: 0 }
                 } else {
-                    assert!(
-                        matches!(request, Request::Apply {tickets, choice: Choice::KeepBoth} if tickets == ["a", "b"])
-                    );
+                    if n == 1 {
+                        assert!(
+                            matches!(request, Request::Apply {tickets, choice: Choice::KeepBoth} if tickets == ["a", "b"])
+                        );
+                    } else {
+                        assert!(
+                            matches!(request, Request::Apply {tickets, choice: Choice::Overwrite} if tickets == ["b", "c"])
+                        );
+                    }
                     Reply::Applied {
                         queued: 2,
                         skipped: 0,
@@ -366,25 +388,42 @@ mod tests {
             state: Some(tmp.path().to_owned()),
             ..Default::default()
         };
-        let dialog = open(&parent, &profile, tx);
-        let start = Instant::now();
-        while dialog.widget_for_response(ResponseType::Accept).is_none() {
-            assert!(start.elapsed() < Duration::from_secs(5));
-            glib::timeout_future(Duration::from_millis(10)).await;
-        }
-        let all = dialog
-            .content_area()
-            .last_child()
-            .unwrap()
-            .downcast::<gtk::CheckButton>()
-            .unwrap();
+        let controls = || async {
+            let dialog = open(&parent, &profile, tx.clone());
+            until(|| dialog.widget_for_response(ResponseType::Accept).is_some()).await;
+            let all = dialog
+                .content_area()
+                .last_child()
+                .unwrap()
+                .downcast::<gtk::CheckButton>()
+                .unwrap();
+            (dialog, all)
+        };
+        let (dialog, all) = controls().await;
+        let overwrite = dialog.widget_for_response(ResponseType::Other(1)).unwrap();
         assert!(!all.is_active());
+        assert!(overwrite.is_sensitive());
         all.set_active(true);
+        assert!(!overwrite.is_sensitive());
         dialog.response(ResponseType::Accept);
-        while dialog.is_visible() {
-            assert!(start.elapsed() < Duration::from_secs(5));
-            glib::timeout_future(Duration::from_millis(10)).await;
-        }
+        until(|| !dialog.is_visible()).await;
+        assert!(matches!(rx.try_recv(), Ok(Event::Action(Action::Refresh))));
+
+        let (dialog, all) = controls().await;
+        let initial = all.label();
+        dialog.response(ResponseType::Reject); // Skip a.
+        until(|| all.label() != initial).await;
+        all.set_active(true);
+        dialog.response(ResponseType::Other(1));
+        until(|| confirmation().is_some()).await;
+        confirmation().unwrap().response(ResponseType::Cancel);
+        until(|| confirmation().is_none() && !all.is_active()).await;
+        assert!(rx.is_empty() && dialog.is_visible());
+        all.set_active(true);
+        dialog.response(ResponseType::Other(1));
+        until(|| confirmation().is_some()).await;
+        confirmation().unwrap().response(ResponseType::Accept);
+        until(|| !dialog.is_visible()).await;
         assert!(matches!(rx.try_recv(), Ok(Event::Action(Action::Refresh))));
         server.join().unwrap();
         parent.destroy();
