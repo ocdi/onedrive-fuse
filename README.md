@@ -387,6 +387,8 @@ is untouched. Remount and compare the two copies before merging.
 
 ## Current limits
 
+See the [roadmap](ROADMAP.md) for planned features and verification work.
+
 No directory removal, directory replacement, rename exchange, links, POSIX
 permission changes, timestamp preservation, or shared-drive shortcuts.
 Directory metadata and inode mappings live in memory for the
