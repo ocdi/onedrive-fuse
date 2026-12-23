@@ -47,6 +47,12 @@ affect that directory. Keep it separate from the mount and state directories.
 
 ## Set up once and start on login
 
+`personal` is an example profile name. If you set up the default profile
+(`onedrive-fuse.service`), omit `--profile personal` from these commands.
+To update that service, close files and file manager tabs on the mount,
+then run `target/debug/onedrive-fuse service stop` followed by
+`target/debug/onedrive-fuse service install`. Your existing settings apply.
+
 With a Microsoft application ID (see [Connect to OneDrive](#connect-to-onedrive)),
 close files and stop any existing mount of this profile. Run the wizard as
 your usual desktop user:

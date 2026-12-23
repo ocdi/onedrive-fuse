@@ -138,6 +138,36 @@ fn unsafe_or_misspelled_settings_fail_closed() -> Result<()> {
 }
 
 #[test]
+fn missing_named_service_explains_the_default_without_acting_on_it() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let home = tmp.path();
+    let unit = home.join("config/systemd/user/onedrive-fuse.service");
+    fs::create_dir_all(unit.parent().unwrap())?;
+    let run = |action| -> Result<String> {
+        let out = client(home)
+            .env("PATH", home)
+            .args(["service", action])
+            .output()?;
+        assert!(!out.status.success());
+        Ok(String::from_utf8(out.stderr)?)
+    };
+    assert!(run("stop")?.contains("Run service install first"));
+    fs::write(&unit, "# unrelated unit\n")?;
+    assert!(run("install")?.contains("Run setup first"));
+    let contents = "# Managed by onedrive-fuse service install\n";
+    fs::write(&unit, contents)?;
+    for action in ["stop", "install", "uninstall"] {
+        let message = run(action)?;
+        assert!(message.contains("onedrive-fuse@personal.service"));
+        assert!(message.contains("onedrive-fuse.service"));
+        assert!(message.contains("omit `--profile personal`"));
+        assert_eq!(fs::read_to_string(&unit)?, contents);
+    }
+    assert!(!home.join("config/onedrive-fuse").exists());
+    Ok(())
+}
+
+#[test]
 fn service_refuses_unattended_device_login_or_an_unmanaged_unit() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let home = tmp.path();

@@ -128,6 +128,19 @@ WantedBy=default.target
         }
     }
 
+    // A named profile is always a separate installation. Point out the
+    // default unit when relevant, but never redirect a service action to it.
+    fn hint(profile: Option<&str>, fallback: &str) -> String {
+        if let Some(name) = profile
+            && Self::new(None).and_then(|s| s.managed()).unwrap_or(false)
+        {
+            return format!(
+                "To manage the installed default service (onedrive-fuse.service), omit `--profile {name}`."
+            );
+        }
+        fallback.to_owned()
+    }
+
     fn install(&self, profile: Option<&str>) -> Result<()> {
         let managed = self.managed()?;
         ensure!(
@@ -136,10 +149,13 @@ WantedBy=default.target
             self.binary.display()
         );
         let settings = Settings::load(&settings::path(profile)?)?;
-        let path = settings
-            .mountpoint
-            .as_deref()
-            .context("Run setup first; the service needs a saved mountpoint")?;
+        let path = settings.mountpoint.as_deref().with_context(|| {
+            format!(
+                "{} has no saved mountpoint. {}",
+                self.unit,
+                Self::hint(profile, "Run setup first.")
+            )
+        })?;
         ensure!(
             settings.local.is_some() || settings.remember,
             "The OneDrive service requires remember = true. Run setup to enable keyring sign-in."
@@ -186,8 +202,9 @@ impl Action {
         }
         ensure!(
             service.managed()?,
-            "{} is not installed; run service install first",
-            service.unit
+            "{} is not installed. {}",
+            service.unit,
+            Service::hint(profile, "Run service install first.")
         );
         let action = match self {
             Self::Install => unreachable!(),
