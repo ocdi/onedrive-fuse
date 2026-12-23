@@ -336,6 +336,54 @@ fn review_is_scoped_to_current_conflicts_and_overwrite_checks_the_reviewed_versi
 
 #[test]
 #[ignore = "requires /dev/fuse and fusermount3"]
+fn missing_source_folder_and_busy_file_do_not_block_other_conflicts() -> Result<()> {
+    use onedrive_fuse::conflict_protocol::{Choice, Reply, Request, send};
+    let tmp = write_back_fixture()?;
+    let root = tmp.path();
+    let remote = root.join("remote");
+    let m = root.join("mnt");
+    let state = root.join("state");
+    fs::create_dir(remote.join("to"))?;
+    fs::create_dir(remote.join("from"))?;
+    for name in ["from/lost", "busy", "free"] {
+        fs::write(remote.join(name), "ours")?;
+    }
+    let _session = start_cached(root)?;
+    assert_eq!(fs::read_dir(m.join("to"))?.count(), 0);
+    for name in ["from/lost", "busy", "free"] {
+        let dest = Path::new("to").join(Path::new(name).file_name().unwrap());
+        fs::write(remote.join(&dest), "theirs")?;
+        fs::rename(m.join(name), m.join(dest))?;
+    }
+    wait_status(root, "move-conflict", 3)?;
+    fs::rename(remote.join("from"), remote.join("elsewhere"))?;
+    let Reply::Review { files, manual: 1 } = send(&state, &Request::Review)? else {
+        anyhow::bail!("Expected one manual recovery")
+    };
+    assert_eq!(files.len(), 2);
+    let _reader = File::open(m.join("to/busy"))?;
+    let request = Request::Apply {
+        tickets: files.into_iter().map(|f| f.ticket).collect(),
+        choice: Choice::KeepBoth,
+    };
+    assert!(matches!(
+        send(&state, &request)?,
+        Reply::Applied {
+            queued: 1,
+            skipped: 1
+        }
+    ));
+    wait_status(root, "2 unsynced file(s)", 1)?;
+    assert_eq!(fs::read(remote.join("to/free (2)"))?, b"ours");
+    assert_eq!(fs::read(remote.join("to/free"))?, b"theirs");
+    assert_eq!(fs::read(remote.join("to/busy"))?, b"theirs");
+    assert_eq!(fs::read(m.join("to/lost"))?, b"ours");
+    assert_eq!(fs::read(remote.join("to/lost"))?, b"theirs");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires /dev/fuse and fusermount3"]
 fn resolving_edit_conflicts_keeps_both_or_overwrites_only_the_selected_file() -> Result<()> {
     let tmp = write_back_fixture()?;
     let root = tmp.path();

@@ -13,7 +13,7 @@ use rusqlite::params;
 use std::{
     collections::{HashMap, HashSet},
     fs::{self, File},
-    io::{Read, Write},
+    io::{self, Read, Write},
     os::unix::{fs::FileTypeExt, net::UnixListener},
     path::Path,
     sync::{Arc, mpsc},
@@ -195,7 +195,7 @@ impl Review {
                 .lock()
                 .query_row("SELECT hex(randomblob(16))", [], |r| r.get(0))?;
         let mut files = Vec::new();
-        let mut directories = HashMap::<String, Listing>::new();
+        let mut directories = HashMap::new();
         let mut reserved = HashMap::<String, HashSet<String>>::new();
         for (path, size, origin) in entries {
             let (parent, name) = split(&path);
@@ -209,7 +209,7 @@ impl Review {
                     let (dir, child) = split(parent);
                     if !self
                         .list(&mut directories, dir)?
-                        .get(child)
+                        .and_then(|entries| entries.get(child))
                         .filter(|item| item.folder)
                         .and_then(|item| item.version.as_ref())
                         .is_some_and(|v| v.id == id)
@@ -221,7 +221,7 @@ impl Review {
                 let (dir, child) = split(&from);
                 if self
                     .list(&mut directories, dir)?
-                    .get(child)
+                    .and_then(|entries| entries.get(child))
                     .and_then(|item| item.version.as_ref())
                     != Some(&version)
                 {
@@ -234,7 +234,10 @@ impl Review {
                 source = Some(cache.relative(&from)?.to_owned());
                 moving = Some(version);
             }
-            let listing = self.list(&mut directories, parent)?;
+            let Some(listing) = self.list(&mut directories, parent)? else {
+                manual += 1;
+                continue;
+            };
             let target = listing
                 .get(name)
                 .filter(|item| !item.folder && complete)
@@ -279,11 +282,30 @@ impl Review {
         Ok(Reply::Review { files, manual })
     }
 
-    fn list<'a>(&self, dirs: &'a mut HashMap<String, Listing>, dir: &str) -> Result<&'a Listing> {
+    fn list<'a>(
+        &self,
+        dirs: &'a mut HashMap<String, Option<Listing>>,
+        dir: &str,
+    ) -> Result<Option<&'a Listing>> {
         if !dirs.contains_key(dir) {
-            dirs.insert(dir.into(), self.drive.list(self.cache.relative(dir)?)?);
+            // An entire branch can disappear between the move and review.
+            // Don't treat a missing directory as empty or block other branches.
+            let listing = match self.drive.list(self.cache.relative(dir)?) {
+                Ok(listing) => Some(listing),
+                Err(err)
+                    if matches!(
+                        err.downcast_ref::<io::Error>()
+                            .and_then(io::Error::raw_os_error),
+                        Some(libc::ENOENT | libc::ESTALE | libc::ENOTDIR | libc::ELOOP)
+                    ) =>
+                {
+                    None
+                }
+                Err(err) => return Err(err),
+            };
+            dirs.insert(dir.into(), listing);
         }
-        Ok(&dirs[dir])
+        Ok(dirs[dir].as_ref())
     }
 
     fn apply(&self, job: Job, choice: Choice) -> Result<String> {
@@ -298,10 +320,10 @@ impl Review {
         let mut index = self.index.lock();
         for key in [path, dest] {
             ensure!(
-                !index
+                index
                     .paths
                     .get(key)
-                    .is_some_and(|node| node.live.lock().is_some()),
+                    .is_none_or(|node| node.live.try_lock().is_some_and(|live| live.is_none())),
                 "File still open"
             );
         }
