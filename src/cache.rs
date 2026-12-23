@@ -69,6 +69,7 @@ impl Cache {
         let blobs = root.join("files");
         fs::create_dir_all(&blobs)?;
         let db = Connection::open(root.join("index.sqlite"))?;
+        event!("cache opened limit_bytes={limit}");
         db.execute_batch(
             "
             CREATE TABLE IF NOT EXISTS drive (identity TEXT PRIMARY KEY);
@@ -170,6 +171,7 @@ impl Cache {
                             .is_ok_and(|m| Some(m.len()) == remote.map(|r| r.size)))
                 {
                     let file = OpenOptions::new().read(true).write(true).open(blob)?;
+                    event!("cache hit unsynced={dirty}");
                     db.execute(
                         "UPDATE files SET touched=?, pinned=1 WHERE path=?",
                         params![now(), path],
@@ -180,6 +182,7 @@ impl Cache {
         }
         let mut tmp = NamedTempFile::new_in(&self.blobs)?;
         let editing = remote.is_none() || truncate;
+        event!("cache miss download={}", !editing);
         if !editing {
             drive.download(path, version.context("Missing version")?, tmp.as_file_mut())?;
             ensure!(
@@ -246,6 +249,7 @@ impl Cache {
         let file = File::open(&blob)?;
         file.sync_all()?;
         self.mark(path, "pending")?;
+        event!("upload pending");
         let item = drive
             .upload(path, entry.version.as_ref(), &blob)
             .inspect_err(|err| {
@@ -254,6 +258,9 @@ impl Cache {
                     .and_then(io::Error::raw_os_error);
                 if matches!(code, Some(libc::ESTALE | libc::EEXIST)) {
                     let _ = self.mark(path, "conflict");
+                    event!("upload conflict; edit retained");
+                } else {
+                    event!("upload failed; edit retained");
                 }
             })?;
         ensure!(item.size == file.metadata()?.len(), "Upload size mismatch");
@@ -262,6 +269,7 @@ impl Cache {
             "UPDATE files SET state='clean',id=?,etag=?,size=?,touched=? WHERE path=?",
             params![v.id, v.etag, i64::try_from(item.size)?, now(), path],
         )?;
+        event!("upload committed");
         Ok(item)
     }
 
@@ -312,6 +320,7 @@ impl Cache {
             }
             db.execute("DELETE FROM files WHERE blob=?", [blob])?;
             total -= size;
+            event!("cache evicted bytes={size}");
         }
         Ok(())
     }

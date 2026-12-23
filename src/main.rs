@@ -13,6 +13,12 @@ use std::time::Duration;
 #[derive(Parser)]
 #[command(version, about)]
 struct Cli {
+    /// Write timestamped diagnostic events to stderr.
+    #[arg(short, long, global = true)]
+    verbose: bool,
+    /// Append diagnostic events to a private file (mode 0600).
+    #[arg(long, global = true)]
+    log_file: Option<PathBuf>,
     /// Private directory for this drive's journal and cached files.
     #[arg(long, global = true, env = "ONEDRIVE_FUSE_STATE")]
     state: Option<PathBuf>,
@@ -108,6 +114,7 @@ impl Source {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    onedrive_fuse::logging::init(cli.verbose, cli.log_file.as_deref())?;
     let state = match cli.state {
         Some(path) => path,
         None => std::env::home_dir()

@@ -34,6 +34,8 @@ fn start(root: &Path, write: bool) -> Result<Session> {
     let mut cmd = Command::new(BIN);
     cmd.arg("--state")
         .arg(root.join("state"))
+        .arg("--log-file")
+        .arg(root.join("events.log"))
         .arg("mount")
         .arg(&mount)
         .arg("--local")
@@ -110,5 +112,10 @@ fn kernel_mount() -> Result<()> {
         .status()?;
     assert!(status.success());
     assert_eq!(fs::read_to_string(saved)?, "local edit");
+    let log = fs::read_to_string(root.join("events.log"))?;
+    assert!(log.contains("cache miss download=true"));
+    assert!(log.contains("upload conflict"));
+    assert!(!log.contains("notes"));
+    assert!(!log.contains("local edit"));
     Ok(())
 }

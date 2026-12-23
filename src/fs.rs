@@ -69,6 +69,10 @@ impl Mount {
     pub fn new(drive: Box<dyn Drive>, cache: Cache, write: bool, ttl: Duration) -> Result<Self> {
         cache.bind(&*drive)?;
         cache.evict()?;
+        event!(
+            "mount prepared writable={write} metadata_ttl_s={}",
+            ttl.as_secs()
+        );
         let mut index = Index::default();
         index.register("/".into());
         Ok(Self {
@@ -118,6 +122,7 @@ impl Mount {
             .is_none_or(|(when, _)| when.elapsed() >= self.ttl)
         {
             let items = self.drive.list(&dir.path)?;
+            event!("directory refreshed entries={}", items.len());
             *cached = Some((Instant::now(), items));
         }
         Ok(f(&cached.as_ref().unwrap().1))
@@ -300,8 +305,12 @@ fn errno(err: anyhow::Error) -> Errno {
         .downcast_ref::<io::Error>()
         .and_then(io::Error::raw_os_error)
     {
+        if code != libc::ENOENT {
+            event!("filesystem error errno={code}");
+        }
         return io::Error::from_raw_os_error(code).into();
     }
+    event!("filesystem error errno={}", libc::EIO);
     eprintln!("Filesystem error: {err:#}");
     Errno::EIO
 }

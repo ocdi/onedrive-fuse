@@ -86,8 +86,12 @@ fn auth_error(stage: &str, status: StatusCode, body: &Value) -> anyhow::Error {
             .ok()
     });
     let detail = code.map(|c| format!(", AADSTS{c}")).unwrap_or_default();
+    event!("auth stage={stage} error={reason}{detail}");
     let hint = match code {
-        Some(700038 | 700016) => {
+        Some(700016) => {
+            "Check the application ID and --tenant. For --tenant consumers the app registration must support personal Microsoft accounts."
+        }
+        Some(700038) => {
             "Verify the Application (client) ID in Entra > App registrations > Overview and check --tenant."
         }
         Some(50059 | 50194 | 90002 | 900023) => {
@@ -114,6 +118,7 @@ fn auth_error(stage: &str, status: StatusCode, body: &Value) -> anyhow::Error {
 
 fn auth_response(response: Response, stage: &str, polling: bool) -> Result<Value> {
     let status = response.status();
+    event!("auth stage={stage} http={}", status.as_u16());
     let body: Value = response
         .json()
         .with_context(|| format!("Microsoft {stage} returned invalid JSON (HTTP {status})"))?;
@@ -143,6 +148,11 @@ impl Auth {
     fn login(http: &Client, client_id: String, tenant: &str, write: bool) -> Result<Self> {
         let client_id = application_id(&client_id)?;
         let authority = authority(tenant)?;
+        let audience = match tenant {
+            "common" | "consumers" | "organizations" => tenant,
+            _ => "directory",
+        };
+        event!("auth audience={audience} writable={write}");
         let scope = if write {
             "Files.ReadWrite offline_access"
         } else {
@@ -256,13 +266,17 @@ fn graph_error(status: StatusCode, body: &Value) -> anyhow::Error {
                     .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
         }) {
             detail.push_str(&format!(" [{code}]"));
+            event!("graph error_code={code}");
         }
         node = node.get("innerError").unwrap_or(&node["innererror"]);
     }
     // Read only the error fields. Do not echo raw payloads, links or tokens.
     if let Some(message) = body["error"]["message"].as_str() {
         let lower = message.to_ascii_lowercase();
-        if ![
+        if lower.contains("tenant does not have a spo license") {
+            event!("graph tenant_missing_sharepoint_license");
+            detail.push_str(": This organization has no SharePoint Online license. For personal OneDrive, use --tenant consumers with an app registered for personal Microsoft accounts.");
+        } else if ![
             "://",
             "bearer ",
             "access_token",
@@ -297,9 +311,18 @@ fn graph_error(status: StatusCode, body: &Value) -> anyhow::Error {
 
 // Signed transfer URLs are credentials. Suppress them in errors, and use
 // separate requests without Authorization for the actual file bytes.
-fn send(request: RequestBuilder) -> Result<Response> {
-    let response = request.send().map_err(reqwest::Error::without_url)?;
+fn send(operation: &'static str, request: RequestBuilder) -> Result<Response> {
+    let start = Instant::now();
+    let response = request
+        .send()
+        .inspect_err(|_| event!("graph operation={operation} transport_error"))
+        .map_err(reqwest::Error::without_url)?;
     let status = response.status();
+    event!(
+        "graph operation={operation} http={} elapsed_ms={}",
+        status.as_u16(),
+        start.elapsed().as_millis()
+    );
     if status.is_success() {
         return Ok(response);
     }
@@ -333,13 +356,13 @@ impl Graph {
             base: String::new(),
             root: String::new(),
         };
-        let drive = graph.get(&format!("{GRAPH}/me/drive"))
+        let drive = graph.get("default_drive", &format!("{GRAPH}/me/drive"))
             .context("Signed in, but Microsoft Graph could not open the account's default OneDrive (GET /me/drive)")?;
         graph.base = format!("{GRAPH}/drives/{}", encode(text(&drive, "id")?));
         graph.root = format!("{}/root", graph.base);
         if folder != "/" {
             let root = graph
-                .get(&endpoint(&graph.root, folder, ""))
+                .get("resolve_folder", &endpoint(&graph.root, folder, ""))
                 .context("OneDrive opened, but Graph could not resolve the requested --folder")?;
             ensure!(
                 root["folder"].is_object() && root["remoteItem"].is_null(),
@@ -367,8 +390,8 @@ impl Graph {
             .bearer_auth(self.auth.lock().token(&self.http)?))
     }
 
-    fn get(&self, url: &str) -> Result<Value> {
-        Ok(send(self.request(Method::GET, url)?)?
+    fn get(&self, operation: &'static str, url: &str) -> Result<Value> {
+        Ok(send(operation, self.request(Method::GET, url)?)?
             .json()
             .map_err(reqwest::Error::without_url)?)
     }
@@ -388,7 +411,7 @@ impl Drive for Graph {
         let mut next = Some(url);
         let mut entries = Listing::new();
         while let Some(url) = next {
-            let page = self.get(&url)?;
+            let page = self.get("list_children", &url)?;
             for row in page["value"].as_array().context("Missing Graph children")? {
                 let name = text(row, "name")?;
                 if valid_name(name)
@@ -404,16 +427,19 @@ impl Drive for Graph {
     }
 
     fn download(&self, path: &str, version: &Version, dest: &mut File) -> Result<()> {
-        let row = self.get(&self.by_id(&version.id))?;
+        let row = self.get("download_metadata", &self.by_id(&version.id))?;
         check(Some(&item(&row)?), Some(version))?;
-        let mut response = send(self.http.get(text(&row, "@microsoft.graph.downloadUrl")?))?;
+        let mut response = send(
+            "download",
+            self.http.get(text(&row, "@microsoft.graph.downloadUrl")?),
+        )?;
         io::copy(&mut response, dest).context("Download interrupted")?;
-        let after = self.get(&endpoint(&self.root, path, ""))?;
+        let after = self.get("verify_download", &endpoint(&self.root, path, ""))?;
         check(Some(&item(&after)?), Some(version))
     }
 
     fn upload(&self, path: &str, version: Option<&Version>, source: &Path) -> Result<Item> {
-        let current = match self.get(&endpoint(&self.root, path, "")) {
+        let current = match self.get("check_upload", &endpoint(&self.root, path, "")) {
             Ok(row) => Some(item(&row)?),
             Err(e)
                 if e.downcast_ref::<io::Error>()
@@ -445,9 +471,10 @@ impl Drive for Graph {
                 .query(&[("@microsoft.graph.conflictBehavior", behavior)])
                 .header("Content-Type", "application/octet-stream")
                 .body(Vec::new());
-            return item(&send(put)?.json()?);
+            return item(&send("upload_empty", put)?.json()?);
         }
         let session: Value = send(
+            "create_upload_session",
             conditional(Method::POST, "/createUploadSession")?
                 .json(&json!({"item":{"@microsoft.graph.conflictBehavior":behavior}})),
         )?
@@ -458,10 +485,13 @@ impl Drive for Graph {
             let end = (offset + CHUNK as u64).min(size);
             let mut bytes = vec![0; (end - offset) as usize];
             file.read_exact(&mut bytes)?;
-            let response = send(self.http.put(url).body(bytes).header(
-                "Content-Range",
-                format!("bytes {offset}-{}/{size}", end - 1),
-            ))?;
+            let response = send(
+                "upload_chunk",
+                self.http.put(url).body(bytes).header(
+                    "Content-Range",
+                    format!("bytes {offset}-{}/{size}", end - 1),
+                ),
+            )?;
             let status = response.status();
             let data: Value = response.json().map_err(reqwest::Error::without_url)?;
             if end == size && matches!(status, StatusCode::OK | StatusCode::CREATED) {
@@ -480,6 +510,7 @@ impl Drive for Graph {
         let (parent, name) = split(path);
         let url = endpoint(&self.root, parent, "/children");
         send(
+            "create_folder",
             self.request(Method::POST, &url)?
                 .json(&json!({"name":name,"folder":{},"@microsoft.graph.conflictBehavior":"fail"})),
         )?;
@@ -557,7 +588,7 @@ mod tests {
             err.to_string()
                 .contains("[BadRequest] [serviceUnavailable]")
         );
-        assert!(err.to_string().contains("SPO license"));
+        assert!(err.to_string().contains("--tenant consumers"));
         assert!(!err.to_string().contains("private"));
         assert_eq!(
             err.downcast_ref::<io::Error>().unwrap().raw_os_error(),
