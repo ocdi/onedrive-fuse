@@ -2,6 +2,7 @@
 pub mod logging;
 pub mod cache;
 pub mod credentials;
+mod delta;
 pub mod drive;
 pub mod fs;
 pub mod graph;

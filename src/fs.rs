@@ -112,6 +112,8 @@ impl Index {
 }
 
 pub struct Mount {
+    delta: Option<crate::delta::Worker>,
+    pub(crate) notifier: Arc<std::sync::OnceLock<Notifier>>,
     uploads: Option<WriteBack>,
     drive: Arc<dyn Drive>,
     pub(crate) cache: Arc<Cache>,
@@ -136,6 +138,8 @@ impl Mount {
         let mut index = Index::default();
         index.register("/".into());
         Ok(Self {
+            delta: None,
+            notifier: Arc::default(),
             uploads: None,
             shutdown: None,
             drive: drive.into(),
@@ -146,6 +150,53 @@ impl Mount {
             ttl,
             started: SystemTime::now(),
         })
+    }
+
+    pub fn with_delta(mut self, interval: Duration) -> Result<Self> {
+        if interval.is_zero() || self.ttl.is_zero() {
+            return Ok(self);
+        }
+        let (namespace, index) = (self.namespace.clone(), self.index.clone());
+        let (cache, notifier) = (self.cache.clone(), self.notifier.clone());
+        self.delta = Some(crate::delta::Worker::start(
+            self.drive.clone(),
+            cache.clone(),
+            interval,
+            move |root, batch| {
+                // The HTTP round is complete. Serialize publication against listing
+                // refreshes, then release all locks before calling into the kernel.
+                let guard = namespace.write();
+                let dirty = cache.apply_delta(root, batch)?;
+                if dirty.is_empty() {
+                    return Ok(());
+                }
+                let nodes = index.lock().paths.values().cloned().collect::<Vec<_>>();
+                let mut parents = HashMap::new();
+                for n in &nodes {
+                    if dirty.contains(&n.path) {
+                        *n.listing.lock() = None;
+                        parents.insert(n.path.as_str(), n.ino);
+                    }
+                }
+                drop(guard);
+                if let Some(notify) = notifier.get() {
+                    for n in &nodes {
+                        let (dir, name) = split(&n.path);
+                        if !name.is_empty()
+                            && let Some(parent) = parents.get(dir)
+                        {
+                            let _ = notify.inval_entry(*parent, OsStr::new(name));
+                            let _ = notify.inval_inode(n.ino, -1, 0);
+                        }
+                    }
+                    for ino in parents.values() {
+                        let _ = notify.inval_inode(*ino, -1, 0);
+                    }
+                }
+                Ok(())
+            },
+        )?);
+        Ok(self)
     }
 
     pub fn with_write_back(mut self) -> Result<Self> {
@@ -222,13 +273,18 @@ impl Mount {
             bail!(error(libc::ESTALE));
         }
         let mut cached = dir.listing.lock();
+        let ttl = if self.delta.as_ref().is_some_and(|w| w.healthy()) {
+            self.ttl.max(Duration::from_secs(3600))
+        } else {
+            self.ttl
+        };
         if cached
             .as_ref()
-            .is_none_or(|(when, _)| when.elapsed() >= self.ttl)
+            .is_none_or(|(when, _)| when.elapsed() >= ttl)
         {
             if cached.is_none()
                 && !self.ttl.is_zero()
-                && let Some((age, items)) = self.cache.directory(&dir.path, self.ttl)?
+                && let Some((age, items)) = self.cache.directory(&dir.path, ttl)?
             {
                 event!("directory disk hit entries={}", items.len());
                 *cached = Some((

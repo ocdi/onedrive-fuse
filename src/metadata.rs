@@ -18,6 +18,8 @@ pub(crate) fn init(db: &Connection) -> Result<()> {
             PRIMARY KEY(parent,name)
         );
         CREATE INDEX IF NOT EXISTS member_id ON members(id);
+        CREATE TABLE IF NOT EXISTS delta (singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+            link TEXT NOT NULL, checked INTEGER NOT NULL);
     ",
     )?;
     Ok(())

@@ -61,6 +61,9 @@ enum Command {
         /// Refresh directory listings on access after this many seconds.
         #[arg(long)]
         ttl: Option<u64>,
+        /// Seconds between Graph change checks (0 disables polling).
+        #[arg(long)]
+        delta_interval: Option<u64>,
     },
     /// Show unsynced files without signing in, including while mounted.
     Status,
@@ -264,6 +267,7 @@ fn main() -> Result<()> {
             read_only,
             write_back,
             ttl,
+            delta_interval,
         } => {
             let write_back =
                 write_back || (!write && !read_only && settings.mode == Mode::WriteBack);
@@ -276,7 +280,9 @@ fn main() -> Result<()> {
             let mount = mountpoint::prepare(mountpoint)?;
             separate(&state, &mount)?;
             let drive = source.connect(&settings, &state, Some(&mount), write)?;
-            let fs = Mount::new(drive, cache, write, Duration::from_secs(ttl))?;
+            let fs = Mount::new(drive, cache, write, Duration::from_secs(ttl))?.with_delta(
+                Duration::from_secs(delta_interval.unwrap_or(settings.delta_interval)),
+            )?;
             let fs = if write_back {
                 fs.with_write_back()?
             } else {

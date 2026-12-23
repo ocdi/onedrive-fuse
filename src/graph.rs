@@ -1,4 +1,5 @@
 use crate::credentials::Credential;
+use crate::drive::{Change, DeltaPage};
 use crate::drive::{Drive, Item, Listing, Replacement, Version, check, error, split, valid_name};
 use anyhow::{Context, Result, bail, ensure};
 use parking_lot::Mutex;
@@ -389,7 +390,7 @@ fn graph_error(status: StatusCode, body: &Value) -> anyhow::Error {
         401 | 403 => libc::EACCES,
         404 => libc::ENOENT,
         409 => libc::EEXIST,
-        412 => libc::ESTALE,
+        410 | 412 => libc::ESTALE,
         423 => libc::EBUSY,
         429 => libc::EAGAIN,
         507 => libc::ENOSPC,
@@ -529,7 +530,71 @@ impl Graph {
     }
 }
 
+fn parse_delta(page: &Value) -> Result<DeltaPage> {
+    let (link, more) = match (
+        page["@odata.nextLink"].as_str(),
+        page["@odata.deltaLink"].as_str(),
+    ) {
+        (Some(link), None) => (link, true),
+        (None, Some(link)) => (link, false),
+        _ => bail!("Missing or ambiguous Graph delta link"),
+    };
+    ensure!(
+        link.starts_with("https://graph.microsoft.com/v1.0/"),
+        "Unexpected delta URL"
+    );
+    let changes = page["value"]
+        .as_array()
+        .context("Missing changes")?
+        .iter()
+        .map(|row| {
+            let deleted = !row["deleted"].is_null();
+            Ok(Change {
+                id: text(row, "id")?.into(),
+                parent: if deleted {
+                    None
+                } else {
+                    row["parentReference"]["id"].as_str().map(str::to_owned)
+                },
+                name: if deleted {
+                    None
+                } else {
+                    row["name"].as_str().map(str::to_owned)
+                },
+            })
+        })
+        .collect::<Result<_>>()?;
+    Ok(DeltaPage {
+        changes,
+        link: link.into(),
+        more,
+    })
+}
+
 impl Drive for Graph {
+    fn delta_root(&self) -> Result<Option<String>> {
+        let request = self
+            .request(Method::GET, &format!("{}?$select=id", self.root))?
+            .timeout(Duration::from_secs(15));
+        let row = send("delta_root", request)?
+            .json()
+            .map_err(reqwest::Error::without_url)?;
+        Ok(Some(text(&row, "id")?.into()))
+    }
+
+    fn delta_page(&self, link: Option<&str>) -> Result<DeltaPage> {
+        // Graph's documented delta endpoint is drive-wide. Filter by the
+        // mounted folder's ID and previously visited directories locally.
+        let initial = format!("{}/root/delta?token=latest", self.base);
+        let request = self
+            .request(Method::GET, link.unwrap_or(&initial))?
+            .header("deltaExcludeParent", "true")
+            .timeout(Duration::from_secs(15));
+        let page = send("delta", request)?
+            .json()
+            .map_err(reqwest::Error::without_url)?;
+        parse_delta(&page)
+    }
     fn save_login(&self) -> Result<()> {
         self.auth.lock().save()
     }
@@ -778,6 +843,16 @@ fn text_range(data: &Value) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn delta_tombstones_and_untrusted_continuations() {
+        let page = parse_delta(&json!({"value":[{"id":"gone","deleted":{}}],
+            "@odata.deltaLink":"https://graph.microsoft.com/v1.0/drives/id/root/delta?token=x"}))
+        .unwrap();
+        assert!(page.changes[0].name.is_none() && !page.more);
+        assert!(
+            parse_delta(&json!({"value":[],"@odata.nextLink":"https://example.com/"})).is_err()
+        );
+    }
     use super::*;
 
     #[test]

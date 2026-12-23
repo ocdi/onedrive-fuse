@@ -108,6 +108,7 @@ remember = true
 mode = "write-back"
 cache_mib = 1024
 ttl = 15
+delta_interval = 30
 verbose = false
 log_file = "~/onedrive-fuse.log"  # optional
 ```
@@ -259,9 +260,19 @@ redirecting all stderr to a shared log. Log files do not rotate automatically.
 
 ## Cache and sync behavior
 
-- Directory metadata is fetched in pages and refreshed on access after
-  `--ttl` seconds (default 15). The kernel may cache attributes for another
-  second. Remote changes become visible as you browse and reopen files.
+- Complete directory listings are stored in the profile's private SQLite
+  database. Graph mounts check for changes at startup and then every
+  `--delta-interval` seconds (default 30). The first poll obtains a
+  `token=latest` baseline. Later polls follow the drive-wide change feed,
+  including for a folder mount, and expire affected cached listings by ID.
+  Only visited directory listings are cached. File contents stay on demand.
+  Changes appear on the next lookup; an open file manager may need a refresh.
+- During catch-up, cached entries can briefly reflect the previous mount.
+  A successful poll allows reuse for up to an hour (or a longer `ttl`).
+  With polling disabled (`delta_interval = 0`), on poll failure or with
+  `--local`, `--ttl` controls refresh on access (default 15 seconds).
+  `ttl = 0` bypasses listing reuse and disables polling. The kernel can cache
+  attributes for another second. Delta links stay in the private database.
 - Opening a file read-only fetches no content. A first read or a seek into
   uncached data fetches a 256 KiB aligned block, clipped at EOF. Sequential
   requests grow up to 4 MiB. Graph ranges are checked for the requested
@@ -391,9 +402,8 @@ See the [roadmap](ROADMAP.md) for planned features and verification work.
 
 No directory removal, directory replacement, rename exchange, links, POSIX
 permission changes, timestamp preservation, or shared-drive shortcuts.
-Directory metadata and inode mappings live in memory for the
-mount's lifetime. Browsing requires connectivity. Background delta tracking,
-offline mounts and resuming interrupted upload sessions are
+Inode mappings live in memory for the mount's lifetime.
+Offline mounts and resuming interrupted upload sessions are
 future work.
 
 ## Development

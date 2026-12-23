@@ -22,7 +22,10 @@ pub fn run(mut fs: Mount, path: &Path, config: &Config) -> Result<()> {
     let (tx, rx) = mpsc::channel();
     fs.shutdown = Some(tx.clone());
     let cache = fs.cache.clone();
+    let notifier = fs.notifier.clone();
     let mut session = Session::new(fs, path, config)?;
+    let _ = notifier.set(session.notifier());
+    drop(notifier);
     let id = mount_id(path);
     let unmount = session.unmount_callable();
     let signal = tx.clone();

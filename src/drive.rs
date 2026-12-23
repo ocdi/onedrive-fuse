@@ -56,6 +56,18 @@ impl Item {
 
 pub type Listing = BTreeMap<String, Item>;
 
+pub struct Change {
+    pub id: String,
+    pub parent: Option<String>,
+    pub name: Option<String>,
+}
+
+pub struct DeltaPage {
+    pub changes: Vec<Change>,
+    pub link: String,
+    pub more: bool,
+}
+
 /// Replacing an existing file requires checking both versions. Graph needs
 /// the complete source bytes to update the destination conditionally.
 pub struct Replacement<'a> {
@@ -65,6 +77,12 @@ pub struct Replacement<'a> {
 
 pub trait Drive: Send + Sync {
     fn identity(&self) -> String;
+    fn delta_root(&self) -> Result<Option<String>> {
+        Ok(None)
+    }
+    fn delta_page(&self, _link: Option<&str>) -> Result<DeltaPage> {
+        bail!(error(libc::EOPNOTSUPP))
+    }
     /// Persist a requested login only once the cache has verified the drive.
     fn save_login(&self) -> Result<()> {
         Ok(())

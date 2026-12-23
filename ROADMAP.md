@@ -9,7 +9,7 @@ and cache maintenance.
 - [x] Store complete directory listings in the profile's SQLite database.
   Reuse them after remounting, including empty directories. Keep a time-based
   refresh path when change tracking is unavailable.
-- [ ] Poll [Graph delta](https://learn.microsoft.com/graph/api/driveitem-delta)
+- [x] Poll [Graph delta](https://learn.microsoft.com/graph/api/driveitem-delta)
   in the background. Handle paging, moves, deletes, expired cursors and
   interrupted polls. Refresh affected listings and invalidate kernel caches.
 - [ ] Verify against both personal and work drives, including a folder mount,
