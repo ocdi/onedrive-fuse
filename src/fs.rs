@@ -204,6 +204,9 @@ impl Mount {
         let (drive, cache) = (self.drive.clone(), self.cache.clone());
         let (namespace, index) = (self.namespace.clone(), self.index.clone());
         self.uploads = Some(WriteBack::start(move |path| {
+            if drive.offline() {
+                return Ok(());
+            }
             let names = namespace.read();
             let (dir, name) = split(path);
             let (node, parent) = {
@@ -585,6 +588,9 @@ impl Mount {
         // Moving an existing remote item or deleting it must follow its
         // queued edits. A new temporary file takes the local fast path below.
         if self.uploads.is_some() && self.cache.queued(&n.path)?.is_some() {
+            if self.drive.offline() {
+                bail!(error(libc::ENETDOWN));
+            }
             self.cache.upload(&*self.drive, &n.path)?;
             *self.parent(n).listing.lock() = None;
         }
@@ -670,6 +676,9 @@ impl Mount {
         {
             return Ok(());
         }
+        if self.drive.offline() {
+            bail!(error(libc::ENETDOWN));
+        }
         let source = self
             .mutation_item(src, false)?
             .ok_or_else(|| error(libc::ENOENT))?;
@@ -745,6 +754,9 @@ impl Mount {
         if self.uploads.is_some() && self.cache.cancel_creation(&n.path)? {
             self.index.lock().relocate(&n.path, None);
             return Ok(());
+        }
+        if self.drive.offline() {
+            bail!(error(libc::ENETDOWN));
         }
         let item = self
             .mutation_item(n, true)?
@@ -961,6 +973,9 @@ impl Filesystem for Mount {
         let _guard = self.namespace.read();
         let result = self.child(parent, name).and_then(|n| {
             self.writable()?;
+            if self.drive.offline() {
+                bail!(error(libc::ENETDOWN));
+            }
             if self.lookup_item(&n)?.is_some() {
                 bail!(error(libc::EEXIST));
             }

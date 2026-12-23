@@ -188,6 +188,68 @@ fn write_back_fixture() -> Result<tempfile::TempDir> {
 
 #[test]
 #[ignore = "requires /dev/fuse and fusermount3"]
+fn pin_offline_edit_reconnect_and_unpin() -> Result<()> {
+    let tmp = write_back_fixture()?;
+    let root = tmp.path();
+    let remote = root.join("remote");
+    fs::create_dir(remote.join("docs"))?;
+    fs::write(remote.join("docs/a"), "before")?;
+    let command = || {
+        let mut cmd = Command::new(BIN);
+        cmd.arg("--state")
+            .arg(root.join("state"))
+            .args(["--cache-mib", "0"]);
+        cmd
+    };
+    assert!(
+        command()
+            .args(["cache", "pin", "/docs", "--local"])
+            .arg(&remote)
+            .status()?
+            .success()
+    );
+    assert!(command().args(["cache", "clear"]).status()?.success());
+    fs::rename(&remote, root.join("hidden"))?;
+    let mount = root.join("mnt");
+    {
+        let mut cmd = command();
+        cmd.arg("mount")
+            .arg(&mount)
+            .args(["--offline", "--write", "--write-back"]);
+        let _session = start_command(cmd, mount.clone())?;
+        assert_eq!(fs::read(mount.join("docs/a"))?, b"before");
+        assert_eq!(
+            fs::read(mount.join("notes")).unwrap_err().raw_os_error(),
+            Some(libc::ENETDOWN)
+        );
+        fs::write(mount.join("docs/.save"), "after")?;
+        fs::rename(mount.join("docs/.save"), mount.join("docs/a"))?;
+        assert!(fs::remove_file(mount.join("docs/a")).is_err());
+        assert_eq!(fs::read(mount.join("docs/a"))?, b"after");
+    }
+    assert!(status(root)?.contains("queued"));
+    fs::rename(root.join("hidden"), &remote)?;
+    assert_eq!(fs::read(remote.join("docs/a"))?, b"before");
+    assert!(
+        command()
+            .args(["sync", "--local"])
+            .arg(&remote)
+            .status()?
+            .success()
+    );
+    assert_eq!(fs::read(remote.join("docs/a"))?, b"after");
+    assert!(
+        command()
+            .args(["cache", "unpin", "/docs"])
+            .status()?
+            .success()
+    );
+    assert_eq!(fs::read_dir(root.join("state/files"))?.count(), 0);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires /dev/fuse and fusermount3"]
 fn monitor_can_inspect_an_editor_file_during_write_back_fsync() -> Result<()> {
     let tmp = write_back_fixture()?;
     let root = tmp.path();

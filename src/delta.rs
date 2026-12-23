@@ -126,7 +126,10 @@ impl Cache {
             }
         }
         for path in &dirty {
-            tx.execute("UPDATE directories SET checked=-1 WHERE path=?", [path])?;
+            tx.execute(
+                "UPDATE directories SET checked=-1 WHERE path=? AND checked>=0",
+                [path],
+            )?;
         }
         tx.execute(
             "INSERT OR REPLACE INTO delta VALUES(1,?,unixepoch())",

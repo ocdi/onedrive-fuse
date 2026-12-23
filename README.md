@@ -308,6 +308,33 @@ unsynced edits.
   headers. Avoid simultaneous writers on other devices: these checks do
   not lock the remote item for the duration of a transfer.
 
+### Pinning and offline access
+
+Stop the mount before changing pins. Paths start at the mounted OneDrive
+folder. A pin downloads complete files and keeps them outside the normal
+eviction limit. Run `cache pin` again to refresh a tree or finish a partial
+download. `cache stats` shows the outcome of the last pin operation.
+
+```sh
+target/debug/onedrive-fuse --profile personal cache pin /Documents
+target/debug/onedrive-fuse --profile personal mount --offline
+# After unmounting, allow queued offline saves explicitly:
+target/debug/onedrive-fuse --profile personal mount --offline --write --write-back
+# After unmounting and reconnecting:
+target/debug/onedrive-fuse --profile personal sync
+target/debug/onedrive-fuse --profile personal cache unpin /Documents
+```
+
+`--offline` uses the selected state's last known metadata and makes no Graph
+requests. Unavailable directories and byte ranges return a network error.
+Offline mounts default to read-only even for a writable profile. With the two
+write flags you can edit cached files, create files and save via a temporary
+file in known directories. Deletion of remote files, moving existing items
+and directory changes require connectivity. Reconnect with `sync` or an
+online write-back remount. Conflicting edits stay in the journal. A pin is a
+snapshot; newly added or remotely modified files require another pin to
+guarantee their availability offline.
+
 ### Faster saves with `--write-back`
 
 Add `--write-back` alongside `--write` to upload in the background:
@@ -421,7 +448,7 @@ See the [roadmap](ROADMAP.md) for planned features and verification work.
 No directory removal, directory replacement, rename exchange, links, POSIX
 permission changes, timestamp preservation, or shared-drive shortcuts.
 Inode mappings live in memory for the mount's lifetime.
-Offline mounts are future work.
+Switching between online and offline access requires a remount.
 
 ## Development
 

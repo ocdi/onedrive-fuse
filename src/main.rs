@@ -64,6 +64,9 @@ enum Command {
         /// Seconds between Graph change checks (0 disables polling).
         #[arg(long)]
         delta_interval: Option<u64>,
+        /// Use only this profile's cached data. Offline edits require --write --write-back.
+        #[arg(long,conflicts_with_all=["local","folder","remember"])]
+        offline: bool,
     },
     /// Show unsynced files without signing in, including while mounted.
     Status {
@@ -96,6 +99,14 @@ enum CacheCommand {
     Stats,
     /// Remove only clean, unpinned contents (unmount first).
     Clear,
+    /// Download a complete file or directory tree for offline use (unmount first).
+    Pin {
+        path: String,
+        #[command(flatten)]
+        source: Source,
+    },
+    /// Allow eviction of a previously pinned file or directory.
+    Unpin { path: String },
 }
 
 #[derive(Args, Default)]
@@ -204,7 +215,11 @@ fn main() -> Result<()> {
     let path = settings::path(profile)?;
     // Explicit local test mounts must never inherit a real profile's write access.
     let mut settings = match &cli.command {
-        Command::Mount { source, .. } | Command::Sync(source) if source.local.is_some() => {
+        Command::Mount { source, .. }
+        | Command::Sync(source)
+        | Command::Cache(CacheCommand::Pin { source, .. })
+            if source.local.is_some() =>
+        {
             Settings::default()
         }
         _ => Settings::load(&path)?,
@@ -282,6 +297,11 @@ fn main() -> Result<()> {
         Command::Cache(CacheCommand::Clear) => {
             println!("Removed {} cached blobs", cache.clear_clean()?)
         }
+        Command::Cache(CacheCommand::Pin { path, source }) => {
+            let drive = source.connect(&settings, &state, None, settings.mode != Mode::ReadOnly)?;
+            cache.pin(&*drive, &path)?;
+        }
+        Command::Cache(CacheCommand::Unpin { path }) => cache.unpin(&path)?,
         Command::Setup
         | Command::Status { .. }
         | Command::Service(_)
@@ -314,10 +334,15 @@ fn main() -> Result<()> {
             write_back,
             ttl,
             delta_interval,
+            offline,
         } => {
-            let write_back =
-                write_back || (!write && !read_only && settings.mode == Mode::WriteBack);
-            let write = write || (!read_only && settings.mode != Mode::ReadOnly);
+            ensure!(
+                !offline || !write || write_back,
+                "Offline writes require --write --write-back"
+            );
+            let write_back = write_back
+                || (!offline && !write && !read_only && settings.mode == Mode::WriteBack);
+            let write = write || (!offline && !read_only && settings.mode != Mode::ReadOnly);
             let ttl = ttl.unwrap_or(settings.ttl);
             let mountpoint = mountpoint
                 .as_deref()
@@ -325,10 +350,31 @@ fn main() -> Result<()> {
                 .context("Specify MOUNTPOINT or run setup first")?;
             let mount = mountpoint::prepare(mountpoint)?;
             separate(&state, &mount)?;
-            let drive = source.connect(&settings, &state, Some(&mount), write)?;
-            let fs = Mount::new(drive, cache, write, Duration::from_secs(ttl))?.with_delta(
-                Duration::from_secs(delta_interval.unwrap_or(settings.delta_interval)),
+            let drive = if offline {
+                cache.offline()?
+            } else {
+                source.connect(&settings, &state, Some(&mount), write)?
+            };
+            let fs = Mount::new(
+                drive,
+                cache,
+                write,
+                if offline {
+                    Duration::MAX
+                } else {
+                    Duration::from_secs(ttl)
+                },
             )?;
+            let fs = if offline {
+                eprintln!(
+                    "Offline: using cached data only. Edits stay queued until an online sync."
+                );
+                fs
+            } else {
+                fs.with_delta(Duration::from_secs(
+                    delta_interval.unwrap_or(settings.delta_interval),
+                ))?
+            };
             let fs = if write_back {
                 fs.with_write_back()?
             } else {

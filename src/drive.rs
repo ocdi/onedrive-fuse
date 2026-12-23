@@ -11,6 +11,14 @@ pub fn error(code: i32) -> anyhow::Error {
     io::Error::from_raw_os_error(code).into()
 }
 
+pub fn space(path: &Path) -> Result<(u64, u64)> {
+    let s = rustix::fs::statvfs(path)?;
+    Ok((
+        s.f_blocks.saturating_mul(s.f_frsize),
+        s.f_bavail.saturating_mul(s.f_frsize),
+    ))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Version {
     pub id: String,
@@ -77,6 +85,9 @@ pub struct Replacement<'a> {
 
 pub trait Drive: Send + Sync {
     fn identity(&self) -> String;
+    fn offline(&self) -> bool {
+        false
+    }
     fn delta_root(&self) -> Result<Option<String>> {
         Ok(None)
     }

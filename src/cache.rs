@@ -64,7 +64,7 @@ pub struct Cache {
     _lock: File,
     pub(crate) db: Mutex<Connection>,
     pub(crate) lookup: Mutex<Connection>,
-    blobs: PathBuf,
+    pub(crate) blobs: PathBuf,
     limit: u64,
 }
 
@@ -129,6 +129,11 @@ impl Cache {
                 touched INTEGER NOT NULL, PRIMARY KEY(path, start)
             );
             CREATE INDEX IF NOT EXISTS range_age ON ranges(touched);
+            CREATE TABLE IF NOT EXISTS pins(path TEXT PRIMARY KEY, complete INTEGER NOT NULL);
+            CREATE VIEW IF NOT EXISTS evictable AS SELECT * FROM files f
+                WHERE state='clean' AND pinned=0 AND NOT EXISTS(
+                    SELECT 1 FROM pins p WHERE p.path='/' OR f.path=p.path OR instr(f.path,p.path||'/')=1
+                );
             UPDATE files SET pinned=0 WHERE pinned=1;
             UPDATE files SET state='interrupted' WHERE state='editing';
         ",
@@ -205,16 +210,38 @@ impl Cache {
             "Cached directories: {dirs}\nLast delta (UTC): {}\n",
             poll.as_deref().unwrap_or("never")
         ));
+        for pin in db
+            .prepare("SELECT path,complete FROM pins ORDER BY path")?
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
+            })?
+        {
+            let (path, complete) = pin?;
+            text.push_str(&format!(
+                "Pin {path:?}: {}\n",
+                if complete {
+                    "downloaded"
+                } else {
+                    "incomplete; run cache pin again"
+                }
+            ));
+        }
+        text.push_str(&format!(
+            "Local staging space: {} bytes available\n",
+            crate::drive::space(root)?.1
+        ));
         Ok(text)
     }
 
     pub fn clear_clean(&self) -> Result<usize> {
         let mut db = self.db.lock();
         let tx = db.transaction()?;
-        let blobs = tx.prepare("SELECT blob FROM files WHERE state='clean' AND pinned=0 UNION ALL SELECT blob FROM ranges")?
-            .query_map([],|row| row.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        let blobs = tx
+            .prepare("SELECT blob FROM evictable UNION ALL SELECT blob FROM ranges")?
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         tx.execute_batch(
-            "DELETE FROM ranges; DELETE FROM files WHERE state='clean' AND pinned=0;",
+            "DELETE FROM ranges; DELETE FROM files WHERE path IN (SELECT path FROM evictable);",
         )?;
         tx.commit()?;
         for name in &blobs {
@@ -715,10 +742,24 @@ impl Cache {
             "UPDATE files SET state='clean',id=?,etag=?,size=?,touched=? WHERE path=?",
             params![v.id, v.etag, i64::try_from(item.size)?, now(), path],
         )?;
-        tx.execute(
-            "UPDATE directories SET checked=-1 WHERE path=?",
-            [split(path).0],
-        )?;
+        let (dir, name) = split(path);
+        if let Some(bytes) = tx
+            .query_row("SELECT listing FROM directories WHERE path=?", [dir], |r| {
+                r.get::<_, Vec<u8>>(0)
+            })
+            .optional()?
+        {
+            let mut listing: Listing = serde_json::from_slice(&bytes)?;
+            listing.insert(name.into(), item.clone());
+            tx.execute(
+                "UPDATE directories SET listing=? WHERE path=?",
+                params![serde_json::to_vec(&listing)?, dir],
+            )?;
+            tx.execute(
+                "INSERT OR REPLACE INTO members VALUES(?,?,?,0)",
+                params![dir, name, v.id],
+            )?;
+        }
         tx.commit()?;
         event!("upload committed");
         Ok(item)
@@ -756,7 +797,7 @@ impl Cache {
     pub fn evict(&self) -> Result<()> {
         let db = self.db.lock();
         let mut total: i64 = db.query_row(
-            "SELECT (SELECT coalesce(sum(size),0) FROM files WHERE state='clean')
+            "SELECT (SELECT coalesce(sum(size),0) FROM evictable)
                   + (SELECT coalesce(sum(size),0) FROM ranges)",
             [],
             |r| r.get(0),
@@ -765,7 +806,7 @@ impl Cache {
             let victim: Option<(String, i64, bool)> = db
                 .query_row(
                     "SELECT blob,size,partial FROM (
-                   SELECT blob,size,touched,0 AS partial FROM files WHERE state='clean' AND pinned=0
+                   SELECT blob,size,touched,0 AS partial FROM evictable
                    UNION ALL SELECT blob,size,touched,1 FROM ranges
                  ) ORDER BY touched LIMIT 1",
                     [],

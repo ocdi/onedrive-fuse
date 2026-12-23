@@ -35,8 +35,8 @@ impl Cache {
             .lookup
             .lock()
             .query_row(
-                "SELECT checked,listing FROM directories WHERE path=? AND checked>=0",
-                [path],
+                "SELECT max(checked,0),listing FROM directories WHERE path=? AND (checked>=0 OR (checked=-1 AND ?))",
+                params![path,ttl==Duration::MAX],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
@@ -81,7 +81,7 @@ impl Cache {
     /// Invalidate before a remote mutation: a lost response can still mean success.
     pub(crate) fn invalidate(&self, path: &str) -> Result<()> {
         self.db.lock().execute(
-            "UPDATE directories SET checked=-1 WHERE path=?1 OR path=?2 OR instr(path, ?2 || '/')=1",
+            "UPDATE directories SET checked=-2 WHERE path=?1 OR path=?2 OR instr(path, ?2 || '/')=1",
             params![split(path).0,path])?;
         Ok(())
     }

@@ -28,11 +28,11 @@ and cache maintenance.
 
 ## 3. Offline access
 
-- [ ] Add `cache pin` and `cache unpin` for files and folders, including
+- [x] Add `cache pin` and `cache unpin` for files and folders, including
   capacity checks, progress and an indication of incomplete downloads.
-- [ ] Browse cached folders and read available bytes without connectivity.
+- [x] Browse cached folders and read available bytes without connectivity.
   Clearly distinguish missing data from empty files or directories.
-- [ ] Allow offline edits with durable journaling, version checks on
+- [x] Allow offline edits with durable journaling, version checks on
   reconnect and recovery when both copies changed.
 
 ## 4. Filesystem and developer workflows
