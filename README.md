@@ -420,8 +420,12 @@ files and a working copy when editing an already queued file.
   access to the previous bytes after removal or replacement; this may
   require a full download. Close writable handles on the destination first.
 - **Remove an empty folder:** `rmdir` checks local edits, remote identity,
-  child count and raw children before a conditional recycle. Graph offers
-  no atomic empty-only delete. Avoid concurrent changes from other devices.
+  child count and raw children before a conditional recycle. It requires
+  the folder's content tag (`cTag`) because a child addition can leave the
+  folder eTag unchanged. Graph omits folder content tags on OneDrive for
+  Business and SharePoint, so `rmdir` returns “Operation not supported”
+  there. Graph offers no atomic empty-only delete. Avoid concurrent changes
+  from other devices.
 - `df` reports drive quota where available. Available bytes are capped by
   local staging space. Offline mounts report the local filesystem instead.
 - Unsynced edits block removal, replacement and moves of their containing

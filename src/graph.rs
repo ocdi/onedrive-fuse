@@ -663,7 +663,7 @@ fn quota(drive: &Value) -> Option<(Instant, u64, u64)> {
     ))
 }
 
-fn empty_folder(row: &Value, children: &Value, expected: &Version) -> Result<Version> {
+fn empty_folder<'a>(row: &'a Value, children: &Value, expected: &Version) -> Result<&'a str> {
     let item = item(row)?;
     let current = item.version.context("Missing directory version")?;
     if !item.folder || !row["remoteItem"].is_null() || current.id != expected.id {
@@ -675,7 +675,12 @@ fn empty_folder(row: &Value, children: &Value, expected: &Version) -> Result<Ver
     {
         bail!(error(libc::ENOTEMPTY));
     }
-    Ok(current)
+    // A folder eTag need not change when a child is added. Only the cTag
+    // protects the observed empty contents against a concurrent insertion.
+    row["cTag"]
+        .as_str()
+        .filter(|tag| !tag.trim().is_empty() && tag.trim() != "*")
+        .ok_or_else(|| error(libc::EOPNOTSUPP))
 }
 
 impl Drive for Graph {
@@ -694,10 +699,10 @@ impl Drive for Graph {
         let row = self.get("check_folder", &endpoint(&self.root, path, ""))?;
         let url = self.by_id(&version.id);
         let children = self.get("check_empty", &format!("{url}/children?$top=1&$select=id"))?;
-        let current = empty_folder(&row, &children, version)?;
+        let content_tag = empty_folder(&row, &children, version)?;
         let delete = self
             .request(Method::DELETE, &url)?
-            .header("If-Match", &current.etag);
+            .header("If-Match", content_tag);
         ensure!(
             send("recycle_folder", delete)?.status() == StatusCode::NO_CONTENT,
             "Unexpected folder recycle response"
@@ -1067,16 +1072,16 @@ fn text_range(data: &Value) -> Option<u64> {
 mod tests {
     #[test]
     fn folder_deletion_requires_consistent_empty_results() {
-        let row = json!({"id":"id","eTag":"new","folder":{"childCount":0},"size":0,"lastModifiedDateTime":"2026-01-01T00:00:00Z"});
+        let mut row = json!({"id":"id","eTag":"new","folder":{"childCount":0},"size":0,"lastModifiedDateTime":"2026-01-01T00:00:00Z"});
         let mut version = Version {
             id: "id".into(),
             etag: "old".into(),
         };
+        assert!(empty_folder(&row, &json!({"value":[]}), &version).is_err());
+        row["cTag"] = json!("content");
         assert_eq!(
-            empty_folder(&row, &json!({"value":[]}), &version)
-                .unwrap()
-                .etag,
-            "new"
+            empty_folder(&row, &json!({"value":[]}), &version).unwrap(),
+            "content"
         );
         assert!(empty_folder(&row, &json!({"value":[{"id":"hidden"}]}), &version).is_err());
         assert!(
