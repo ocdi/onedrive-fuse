@@ -79,7 +79,9 @@ impl Cache {
         let mut db = self.db.lock();
         let tx = db.transaction()?;
         let mut dirty = HashSet::new();
-        if batch.reset {
+        if batch.reset || batch.changes.contains_key(root) {
+            // A mounted subfolder can itself be deleted or moved without
+            // Graph sending any events for its descendants.
             dirty = tx
                 .prepare("SELECT path FROM directories")?
                 .query_map([], |r| r.get(0))?
@@ -286,6 +288,36 @@ mod tests {
         assert!(cache.queued("/a/new")?.is_some());
         drop(cache);
         assert_eq!(Cache::open(&state, 0)?.cursor()?.as_deref(), Some("done"));
+        Ok(())
+    }
+
+    #[test]
+    fn folder_binding_ignores_unrelated_items_and_expires_on_root_deletion() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let cache = Cache::open(&tmp.path().join("state"), 0)?;
+        for path in ["/", "/sub"] {
+            cache.store_directory(path, &Default::default())?;
+        }
+        let (_tx, rx) = mpsc::channel();
+        let other = collect(
+            |_| Ok(page("elsewhere", Some("drive-root"), false)),
+            Some("start".into()),
+            &rx,
+        )?;
+        assert!(cache.apply_delta("mounted-folder", other)?.is_empty());
+        assert!(cache.directory("/", Duration::from_secs(3600))?.is_some());
+        let deleted = collect(
+            |_| Ok(page("mounted-folder", None, false)),
+            cache.cursor()?,
+            &rx,
+        )?;
+        assert_eq!(cache.apply_delta("mounted-folder", deleted)?.len(), 2);
+        assert!(
+            cache
+                .directory("/sub", Duration::from_secs(3600))?
+                .is_none()
+        );
+        assert!(cache.directory("/sub", Duration::MAX)?.is_some());
         Ok(())
     }
 
