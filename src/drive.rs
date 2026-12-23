@@ -39,6 +39,13 @@ impl Item {
 
 pub type Listing = BTreeMap<String, Item>;
 
+/// Replacing an existing file requires checking both versions. Graph needs
+/// the complete source bytes to update the destination conditionally.
+pub struct Replacement<'a> {
+    pub target: &'a Version,
+    pub contents: &'a Path,
+}
+
 pub trait Drive: Send + Sync {
     fn identity(&self) -> String;
     /// Persist a requested login only once the cache has verified the drive.
@@ -52,6 +59,15 @@ pub trait Drive: Send + Sync {
     /// None means create exclusively. Some means replace only this version.
     fn upload(&self, path: &str, version: Option<&Version>, source: &Path) -> Result<Item>;
     fn mkdir(&self, path: &str) -> Result<()>;
+    /// Without a replacement, fail if another item occupies the destination.
+    fn rename(
+        &self,
+        from: &str,
+        to: &str,
+        version: &Version,
+        replace: Option<Replacement<'_>>,
+    ) -> Result<Item>;
+    fn remove_file(&self, path: &str, version: &Version) -> Result<()>;
 }
 
 pub fn check(current: Option<&Item>, expected: Option<&Version>) -> Result<()> {
@@ -150,5 +166,35 @@ impl Drive for Local {
 
     fn mkdir(&self, path: &str) -> Result<()> {
         Ok(fs::create_dir(self.path(path)?)?)
+    }
+
+    fn rename(
+        &self,
+        from: &str,
+        to: &str,
+        version: &Version,
+        replace: Option<Replacement<'_>>,
+    ) -> Result<Item> {
+        use rustix::fs::{CWD, RenameFlags, renameat_with};
+        let from = self.path(from)?;
+        let to = self.path(to)?;
+        let source = Self::item(&from)?;
+        if source.version.as_ref() != Some(version) {
+            bail!(error(libc::ESTALE));
+        }
+        if let Some(replace) = replace {
+            check(Some(&source), Some(version))?;
+            check(Some(&Self::item(&to)?), Some(replace.target))?;
+            fs::rename(from, &to)?;
+        } else {
+            renameat_with(CWD, from, CWD, &to, RenameFlags::NOREPLACE).map_err(io::Error::from)?;
+        }
+        Self::item(&to)
+    }
+
+    fn remove_file(&self, path: &str, version: &Version) -> Result<()> {
+        let p = self.path(path)?;
+        check(Some(&Self::item(&p)?), Some(version))?;
+        Ok(fs::remove_file(p)?)
     }
 }

@@ -1,5 +1,5 @@
 use crate::credentials::Credential;
-use crate::drive::{Drive, Item, Listing, Version, check, error, split, valid_name};
+use crate::drive::{Drive, Item, Listing, Replacement, Version, check, error, split, valid_name};
 use anyhow::{Context, Result, bail, ensure};
 use parking_lot::Mutex;
 use reqwest::blocking::{Client, RequestBuilder, Response};
@@ -321,6 +321,14 @@ fn endpoint(root: &str, path: &str, action: &str) -> String {
     format!("{root}:{path}{colon}{action}")
 }
 
+fn move_body(name: &str, parent_id: Option<&str>) -> Value {
+    let mut body = json!({"name": name, "@microsoft.graph.conflictBehavior": "fail"});
+    if let Some(id) = parent_id {
+        body["parentReference"] = json!({"id": id});
+    }
+    body
+}
+
 fn graph_error(status: StatusCode, body: &Value) -> anyhow::Error {
     let mut detail = format!("OneDrive HTTP {status}");
     let mut node = &body["error"];
@@ -489,6 +497,15 @@ impl Graph {
             .json()
             .map_err(reqwest::Error::without_url)?)
     }
+
+    fn verify_path(&self, path: &str, version: &Version) -> Result<Item> {
+        let row = self.get("check_path", &endpoint(&self.root, path, ""))?;
+        let current = item(&row)?;
+        if current.version.as_ref() != Some(version) || !row["remoteItem"].is_null() {
+            bail!(error(libc::ESTALE));
+        }
+        Ok(current)
+    }
 }
 
 impl Drive for Graph {
@@ -650,6 +667,77 @@ impl Drive for Graph {
         )?;
         Ok(())
     }
+
+    fn rename(
+        &self,
+        from: &str,
+        to: &str,
+        version: &Version,
+        replace: Option<Replacement<'_>>,
+    ) -> Result<Item> {
+        let current = self.verify_path(from, version)?;
+        if let Some(replace) = replace {
+            // PATCH can only condition the source. Update the destination by
+            // ID first, then recycle the original only if it is still ours.
+            check(Some(&current), Some(version))?;
+            ensure!(
+                version.id != replace.target.id,
+                "Cannot replace the source itself"
+            );
+            let saved = self.upload(to, Some(replace.target), replace.contents)?;
+            ensure!(
+                !saved.folder
+                    && saved.size == current.size
+                    && saved
+                        .version
+                        .as_ref()
+                        .is_some_and(|v| v.id == replace.target.id),
+                "Unexpected OneDrive replacement result; source retained"
+            );
+            self.remove_file(from, version).inspect_err(|_| {
+                event!("replacement uploaded; source removal failed");
+                eprintln!("OneDrive saved the destination but could not confirm removal of the source. Check both files.");
+            })?;
+            return Ok(saved);
+        }
+
+        let (parent, name) = split(to);
+        let folder = if parent == split(from).0 {
+            None
+        } else {
+            // Even the drive root requires its actual item ID.
+            let row = self.get("move_parent", &endpoint(&self.root, parent, ""))?;
+            if !row["folder"].is_object() || !row["remoteItem"].is_null() {
+                bail!(error(libc::ENOTDIR));
+            }
+            Some(text(&row, "id")?.to_owned())
+        };
+        let patch = self
+            .request(Method::PATCH, &self.by_id(&version.id))?
+            .header("If-Match", &version.etag)
+            .json(&move_body(name, folder.as_deref()));
+        let row: Value = send("rename", patch)?
+            .json()
+            .map_err(reqwest::Error::without_url)?;
+        ensure!(
+            text(&row, "id")? == version.id && text(&row, "name")? == name,
+            "Unexpected OneDrive move result"
+        );
+        item(&row)
+    }
+
+    fn remove_file(&self, path: &str, version: &Version) -> Result<()> {
+        let current = self.verify_path(path, version)?;
+        check(Some(&current), Some(version))?;
+        let delete = self
+            .request(Method::DELETE, &self.by_id(&version.id))?
+            .header("If-Match", &version.etag);
+        ensure!(
+            send("recycle_file", delete)?.status() == StatusCode::NO_CONTENT,
+            "Unexpected OneDrive delete response"
+        );
+        Ok(())
+    }
 }
 
 fn text_range(data: &Value) -> Option<u64> {
@@ -664,6 +752,16 @@ fn text_range(data: &Value) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rename_requests_fail_on_collision_and_only_move_when_needed() {
+        let rename = move_body("A #1.pdf", None);
+        assert_eq!(rename["name"], "A #1.pdf");
+        assert_eq!(rename["@microsoft.graph.conflictBehavior"], "fail");
+        assert!(rename.get("parentReference").is_none());
+        let moved = move_body("notes", Some("drive!42"));
+        assert_eq!(moved["parentReference"], json!({"id":"drive!42"}));
+    }
 
     #[test]
     fn only_accept_exact_ranges_or_a_requested_whole_file() {

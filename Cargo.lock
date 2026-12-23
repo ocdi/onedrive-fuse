@@ -1287,6 +1287,7 @@ dependencies = [
  "parking_lot",
  "reqwest",
  "rusqlite",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",
