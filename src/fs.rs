@@ -1,4 +1,4 @@
-use crate::cache::Cache;
+use crate::cache::{Cache, Window};
 use crate::drive::{Drive, Item, Listing, error, split, valid_name};
 use anyhow::{Result, bail};
 use fuser::*;
@@ -15,10 +15,15 @@ const TTL: Duration = Duration::from_secs(1);
 const DIRECT: FopenFlags = FopenFlags::FOPEN_DIRECT_IO;
 const WRITER: FileHandle = FileHandle(1);
 
+enum Contents {
+    Ranged(Item, Window),
+    Complete(File),
+}
+
 // We share one cached file among all readers and allow one writer per inode.
 // FUSE supplies the inode on every call, so the handle only needs the access mode.
 struct Live {
-    file: File,
+    contents: Contents,
     refs: usize,
     writer: bool,
     dirty: bool,
@@ -146,8 +151,9 @@ impl Mount {
 
     fn attr(&self, n: &Node) -> Result<FileAttr> {
         let live = n.live.lock();
-        let item = match live.as_ref() {
-            Some(l) => Item::local(&l.file)?,
+        let item = match live.as_ref().map(|l| &l.contents) {
+            Some(Contents::Ranged(item, _)) => item.clone(),
+            Some(Contents::Complete(file)) => Item::local(file)?,
             None => self.lookup_item(n)?.ok_or_else(|| error(libc::ENOENT))?,
         };
         let t = item.modified;
@@ -181,12 +187,20 @@ impl Mount {
             self.writable()?;
         }
         let mut guard = n.live.lock();
-        if let Some(l) = guard.as_ref() {
+        if let Some(l) = guard.as_mut() {
             if create {
                 bail!(error(libc::EEXIST));
             }
             if write && (l.writer || l.failed || self.cache.unsynced(&n.path)?.is_some()) {
                 bail!(error(libc::EBUSY));
+            }
+            // An existing reader must see subsequent writes through the same file.
+            // Keep its window intact if downloading the full version fails.
+            if write && let Contents::Ranged(item, _) = &l.contents {
+                let file = self
+                    .cache
+                    .acquire(&*self.drive, &n.path, Some(item), truncate, true)?;
+                l.contents = Contents::Complete(file);
             }
         } else {
             let item = self.lookup_item(n)?;
@@ -199,11 +213,21 @@ impl Mount {
             if item.as_ref().is_some_and(|i| i.folder) {
                 bail!(error(libc::EISDIR));
             }
-            let file = self
-                .cache
-                .acquire(&*self.drive, &n.path, item.as_ref(), truncate, write)?;
+            let contents = if write {
+                Contents::Complete(self.cache.acquire(
+                    &*self.drive,
+                    &n.path,
+                    item.as_ref(),
+                    truncate,
+                    true,
+                )?)
+            } else if let Some(file) = self.cache.cached(&n.path, item.as_ref(), false)? {
+                Contents::Complete(file)
+            } else {
+                Contents::Ranged(item.ok_or_else(|| error(libc::ENOENT))?, Window::default())
+            };
             *guard = Some(Live {
-                file,
+                contents,
                 refs: 0,
                 writer: false,
                 dirty: create,
@@ -233,11 +257,14 @@ impl Mount {
         if live.failed {
             bail!(error(libc::EIO));
         }
+        let Contents::Complete(file) = &live.contents else {
+            bail!(error(libc::EBADF));
+        };
         if !live.dirty {
             self.cache.start_edit(&n.path)?;
             live.dirty = true;
         }
-        if let Err(err) = op(&live.file) {
+        if let Err(err) = op(file) {
             live.failed = true;
             self.cache.interrupt(&n.path)?;
             return Err(err.into());
@@ -476,9 +503,15 @@ impl Filesystem for Mount {
     ) {
         let mut buf = vec![0; size as usize];
         let result = self.node(ino).and_then(|n| {
-            let guard = n.live.lock();
-            let live = guard.as_ref().ok_or_else(|| error(libc::EBADF))?;
-            Ok(live.file.read_at(&mut buf, offset)?)
+            let mut guard = n.live.lock();
+            let live = guard.as_mut().ok_or_else(|| error(libc::EBADF))?;
+            match &mut live.contents {
+                Contents::Complete(file) => Ok(file.read_at(&mut buf, offset)?),
+                Contents::Ranged(item, window) => {
+                    self.cache
+                        .read_range(&*self.drive, &n.path, item, window, offset, &mut buf)
+                }
+            }
         });
         match result {
             Ok(count) => reply.data(&buf[..count]),

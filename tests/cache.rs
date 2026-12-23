@@ -1,9 +1,113 @@
 use anyhow::Result;
 use onedrive_fuse::{
-    cache::Cache,
+    cache::{Cache, Window},
     drive::{Drive, Local},
 };
 use std::{fs, os::unix::fs::FileExt};
+
+#[test]
+fn ranges_span_boundaries_handle_eof_and_reject_changed_files() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let state = tmp.path().join("state");
+    let drive = Local(tmp.path().join("remote"));
+    fs::create_dir(&drive.0)?;
+    let cache = Cache::open(&state, 1024 * 1024)?;
+    cache.bind(&drive)?;
+    let block = 256 * 1024;
+    let data: Vec<_> = (0..block * 6 + 13).map(|n| (n % 251) as u8).collect();
+    let file = drive.0.join("a");
+    fs::write(&file, &data)?;
+    let old = drive.list("/")?.remove("a").unwrap();
+    let mut window = Window::default();
+    let mut buf = [0; 17];
+    let offset = block - 7;
+    assert_eq!(
+        cache.read_range(&drive, "/a", &old, &mut window, offset as u64, &mut buf)?,
+        17
+    );
+    assert_eq!(buf, data[offset..offset + 17]);
+    let tail = (block * 6) as u64;
+    assert_eq!(
+        cache.read_range(&drive, "/a", &old, &mut window, tail, &mut buf)?,
+        13
+    );
+    assert_eq!(&buf[..13], &data[tail as usize..]);
+    assert_eq!(
+        cache.read_range(&drive, "/a", &old, &mut window, u64::MAX, &mut buf)?,
+        0
+    );
+    fs::write(&file, b"replacement")?;
+    assert!(
+        cache
+            .read_range(
+                &drive,
+                "/a",
+                &old,
+                &mut window,
+                (block * 4) as u64,
+                &mut buf
+            )
+            .is_err()
+    );
+    let new = drive.list("/")?.remove("a").unwrap();
+    assert_eq!(
+        cache.read_range(&drive, "/a", &new, &mut Window::default(), 0, &mut buf)?,
+        11
+    );
+    assert_eq!(&buf[..11], b"replacement");
+    assert_eq!(fs::read_dir(state.join("files"))?.count(), 1);
+    Ok(())
+}
+
+#[test]
+fn range_cache_evicts_the_least_recently_read_extent() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let state = tmp.path().join("state");
+    let drive = Local(tmp.path().join("remote"));
+    fs::create_dir(&drive.0)?;
+    let block = 256 * 1024;
+    let cache = Cache::open(&state, block * 2)?;
+    cache.bind(&drive)?;
+    fs::File::create(drive.0.join("a"))?.set_len(block * 6)?;
+    let item = drive.list("/")?.remove("a").unwrap();
+    let mut one = [0];
+    for index in [0, 2, 0, 4] {
+        cache.read_range(
+            &drive,
+            "/a",
+            &item,
+            &mut Window::default(),
+            index * block,
+            &mut one,
+        )?;
+    }
+    assert_eq!(fs::read_dir(state.join("files"))?.count(), 2);
+    // Removing the test source makes cache hits distinguishable from downloads.
+    fs::remove_file(drive.0.join("a"))?;
+    for index in [0, 4] {
+        cache.read_range(
+            &drive,
+            "/a",
+            &item,
+            &mut Window::default(),
+            index * block,
+            &mut one,
+        )?;
+    }
+    assert!(
+        cache
+            .read_range(
+                &drive,
+                "/a",
+                &item,
+                &mut Window::default(),
+                2 * block,
+                &mut one
+            )
+            .is_err()
+    );
+    Ok(())
+}
 
 #[test]
 fn eviction_only_removes_closed_clean_files() -> Result<()> {

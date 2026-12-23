@@ -1,8 +1,8 @@
 # onedrive-fuse
 
 An experimental Rust client that mounts OneDrive as a Linux filesystem. Browse a
-folder without downloading its contents. Open a file to fetch it, then reuse the
-local copy while its OneDrive item ID and eTag still match.
+folder without downloading its contents. Read a file to fetch the needed byte
+ranges, then reuse them while its OneDrive item ID and eTag still match.
 
 The mount is **read-only by default**. Writable mode supports new directories,
 new files, and in-place edits. Try it with disposable files first. The kernel
@@ -159,10 +159,20 @@ redirecting all stderr to a shared log. Log files do not rotate automatically.
 - Directory metadata is fetched in pages and refreshed on access after
   `--ttl` seconds (default 15). The kernel may cache attributes for another
   second. Remote changes become visible as you browse and reopen files.
-- Opening a file downloads the whole file on a cache miss. An open file
-  stays pinned. `--cache-mib` sets a soft limit (default 1024 MiB) on clean
-  content. Eviction removes least recently used closed files first. Leave
-  enough free space for open files, edits, and temporary downloads.
+- Opening a file read-only fetches no content. A first read or a seek into
+  uncached data fetches a 256 KiB aligned block, clipped at EOF. Sequential
+  requests grow up to 4 MiB. Graph ranges are checked for the requested
+  offsets, total size, and file version before they are cached. If the
+  server ignores a partial request, the read fails to avoid silently
+  downloading an entire large file.
+- `--cache-mib` sets a soft limit (default 1024 MiB) on clean content.
+  Eviction removes the least recently used ranges and closed complete
+  files first. A reader can retain its current range until its next read
+  or close. Unsynced edits are protected. Allow extra space for open
+  files and temporary downloads.
+- Opening an existing file for writing needs a complete copy, even after
+  a preview. On a full-file cache miss the client downloads the whole
+  version again, unless the application truncates it to zero on open.
 - SQLite records each cached file's path, OneDrive ID, eTag, and write state.
   A mount owns its state directory exclusively. The default is
   `~/.local/state/onedrive-fuse`. Use a unique `--state` directory per drive
@@ -173,6 +183,15 @@ redirecting all stderr to a shared log. Log files do not rotate automatically.
   client checks the remote version before uploading and sends conditional
   headers. Avoid simultaneous writers on other devices: these checks do
   not lock the remote item for the duration of a transfer.
+
+### Nautilus and previews
+
+Nautilus may ask a thumbnailer to read portions of a PDF while you browse.
+For example, reading only the header and trailer of a 32 MiB document
+fetches two blocks (512 KiB). A thumbnailer or indexer can still read the
+entire document. Use `--verbose` or `--log-file` to see `range miss`
+(download) and `range hit` (disk reuse) events with offsets and byte counts.
+Repeated reads inside the current open block require no new event.
 
 ### Failed uploads and conflicts
 
@@ -206,7 +225,7 @@ No rename, deletion, links, POSIX permission changes, timestamp preservation,
 or shared-drive shortcuts. Editors that save by renaming a temporary file
 may fail. Directory metadata and inode mappings live in memory for the
 mount's lifetime. Browsing requires connectivity. Background delta tracking,
-offline mounts, range reads and resuming interrupted upload sessions are
+offline mounts and resuming interrupted upload sessions are
 future work.
 
 ## Development

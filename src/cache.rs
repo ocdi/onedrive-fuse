@@ -3,11 +3,33 @@ use anyhow::{Context, Result, bail, ensure};
 use parking_lot::Mutex;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use std::fs::{self, File, OpenOptions};
-use std::io;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::io::{self, Write};
+use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tempfile::NamedTempFile;
+
+const BLOCK: u64 = 256 * 1024;
+const MAX_READ_AHEAD: u64 = 4 * 1024 * 1024;
+
+/// The current range stays readable via its open descriptor even after LRU
+/// eviction. A seek starts small again so previews don't pull in large gaps.
+#[derive(Default)]
+pub struct Window {
+    current: Option<Extent>,
+}
+
+struct Extent {
+    start: u64,
+    size: u64,
+    file: File,
+}
+
+impl Extent {
+    fn end(&self) -> u64 {
+        self.start + self.size
+    }
+}
 
 pub struct Entry {
     pub path: String,
@@ -80,6 +102,12 @@ impl Cache {
             );
             CREATE INDEX IF NOT EXISTS by_parent ON files(parent,state);
             CREATE INDEX IF NOT EXISTS by_age ON files(touched) WHERE state='clean' AND pinned=0;
+            CREATE TABLE IF NOT EXISTS ranges (
+                path TEXT NOT NULL, id TEXT NOT NULL, etag TEXT NOT NULL,
+                start INTEGER NOT NULL, size INTEGER NOT NULL, blob TEXT UNIQUE NOT NULL,
+                touched INTEGER NOT NULL, PRIMARY KEY(path, start)
+            );
+            CREATE INDEX IF NOT EXISTS range_age ON ranges(touched);
             UPDATE files SET pinned=0 WHERE pinned=1;
             UPDATE files SET state='interrupted' WHERE state='editing';
         ",
@@ -145,8 +173,38 @@ impl Cache {
         Ok(())
     }
 
-    /// On a hit the pin is acquired atomically with the lookup. On a miss
-    /// only publish the new file after validating and syncing all its bytes.
+    /// Pin a complete cached copy, including any local changes. A miss does
+    /// not allocate a file or require network access.
+    pub fn cached(&self, path: &str, remote: Option<&Item>, write: bool) -> Result<Option<File>> {
+        let version = remote.and_then(|m| m.version.as_ref());
+        let db = self.db.lock();
+        if let Some(e) = Self::get(&db, path)? {
+            let blob = self.blobs.join(&e.blob);
+            let dirty = e.state != "clean";
+            if dirty && write {
+                bail!(error(libc::EBUSY));
+            }
+            if dirty
+                || (version.is_some()
+                    && version == e.version.as_ref()
+                    && blob
+                        .metadata()
+                        .is_ok_and(|m| Some(m.len()) == remote.map(|r| r.size)))
+            {
+                let file = OpenOptions::new().read(true).write(true).open(blob)?;
+                event!("cache hit unsynced={dirty}");
+                db.execute(
+                    "UPDATE files SET touched=?, pinned=1 WHERE path=?",
+                    params![now(), path],
+                )?;
+                return Ok(Some(file));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Only complete files enter the write journal. Range blobs have their
+    /// own index and can never be selected as the source of an upload.
     pub fn acquire(
         &self,
         drive: &dyn Drive,
@@ -155,32 +213,10 @@ impl Cache {
         truncate: bool,
         write: bool,
     ) -> Result<File> {
-        let version = remote.and_then(|m| m.version.as_ref());
-        {
-            let db = self.db.lock();
-            if let Some(e) = Self::get(&db, path)? {
-                let blob = self.blobs.join(&e.blob);
-                let dirty = e.state != "clean";
-                if dirty && write {
-                    bail!(error(libc::EBUSY));
-                }
-                if dirty
-                    || (version.is_some()
-                        && version == e.version.as_ref()
-                        && blob
-                            .metadata()
-                            .is_ok_and(|m| Some(m.len()) == remote.map(|r| r.size)))
-                {
-                    let file = OpenOptions::new().read(true).write(true).open(blob)?;
-                    event!("cache hit unsynced={dirty}");
-                    db.execute(
-                        "UPDATE files SET touched=?, pinned=1 WHERE path=?",
-                        params![now(), path],
-                    )?;
-                    return Ok(file);
-                }
-            }
+        if let Some(file) = self.cached(path, remote, write)? {
+            return Ok(file);
         }
+        let version = remote.and_then(|m| m.version.as_ref());
         let mut tmp = NamedTempFile::new_in(&self.blobs)?;
         let editing = remote.is_none() || truncate;
         event!("cache miss download={}", !editing);
@@ -196,6 +232,7 @@ impl Cache {
         let name = tmp.path().file_name().unwrap().to_str().unwrap();
         let db = self.db.lock();
         let old = Self::get(&db, path)?;
+        self.clear_ranges(&db, path)?;
         db.execute(
             "INSERT OR REPLACE INTO files VALUES (?,?,?,?,?,?,?,?,1)",
             params![
@@ -214,6 +251,151 @@ impl Cache {
             let _ = fs::remove_file(self.blobs.join(old.blob));
         }
         Ok(file)
+    }
+
+    fn clear_ranges(&self, db: &Connection, path: &str) -> Result<()> {
+        let mut stmt = db.prepare("SELECT blob FROM ranges WHERE path=?")?;
+        for name in stmt.query_map([path], |row| row.get::<_, String>(0))? {
+            let file = self.blobs.join(name?);
+            if file.try_exists()? {
+                fs::remove_file(file)?;
+            }
+        }
+        db.execute("DELETE FROM ranges WHERE path=?", [path])?;
+        Ok(())
+    }
+
+    /// Load the extent containing `offset`. Only one version of a path is
+    /// indexed at a time, and new ranges stop before the next cached extent.
+    fn extent(
+        &self,
+        drive: &dyn Drive,
+        path: &str,
+        item: &Item,
+        offset: u64,
+        span: u64,
+    ) -> Result<Extent> {
+        let version = item.version.as_ref().context("Missing file version")?;
+        let start = offset / BLOCK * BLOCK;
+        let end = {
+            let db = self.db.lock();
+            let previous: Option<Version> = db
+                .query_row(
+                    "SELECT id,etag FROM ranges WHERE path=? LIMIT 1",
+                    [path],
+                    |r| {
+                        Ok(Version {
+                            id: r.get(0)?,
+                            etag: r.get(1)?,
+                        })
+                    },
+                )
+                .optional()?;
+            if previous.as_ref().is_some_and(|v| v != version) {
+                self.clear_ranges(&db, path)?;
+            }
+            let hit: Option<(i64,i64,String)> = db.query_row(
+                "SELECT start,size,blob FROM ranges WHERE path=? AND start<=? ORDER BY start DESC LIMIT 1",
+                params![path,i64::try_from(offset)?], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))
+            ).optional()?;
+            if let Some((base, len, blob)) = hit {
+                let (base, len) = (u64::try_from(base)?, u64::try_from(len)?);
+                if offset < base + len {
+                    let file = self.blobs.join(&blob);
+                    if file.metadata().is_ok_and(|m| m.len() == len) {
+                        let file = File::open(file)?;
+                        db.execute(
+                            "UPDATE ranges SET touched=? WHERE blob=?",
+                            params![now(), blob],
+                        )?;
+                        event!("range hit offset={base} bytes={len}");
+                        return Ok(Extent {
+                            start: base,
+                            size: len,
+                            file,
+                        });
+                    }
+                    db.execute("DELETE FROM ranges WHERE blob=?", [&blob])?;
+                    if file.try_exists()? {
+                        fs::remove_file(file)?;
+                    }
+                }
+            }
+            let next: Option<i64> = db.query_row(
+                "SELECT min(start) FROM ranges WHERE path=? AND start>?",
+                params![path, i64::try_from(start)?],
+                |r| r.get(0),
+            )?;
+            (start + span)
+                .min(item.size)
+                .min(next.map(|n| n as u64).unwrap_or(u64::MAX))
+        };
+        let size = end - start;
+        let mut bytes = vec![0; size as usize];
+        event!("range miss offset={start} bytes={size}");
+        drive.read_range(path, item, start, &mut bytes)?;
+        let mut tmp = NamedTempFile::new_in(&self.blobs)?;
+        tmp.write_all(&bytes)?;
+        if size > self.limit {
+            return Ok(Extent {
+                start,
+                size,
+                file: tmp.into_file(),
+            });
+        }
+        tmp.as_file().sync_data()?;
+        let name = tmp.path().file_name().unwrap().to_str().unwrap();
+        let file = {
+            let db = self.db.lock();
+            db.execute(
+                "INSERT INTO ranges(path,id,etag,start,size,blob,touched) VALUES (?,?,?,?,?,?,?)",
+                params![
+                    path,
+                    version.id,
+                    version.etag,
+                    i64::try_from(start)?,
+                    i64::try_from(size)?,
+                    name,
+                    now()
+                ],
+            )?;
+            tmp.keep()?.0
+        };
+        self.evict()?;
+        Ok(Extent { start, size, file })
+    }
+
+    pub fn read_range(
+        &self,
+        drive: &dyn Drive,
+        path: &str,
+        item: &Item,
+        window: &mut Window,
+        offset: u64,
+        dest: &mut [u8],
+    ) -> Result<usize> {
+        let count = item.size.saturating_sub(offset).min(dest.len() as u64) as usize;
+        let mut done = 0;
+        while done < count {
+            let pos = offset + done as u64;
+            if window
+                .current
+                .as_ref()
+                .is_none_or(|e| pos < e.start || pos >= e.end())
+            {
+                let span = match &window.current {
+                    Some(e) if e.end() == pos => (e.size * 2).clamp(BLOCK, MAX_READ_AHEAD),
+                    _ => BLOCK,
+                };
+                window.current = Some(self.extent(drive, path, item, pos, span)?);
+            }
+            let e = window.current.as_ref().unwrap();
+            let len = (count - done).min((e.end() - pos) as usize);
+            e.file
+                .read_exact_at(&mut dest[done..done + len], pos - e.start)?;
+            done += len;
+        }
+        Ok(count)
     }
 
     pub fn start_edit(&self, path: &str) -> Result<()> {
@@ -306,20 +488,34 @@ impl Cache {
     pub fn evict(&self) -> Result<()> {
         let db = self.db.lock();
         let mut total: i64 = db.query_row(
-            "SELECT coalesce(sum(size),0) FROM files WHERE state='clean'",
+            "SELECT (SELECT coalesce(sum(size),0) FROM files WHERE state='clean')
+                  + (SELECT coalesce(sum(size),0) FROM ranges)",
             [],
             |r| r.get(0),
         )?;
         while total > i64::try_from(self.limit)? {
-            let victim: Option<(String,i64)> = db.query_row(
-                "SELECT blob,size FROM files WHERE state='clean' AND pinned=0 ORDER BY touched LIMIT 1",
-                [], |r| Ok((r.get(0)?,r.get(1)?))).optional()?;
-            let Some((blob, size)) = victim else { break };
+            let victim: Option<(String, i64, bool)> = db
+                .query_row(
+                    "SELECT blob,size,partial FROM (
+                   SELECT blob,size,touched,0 AS partial FROM files WHERE state='clean' AND pinned=0
+                   UNION ALL SELECT blob,size,touched,1 FROM ranges
+                 ) ORDER BY touched LIMIT 1",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            let Some((blob, size, partial)) = victim else {
+                break;
+            };
             let file = self.blobs.join(&blob);
             if file.try_exists()? {
                 fs::remove_file(file)?;
             }
-            db.execute("DELETE FROM files WHERE blob=?", [blob])?;
+            if partial {
+                db.execute("DELETE FROM ranges WHERE blob=?", [blob])?;
+            } else {
+                db.execute("DELETE FROM files WHERE blob=?", [blob])?;
+            }
             total -= size;
             event!("cache evicted bytes={size}");
         }

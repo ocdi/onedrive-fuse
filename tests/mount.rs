@@ -2,6 +2,7 @@
 use anyhow::{Result, ensure};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::time::{Duration, Instant};
@@ -140,9 +141,75 @@ fn kernel_mount() -> Result<()> {
     assert!(status.success());
     assert_eq!(fs::read_to_string(saved)?, "local edit");
     let log = fs::read_to_string(root.join("events.log"))?;
-    assert!(log.contains("cache miss download=true"));
+    assert!(log.contains("range miss offset=0 bytes=7"));
     assert!(log.contains("upload conflict"));
     assert!(!log.contains("notes"));
     assert!(!log.contains("local edit"));
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires /dev/fuse and fusermount3"]
+fn preview_then_edit() -> Result<()> {
+    const BLOCK: u64 = 256 * 1024;
+    const SIZE: u64 = 32 * 1024 * 1024;
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let mount = root.join("mnt");
+    let remote = root.join("remote");
+    fs::create_dir(&mount)?;
+    fs::create_dir(&remote)?;
+    fs::write(remote.join("notes"), "ready")?;
+    let path = mount.join("document.pdf");
+    let source = remote.join("document.pdf");
+    let f = File::create(&source)?;
+    f.set_len(SIZE)?;
+    f.write_all_at(b"%PDF", 0)?;
+    f.write_all_at(b"body", SIZE / 2)?;
+    f.write_all_at(b"%EOF", SIZE - 4)?;
+    drop(f);
+
+    let cached_bytes = || -> Result<u64> {
+        let mut sum = 0;
+        for entry in fs::read_dir(root.join("state/files"))? {
+            sum += entry?.metadata()?.len();
+        }
+        Ok(sum)
+    };
+    let mut buf = [0; 4];
+    {
+        let _session = start(root, false)?;
+        let reader = File::open(&path)?;
+        assert_eq!(reader.metadata()?.len(), SIZE);
+        assert_eq!(cached_bytes()?, 0);
+        reader.read_exact_at(&mut buf, 0)?;
+        assert_eq!(&buf, b"%PDF");
+        assert_eq!(cached_bytes()?, BLOCK);
+        reader.read_exact_at(&mut buf, SIZE - 4)?;
+        assert_eq!(&buf, b"%EOF");
+        assert_eq!(cached_bytes()?, 2 * BLOCK);
+        assert_eq!(reader.read_at(&mut buf, SIZE)?, 0);
+    }
+    {
+        let _session = start(root, true)?;
+        let reader = File::open(&path)?;
+        reader.read_exact_at(&mut buf, SIZE - 4)?;
+        assert_eq!(&buf, b"%EOF");
+        let log = fs::read_to_string(root.join("events.log"))?;
+        assert_eq!(log.matches("range miss").count(), 2);
+        assert!(log.contains("range hit"));
+
+        let writer = OpenOptions::new().write(true).open(&path)?;
+        writer.write_all_at(b"edit", 0)?;
+        reader.read_exact_at(&mut buf, 0)?;
+        assert_eq!(&buf, b"edit");
+        writer.sync_all()?;
+        assert_eq!(cached_bytes()?, SIZE);
+    }
+    let f = File::open(source)?;
+    f.read_exact_at(&mut buf, SIZE / 2)?;
+    assert_eq!(&buf, b"body");
+    f.read_exact_at(&mut buf, SIZE - 4)?;
+    assert_eq!(&buf, b"%EOF");
     Ok(())
 }
