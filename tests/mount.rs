@@ -91,6 +91,10 @@ fn start_config(root: &Path, write: bool, ttl: &str, write_back: bool) -> Result
     if write_back {
         cmd.args(["--write-back", "--cache-mib", "0"]);
     }
+    start_command(cmd, mount)
+}
+
+fn start_command(mut cmd: Command, mount: PathBuf) -> Result<Session> {
     let mut session = Session {
         child: cmd.spawn()?,
         mount,
@@ -120,6 +124,44 @@ fn start_config(root: &Path, write: bool, ttl: &str, write_back: bool) -> Result
         std::thread::sleep(Duration::from_millis(20));
     }
     Ok(session)
+}
+
+#[test]
+#[ignore = "requires /dev/fuse and fusermount3"]
+fn saved_profile_mount_and_read_only_override() -> Result<()> {
+    let tmp = write_back_fixture()?;
+    let home = tmp.path();
+    let profile = home.join("config/onedrive-fuse/profiles/demo.toml");
+    fs::create_dir_all(profile.parent().unwrap())?;
+    fs::write(
+        &profile,
+        "local = '~/remote'\nmountpoint = '~/mnt'\nmode = 'write-back'\nstate = '~/state'\nttl = 31\nlog_file = '~/events.log'\n",
+    )?;
+    fs::set_permissions(&profile, fs::Permissions::from_mode(0o600))?;
+    let mount = |flags: &[&str]| {
+        let mut cmd = Command::new(BIN);
+        cmd.env("HOME", home)
+            .env("XDG_CONFIG_HOME", home.join("config"))
+            .env_remove("ONEDRIVE_FUSE_STATE")
+            .args(["--profile", "demo", "mount"])
+            .args(flags);
+        start_command(cmd, home.join("mnt"))
+    };
+    {
+        let _session = mount(&["--read-only", "--ttl", "6"])?;
+        assert!(fs::write(home.join("mnt/notes"), "denied").is_err());
+    }
+    {
+        let _session = mount(&[])?;
+        fs::write(home.join("mnt/notes"), "configured")?;
+    }
+    let log = fs::read_to_string(home.join("events.log"))?;
+    assert!(log.contains("writable=false metadata_ttl_s=6"));
+    assert!(log.contains("writable=true metadata_ttl_s=31"));
+    assert!(log.contains("write-back queued"));
+    assert_eq!(fs::read(home.join("remote/notes"))?, b"configured");
+    assert!(home.join("state/profiles/demo/index.sqlite").exists());
+    Ok(())
 }
 
 fn status(root: &Path) -> Result<String> {

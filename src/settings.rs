@@ -236,7 +236,7 @@ fn ask(label: &str, default: &str) -> Result<String> {
     .to_owned())
 }
 
-fn confirm(label: &str, default: bool) -> Result<bool> {
+pub fn confirm(label: &str, default: bool) -> Result<bool> {
     match ask(label, if default { "Y/n" } else { "y/N" })?
         .to_lowercase()
         .as_str()

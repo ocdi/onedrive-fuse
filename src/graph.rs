@@ -178,6 +178,7 @@ impl Auth {
         tenant: &str,
         write: bool,
         state: Option<&Path>,
+        interactive: bool,
     ) -> Result<Self> {
         let client_id = application_id(&client_id)?;
         let authority = authority(tenant)?;
@@ -207,6 +208,10 @@ impl Auth {
                 issued: Instant::now(),
             });
         }
+        ensure!(
+            interactive,
+            "No remembered sign-in for this profile and access mode. Stop the service and run service install in a terminal."
+        );
         let response = http
             .post(format!("{authority}/devicecode"))
             .form(&[("client_id", client_id.as_str()), ("scope", scope)])
@@ -450,6 +455,7 @@ impl Graph {
         folder: &str,
         write: bool,
         remember_in: Option<&Path>,
+        interactive: bool,
     ) -> Result<Self> {
         validate_settings(&client_id, tenant, folder)?;
         let http = Client::builder()
@@ -458,7 +464,14 @@ impl Graph {
             .connect_timeout(Duration::from_secs(15))
             .timeout(Duration::from_secs(600))
             .build()?;
-        let auth = Mutex::new(Auth::login(&http, client_id, tenant, write, remember_in)?);
+        let auth = Mutex::new(Auth::login(
+            &http,
+            client_id,
+            tenant,
+            write,
+            remember_in,
+            interactive,
+        )?);
         let mut graph = Self {
             http,
             auth,

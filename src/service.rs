@@ -1,0 +1,214 @@
+//! A systemd user unit and a stable copy of the client per profile.
+use crate::{
+    Source, mountpoint, separate,
+    settings::{self, Mode, Settings},
+    state_path,
+};
+use anyhow::{Context, Result, ensure};
+use clap::Subcommand;
+use onedrive_fuse::cache::Cache;
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use tempfile::NamedTempFile;
+
+const MARKER: &str = "# Managed by onedrive-fuse service install\n";
+
+#[derive(Subcommand)]
+pub enum Action {
+    /// Check sign-in, install this binary, enable login startup and start now.
+    Install,
+    /// Stop and disable login startup, keeping the profile, keyring and cache.
+    Uninstall,
+    /// Start the installed mount.
+    Start,
+    /// Unmount until the next login or manual start.
+    Stop,
+    /// Remount with updated profile settings.
+    Restart,
+    /// Show systemd unit status and recent messages.
+    Status,
+}
+
+struct Service {
+    unit: String,
+    file: PathBuf,
+    binary: PathBuf,
+}
+
+fn systemctl(args: &[&str]) -> Result<()> {
+    let status = Command::new("systemctl")
+        .args(["--user", "--no-pager"])
+        .args(args)
+        .status()
+        .context("Cannot run systemctl; a systemd user session is required")?;
+    ensure!(
+        status.success(),
+        "systemctl --user {} failed ({status})",
+        args.join(" ")
+    );
+    Ok(())
+}
+
+fn install_file(path: &Path, mode: u32, source: &mut impl io::Read) -> Result<()> {
+    let parent = path.parent().context("Missing installation directory")?;
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(parent)?;
+    let mut tmp = NamedTempFile::new_in(parent)?;
+    io::copy(source, &mut tmp)?;
+    tmp.flush()?;
+    tmp.as_file()
+        .set_permissions(fs::Permissions::from_mode(mode))?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path)?;
+    File::open(parent)?.sync_all()?;
+    Ok(())
+}
+
+impl Service {
+    fn new(profile: Option<&str>) -> Result<Self> {
+        let name = match profile {
+            Some(name) => format!("onedrive-fuse@{name}"),
+            None => "onedrive-fuse".to_owned(),
+        };
+        let unit = format!("{name}.service");
+        Ok(Self {
+            file: settings::config_home()?.join("systemd/user").join(&unit),
+            binary: settings::home()?
+                .join(".local/lib/onedrive-fuse")
+                .join(name),
+            unit,
+        })
+    }
+
+    fn definition(&self, profile: Option<&str>) -> String {
+        // Only a validated profile identifier reaches the unit. All filesystem
+        // paths, options and the public client ID stay in the TOML file.
+        let arg = profile
+            .map(|p| format!(" --profile={p}"))
+            .unwrap_or_default();
+        let binary = self.unit.trim_end_matches(".service");
+        format!(
+            "{MARKER}[Unit]
+Description=OneDrive FUSE mount ({binary})
+After=dbus.socket
+
+[Service]
+Type=exec
+ExecStart=\"%h/.local/lib/onedrive-fuse/{binary}\"{arg} mount --non-interactive
+UnsetEnvironment=ONEDRIVE_CLIENT_ID ONEDRIVE_TENANT ONEDRIVE_FUSE_STATE
+Restart=on-failure
+RestartSec=30s
+KillMode=mixed
+TimeoutStopSec=10min
+UMask=0077
+
+[Install]
+WantedBy=default.target
+"
+        )
+    }
+
+    fn managed(&self) -> Result<bool> {
+        match self.file.symlink_metadata() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e.into()),
+            Ok(meta) => {
+                ensure!(
+                    meta.is_file() && fs::read_to_string(&self.file)?.starts_with(MARKER),
+                    "Refusing to modify an unmanaged unit: {}",
+                    self.file.display()
+                );
+                Ok(true)
+            }
+        }
+    }
+
+    fn install(&self, profile: Option<&str>) -> Result<()> {
+        let managed = self.managed()?;
+        ensure!(
+            managed || !self.binary.try_exists()?,
+            "Refusing to replace an unmanaged executable: {}",
+            self.binary.display()
+        );
+        let settings = Settings::load(&settings::path(profile)?)?;
+        let path = settings
+            .mountpoint
+            .as_deref()
+            .context("Run setup first; the service needs a saved mountpoint")?;
+        ensure!(
+            settings.local.is_some() || settings.remember,
+            "The OneDrive service requires remember = true. Run setup to enable keyring sign-in."
+        );
+        let mount = mountpoint::prepare(path)
+            .context("Stop any existing mount before installing or updating the service")?;
+        onedrive_fuse::logging::init(false, settings.log_file.as_deref())?;
+        let state = state_path(settings.state.clone(), profile)?;
+        // Complete any device-code flow here in the terminal and verify that
+        // the drive matches the cache before systemd runs unattended.
+        {
+            let cache = Cache::open(&state, u64::from(settings.cache_mib) * 1024 * 1024)?;
+            let state = state.canonicalize()?;
+            separate(&mount, &state)?;
+            let drive = Source::default().connect(
+                &settings,
+                &state,
+                Some(&mount),
+                settings.mode != Mode::ReadOnly,
+            )?;
+            cache.bind(&*drive)?;
+        }
+        install_file(&self.file, 0o600, &mut self.definition(profile).as_bytes())?;
+        install_file(
+            &self.binary,
+            0o700,
+            &mut File::open(std::env::current_exe()?)?,
+        )?;
+        systemctl(&["daemon-reload"])?;
+        systemctl(&["enable", "--now", &self.unit])?;
+        println!(
+            "Enabled {} for this user. Check startup with systemctl --user status {}",
+            self.unit, self.unit
+        );
+        Ok(())
+    }
+}
+
+impl Action {
+    pub fn run(self, profile: Option<&str>) -> Result<()> {
+        let service = Service::new(profile)?;
+        if matches!(self, Self::Install) {
+            return service.install(profile);
+        }
+        ensure!(
+            service.managed()?,
+            "{} is not installed; run service install first",
+            service.unit
+        );
+        let action = match self {
+            Self::Install => unreachable!(),
+            Self::Uninstall => {
+                systemctl(&["disable", "--now", &service.unit])?;
+                fs::remove_file(&service.file)?;
+                if service.binary.try_exists()? {
+                    fs::remove_file(&service.binary)?;
+                }
+                systemctl(&["daemon-reload"])?;
+                println!(
+                    "Removed {}. Configuration, credentials and cache are unchanged.",
+                    service.unit
+                );
+                return Ok(());
+            }
+            Self::Start => "start",
+            Self::Stop => "stop",
+            Self::Restart => "restart",
+            Self::Status => "status",
+        };
+        systemctl(&[action, &service.unit])
+    }
+}

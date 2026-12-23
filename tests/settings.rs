@@ -56,10 +56,99 @@ fn unsafe_or_misspelled_settings_fail_closed() -> Result<()> {
     fs::create_dir_all(path.parent().unwrap())?;
     for contents in ["mod = 'write'", "mode = 'rw'", "mountpoint = 'relative'"] {
         fs::write(&path, contents)?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
         assert!(!client(home).arg("status").output()?.status.success());
     }
     fs::write(&path, "mode = 'write'")?;
     fs::set_permissions(&path, fs::Permissions::from_mode(0o666))?;
     assert!(!client(home).arg("status").output()?.status.success());
+    Ok(())
+}
+
+#[test]
+fn service_refuses_unattended_device_login_or_an_unmanaged_unit() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let home = tmp.path();
+    let path = home.join("config/onedrive-fuse/profiles/personal.toml");
+    fs::create_dir_all(path.parent().unwrap())?;
+    fs::create_dir(home.join("mnt"))?;
+    fs::write(
+        &path,
+        "mountpoint = '~/mnt'\nclient_id = '00001111-aaaa-2222-bbbb-3333cccc4444'\n",
+    )?;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+    let install = client(home).args(["service", "install"]).output()?;
+    assert!(!install.status.success());
+    assert!(String::from_utf8_lossy(&install.stderr).contains("remember = true"));
+    let run = client(home).args(["mount", "--non-interactive"]).output()?;
+    assert!(!run.status.success());
+    assert!(String::from_utf8_lossy(&run.stderr).contains("No remembered sign-in"));
+    let unit = home.join("config/systemd/user/onedrive-fuse@personal.service");
+    fs::create_dir_all(unit.parent().unwrap())?;
+    fs::write(&unit, "# existing unit")?;
+    for command in ["install", "uninstall"] {
+        let out = client(home).args(["service", command]).output()?;
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("unmanaged unit"));
+        assert_eq!(fs::read_to_string(&unit)?, "# existing unit");
+    }
+    Ok(())
+}
+
+#[test]
+fn user_service_installs_and_removes_only_its_own_files() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let home = tmp.path();
+    let config = home.join("config/onedrive-fuse/profiles/personal.toml");
+    fs::create_dir_all(config.parent().unwrap())?;
+    fs::create_dir(home.join("mnt with spaces"))?;
+    fs::create_dir(home.join("remote"))?;
+    fs::write(
+        &config,
+        "mountpoint = '~/mnt with spaces'\nlocal = '~/remote'\nmode = 'write-back'\n",
+    )?;
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o600))?;
+    let systemctl = home.join("systemctl");
+    fs::write(&systemctl, "#!/bin/sh\necho \"$@\" >> \"$HOME/calls\"\n")?;
+    fs::set_permissions(&systemctl, fs::Permissions::from_mode(0o700))?;
+    let action = |name| -> Result<()> {
+        let output = client(home)
+            .env("PATH", home)
+            .args(["service", name])
+            .output()?;
+        anyhow::ensure!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(())
+    };
+    action("install")?;
+    let unit = home.join("config/systemd/user/onedrive-fuse@personal.service");
+    let binary = home.join(".local/lib/onedrive-fuse/onedrive-fuse@personal");
+    let contents = fs::read_to_string(&unit)?;
+    assert!(contents.contains("--profile=personal mount --non-interactive"));
+    assert!(contents.contains("WantedBy=default.target"));
+    assert!(!contents.contains("mnt with spaces"));
+    assert_eq!(binary.metadata()?.mode() & 0o777, 0o700);
+    assert!(
+        Command::new(&binary)
+            .arg("--version")
+            .output()?
+            .status
+            .success()
+    );
+    action("stop")?;
+    action("restart")?;
+    action("uninstall")?;
+    let calls = fs::read_to_string(home.join("calls"))?;
+    assert!(calls.contains("--user --no-pager enable --now onedrive-fuse@personal.service"));
+    assert!(calls.contains("--user --no-pager disable --now onedrive-fuse@personal.service"));
+    assert!(!unit.exists() && !binary.exists());
+    assert!(config.exists());
+    assert!(
+        home.join(".local/state/onedrive-fuse/profiles/personal/index.sqlite")
+            .exists()
+    );
     Ok(())
 }

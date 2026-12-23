@@ -43,6 +43,87 @@ target/debug/onedrive-fuse --state "$demo/state" status
 The local backend uses a trusted test directory and skips symlinks. Changes
 affect that directory. Keep it separate from the mount and state directories.
 
+## Set up once and start on login
+
+With a Microsoft application ID (see [Connect to OneDrive](#connect-to-onedrive)),
+close files and stop any existing mount of this profile. Run the wizard as
+your usual desktop user:
+
+```sh
+target/debug/onedrive-fuse --profile personal setup
+```
+
+Press Enter to accept a default. For a personal account signed in through
+`common`, keep that tenant. Select `read-only`, `write` (synchronous uploads)
+or `write-back` (background uploads). Choose **yes** to remember sign-in in
+the desktop keyring and **yes** to install the service. The installer checks
+sign-in in your terminal, starts the mount immediately and enables it for
+future logins. It needs a systemd user session and an unlocked Secret Service
+keyring. No `sudo` or system-wide unit is needed.
+
+If you skip the service, mount in the foreground with
+`target/debug/onedrive-fuse --profile personal mount`. To enable login
+startup later, stop the foreground mount and run `service install`.
+
+```sh
+target/debug/onedrive-fuse --profile personal service install
+target/debug/onedrive-fuse --profile personal service status
+target/debug/onedrive-fuse --profile personal status          # unsynced files
+target/debug/onedrive-fuse --profile personal service restart
+target/debug/onedrive-fuse --profile personal service stop
+target/debug/onedrive-fuse --profile personal service start
+journalctl --user -u onedrive-fuse@personal.service -e
+```
+
+`service stop` stops the current mount. `service uninstall` stops it,
+disables login startup and removes only the generated unit and its executable.
+Your config, cache, pending edits and keyring entries remain. The installer
+copies the running binary to `~/.local/lib/onedrive-fuse/onedrive-fuse@personal`
+so removing `target/` won't break startup. To upgrade, run `service stop`
+and then `service install` using the new binary. For a CLI on your PATH,
+you can also use `cargo install --locked --path .`.
+
+At login the service retries failures every 30 seconds, for example while
+waiting for networking or the keyring. It never starts an interactive login.
+If a saved sign-in expires or you change access mode, stop the service,
+use `logout` if needed, then run `service install` again. Check `service
+status` and the journal if the mount doesn't appear. The journal can include
+paths in error messages.
+
+### Profile configuration
+
+The wizard writes `~/.config/onedrive-fuse/profiles/personal.toml` (mode
+0600). A second profile such as `work` gets its own file, cache, sign-in and
+service; choose a different mount directory. Without `--profile`, the file is
+`~/.config/onedrive-fuse/config.toml` and the unit is `onedrive-fuse.service`.
+An absolute `XDG_CONFIG_HOME` replaces `~/.config`, including for the
+`systemd/user` unit directory.
+
+```toml
+client_id = "YOUR-APPLICATION-CLIENT-ID"
+tenant = "common"
+folder = "/"
+mountpoint = "~/OneDriveMount"
+remember = true
+mode = "write-back"
+cache_mib = 1024
+ttl = 15
+verbose = false
+log_file = "~/onedrive-fuse.log"  # optional
+```
+
+Use absolute local paths or `~/...`. Optional `state` sets the base directory
+before `profiles/<name>` is appended. Keep passwords, client secrets and
+tokens out of this file. Editing the file takes effect on the next mount or
+`service restart`. Rerunning setup rewrites it after confirmation.
+
+For foreground commands, explicit arguments override environment values,
+which override TOML defaults. `mount --read-only` temporarily disables writes;
+`mount --write` selects synchronous uploads and `mount --write --write-back`
+selects background uploads. `--no-remember` skips the keyring. An explicit
+`--local` test mount ignores the profile's TOML settings. Services use the saved
+profile, independent of shell flags and `ONEDRIVE_*` environment overrides.
+
 ## Connect to OneDrive
 
 1. Register a public client application in Microsoft Entra. To use both a
@@ -62,7 +143,7 @@ affect that directory. Keep it separate from the mount and state directories.
 ```sh
 read -rp 'Application (client) ID: ' ONEDRIVE_CLIENT_ID
 export ONEDRIVE_CLIENT_ID
-export ONEDRIVE_TENANT=consumers    # personal OneDrive
+export ONEDRIVE_TENANT=common       # select the personal account at sign-in
 mkdir -p "$HOME/OneDriveMount"
 target/debug/onedrive-fuse --profile personal-test mount "$HOME/OneDriveMount" --folder /FuseTest
 ```
@@ -97,7 +178,7 @@ Use separate names, directories and terminals to mount both accounts:
 ```sh
 mkdir -p "$HOME/OneDrivePersonal" "$HOME/OneDriveWork"
 target/debug/onedrive-fuse --profile personal mount "$HOME/OneDrivePersonal" \
-    --tenant consumers --remember
+    --tenant common --remember
 ```
 
 ```sh

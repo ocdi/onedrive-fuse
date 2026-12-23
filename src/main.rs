@@ -1,4 +1,5 @@
 mod mountpoint;
+mod service;
 mod settings;
 
 use anyhow::{Context, Result, ensure};
@@ -40,6 +41,9 @@ struct Cli {
 enum Command {
     /// Configure this profile interactively.
     Setup,
+    /// Manage this profile's systemd user service.
+    #[command(subcommand)]
+    Service(service::Action),
     /// Mount in the foreground. Unmount with fusermount3 -u MOUNTPOINT.
     Mount {
         mountpoint: Option<PathBuf>,
@@ -73,8 +77,11 @@ enum Command {
     },
 }
 
-#[derive(Args)]
+#[derive(Args, Default)]
 struct Source {
+    /// Services must never send a device login challenge to the journal.
+    #[arg(long, hide = true)]
+    non_interactive: bool,
     /// Reuse this profile's sign-in via the desktop Secret Service keyring.
     #[arg(long, conflicts_with = "local")]
     remember: bool,
@@ -150,14 +157,30 @@ impl Source {
                 folder,
                 write,
                 ((self.remember || settings.remember) && !self.no_remember).then_some(state),
+                !self.non_interactive,
             )?))
         }
     }
 }
 
+fn state_path(base: Option<PathBuf>, profile: Option<&str>) -> Result<PathBuf> {
+    let mut state = match base {
+        Some(path) => path,
+        None => settings::home()?.join(".local/state/onedrive-fuse"),
+    };
+    if let Some(profile) = profile {
+        state = state.join("profiles").join(profile);
+    }
+    Ok(state)
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    let path = settings::path(cli.profile.as_deref())?;
+    let profile = cli.profile.as_deref();
+    if let Command::Service(action) = cli.command {
+        return action.run(profile);
+    }
+    let path = settings::path(profile)?;
     // Explicit local test mounts must never inherit a real profile's write access.
     let mut settings = match &cli.command {
         Command::Mount { source, .. } | Command::Sync(source) if source.local.is_some() => {
@@ -169,21 +192,26 @@ fn main() -> Result<()> {
         if let Some(state) = cli.state {
             settings.state = Some(std::path::absolute(state)?);
         }
-        return settings.setup(&path);
+        settings.setup(&path)?;
+        if settings.remember
+            && settings::confirm("Install and start a systemd user service at login", false)?
+        {
+            return service::Action::Install.run(profile);
+        }
+        let arg = profile
+            .map(|p| format!(" --profile {p}"))
+            .unwrap_or_default();
+        println!("To mount: onedrive-fuse{arg} mount");
+        return Ok(());
     }
+    let use_log = matches!(cli.command, Command::Mount { .. } | Command::Sync(_));
     onedrive_fuse::logging::init(
-        cli.verbose || settings.verbose,
-        cli.log_file.as_deref().or(settings.log_file.as_deref()),
+        cli.verbose || (use_log && settings.verbose),
+        cli.log_file
+            .as_deref()
+            .or(settings.log_file.as_deref().filter(|_| use_log)),
     )?;
-    let mut state = match cli.state.or_else(|| settings.state.clone()) {
-        Some(path) => path,
-        None => std::env::home_dir()
-            .context("Set --state")?
-            .join(".local/state/onedrive-fuse"),
-    };
-    if let Some(profile) = cli.profile {
-        state = state.join("profiles").join(profile);
-    }
+    let state = state_path(cli.state.or_else(|| settings.state.clone()), profile)?;
     let limit = u64::from(cli.cache_mib.unwrap_or(settings.cache_mib)) * 1024 * 1024;
     if matches!(cli.command, Command::Status) {
         let edits = match Cache::open(&state, limit) {
@@ -208,7 +236,7 @@ fn main() -> Result<()> {
                 "Removed saved sign-in for this profile. Cached files and unsynced edits are unchanged."
             );
         }
-        Command::Setup | Command::Status => unreachable!(),
+        Command::Setup | Command::Status | Command::Service(_) => unreachable!(),
         Command::Rescue { path, destination } => {
             cache.rescue(&path, &destination)?;
             println!("Saved {path:?} to {destination:?}");
