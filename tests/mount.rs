@@ -7,13 +7,23 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
-const BIN: &str = env!("CARGO_BIN_EXE_onedrive-fuse");
+// --state isolates the cache, but offline mounts still load the profile,
+// including its log path and local-only rules. Keep those in the fixture too.
+fn client(root: &Path) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_onedrive-fuse"));
+    cmd.env("HOME", root)
+        .env("XDG_CONFIG_HOME", root.join("config"))
+        .env_remove("ONEDRIVE_FUSE_STATE")
+        .env_remove("ONEDRIVE_TENANT")
+        .env_remove("ONEDRIVE_CLIENT_ID");
+    cmd
+}
 
 #[test]
 fn named_profiles_do_not_share_state() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     for name in ["personal", "work"] {
-        let result = Command::new(BIN)
+        let result = client(tmp.path())
             .arg("--state")
             .arg(tmp.path())
             .args(["--profile", name, "status"])
@@ -27,7 +37,7 @@ fn named_profiles_do_not_share_state() -> Result<()> {
                 .exists()
         );
     }
-    let invalid = Command::new(BIN)
+    let invalid = client(tmp.path())
         .arg("--state")
         .arg(tmp.path())
         .args(["--profile", "../outside", "status"])
@@ -75,7 +85,7 @@ fn start_cached(root: &Path) -> Result<Session> {
 
 fn start_config(root: &Path, write: bool, ttl: &str, write_back: bool) -> Result<Session> {
     let mount = root.join("mnt");
-    let mut cmd = Command::new(BIN);
+    let mut cmd = client(root);
     cmd.arg("--state")
         .arg(root.join("state"))
         .arg("--log-file")
@@ -139,12 +149,8 @@ fn saved_profile_mount_and_read_only_override() -> Result<()> {
     )?;
     fs::set_permissions(&profile, fs::Permissions::from_mode(0o600))?;
     let mount = |flags: &[&str]| {
-        let mut cmd = Command::new(BIN);
-        cmd.env("HOME", home)
-            .env("XDG_CONFIG_HOME", home.join("config"))
-            .env_remove("ONEDRIVE_FUSE_STATE")
-            .args(["--profile", "demo", "mount"])
-            .args(flags);
+        let mut cmd = client(home);
+        cmd.args(["--profile", "demo", "mount"]).args(flags);
         start_command(cmd, home.join("mnt"))
     };
     {
@@ -165,7 +171,7 @@ fn saved_profile_mount_and_read_only_override() -> Result<()> {
 }
 
 fn status(root: &Path) -> Result<String> {
-    let out = Command::new(BIN)
+    let out = client(root)
         .arg("--state")
         .arg(root.join("state"))
         .arg("status")
@@ -204,11 +210,8 @@ fn local_only_trees_survive_policy_changes_and_cache_clear() -> Result<()> {
     fs::create_dir_all(root.join("remote/old/target"))?;
     fs::write(root.join("remote/old/target/existing"), "cloud")?;
     let cmd = |args: &[&str]| {
-        let mut cmd = Command::new(BIN);
-        cmd.env("HOME", root)
-            .env("XDG_CONFIG_HOME", root.join("config"))
-            .env_remove("ONEDRIVE_FUSE_STATE")
-            .args(args);
+        let mut cmd = client(root);
+        cmd.args(args);
         cmd
     };
     let out = cmd(&["preview", "project/target/out", "/build/", "/x.tmp"]).output()?;
@@ -300,7 +303,7 @@ fn pin_offline_edit_reconnect_and_unpin() -> Result<()> {
     fs::create_dir(remote.join("docs"))?;
     fs::write(remote.join("docs/a"), "before")?;
     let command = || {
-        let mut cmd = Command::new(BIN);
+        let mut cmd = client(root);
         cmd.arg("--state")
             .arg(root.join("state"))
             .args(["--cache-mib", "0"]);
@@ -362,7 +365,7 @@ fn offline_conflict_preserves_both_versions_after_clear_and_rescue() -> Result<(
     let remote = root.join("remote");
     let mount = root.join("mnt");
     let cmd = |args: &[&str]| {
-        let mut c = Command::new(BIN);
+        let mut c = client(root);
         c.arg("--state").arg(&state).args(args);
         c
     };
@@ -441,7 +444,7 @@ fn write_back_combines_editor_saves_and_drains_on_exit() -> Result<()> {
     {
         let _session = start_cached(root)?;
         let cancelled = root.join("mnt/.cancel");
-        let details = Command::new(BIN)
+        let details = client(root)
             .arg("--state")
             .arg(root.join("state"))
             .args(["status", "--details"])
@@ -592,7 +595,7 @@ fn restart_disconnected_mount() -> Result<()> {
     assert_eq!(fs::read_to_string(mount.join("notes"))?, "test");
 
     // A second client with a different state directory must not detach it.
-    let second = Command::new(BIN)
+    let second = client(root)
         .arg("--state")
         .arg(root.join("second"))
         .arg("mount")
@@ -738,7 +741,7 @@ fn kernel_mount() -> Result<()> {
         assert_eq!(fs::read_to_string(r.join("dir/new"))?, "hello");
     }
     let saved = root.join("saved");
-    let status = Command::new(BIN)
+    let status = client(root)
         .arg("--state")
         .arg(state)
         .args(["rescue", "/notes"])
