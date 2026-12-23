@@ -5,4 +5,5 @@ pub mod credentials;
 pub mod drive;
 pub mod fs;
 pub mod graph;
+pub mod shutdown;
 mod writeback;

@@ -401,6 +401,7 @@ fn graph_error(status: StatusCode, body: &Value) -> anyhow::Error {
 // Signed transfer URLs are credentials. Suppress them in errors, and use
 // separate requests without Authorization for the actual file bytes.
 fn send(operation: &'static str, request: RequestBuilder) -> Result<Response> {
+    event!("graph operation={operation} started");
     let start = Instant::now();
     let response = request
         .send()

@@ -269,6 +269,7 @@ fn write_back_combines_editor_saves_and_drains_on_exit() -> Result<()> {
     assert_eq!(status(root)?, "0 unsynced file(s)\n");
     let events = fs::read_to_string(root.join("events.log"))?;
     assert_eq!(events.matches("upload committed").count(), 1);
+    assert!(events.contains("OneDrive stopped: 0 unsynced files"));
     assert!(events.contains("write-back creation cancelled"));
     assert_eq!(events.matches("write-back retargeted").count(), 2);
     Ok(())
@@ -337,6 +338,8 @@ fn write_back_preserves_remote_and_local_versions_on_conflict() -> Result<()> {
     }
     assert!(status(root)?.contains("conflict"));
     assert_eq!(fs::read(&remote)?, b"remote change");
+    let log = fs::read_to_string(root.join("events.log"))?;
+    assert!(log.contains("OneDrive stopped: 1 unsynced file(s) remain"));
     Ok(())
 }
 
@@ -404,6 +407,61 @@ fn interrupt_unmounts_before_exiting() -> Result<()> {
     }
     assert!(session.child.wait()?.success());
     assert!(!session.mount.join("notes").try_exists()?);
+    let log = fs::read_to_string(root.join("events.log"))?;
+    assert!(log.contains("requesting unmount"));
+    assert!(log.contains("FUSE disconnected"));
+    assert!(log.contains("OneDrive stopped: 0 unsynced files"));
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires /dev/fuse and fusermount3"]
+fn shutdown_reports_detached_working_directory_and_open_file() -> Result<()> {
+    let tmp = write_back_fixture()?;
+    let root = tmp.path();
+    let mut session = start_cached(root)?;
+    let reader = File::open(session.mount.join("notes"))?;
+    // Keep a second process inside the mount until we close its stdin.
+    let mut holder = Command::new("cat")
+        .current_dir(&session.mount)
+        .stdin(std::process::Stdio::piped())
+        .spawn()?;
+    assert!(
+        Command::new("kill")
+            .arg("-TERM")
+            .arg(session.child.id().to_string())
+            .status()?
+            .success()
+    );
+    let start = Instant::now();
+    let report = loop {
+        let log = fs::read_to_string(root.join("events.log"))?;
+        if (log.contains("working directory;") && log.contains("open file or directory;"))
+            || start.elapsed() > Duration::from_secs(8)
+        {
+            break log;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(session.child.try_wait()?.is_none());
+    drop(reader);
+    assert!(holder.wait()?.success());
+    assert!(report.contains(&format!("PID {}", holder.id())), "{report}");
+    assert!(
+        report.contains(&format!("PID {}", std::process::id())),
+        "{report}"
+    );
+    assert!(report.contains("cd ~"));
+    assert!(!report.contains("notes"));
+    let start = Instant::now();
+    while session.child.try_wait()?.is_none() {
+        ensure!(
+            start.elapsed() < Duration::from_secs(5),
+            "Still waiting after handles closed"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(session.child.wait()?.success());
     Ok(())
 }
 

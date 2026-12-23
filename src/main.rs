@@ -303,15 +303,7 @@ fn main() -> Result<()> {
                 mount.display(),
                 if write { "read/write" } else { "read-only" }
             );
-            let mut session = fuser::Session::new(fs, mount, &config)?;
-            let mut unmount = session.unmount_callable();
-            // ctrlc runs this callback on a dedicated thread, outside the signal handler.
-            ctrlc::set_handler(move || {
-                if let Err(e) = unmount.unmount() {
-                    eprintln!("Could not unmount OneDrive: {e}");
-                }
-            })?;
-            session.run()?;
+            onedrive_fuse::shutdown::run(fs, &mount, &config)?;
         }
     }
     Ok(())

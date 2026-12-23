@@ -155,8 +155,17 @@ terminal, inspect `$HOME/OneDriveMount` and unmount when done:
 fusermount3 -u "$HOME/OneDriveMount"
 ```
 
-Close open files before unmounting. The foreground client also handles
-Ctrl+C, SIGTERM and SIGHUP by asking FUSE to unmount. A crash or `SIGKILL`
+Close open files and move any shells out of the mount (`cd ~`) before
+unmounting. Ctrl+C, SIGTERM and SIGHUP request a graceful unmount.
+Linux can detach the mount while another process still holds it open.
+The client reports shutdown progress on stderr and in the configured log,
+including a final count of unsynced files. For a long wait it reports after
+two seconds, then every ten seconds. Press Ctrl+C again for an update.
+When possible it identifies processes owned by your user that have a
+working directory or open handle on the mount, using Linux `/proc`.
+Release those handles and the client will finish automatically.
+
+A crash or `SIGKILL`
 can leave a disconnected mount (`Transport endpoint is not connected`,
 error 107). Run the mount command again with the same directory. The
 client checks `/proc/self/mountinfo` and detaches a disconnected
@@ -242,7 +251,8 @@ since its absolute location identifies the keyring entries.
 Use `-v` for timestamped diagnostic events on stderr, or
 `--log-file "$HOME/onedrive-fuse.log"` to append them to a private file
 (0600). Events include the operation, HTTP status and timing, Graph error
-codes, cache activity and upload outcomes. The log file excludes file paths,
+codes, cache activity and upload outcomes. Shutdown diagnostics can include
+process names, PIDs and terminal numbers. The log file excludes file paths,
 HTTP bodies, URLs and sign-in codes. The terminal separately displays the
 interactive device code and may print file paths and Graph messages. Avoid
 redirecting all stderr to a shared log. Log files do not rotate automatically.

@@ -57,6 +57,18 @@ pub(crate) fn record(message: Arguments<'_>) {
     }
 }
 
+/// Show lifecycle messages even in quiet mode, without duplicating verbose output.
+pub(crate) fn progress(message: Arguments<'_>) {
+    if !LOG.get().is_some_and(|log| log.verbose) {
+        let _ = writeln!(std::io::stderr().lock(), "{message}");
+    }
+    record(message);
+}
+
+macro_rules! progress {
+    ($($arg:tt)*) => { $crate::logging::progress(format_args!($($arg)*)) };
+}
+
 macro_rules! event {
     ($($arg:tt)*) => { $crate::logging::record(format_args!($($arg)*)) };
 }

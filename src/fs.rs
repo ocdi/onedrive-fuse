@@ -114,7 +114,8 @@ impl Index {
 pub struct Mount {
     uploads: Option<WriteBack>,
     drive: Arc<dyn Drive>,
-    cache: Arc<Cache>,
+    pub(crate) cache: Arc<Cache>,
+    pub(crate) shutdown: Option<std::sync::mpsc::Sender<crate::shutdown::Event>>,
     // Normal FUSE requests share this lock. A rename/unlink must change the
     // drive, journal paths and inode index without a concurrent open or flush.
     namespace: Arc<RwLock<()>>,
@@ -136,6 +137,7 @@ impl Mount {
         index.register("/".into());
         Ok(Self {
             uploads: None,
+            shutdown: None,
             drive: drive.into(),
             cache: Arc::new(cache),
             namespace: Arc::new(RwLock::new(())),
@@ -730,6 +732,12 @@ fn empty(reply: ReplyEmpty, result: Result<()>) {
 }
 
 impl Filesystem for Mount {
+    fn destroy(&self) {
+        if let Some(tx) = &self.shutdown {
+            let _ = tx.send(crate::shutdown::Event::Disconnected);
+        }
+    }
+
     fn init(&mut self, _: &Request, config: &mut KernelConfig) -> io::Result<()> {
         let _ = config.add_capabilities(InitFlags::FUSE_ATOMIC_O_TRUNC);
         if let Some(uploads) = &self.uploads {

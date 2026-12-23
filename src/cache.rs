@@ -171,6 +171,17 @@ impl Cache {
         Self::list_pending(&self.db.lock())
     }
 
+    /// Read a shutdown snapshot without waiting for the journal writer.
+    pub(crate) fn shutdown_counts(&self) -> Result<(i64, i64, i64)> {
+        let db = self.lookup.try_lock().context("Lookup busy")?;
+        Ok(db.query_row(
+            "SELECT count(*), count(*) FILTER (WHERE state='queued'),
+                    count(*) FILTER (WHERE state='pending')
+             FROM files WHERE state!='clean'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?)
+    }
     /// Inspect a live mount without acquiring the writer lock or running recovery.
     pub fn live_status(root: &Path) -> Result<Vec<Entry>> {
         let db = Connection::open_with_flags(
