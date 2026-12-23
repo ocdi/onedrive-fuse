@@ -1,0 +1,392 @@
+//! No filenames in notifications or tray actions. Only fetch details on
+//! request, directly from the selected mount's private control socket.
+use crate::{
+    Action, Event, Sender,
+    conflict_protocol::{Choice, Conflict, Reply, Request, send},
+    profiles::{Profile, Snapshot},
+};
+use anyhow::{Context, Result, bail};
+use gtk::{Dialog, ResponseType, gio, glib, prelude::*};
+use std::path::PathBuf;
+
+pub fn register(app: &gtk::Application, events: &Sender) {
+    let action = gio::SimpleAction::new("review-conflicts", Some(glib::VariantTy::STRING));
+    let events = events.clone();
+    action.connect_activate(move |_, target| {
+        if let Some(name) = target.and_then(|t| t.str()) {
+            let profile = (!name.is_empty()).then(|| name.to_owned());
+            let _ = events.try_send(Event::Action(Action::Conflicts(profile)));
+        }
+    });
+    app.add_action(&action);
+}
+
+fn notification_id(p: &Profile) -> String {
+    format!("conflicts:{}", p.name.as_deref().unwrap_or(""))
+}
+
+pub fn notify(app: &gtk::Application, old: &Snapshot, new: &Snapshot) {
+    for p in &old.profiles {
+        if p.conflicts > 0
+            && !new
+                .profiles
+                .iter()
+                .any(|n| n.name == p.name && n.conflicts > 0)
+        {
+            app.withdraw_notification(&notification_id(p));
+        }
+    }
+    for p in &new.profiles {
+        let before = old.profiles.iter().find(|o| o.name == p.name);
+        if p.conflicts == 0 || before.is_some_and(|o| o.conflicts >= p.conflicts) {
+            continue;
+        }
+        let notification = gio::Notification::new("OneDrive needs your attention");
+        let noun = if p.conflicts == 1 {
+            "conflict"
+        } else {
+            "conflicts"
+        };
+        notification.set_body(Some(&format!(
+            "{} · {} {noun} to review",
+            p.label(),
+            p.conflicts
+        )));
+        let target = p.name.as_deref().unwrap_or("").to_variant();
+        notification.set_default_action_and_target_value("app.review-conflicts", Some(&target));
+        notification.add_button_with_target_value("Review", "app.review-conflicts", Some(&target));
+        app.send_notification(Some(&notification_id(p)), &notification);
+    }
+}
+
+async fn request(state: PathBuf, req: Request) -> Result<Reply> {
+    gio::spawn_blocking(move || send(&state, &req))
+        .await
+        .map_err(|_| anyhow::anyhow!("Could not contact the mount"))?
+}
+
+fn text(body: &gtk::Box, value: &str, class: &str) -> gtk::Label {
+    let label = gtk::Label::new(Some(value));
+    label.add_css_class(class);
+    label.set_wrap(true);
+    label.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+    label.set_max_width_chars(58);
+    label.set_xalign(0.);
+    body.append(&label);
+    label
+}
+
+// Show control characters literally, including newlines in a filename.
+fn path(name: &str) -> String {
+    name.chars().flat_map(char::escape_debug).collect()
+}
+
+fn descriptions(file: &Conflict) -> (String, String) {
+    let local = match &file.source {
+        Some(from) => format!("Moving from {}", path(from)),
+        None => "Your cached edit".to_owned(),
+    };
+    let remote = match file.overwrite_size {
+        Some(size) => format!("OneDrive version · {}", glib::format_size(size)),
+        None => "Overwrite unavailable. Keep both to use a new name.".to_owned(),
+    };
+    (
+        format!("{local} · {}", glib::format_size(file.size)),
+        remote,
+    )
+}
+
+async fn confirm(parent: &Dialog, files: &[Conflict]) -> bool {
+    let dialog = Dialog::builder()
+        .transient_for(parent)
+        .modal(true)
+        .destroy_with_parent(true)
+        .title("Confirm overwrite")
+        .default_width(460)
+        .build();
+    let body = dialog.content_area();
+    body.set_spacing(12);
+    body.set_margin_top(18);
+    body.set_margin_bottom(18);
+    body.set_margin_start(18);
+    body.set_margin_end(18);
+    let question = if files.len() == 1 {
+        "Replace this OneDrive file?".to_owned()
+    } else {
+        format!("Replace these {} OneDrive files?", files.len())
+    };
+    text(&body, &question, "title-3");
+    text(
+        &body,
+        "This replaces the listed versions with your incoming files. A newer change will cause another conflict.",
+        "body",
+    );
+    let names = files
+        .iter()
+        .map(|f| path(&f.path))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let label = gtk::Label::new(Some(&names));
+    label.set_xalign(0.);
+    label.set_wrap(true);
+    label.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+    body.append(
+        &gtk::ScrolledWindow::builder()
+            .child(&label)
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .propagate_natural_height(true)
+            .max_content_height(220)
+            .build(),
+    );
+    dialog.add_button("Cancel", ResponseType::Cancel);
+    dialog
+        .add_button("Overwrite", ResponseType::Accept)
+        .add_css_class("destructive-action");
+    dialog.set_default_response(ResponseType::Cancel);
+    let accepted = dialog.run_future().await == ResponseType::Accept;
+    dialog.close();
+    accepted
+}
+
+async fn review(dialog: &Dialog, state: Option<PathBuf>, events: &Sender) -> Result<()> {
+    let state =
+        state.context("Start the profile in online write-back mode, then review conflicts.")?;
+    let body = dialog.content_area();
+    let heading = text(&body, "Checking current OneDrive versions…", "heading");
+    dialog.present();
+    let Reply::Review { files, manual } = request(state.clone(), Request::Review).await? else {
+        bail!("Could not read current OneDrive versions. Check the connection and try again.");
+    };
+    if !dialog.is_visible() {
+        return Ok(());
+    }
+    let name = text(&body, "", "title-3");
+    name.set_selectable(true);
+    let incoming = text(&body, "", "body");
+    let remote = text(&body, "", "body");
+    let sibling = text(&body, "", "dim-label");
+    if manual > 0 {
+        text(
+            &body,
+            &format!(
+                "{manual} other item(s) need manual recovery. Check onedrive-fuse status before making changes."
+            ),
+            "warning",
+        );
+    }
+    if files.is_empty() {
+        heading.set_text(if manual > 0 {
+            "Manual recovery required"
+        } else {
+            "No file conflicts remain"
+        });
+        dialog.add_button("Close", ResponseType::Close);
+        dialog.run_future().await;
+        return Ok(());
+    }
+    let all = gtk::CheckButton::new();
+    body.append(&all);
+    dialog.add_button("Later", ResponseType::Cancel);
+    let skip = dialog.add_button("Skip", ResponseType::Reject);
+    let overwrite = dialog.add_button("Overwrite…", ResponseType::Other(1));
+    overwrite.add_css_class("destructive-action");
+    dialog
+        .add_button("Keep both", ResponseType::Accept)
+        .add_css_class("suggested-action");
+    dialog.set_default_response(ResponseType::Accept);
+    let mut index = 0;
+    while let Some(file) = files.get(index) {
+        let remaining = &files[index..];
+        heading.set_text(&format!("Conflict {} of {}", index + 1, files.len()));
+        name.set_text(&path(&file.path));
+        let (ours, theirs) = descriptions(file);
+        incoming.set_text(&ours);
+        remote.set_text(&theirs);
+        sibling.set_text(&format!(
+            "Keep both saves your file as {}",
+            path(&file.alternative)
+        ));
+        skip.set_visible(remaining.len() > 1);
+        all.set_visible(remaining.len() > 1);
+        all.set_active(false);
+        all.set_label(Some(&format!(
+            "Apply to all {} remaining files in this review",
+            remaining.len()
+        )));
+        let one_allowed = file.overwrite_size.is_some();
+        let all_allowed = remaining.iter().all(|f| f.overwrite_size.is_some());
+        overwrite.set_sensitive(one_allowed);
+        let button = overwrite.clone();
+        let handler = all.connect_toggled(move |all| {
+            button.set_sensitive(if all.is_active() {
+                all_allowed
+            } else {
+                one_allowed
+            });
+            button.set_tooltip_text((all.is_active() && !all_allowed).then_some(
+                "Some files have no safe overwrite target. Review them individually or keep both.",
+            ));
+        });
+        let response = dialog.run_future().await;
+        all.disconnect(handler);
+        overwrite.set_tooltip_text(None);
+        let choice = match response {
+            ResponseType::Reject => {
+                index += 1;
+                continue;
+            }
+            ResponseType::Accept => Choice::KeepBoth,
+            ResponseType::Other(1) => Choice::Overwrite,
+            _ => break,
+        };
+        let selected = if all.is_active() {
+            remaining
+        } else {
+            &remaining[..1]
+        };
+        if choice == Choice::Overwrite {
+            if selected.iter().any(|f| f.overwrite_size.is_none()) {
+                bail!(
+                    "Some files cannot be overwritten. Review them individually or choose Keep both."
+                );
+            }
+            if !confirm(dialog, selected).await {
+                continue;
+            }
+        }
+        let tickets = selected.iter().map(|f| f.ticket.clone()).collect();
+        dialog.set_sensitive(false);
+        let result = request(state.clone(), Request::Apply { tickets, choice }).await;
+        dialog.set_sensitive(true);
+        let _ = events.try_send(Event::Action(Action::Refresh));
+        match result? {
+            Reply::Applied { skipped: 0, queued } if queued == selected.len() => index += queued,
+            Reply::Applied { queued, skipped } => bail!(
+                "Queued {queued}. {skipped} file(s) were busy or changed. Close open files and review again."
+            ),
+            _ => bail!("Could not apply the decision. Check activity before retrying."),
+        }
+        if !dialog.is_visible() {
+            break;
+        }
+    }
+    Ok(())
+}
+
+pub fn open(parent: &gtk::ApplicationWindow, profile: &Profile, events: Sender) -> Dialog {
+    let dialog = Dialog::builder()
+        .title(format!("Resolve conflicts — {}", profile.label()))
+        .transient_for(parent)
+        .modal(true)
+        .destroy_with_parent(true)
+        .default_width(490)
+        .build();
+    let body = dialog.content_area();
+    body.set_spacing(12);
+    body.set_margin_top(18);
+    body.set_margin_bottom(18);
+    body.set_margin_start(20);
+    body.set_margin_end(20);
+    let state = profile.state.clone();
+    let window = dialog.clone();
+    glib::spawn_future_local(async move {
+        if let Err(err) = review(&window, state, &events).await {
+            let _ = events.try_send(Event::Error(format!("{err:#}")));
+        }
+        window.close();
+    });
+    dialog
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        fs::{self, File},
+        io::{Read, Write},
+        os::unix::{fs::PermissionsExt, net::UnixListener},
+        time::{Duration, Instant},
+    };
+
+    #[gtk::test]
+    #[ignore = "needs a GTK display"]
+    async fn notification_and_dialog_apply_only_reviewed_tickets() {
+        let (tx, rx) = async_channel::unbounded();
+        let app = gtk::Application::builder()
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(gio::Cancellable::NONE).unwrap();
+        register(&app, &tx);
+        app.activate_action("review-conflicts", Some(&"work".to_variant()));
+        assert!(
+            matches!(rx.try_recv(), Ok(Event::Action(Action::Conflicts(Some(s)))) if s == "work")
+        );
+
+        let tmp = tempfile::tempdir().unwrap();
+        fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let dir = File::open(tmp.path()).unwrap();
+        let listener = UnixListener::bind(crate::conflict_protocol::socket(&dir)).unwrap();
+        let server = std::thread::spawn(move || {
+            for n in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut bytes = Vec::new();
+                stream.read_to_end(&mut bytes).unwrap();
+                let request = serde_json::from_slice::<Request>(&bytes).unwrap();
+                let reply = if n == 0 {
+                    assert!(matches!(request, Request::Review));
+                    let files = ["a", "b"]
+                        .into_iter()
+                        .map(|id| Conflict {
+                            ticket: id.into(),
+                            path: format!("/{id}"),
+                            size: 42,
+                            source: None,
+                            alternative: format!("/{id} (2)"),
+                            overwrite_size: Some(51),
+                        })
+                        .collect();
+                    Reply::Review { files, manual: 0 }
+                } else {
+                    assert!(
+                        matches!(request, Request::Apply {tickets, choice: Choice::KeepBoth} if tickets == ["a", "b"])
+                    );
+                    Reply::Applied {
+                        queued: 2,
+                        skipped: 0,
+                    }
+                };
+                stream
+                    .write_all(&serde_json::to_vec(&reply).unwrap())
+                    .unwrap();
+            }
+        });
+        let parent = gtk::ApplicationWindow::new(&app);
+        let profile = Profile {
+            name: Some("work".into()),
+            state: Some(tmp.path().to_owned()),
+            ..Default::default()
+        };
+        let dialog = open(&parent, &profile, tx);
+        let start = Instant::now();
+        while dialog.widget_for_response(ResponseType::Accept).is_none() {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            glib::timeout_future(Duration::from_millis(10)).await;
+        }
+        let all = dialog
+            .content_area()
+            .last_child()
+            .unwrap()
+            .downcast::<gtk::CheckButton>()
+            .unwrap();
+        assert!(!all.is_active());
+        all.set_active(true);
+        dialog.response(ResponseType::Accept);
+        while dialog.is_visible() {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            glib::timeout_future(Duration::from_millis(10)).await;
+        }
+        assert!(matches!(rx.try_recv(), Ok(Event::Action(Action::Refresh))));
+        server.join().unwrap();
+        parent.destroy();
+    }
+}

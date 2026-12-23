@@ -95,11 +95,17 @@ stop its service or unmount it, then choose **Configure profile**.
   saved sign-in and cache.
 - Profiles without a service have **Mount** and **Unmount** controls. Close
   files before unmounting. The tray never stops a mount when it exits.
+- When new conflicts appear, click the desktop notification or choose
+  **Review conflicts** on the profile. On a running online write-back mount,
+  choose **Keep both** or **Overwrite**. **Apply to all** covers the remaining
+  files in that review. See [conflict recovery](../docs/recovery.md#review-file-conflicts)
+  for manual recovery and terminal commands.
 
 The app discovers default and named profiles using the CLI's configuration
 and state directories. It reads `activity.sock` and counts unsynced edits in
-the SQLite journal with a read-only connection. Counts include files and
-folders across the whole profile. Byte totals cover the current mount
+the SQLite journal with a read-only connection. Counts include files, moves
+and folders across the whole profile. The app sends conflict choices to the
+mount over its private `conflicts.sock`. Byte totals cover the current mount
 session. The monitor checks every three seconds with a live profile and
 every ten seconds otherwise; opening the menu or selecting **Refresh**
 requests a fresh check.

@@ -18,7 +18,9 @@ onedrive-fuse cache clear
 ```
 
 This removes clean, unpinned content. It preserves directory metadata,
-pinned files, unsynced changes and local-only directories.
+pinned files, unsynced changes, cached data for pending moves and local-only
+directories. A [move conflict](recovery.md#review-file-conflicts) can require
+space for a full copy even when the clean cache limit is zero.
 
 `cache_mib` in the profile or `--cache-mib` on the CLI sets a soft limit
 on clean content (default 1024 MiB). The client evicts the least recently

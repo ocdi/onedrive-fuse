@@ -60,8 +60,10 @@ maintenance.
 - [x] Journal new folders in write-back mode. Allow local tree copies while
   Graph is busy, reconcile parents before children and sync up to three
   independent items in parallel.
-- [x] Prioritize pending destination folders for moves of existing remote
-  items. Protect files revealed by a folder merge while the move waits.
+- [x] Journal file moves between folders, reuse directory listings and
+  prioritize pending destination folders. Protect files revealed by a merge.
+- [x] Notify about conflicts and [review them in the tray or terminal](docs/recovery.md#review-file-conflicts),
+  including numbered copies and version-checked overwrites.
 - [x] Support safe removal of empty folders. Check remote contents and
   outstanding local changes before recycling anything.
 - [x] Report OneDrive quota and available space in Nautilus and `df`;

@@ -40,6 +40,13 @@ pub fn profile_actions(
     snapshot: &Snapshot,
 ) -> Vec<(&'static str, &'static str, Action)> {
     let mut items = Vec::new();
+    if p.conflicts > 0 {
+        items.push((
+            "Review conflicts…",
+            "dialog-warning",
+            Action::Conflicts(p.name.clone()),
+        ));
+    }
     if let Some(path) = p.folder(snapshot) {
         items.push(("Open folder", "folder-open", Action::Open(path.clone())));
         if !p.managed {

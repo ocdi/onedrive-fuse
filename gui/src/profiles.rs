@@ -83,6 +83,7 @@ pub struct Profile {
     pub can_install: bool,
     pub kind: &'static str,
     pub mount: Option<PathBuf>,
+    pub state: Option<PathBuf>,
     pub live: Option<Activity>,
     pub unsynced: i64,
     pub conflicts: i64,
@@ -342,13 +343,16 @@ impl Paths {
             [],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
-        if tx.table_exists(None, "pending_dirs")? {
-            let (folders, conflicts): (i64, i64) = tx.query_row(
-                "SELECT count(*),count(*) FILTER(WHERE state='conflict') FROM pending_dirs",
+        for table in ["pending_dirs", "pending_moves"] {
+            if !tx.table_exists(None, table)? {
+                continue;
+            }
+            let (pending, conflicts): (i64, i64) = tx.query_row(
+                &format!("SELECT count(*),count(*) FILTER(WHERE state='conflict') FROM {table}"),
                 [],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )?;
-            totals.0 += folders;
+            totals.0 += pending;
             totals.1 += conflicts;
         }
         self.counts
@@ -425,6 +429,7 @@ impl Paths {
             );
             p.live = Activity::read(&dir).context("Activity unavailable")?;
             (p.unsynced, p.conflicts) = self.counts(&state).context("Journal unavailable")?;
+            p.state = Some(state);
         }
         Ok(())
     }

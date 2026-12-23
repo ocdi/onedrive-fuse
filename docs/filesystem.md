@@ -43,8 +43,8 @@ for unsynced files and a working copy when editing an already queued file.
   resource busy” while the request is in flight. Wait for the folder and
   its contents to sync before renaming it.
 - Access to a file may wait for an upload already in progress on that file.
-  Metadata refreshes, downloads and moves of existing remote files can
-  still wait on the network.
+  Metadata refreshes, downloads and operations such as moving a directory
+  can still wait on the network.
 
 Run `onedrive-fuse status --watch` in another terminal. Look for
 `0 unsynced file(s)` with no outstanding folders. A normal online shutdown
@@ -54,12 +54,23 @@ and [offline edits](cache.md#work-offline-and-reconnect).
 
 ## Rename and replace files
 
-**Move into a newly created folder.** The client prioritizes creation of
-the destination and its pending parents. An existing remote item's move
-waits up to 30 seconds for that job. If the folder still hasn't synced,
-the move returns “Device or resource busy”. If an existing folder merges
-and reveals a file at the destination during the wait, the move returns
-“File exists”. [Check both locations before retrying](diagnostics.md#moving-into-a-new-folder).
+**Move files between folders.** On an online write-back mount, moving a
+clean file to an unused name takes effect locally as soon as the client
+records the move on disk. It reuses the cached listings for the batch.
+An existing directory may need a refresh first. A new folder can receive
+files before OneDrive has created it. The client prioritizes its parents
+and performs the moves in the background.
+
+You can read the file at its new location. Both names are reserved until
+sync finishes; wait before editing, deleting, moving it again or reusing
+the old name. Other devices can still show the original. The remote move
+checks the source version and asks OneDrive to fail on a duplicate.
+An unexpected collision stays in [conflict review](recovery.md#review-file-conflicts).
+
+Folder moves, same-directory renames, open writers and explicit replacement
+of an existing file can still wait for OneDrive. A synchronous move into a
+new folder waits up to 30 seconds for creation. [Check both locations before
+retrying](diagnostics.md#moving-into-a-new-folder).
 
 **Move to an unused name.** For `notes.txt` → `ideas.txt`, Graph updates
 the item by ID with an eTag check. A clean file can move without a download.
@@ -74,7 +85,7 @@ ID. **Replacement is not atomic.** An error can leave both names present
 with the new contents already saved. Check both before retrying.
 
 Close writable handles on the destination first. An application requesting
-`RENAME_NOREPLACE` gets an error on collision. The client cannot tell which
+`RENAME_NOREPLACE` gets an error on a known collision. The client cannot tell which
 version an editor originally read when saving through a temporary file.
 Directory replacement and rename exchange are unsupported.
 

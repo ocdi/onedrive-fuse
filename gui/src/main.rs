@@ -1,4 +1,7 @@
 mod commands;
+#[path = "../../src/conflict_protocol.rs"]
+mod conflict_protocol;
+mod conflicts;
 mod icon;
 mod preferences;
 mod profiles;
@@ -15,6 +18,7 @@ use std::path::PathBuf;
 enum Action {
     Show,
     Refresh,
+    Conflicts(Option<String>),
     Open(PathBuf),
     Add,
     Preferences,

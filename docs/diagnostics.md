@@ -89,19 +89,25 @@ systemd journal can also expose private paths. Avoid forwarding all stderr.
 - `write-back folder queued` records a local creation. `write-back folder
   committed` means the remote parent is ready for its children. A folder
   conflict blocks that branch.
-- `rename waiting for destination folder` means a move needs the new
-  directory's remote ID. See [moving into a new folder](#moving-into-a-new-folder).
+- `write-back move queued` means the new location is visible locally.
+  `write-back move committed` confirms the remote move. `rename waiting
+  for destination folder` identifies a synchronous move.
 - `range miss` means a download; `range hit` means disk reuse. The events
   include offsets and byte counts. Repeated reads inside the current open
   block need no new event.
 
 ## Moving into a new folder
 
-In write-back mode a new directory appears immediately. Moving an existing
-OneDrive item into it requires OneDrive to confirm the destination first.
+In write-back mode a new directory appears immediately. Ordinary file
+moves into it queue locally. `status` counts each move as one unsynced file
+and shows the source and destination. A server-side move uses metadata
+requests, so the byte counters can stay at zero. Nautilus previews, downloading
+a copy for conflict recovery and explicitly replacing a file can transfer data.
+For `move-conflict`, [review the versions](recovery.md#review-file-conflicts).
+
 Older clients can return `filesystem error errno=16` (“Device or resource
 busy”) between `write-back folder queued` and `write-back folder committed`.
-The same error can also indicate an open handle or unresolved edits.
+The same error can indicate an open handle, a pending move or unresolved edits.
 
 If a move fails or Nautilus shows an unexpected file icon, press **F5**.
 Check the original and destination folders, then run `onedrive-fuse status`.

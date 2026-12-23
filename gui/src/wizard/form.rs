@@ -455,10 +455,9 @@ mod tests {
         }
     }
 
-    #[test]
+    #[gtk::test]
     #[ignore = "needs a GTK display"]
     fn graphical_choices_preserve_access_and_prevent_unattended_memory_only_sign_in() {
-        gtk::init().unwrap();
         let window = gtk::Window::new();
         let stack = gtk::Stack::new();
         window.set_child(Some(&stack));

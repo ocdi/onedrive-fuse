@@ -262,6 +262,7 @@ impl View {
 
 pub fn run(app: &gtk::Application, show: bool) {
     let (events, rx) = async_channel::unbounded();
+    crate::conflicts::register(app, &events);
     let view = View::new(app, &events);
     let window = view.window.clone();
 
@@ -281,6 +282,7 @@ pub fn run(app: &gtk::Application, show: bool) {
     let app = app.clone();
     glib::spawn_future_local(async move {
         let mut current = Snapshot::default();
+        let review = glib::WeakRef::<gtk::Dialog>::new();
         let mut initialized = false;
         let setup = glib::WeakRef::<gtk::Window>::new();
         while let Ok(event) = rx.recv().await {
@@ -290,6 +292,7 @@ pub fn run(app: &gtk::Application, show: bool) {
                         continue;
                     }
                     initialized = true;
+                    crate::conflicts::notify(&app, &current, &state);
                     current = state;
                     if let Some(tray) = &handle {
                         tray.update(|i| i.snapshot = current.clone());
@@ -326,6 +329,18 @@ pub fn run(app: &gtk::Application, show: bool) {
                     let _ = wake.try_send(());
                 }
                 Event::Action(Action::Show) => window.present(),
+                Event::Action(Action::Conflicts(name)) => {
+                    window.present();
+                    if let Some(dialog) = review.upgrade() {
+                        dialog.present();
+                    } else if let Some(profile) = current.profiles.iter().find(|p| p.name == name) {
+                        review.set(Some(&crate::conflicts::open(
+                            &window,
+                            profile,
+                            events.clone(),
+                        )));
+                    }
+                }
                 Event::Action(Action::Service(name, "uninstall")) => {
                     window.present();
                     if let Some(dialog) = setup.upgrade() {

@@ -6,7 +6,9 @@ upload can block further writes. Some applications ignore errors on close.
 
 1. Check `onedrive-fuse status` while the mount is running. If uploads are
    active, follow them with `onedrive-fuse status --watch`.
-2. Close files, leave mounted directories and stop the mount. Use
+2. For a [file conflict](#review-file-conflicts), close the affected files
+   and review the versions while mounted. For `sync`, `rescue` or
+   `cancel-move`, leave mounted directories and stop the mount. Use
    `onedrive-fuse service stop` for a service or Ctrl+C for a foreground
    mount. Wait for the client to exit, then check `status` again.
 3. Use the **same profile, state directory and mounted folder** throughout
@@ -21,11 +23,55 @@ upload can block further writes. Some applications ignore errors on close.
 | `editing` | A writable handle is open. Close the application and recheck. |
 | `queued` | Saved locally. Let write-back finish or [retry online](#retry-online). |
 | `pending` | An upload is in progress, failed or has an uncertain outcome. Once stopped, check the remote file and use `sync` to recheck its version. |
-| `conflict` | The remote version changed or the name is taken. [Rescue the local copy](#rescue-a-file) before merging. |
+| `conflict` | The remote version changed or the name is taken. [Review the versions](#review-file-conflicts) or [rescue the local copy](#rescue-a-file). |
+| `move-queued` / `move-moving` | The file is visible at its destination. OneDrive is still processing the move. |
+| `move-pending` | Check both locations, then run `sync` while unmounted. The client checks the item's ID at the destination before retrying. |
+| `move-conflict` | The source, destination or parent has changed. [Review the conflict](#review-file-conflicts). |
 | `interrupted` | An edit failed or the mount stopped during a write. Rescue and inspect the possibly partial file. |
 | `folder-queued` / `folder-creating` | A new directory is waiting or being created. Children wait for their parent. |
 | `folder-pending` | Creation failed or the outcome is uncertain. Retry online. |
 | `folder-conflict` | A remote item blocks this branch. [Resolve the folder collision](#resolve-a-folder-collision). |
+
+## Review file conflicts
+
+Use an **online write-back mount** with the current client. Close the files
+first. In **OneDrive Activity**, click the notification or choose **Review
+conflicts** on the affected profile. Review compares your incoming copy
+with the current OneDrive listing.
+
+- **Keep both** uses a free name such as `notes (2).txt`. The original
+  destination stays untouched. A new collision stops the operation again.
+- **Overwrite** replaces the displayed OneDrive version. Check the paths
+  in the confirmation. If someone changes the target before the version
+  check, the client retains the conflict. For a move, Graph may need to
+  upload the cached copy and recycle the source in separate steps.
+  [Replacement is not atomic](filesystem.md#rename-and-replace-files).
+- **Apply to all** covers the remaining files in this review for this
+  profile. Later conflicts always need a new choice. **Skip** leaves one
+  conflict for later; **Later** closes the review.
+
+The terminal equivalent handles one file at a time. Use the **destination**
+path for a move. Choose one of these commands, then check `status`:
+
+```sh
+onedrive-fuse resolve '/Projects/notes.txt' --keep-both
+# Or, to replace the version currently at the destination:
+onedrive-fuse resolve '/Projects/notes.txt' --overwrite
+```
+
+The client queues the choice and checks it during sync. On an unexpected
+move collision, it tries to cache a complete copy of the original version.
+If the source has already changed or cannot be downloaded, the journal
+and any previously cached data stay protected. A complete copy is required
+for a move overwrite. A changed source or replaced parent, interrupted
+edit or folder collision requires manual recovery.
+
+For manual recovery, check both remote paths in OneDrive. With the mount
+stopped, [rescue](#rescue-a-file) a fully cached `move-conflict` using its
+destination path. If the copies you need are already safe elsewhere, use
+`onedrive-fuse cancel-move '/Projects/notes.txt'` to discard the local
+move request. This releases its cached data for eviction and refreshes both
+directories on the next online mount. It never undoes a completed server move.
 
 ## Retry online
 
@@ -37,14 +83,14 @@ onedrive-fuse status
 ```
 
 `sync` requests write access. It checks pending folders parent first, then
-retries `queued` and `pending` files. A clean result shows `0 unsynced file(s)`
+reconciles moves and retries `queued` and `pending` files. A clean result shows `0 unsynced file(s)`
 and no outstanding folders. If you mounted with one-off options, repeat
 the original tenant, drive ID and folder as applicable, for example
 `onedrive-fuse sync --folder /FuseTest`. For the [local demo](development.md#try-a-local-mount),
 use `onedrive-fuse --state "$demo/state" sync --local "$demo/remote"`.
 
 After a crash, an online `--write --write-back` remount also resumes
-queued saves and reconciles interrupted folder creations. Review any
+queued saves and moves and reconciles interrupted folder creations. Review any
 file upload that was already in progress when the mount stopped.
 
 Graph reads retry transient failures up to three times. Throttled requests

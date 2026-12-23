@@ -98,6 +98,15 @@ fn existing_journal_reports_conflicts_without_running_recovery() {
     let next = paths.scan();
     let p = &next.profiles[0];
     assert_eq!((p.unsynced, p.conflicts), (9, 3));
+    db.execute_batch(
+        "CREATE TABLE pending_moves (state TEXT);
+         INSERT INTO pending_moves VALUES ('moving'), ('queued'), ('conflict');",
+    )
+    .unwrap();
+    let next = paths.scan();
+    let p = &next.profiles[0];
+    assert_eq!((p.unsynced, p.conflicts), (12, 4));
+    assert_eq!(p.state.as_ref(), Some(&dir));
     db.execute_batch("DELETE FROM files WHERE state!='editing';")
         .unwrap();
     assert_eq!(paths.scan().status(), Status::Error);
