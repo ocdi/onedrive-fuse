@@ -1,0 +1,173 @@
+use super::*;
+use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixListener;
+use tempfile::tempdir;
+
+fn paths(home: &Path) -> Paths {
+    Paths {
+        home: home.into(),
+        config: home.join("config"),
+        state: home.join("state"),
+        override_state: None,
+        counts: HashMap::new(),
+    }
+}
+
+fn write(path: &Path, contents: &str) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, contents).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+const REPORT: &str = "Mounted for 60s | Graph: reachable | Retries: 0
+Uploads: 2 active, 111 bytes remaining, 256 bytes transferred
+Downloads: 0 active, 0 bytes remaining, 2048 bytes transferred
+Cache hits: 3/4 (75.0%)\n";
+
+#[test]
+fn reads_activity_from_a_private_profile_socket() {
+    let home = tempdir().unwrap();
+    let mut paths = paths(home.path());
+    let state = home.path().join("cache/profiles/work_docs");
+    fs::create_dir_all(&state).unwrap();
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+    write(
+        &paths.config.join("onedrive-fuse/profiles/work_docs.toml"),
+        "mountpoint = '~/Work Docs'\ndrive_id = 'b!test'\nstate = '~/cache'\nremember = true\n",
+    );
+    write(
+        &paths
+            .config
+            .join("systemd/user/onedrive-fuse@work_docs.service"),
+        "# Managed by onedrive-fuse service install\n[Unit]\n",
+    );
+    let dir = File::open(&state).unwrap();
+    let listener =
+        UnixListener::bind(format!("/proc/self/fd/{}/activity.sock", dir.as_raw_fd())).unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream.write_all(REPORT.as_bytes()).unwrap();
+    });
+    let snapshot = paths.scan();
+    let p = &snapshot.profiles[0];
+    assert_eq!(p.label(), "work_docs");
+    assert_eq!(p.mount, Some(home.path().join("Work Docs")));
+    assert_eq!(p.kind, "SharePoint");
+    assert!(p.managed && p.configured && p.can_install);
+    assert_eq!(p.status(), Status::Busy);
+    let activity = p.live.as_ref().unwrap();
+    assert_eq!((activity.uploads, activity.downloads), (2, 0));
+    assert_eq!((activity.sent, activity.received), (256, 2048));
+    server.join().unwrap();
+    assert_eq!(paths.scan().profiles[0].status(), Status::Stopped);
+    assert!(!state.join("index.sqlite").exists());
+}
+
+#[test]
+fn existing_journal_reports_conflicts_without_running_recovery() {
+    let home = tempdir().unwrap();
+    let mut paths = paths(home.path());
+    let dir = paths.state.join("profiles/personal");
+    fs::create_dir_all(&dir).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let db = Connection::open(dir.join("index.sqlite")).unwrap();
+    db.execute_batch(
+        "PRAGMA journal_mode = WAL;
+        CREATE TABLE files (state TEXT);
+        INSERT INTO files VALUES ('clean'), ('editing'), ('pending'), ('queued');",
+    )
+    .unwrap();
+    let first = paths.scan();
+    let p = &first.profiles[0];
+    assert!(!p.configured);
+    assert_eq!((p.unsynced, p.conflicts), (3, 0));
+    assert_eq!(p.status(), Status::Waiting);
+    assert!(paths.scan().profiles == first.profiles);
+    db.execute_batch("INSERT INTO files VALUES ('conflict'), ('interrupted');")
+        .unwrap();
+    let next = paths.scan();
+    let p = &next.profiles[0];
+    assert_eq!((p.unsynced, p.conflicts), (5, 2));
+    assert_eq!(next.status(), Status::Error);
+    assert!(!dir.join("lock").exists());
+    let editing: i64 = db
+        .query_row(
+            "SELECT count(*) FROM files WHERE state='editing'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(editing, 1);
+}
+
+#[test]
+fn unsafe_profile_does_not_hide_other_profiles_or_leak_its_contents() {
+    let home = tempdir().unwrap();
+    let mut paths = paths(home.path());
+    let config = paths.config.join("onedrive-fuse");
+    write(&config.join("config.toml"), "mountpoint = '~/Drive'");
+    write(&config.join("profiles/bad.toml"), "client_id = broken");
+    write(&config.join("profiles/bad.name.toml"), "");
+    write(&config.join("profiles/other.toml"), "local = '~/sandbox'");
+    write(
+        &paths
+            .config
+            .join("systemd/user/onedrive-fuse@other.service"),
+        "[Unit]\n",
+    );
+    let snapshot = paths.scan();
+    assert_eq!(
+        snapshot
+            .profiles
+            .iter()
+            .map(Profile::label)
+            .collect::<Vec<_>>(),
+        ["Default", "bad", "other"]
+    );
+    assert_eq!(snapshot.profiles[0].status(), Status::Stopped);
+    assert_eq!(snapshot.profiles[1].description(), "Check configuration");
+    assert!(!snapshot.profiles[2].managed);
+    assert_eq!(snapshot.profiles[2].kind, "Local");
+    assert!(!paths.state.exists());
+}
+
+#[test]
+fn statuses_distinguish_network_failure_from_idle_and_prioritize_conflicts() {
+    let mut profile = Profile {
+        live: Some(Activity::parse(&REPORT.replace("reachable", "connection failed")).unwrap()),
+        ..Profile::default()
+    };
+    assert_eq!(profile.description(), "Connection failed");
+    assert_eq!(profile.status(), Status::Waiting);
+    profile.live = Some(
+        Activity::parse(
+            &REPORT
+                .replace("reachable", "no requests")
+                .replace("2 active", "0 active"),
+        )
+        .unwrap(),
+    );
+    assert_eq!(profile.status(), Status::Idle);
+    profile.live.as_mut().unwrap().offline = true;
+    assert_eq!(profile.description(), "Offline");
+    profile.conflicts = 1;
+    assert_eq!(profile.status(), Status::Error);
+    assert!(Activity::parse("unrecognized\n").is_err());
+}
+
+#[test]
+fn only_offer_our_own_fuse_roots() {
+    let line = r"42 33 0:99 / /home/user/My\040Drive\134040 rw,nosuid - fuse onedrive-fuse rw,user_id=1000,group_id=1000";
+    let uid = "user_id=1000";
+    assert_eq!(
+        mount_path(line, uid),
+        Some(PathBuf::from(r"/home/user/My Drive\040"))
+    );
+    assert_eq!(mount_path(line, "user_id=100"), None);
+    assert_eq!(mount_path(&line.replace(" / ", " /subdir "), uid), None);
+    assert_eq!(
+        mount_path(&line.replace("onedrive-fuse", "other"), uid),
+        None
+    );
+}

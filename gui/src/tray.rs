@@ -1,0 +1,247 @@
+use crate::profiles::{Profile, Snapshot};
+use crate::{Action, Event, Sender, icon};
+use ksni::menu::{StandardItem, SubMenu};
+use ksni::{Icon, MenuItem, ToolTip, Tray};
+
+pub struct Indicator {
+    pub snapshot: Snapshot,
+    pub events: Sender,
+}
+
+type Item = MenuItem<Indicator>;
+
+fn label(text: &str) -> String {
+    text.replace('_', "__")
+}
+
+fn info(text: &str) -> Item {
+    StandardItem {
+        label: label(text),
+        enabled: false,
+        ..Default::default()
+    }
+    .into()
+}
+
+fn button(text: &str, icon: &str, action: Action) -> Item {
+    StandardItem {
+        label: label(text),
+        icon_name: icon.into(),
+        activate: Box::new(move |tray: &mut Indicator| {
+            let _ = tray.events.try_send(Event::Action(action.clone()));
+        }),
+        ..Default::default()
+    }
+    .into()
+}
+
+pub fn profile_actions(
+    p: &Profile,
+    snapshot: &Snapshot,
+) -> Vec<(&'static str, &'static str, Action)> {
+    let mut items = Vec::new();
+    if let Some(path) = p.folder(snapshot) {
+        items.push(("Open folder", "folder-open", Action::Open(path.clone())));
+    }
+    if p.managed {
+        if p.live.is_some() {
+            items.push((
+                "Restart service",
+                "view-refresh",
+                Action::Service(p.name.clone(), "restart"),
+            ));
+            items.push((
+                "Stop service",
+                "media-playback-stop",
+                Action::Service(p.name.clone(), "stop"),
+            ));
+        } else {
+            items.push((
+                "Start service",
+                "media-playback-start",
+                Action::Service(p.name.clone(), "start"),
+            ));
+        }
+    }
+    if p.live.is_none() && p.problem.is_none() {
+        if p.can_install && !p.managed {
+            items.push((
+                "Install login service…",
+                "system-run",
+                Action::Service(p.name.clone(), "install"),
+            ));
+        }
+        if p.kind != "Local" {
+            items.push((
+                if p.configured {
+                    "Configure profile…"
+                } else {
+                    "Set up profile…"
+                },
+                "preferences-system",
+                Action::Setup(p.name.clone(), None),
+            ));
+        }
+    }
+    items
+}
+
+fn profile_menu(p: &Profile, snapshot: &Snapshot) -> Item {
+    let mut items = if p.problem.is_some() {
+        vec![info(p.kind)]
+    } else {
+        vec![info(&format!("{}  ·  {} unsynced", p.kind, p.unsynced))]
+    };
+    items.extend(
+        profile_actions(p, snapshot)
+            .into_iter()
+            .map(|(text, icon, action)| button(text, icon, action)),
+    );
+    SubMenu {
+        label: label(&format!("{}  ·  {}", p.label(), p.description())),
+        icon_name: p.status().symbol().into(),
+        submenu: items,
+        ..Default::default()
+    }
+    .into()
+}
+
+impl Tray for Indicator {
+    const MENU_ON_ACTIVATE: bool = true;
+
+    fn id(&self) -> String {
+        "onedrive-fuse-tray".into()
+    }
+
+    fn title(&self) -> String {
+        "OneDrive".into()
+    }
+
+    fn watcher_offline(&self, _: ksni::OfflineReason) -> bool {
+        let _ = self.events.try_send(Event::TrayAvailable(false));
+        true
+    }
+
+    fn watcher_online(&self) {
+        let _ = self.events.try_send(Event::TrayAvailable(true));
+    }
+
+    fn menu_about_to_show(&mut self) {
+        let _ = self.events.try_send(Event::Action(Action::Refresh));
+    }
+
+    fn icon_pixmap(&self) -> Vec<Icon> {
+        [22, 32, 64]
+            .map(|size| icon::cloud(self.snapshot.status(), size))
+            .into()
+    }
+
+    fn tool_tip(&self) -> ToolTip {
+        ToolTip {
+            title: self.title(),
+            description: self.snapshot.summary(),
+            ..Default::default()
+        }
+    }
+
+    fn menu(&self) -> Vec<Item> {
+        let mut items = vec![
+            info(&format!("OneDrive  ·  {}", self.snapshot.summary())),
+            button("View activity…", "utilities-system-monitor", Action::Show),
+        ];
+        match self.snapshot.folders.as_slice() {
+            [] => (),
+            [path] => items.push(button(
+                "Open folder",
+                "folder-open",
+                Action::Open(path.clone()),
+            )),
+            paths => items.push(
+                SubMenu {
+                    label: "Open folder".into(),
+                    icon_name: "folder-open".into(),
+                    submenu: paths
+                        .iter()
+                        .map(|path| {
+                            button(
+                                &path.display().to_string(),
+                                "folder",
+                                Action::Open(path.clone()),
+                            )
+                        })
+                        .collect(),
+                    ..Default::default()
+                }
+                .into(),
+            ),
+        }
+        items.push(MenuItem::Separator);
+        items.extend(
+            self.snapshot
+                .profiles
+                .iter()
+                .map(|p| profile_menu(p, &self.snapshot)),
+        );
+        items.push(button("Add profile…", "list-add", Action::Add));
+        items.push(MenuItem::Separator);
+        items.push(button("Refresh", "view-refresh", Action::Refresh));
+        items.push(button("Quit tray", "application-exit", Action::Quit));
+        items
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn menu_clicks_are_delivered_without_touching_the_mount() {
+        let (events, rx) = async_channel::unbounded();
+        let mut tray = Indicator {
+            snapshot: Snapshot::default(),
+            events,
+        };
+        for item in tray.menu() {
+            if let MenuItem::Standard(item) = item
+                && item.enabled
+            {
+                (item.activate)(&mut tray);
+            }
+        }
+        assert!(matches!(rx.try_recv(), Ok(Event::Action(Action::Show))));
+        assert!(matches!(rx.try_recv(), Ok(Event::Action(Action::Add))));
+        assert!(matches!(rx.try_recv(), Ok(Event::Action(Action::Refresh))));
+        assert!(matches!(rx.try_recv(), Ok(Event::Action(Action::Quit))));
+        assert!(rx.is_empty());
+        for icon in tray.icon_pixmap() {
+            assert_eq!(icon.data.len(), (icon.width * icon.height * 4) as usize);
+            assert!(icon.data.chunks_exact(4).any(|p| p[0] == 255));
+        }
+    }
+
+    #[test]
+    fn service_controls_follow_managed_profiles_only() {
+        let mut profile = Profile {
+            name: Some("work_team".into()),
+            ..Profile::default()
+        };
+        let state = Snapshot::default();
+        let actions = |p: &Profile| profile_actions(p, &state);
+        assert!(
+            actions(&profile)
+                .iter()
+                .all(|(_, _, a)| !matches!(a, Action::Service(..)))
+        );
+        profile.managed = true;
+        assert!(
+            matches!(&actions(&profile)[0].2, Action::Service(Some(name), "start") if name == "work_team")
+        );
+        profile.live = Some(Default::default());
+        let managed = actions(&profile);
+        assert!(matches!(managed[0].2, Action::Service(_, "restart")));
+        assert!(matches!(managed[1].2, Action::Service(_, "stop")));
+        profile.managed = false;
+        assert!(actions(&profile).is_empty());
+        assert_eq!(label(profile.label()), "work__team");
+    }
+}

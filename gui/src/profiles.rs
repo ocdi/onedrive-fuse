@@ -1,0 +1,486 @@
+//! Observe the existing CLI without taking the mount lock, signing in, or
+//! running cache recovery. All filesystem and socket I/O runs off the UI thread.
+use anyhow::{Context, Result, ensure};
+use rusqlite::{Connection, OpenFlags};
+use rustix::{fs::OFlags, net::sockopt::socket_peercred, process::getuid};
+use serde::Deserialize;
+use std::collections::{BTreeSet, HashMap};
+use std::fs::{self, File};
+use std::io::{self, Read};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+#[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
+pub enum Status {
+    #[default]
+    Stopped,
+    Idle,
+    Busy,
+    Waiting,
+    Error,
+}
+
+impl Status {
+    pub fn symbol(self) -> &'static str {
+        match self {
+            Self::Stopped => "media-playback-stop-symbolic",
+            Self::Idle => "object-select-symbolic",
+            Self::Busy => "view-refresh-symbolic",
+            Self::Waiting => "document-save-symbolic",
+            Self::Error => "dialog-warning-symbolic",
+        }
+    }
+}
+
+#[derive(Clone, Default, PartialEq)]
+pub struct Snapshot {
+    pub profiles: Vec<Profile>,
+    pub folders: Vec<PathBuf>,
+}
+
+impl Snapshot {
+    pub fn status(&self) -> Status {
+        let folders = if self.folders.is_empty() {
+            Status::Stopped
+        } else {
+            Status::Idle
+        };
+        self.profiles
+            .iter()
+            .map(Profile::status)
+            .max()
+            .unwrap_or_default()
+            .max(folders)
+    }
+
+    pub fn summary(&self) -> String {
+        let active = self
+            .profiles
+            .iter()
+            .filter(|p| p.live.is_some())
+            .count()
+            .max(self.folders.len());
+        match self.status() {
+            Status::Stopped if self.profiles.is_empty() => "No profiles yet".into(),
+            Status::Stopped => "No active mounts".into(),
+            Status::Idle if active == 1 => "1 active mount".into(),
+            Status::Idle => format!("{active} active mounts"),
+            Status::Busy => "Syncing files".into(),
+            Status::Waiting => "Offline or waiting to sync".into(),
+            Status::Error => "Needs attention".into(),
+        }
+    }
+}
+
+#[derive(Clone, Default, PartialEq)]
+pub struct Profile {
+    pub name: Option<String>,
+    pub configured: bool,
+    pub managed: bool,
+    pub can_install: bool,
+    pub kind: &'static str,
+    pub mount: Option<PathBuf>,
+    pub live: Option<Activity>,
+    pub unsynced: i64,
+    pub conflicts: i64,
+    pub problem: Option<String>,
+}
+
+impl Profile {
+    pub fn folder(&self, snapshot: &Snapshot) -> Option<&PathBuf> {
+        self.mount
+            .as_ref()
+            .filter(|path| self.live.is_some() && snapshot.folders.contains(path))
+    }
+
+    pub fn label(&self) -> &str {
+        self.name.as_deref().unwrap_or("Default")
+    }
+
+    pub fn status(&self) -> Status {
+        if self.problem.is_some() || self.conflicts > 0 {
+            return Status::Error;
+        }
+        match &self.live {
+            Some(a) if a.disconnected || a.offline => Status::Waiting,
+            Some(a) if a.uploads > 0 || a.downloads > 0 => Status::Busy,
+            _ if self.unsynced > 0 => Status::Waiting,
+            Some(_) => Status::Idle,
+            None => Status::Stopped,
+        }
+    }
+
+    pub fn description(&self) -> String {
+        if let Some(problem) = &self.problem {
+            return problem.clone();
+        }
+        if self.conflicts == 1 {
+            return "1 edit to review".into();
+        }
+        if self.conflicts > 1 {
+            return format!("{} edits to review", self.conflicts);
+        }
+        if let Some(a) = &self.live {
+            if a.offline || a.disconnected {
+                return if a.offline {
+                    "Offline"
+                } else {
+                    "Connection failed"
+                }
+                .into();
+            }
+            if a.uploads > 0 || a.downloads > 0 {
+                return format!("↑ {}   ↓ {}", a.uploads, a.downloads);
+            }
+        }
+        if self.unsynced > 0 {
+            return format!("{} unsynced", self.unsynced);
+        }
+        if self.live.is_some() {
+            "Mounted"
+        } else {
+            "Stopped"
+        }
+        .into()
+    }
+}
+
+#[derive(Clone, Default, PartialEq)]
+pub struct Activity {
+    uploads: u64,
+    downloads: u64,
+    disconnected: bool,
+    offline: bool,
+    pub sent: u64,
+    pub received: u64,
+}
+
+impl Activity {
+    fn parse(text: &str) -> Result<Self> {
+        let mut lines = text.lines();
+        let header = lines
+            .next()
+            .filter(|s| s.starts_with("Mounted for ") && s.contains(" | Graph: "))
+            .context("Missing connection status")?;
+        let transfers = |line: Option<&str>, prefix: &str| -> Result<(u64, u64)> {
+            let line = line
+                .and_then(|s| s.strip_prefix(prefix))
+                .context("Missing transfer status")?;
+            let count = line.split_once(" active,").context("Missing count")?.0;
+            let bytes = line
+                .rsplit_once(", ")
+                .and_then(|(_, s)| s.strip_suffix(" bytes transferred"))
+                .context("Missing transfer size")?;
+            Ok((count.parse()?, bytes.parse()?))
+        };
+        let (uploads, sent) = transfers(lines.next(), "Uploads: ")?;
+        let (downloads, received) = transfers(lines.next(), "Downloads: ")?;
+        Ok(Self {
+            uploads,
+            downloads,
+            sent,
+            received,
+            disconnected: header.contains("Graph: connection failed"),
+            offline: false,
+        })
+    }
+
+    fn read(dir: &File) -> Result<Option<Self>> {
+        // Match the CLI's short path even if the state directory name is long.
+        let path = format!("/proc/self/fd/{}/activity.sock", dir.as_raw_fd());
+        let stream = match UnixStream::connect(path) {
+            Ok(stream) => stream,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                ) =>
+            {
+                return Ok(None);
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let peer = socket_peercred(&stream)?;
+        ensure!(peer.uid == getuid(), "Unexpected activity socket owner");
+        stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+        let mut text = String::new();
+        stream.take(4096).read_to_string(&mut text)?;
+        let mut live = Self::parse(&text)?;
+        // The socket's "no requests" also occurs before the first online read.
+        // Only report explicit offline mode if the serving process requested it.
+        if let Ok(args) = fs::read(format!("/proc/{}/cmdline", peer.pid.as_raw_pid())) {
+            live.offline = args.split(|b| *b == 0).any(|arg| arg == b"--offline");
+        }
+        Ok(Some(live))
+    }
+}
+
+#[derive(Default, Deserialize)]
+struct Config {
+    mountpoint: Option<PathBuf>,
+    state: Option<PathBuf>,
+    drive_id: Option<String>,
+    local: Option<PathBuf>,
+    #[serde(default)]
+    remember: bool,
+}
+
+pub fn valid_name(name: &str) -> bool {
+    (1..=64).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn private_file(path: &Path) -> Result<String> {
+    let file = File::options()
+        .read(true)
+        .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32)
+        .open(path)?;
+    let meta = file.metadata()?;
+    ensure!(
+        meta.is_file()
+            && meta.uid() == getuid().as_raw()
+            && meta.mode() & 0o022 == 0
+            && meta.len() <= 1024 * 1024,
+        "Unexpected profile file"
+    );
+    Ok(io::read_to_string(file)?)
+}
+
+// Skip full counts on unchanged caches, including stopped profiles. In WAL
+// mode committed edits can appear in the log before the main database changes.
+#[derive(PartialEq)]
+struct Stamp(u64, u64, std::time::SystemTime);
+
+fn stamp(path: &Path) -> io::Result<Option<Stamp>> {
+    match path.symlink_metadata() {
+        Ok(m) if m.is_file() => Ok(Some(Stamp(m.ino(), m.len(), m.modified()?))),
+        Ok(_) => Err(io::Error::other("Unexpected journal file")),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+struct Counts {
+    db: Stamp,
+    wal: Option<Stamp>,
+    totals: (i64, i64),
+}
+
+pub struct Paths {
+    home: PathBuf,
+    config: PathBuf,
+    state: PathBuf,
+    override_state: Option<PathBuf>,
+    counts: HashMap<PathBuf, Counts>,
+}
+
+impl Paths {
+    pub fn new() -> Result<Self> {
+        let home = std::env::home_dir().context("Missing home directory")?;
+        let config = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .unwrap_or_else(|| home.join(".config"));
+        let state = home.join(".local/state/onedrive-fuse");
+        let override_state = std::env::var_os("ONEDRIVE_FUSE_STATE").map(PathBuf::from);
+        Ok(Self {
+            home,
+            config,
+            state,
+            override_state,
+            counts: HashMap::new(),
+        })
+    }
+
+    fn counts(&mut self, dir: &Path) -> Result<(i64, i64)> {
+        let path = dir.join("index.sqlite");
+        let Some(db) = stamp(&path)? else {
+            self.counts.remove(dir);
+            return Ok((0, 0));
+        };
+        let wal = stamp(&dir.join("index.sqlite-wal"))?;
+        if let Some(old) = self.counts.get(dir)
+            && old.db == db
+            && old.wal == wal
+        {
+            return Ok(old.totals);
+        }
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        conn.busy_timeout(Duration::from_millis(200))?;
+        // Never put remote paths or document names on the desktop bus.
+        let totals = conn.query_row(
+            "SELECT count(*),count(*) FILTER(WHERE state IN ('conflict','interrupted'))
+             FROM files WHERE state!='clean'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        self.counts
+            .insert(dir.to_owned(), Counts { db, wal, totals });
+        Ok(totals)
+    }
+
+    fn expand(&self, path: PathBuf) -> Result<PathBuf> {
+        if let Ok(rest) = path.strip_prefix("~") {
+            return Ok(self.home.join(rest));
+        }
+        ensure!(path.is_absolute(), "Expected an absolute path");
+        Ok(path)
+    }
+
+    fn read_profile(&mut self, p: &mut Profile) -> Result<()> {
+        let root = self.config.join("onedrive-fuse");
+        let (path, unit) = match &p.name {
+            Some(name) => (
+                root.join(format!("profiles/{name}.toml")),
+                format!("onedrive-fuse@{name}.service"),
+            ),
+            None => (root.join("config.toml"), "onedrive-fuse.service".into()),
+        };
+        p.managed = private_file(&self.config.join("systemd/user").join(unit))
+            .is_ok_and(|s| s.starts_with("# Managed by onedrive-fuse service install\n"));
+        p.kind = "Profile";
+        p.configured = path.try_exists().context("Check configuration")?;
+        let cfg: Config = if p.configured {
+            toml::from_str(&private_file(&path).context("Check configuration")?)
+                .context("Check configuration")?
+        } else {
+            Config::default()
+        };
+        p.kind = if cfg.local.is_some() {
+            "Local"
+        } else if cfg.drive_id.is_some() {
+            "SharePoint"
+        } else {
+            "OneDrive"
+        };
+        p.can_install = cfg.mountpoint.is_some() && (cfg.remember || cfg.local.is_some());
+        p.mount = cfg
+            .mountpoint
+            .map(|path| self.expand(path))
+            .transpose()
+            .context("Check mount path")?;
+        // systemd units explicitly unset ONEDRIVE_FUSE_STATE.
+        let configured = cfg
+            .state
+            .map(|path| self.expand(path))
+            .transpose()
+            .context("Check state directory")?;
+        let mut state = self
+            .override_state
+            .as_ref()
+            .filter(|_| !p.managed)
+            .or(configured.as_ref())
+            .unwrap_or(&self.state)
+            .clone();
+        if let Some(name) = &p.name {
+            state = state.join("profiles").join(name);
+        }
+        if state.try_exists().context("Check state directory")? {
+            let dir = File::options()
+                .read(true)
+                .custom_flags(OFlags::DIRECTORY.bits() as i32)
+                .open(&state)
+                .context("Check state directory")?;
+            let meta = dir.metadata().context("Check state directory")?;
+            ensure!(
+                meta.is_dir() && meta.uid() == getuid().as_raw() && meta.mode() & 0o077 == 0,
+                "Unsafe state directory"
+            );
+            p.live = Activity::read(&dir).context("Activity unavailable")?;
+            (p.unsynced, p.conflicts) = self.counts(&state).context("Journal unavailable")?;
+        }
+        Ok(())
+    }
+
+    pub fn scan(&mut self) -> Snapshot {
+        let config = self.config.join("onedrive-fuse");
+        let state = self.override_state.as_ref().unwrap_or(&self.state);
+        let mut names = BTreeSet::new();
+        if config.join("config.toml").exists() || state.join("index.sqlite").exists() {
+            names.insert(None);
+        }
+        for (root, configs) in [(&config, true), (state, false)] {
+            let Ok(entries) = fs::read_dir(root.join("profiles")) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let Ok(name) = entry.file_name().into_string() else {
+                    continue;
+                };
+                let name = if configs {
+                    let Some(stem) = name.strip_suffix(".toml") else {
+                        continue;
+                    };
+                    stem
+                } else {
+                    if !entry.path().join("index.sqlite").exists() {
+                        continue;
+                    }
+                    &name
+                };
+                if valid_name(name) {
+                    names.insert(Some(name.to_owned()));
+                }
+            }
+        }
+        let profiles = names
+            .into_iter()
+            .map(|name| {
+                let mut p = Profile {
+                    name,
+                    ..Default::default()
+                };
+                // A bad profile must not prevent the rest of the menu updating.
+                if let Err(e) = self.read_profile(&mut p) {
+                    // Only expose the short context, never raw configuration or SQL errors.
+                    p.problem = Some(e.to_string());
+                }
+                p
+            })
+            .collect();
+        Snapshot {
+            profiles,
+            folders: mounted_folders(),
+        }
+    }
+}
+
+// Include ad-hoc command-line mounts even when there is no saved TOML file.
+pub fn mounted_folders() -> Vec<PathBuf> {
+    let owner = format!("user_id={}", getuid().as_raw());
+    let info = fs::read("/proc/self/mountinfo").unwrap_or_default();
+    info.split(|b| *b == b'\n')
+        .filter_map(|line| mount_path(std::str::from_utf8(line).ok()?, &owner))
+        .collect()
+}
+
+fn mount_path(line: &str, owner: &str) -> Option<PathBuf> {
+    let (fields, options) = line.split_once(" - fuse onedrive-fuse ")?;
+    if !options.split(',').any(|opt| opt == owner) {
+        return None;
+    }
+    let mut fields = fields.split_whitespace();
+    if fields.nth(3)? != "/" {
+        return None;
+    }
+    Some(
+        fields
+            .next()?
+            .replace("\\040", " ")
+            .replace("\\011", "\t")
+            .replace("\\012", "\n")
+            .replace("\\134", "\\")
+            .into(),
+    )
+}
+
+#[cfg(test)]
+mod tests;

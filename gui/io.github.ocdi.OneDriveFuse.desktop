@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=OneDrive Activity
+Comment=View transfers and manage OneDrive and SharePoint mounts
+Exec=onedrive-fuse-tray --show
+Icon=folder-remote
+Terminal=false
+Categories=Network;FileTransfer;
+Keywords=OneDrive;SharePoint;Sync;Cloud;

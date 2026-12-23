@@ -1,0 +1,59 @@
+mod commands;
+mod icon;
+mod profiles;
+mod tray;
+mod window;
+
+use gtk::prelude::*;
+use std::path::PathBuf;
+
+#[derive(Clone, Debug)]
+enum Action {
+    Show,
+    Refresh,
+    Open(PathBuf),
+    Add,
+    Setup(Option<String>, Option<String>),
+    Service(Option<String>, &'static str),
+    Quit,
+}
+
+enum Event {
+    Action(Action),
+    Update(profiles::Snapshot),
+    WindowShown,
+    TrayAvailable(bool),
+    Error(String),
+}
+
+type Sender = async_channel::Sender<Event>;
+
+fn main() -> gtk::glib::ExitCode {
+    const USAGE: &str =
+        "Usage: onedrive-fuse-tray [--show]\n  --show    Open the activity window on launch";
+    let mut args = std::env::args().skip(1);
+    let show = match (args.next().as_deref(), args.next()) {
+        (None, _) => false,
+        (Some("--show"), None) => true,
+        (Some("--help" | "-h"), None) => {
+            println!("{USAGE}");
+            return gtk::glib::ExitCode::SUCCESS;
+        }
+        _ => {
+            eprintln!("{USAGE}");
+            return gtk::glib::ExitCode::FAILURE;
+        }
+    };
+    gtk::glib::set_application_name("OneDrive");
+    let app = gtk::Application::builder()
+        .application_id("io.github.ocdi.OneDriveFuse")
+        .build();
+    app.connect_activate(move |app| {
+        if let Some(window) = app.windows().first() {
+            window.present();
+            return;
+        }
+        window::run(app, show);
+    });
+    app.run_with_args(&["onedrive-fuse-tray"])
+}
