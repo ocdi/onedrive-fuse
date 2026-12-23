@@ -28,7 +28,7 @@ if you want the panel icon.
 ## Menu and status
 
 - The cloud shows a gray dash for stopped, a green check for mounted, a blue
-  arrow during transfers, amber for offline or unsynced files, and a red
+  arrow during transfers, amber for offline or unsynced items, and a red
   warning for conflicts, interrupted edits or unreadable status. A green
   check describes the local mount; it does not certify cloud availability.
 - **Open folder** opens a mounted directory in the default file manager.
@@ -43,10 +43,11 @@ if you want the panel icon.
 
 The app discovers default and named profiles using the CLI's configuration
 and state directories. It reads `activity.sock` and counts unsynced edits in
-the SQLite journal with a read-only connection. Counts include the whole
-profile. Byte totals cover the current mount session. The monitor checks
-every three seconds with a live profile and every ten seconds otherwise;
-opening the menu or selecting **Refresh** requests a fresh check.
+the SQLite journal with a read-only connection. Counts include files and
+folders across the whole profile. Byte totals cover the current mount
+session. The monitor checks every three seconds with a live profile and
+every ten seconds otherwise; opening the menu or selecting **Refresh**
+requests a fresh check.
 
 An ad hoc mount with a custom `--state` directory is still listed under
 **Open folder**. For its activity counters, launch the tray with the same

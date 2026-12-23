@@ -315,13 +315,24 @@ impl Paths {
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )?;
         conn.busy_timeout(Duration::from_millis(200))?;
-        // Never put remote paths or document names on the desktop bus.
-        let totals = conn.query_row(
+        // Older clients have only a file journal. Read both counts from
+        // one snapshot without putting any paths on the desktop bus.
+        let tx = conn.unchecked_transaction()?;
+        let mut totals: (i64, i64) = tx.query_row(
             "SELECT count(*),count(*) FILTER(WHERE state IN ('conflict','interrupted'))
              FROM files WHERE state!='clean'",
             [],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
+        if tx.table_exists(None, "pending_dirs")? {
+            let (folders, conflicts): (i64, i64) = tx.query_row(
+                "SELECT count(*),count(*) FILTER(WHERE state='conflict') FROM pending_dirs",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            totals.0 += folders;
+            totals.1 += conflicts;
+        }
         self.counts
             .insert(dir.to_owned(), Counts { db, wal, totals });
         Ok(totals)
