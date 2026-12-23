@@ -1,5 +1,6 @@
 //! Write-back for clean file moves. Keep the remote source and its version
-//! until a conditional, non-replacing rename is confirmed. No file upload.
+//! until a conditional rename is confirmed. Only an explicit conflict
+//! overwrite can require uploading the file contents.
 use crate::{
     cache::Cache,
     drive::{Drive, Item, Listing, Replacement, Version, error, split},

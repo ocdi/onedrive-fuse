@@ -167,6 +167,21 @@ impl WriteBack {
         }
     }
 
+    pub fn wait_for_move(&self, path: &str) {
+        let until = Instant::now() + Duration::from_secs(30);
+        let mut state = self.queue.state.lock();
+        while state.running.contains(path) {
+            if self
+                .queue
+                .finished
+                .wait_until(&mut state, until)
+                .timed_out()
+            {
+                break;
+            }
+        }
+    }
+
     // Called without namespace or inode locks so a worker can publish the
     // folder. The caller rechecks the journal on completion or timeout.
     pub fn wait_for_folder(&self, path: &str) {

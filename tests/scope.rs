@@ -23,6 +23,13 @@ struct View {
     local: Local,
     path: &'static str,
     gate: Option<(mpsc::Sender<()>, Mutex<mpsc::Receiver<()>>)>,
+    rename_gate: Option<RenameGate>,
+}
+
+struct RenameGate {
+    moved: mpsc::Sender<()>,
+    old_path_read: mpsc::Sender<()>,
+    release: Mutex<mpsc::Receiver<()>>,
 }
 
 impl View {
@@ -31,6 +38,7 @@ impl View {
             local: Local(root.join(&path[1..])),
             path,
             gate: None,
+            rename_gate: None,
         }
     }
 }
@@ -95,7 +103,14 @@ impl Drive for View {
         self.local.download(path, v, file)
     }
     fn read_range(&self, path: &str, item: &Item, offset: u64, buf: &mut [u8]) -> Result<()> {
-        self.local.read_range(path, item, offset, buf)
+        let result = self.local.read_range(path, item, offset, buf);
+        if let Some(gate) = &self.rename_gate
+            && path == "/notes"
+            && result.is_err()
+        {
+            gate.old_path_read.send(())?;
+        }
+        result
     }
     fn upload(&self, path: &str, v: Option<&Version>, file: &Path) -> Result<Item> {
         self.local.upload(path, v, file)
@@ -122,7 +137,15 @@ impl Drive for View {
         v: &Version,
         replace: Option<Replacement<'_>>,
     ) -> Result<Item> {
-        self.local.rename(from, to, v, replace)
+        let item = self.local.rename(from, to, v, replace)?;
+        if let Some(gate) = &self.rename_gate {
+            gate.moved.send(())?;
+            gate.release
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(6))?;
+        }
+        Ok(item)
     }
     fn remove_file(&self, path: &str, v: &Version) -> Result<()> {
         self.local.remove_file(path, v)
@@ -315,6 +338,40 @@ fn empty_pending_folder_blocks_scope_changes_and_resumes_on_remount() -> Result<
     assert!(folder.join("empty").is_dir());
     assert!(!remote.join("empty").exists());
     open()?.bind(&View::new(&remote, "/"))?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires /dev/fuse and fusermount3"]
+fn uncached_read_during_server_move_follows_the_confirmed_version() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let mut drive = View::new(&tmp.path().join("remote"), VIEW);
+    let dir = drive.local.0.clone();
+    fs::create_dir_all(dir.join("new"))?;
+    fs::write(dir.join("notes"), "original")?;
+    let m = tmp.path().join("mnt");
+    fs::create_dir(&m)?;
+    let cache = Cache::open(&tmp.path().join("state"), LIMIT)?;
+    let (moved, request) = mpsc::channel();
+    let (old_path_read, missed) = mpsc::channel();
+    let (release, wait) = mpsc::channel();
+    drive.rename_gate = Some(RenameGate {
+        moved,
+        old_path_read,
+        release: Mutex::new(wait),
+    });
+    let mount =
+        Mount::new(Box::new(drive), cache, true, Duration::from_secs(60))?.with_write_back()?;
+    let session = fuser::Session::new(mount, &m, &fuser::Config::default())?.spawn()?;
+    fs::rename(m.join("notes"), m.join("new/notes"))?;
+    request.recv_timeout(Duration::from_secs(5))?;
+    // Remote rename applied, but its response (including the new eTag)
+    // has not yet reached the worker. Force a read through the old path.
+    let read = std::thread::spawn(move || fs::read(m.join("new/notes")));
+    missed.recv_timeout(Duration::from_secs(3))?;
+    release.send(())?;
+    assert_eq!(read.join().unwrap()?, b"original");
+    session.umount_and_join()?;
     Ok(())
 }
 

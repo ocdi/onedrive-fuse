@@ -258,7 +258,6 @@ impl Mount {
                 // listing lock is held across the conditional remote move.
                 drop(names);
                 let (source, old, moved, confirmed) = cache.transfer_move(&*drive, path, false)?;
-                let guard = namespace.write();
                 let (src_dir, src_name) = split(&source);
                 let (src, dst, node) = {
                     let mut index = index.lock();
@@ -268,7 +267,16 @@ impl Mount {
                         index.register(path.into()),
                     )
                 };
-                let mut live = node.live.lock();
+                // A range read may still be verifying the old path over
+                // the network. Don't block the whole mount while it finishes.
+                let (guard, mut live) = loop {
+                    let guard = namespace.write();
+                    if let Some(live) = node.live.try_lock() {
+                        break (guard, live);
+                    }
+                    drop(guard);
+                    drop(node.live.lock());
+                };
                 cache
                     .commit_move(path, &moved, confirmed)
                     .inspect_err(|err| cache.move_failed(path, err))?;
@@ -1033,6 +1041,48 @@ impl Mount {
         }
         result
     }
+
+    fn read_at(&self, ino: INodeNo, offset: u64, buf: &mut [u8]) -> Result<usize> {
+        let mut retry = self.uploads.as_ref();
+        loop {
+            let names = self.namespace.read();
+            let n = self.node(ino)?;
+            let mut guard = n.live.lock();
+            // Relocation takes live too. A thumbnail download needn't
+            // delay namespace changes elsewhere in the mount.
+            drop(names);
+            let live = guard.as_mut().ok_or_else(|| error(libc::EBADF))?;
+            let result = match &mut live.contents {
+                Contents::Complete(file) => return Ok(file.read_at(buf, offset)?),
+                Contents::Ranged(item, window) => {
+                    self.cache
+                        .read_range(&*self.drive, &n.path, item, window, offset, buf)
+                }
+            };
+            // The PATCH can land between a range GET and its verification.
+            // Release live so the worker can publish the new eTag, then
+            // retry once using the same open inode and confirmed metadata.
+            let Some(uploads) = retry.take() else {
+                return result;
+            };
+            if !matches!(
+                result
+                    .as_ref()
+                    .err()
+                    .and_then(|e| e.downcast_ref::<io::Error>())
+                    .and_then(io::Error::raw_os_error),
+                Some(libc::ENOENT | libc::ESTALE)
+            ) || self.cache.move_source(&n.path)?.is_none()
+            {
+                return result;
+            }
+            drop(guard);
+            uploads.wait_for_move(&n.path);
+            if self.cache.move_source(&n.path)?.is_some() {
+                return result;
+            }
+        }
+    }
 }
 
 fn errno(err: anyhow::Error) -> Errno {
@@ -1419,23 +1469,8 @@ impl Filesystem for Mount {
         _: Option<LockOwner>,
         reply: ReplyData,
     ) {
-        let names = self.namespace.read();
         let mut buf = vec![0; size as usize];
-        let result = self.node(ino).and_then(|n| {
-            let mut guard = n.live.lock();
-            // Relocation also takes live. A thumbnail download needn't
-            // delay namespace changes elsewhere in the mount.
-            drop(names);
-            let live = guard.as_mut().ok_or_else(|| error(libc::EBADF))?;
-            match &mut live.contents {
-                Contents::Complete(file) => Ok(file.read_at(&mut buf, offset)?),
-                Contents::Ranged(item, window) => {
-                    self.cache
-                        .read_range(&*self.drive, &n.path, item, window, offset, &mut buf)
-                }
-            }
-        });
-        match result {
+        match self.read_at(ino, offset, &mut buf) {
             Ok(count) => reply.data(&buf[..count]),
             Err(e) => reply.error(errno(e)),
         }
