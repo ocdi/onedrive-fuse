@@ -1,8 +1,8 @@
 use crate::cache::{Cache, Window};
-use crate::drive::{Drive, Item, Listing, error, split, valid_name};
-use anyhow::{Result, bail};
+use crate::drive::{Drive, Item, Listing, Replacement, error, split, valid_name};
+use anyhow::{Context, Result, bail, ensure};
 use fuser::*;
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex, RwLock};
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fs::File;
@@ -33,7 +33,9 @@ struct Live {
 struct Node {
     ino: INodeNo,
     path: String,
+    unlinked: bool,
     live: Mutex<Option<Live>>,
+    released: Condvar,
     listing: Mutex<Option<(Instant, Listing)>>,
 }
 
@@ -51,7 +53,9 @@ impl Index {
                 let node = Arc::new(Node {
                     ino: INodeNo(self.nodes.len() as u64 + 1),
                     path,
+                    unlinked: false,
                     live: Mutex::new(None),
+                    released: Condvar::new(),
                     listing: Mutex::new(None),
                 });
                 self.nodes.push(node.clone());
@@ -59,11 +63,53 @@ impl Index {
             })
             .clone()
     }
+
+    fn open_descendant(&self, path: &str) -> Option<Arc<Node>> {
+        let prefix = format!("{path}/");
+        self.paths
+            .iter()
+            .find(|(p, n)| p.starts_with(&prefix) && n.live.lock().is_some())
+            .map(|(_, n)| n.clone())
+    }
+
+    // Called exclusively under the namespace write lock. Keep inode numbers
+    // stable for the moved tree. An overwritten inode can still have readers,
+    // but must never resolve to the new occupant of the same name.
+    fn relocate(&mut self, from: &str, to: Option<&str>) {
+        let prefix = format!("{from}/");
+        let paths: Vec<_> = self
+            .paths
+            .keys()
+            .filter(|p| p.as_str() == from || p.starts_with(&prefix))
+            .cloned()
+            .collect();
+        for path in paths {
+            let old = self.paths.remove(&path).unwrap();
+            let node = Arc::new(Node {
+                ino: old.ino,
+                path: to.map_or_else(
+                    || path.clone(),
+                    |dest| format!("{dest}{}", &path[from.len()..]),
+                ),
+                unlinked: to.is_none(),
+                live: Mutex::new(old.live.lock().take()),
+                released: Condvar::new(),
+                listing: Mutex::new(None),
+            });
+            self.nodes[old.ino.0 as usize - 1] = node.clone();
+            if to.is_some() {
+                self.paths.insert(node.path.clone(), node);
+            }
+        }
+    }
 }
 
 pub struct Mount {
     drive: Box<dyn Drive>,
     cache: Cache,
+    // Normal FUSE requests share this lock. A rename/unlink must change the
+    // drive, journal paths and inode index without a concurrent open or flush.
+    namespace: RwLock<()>,
     index: Mutex<Index>,
     write: bool,
     ttl: Duration,
@@ -83,6 +129,7 @@ impl Mount {
         Ok(Self {
             drive,
             cache,
+            namespace: RwLock::new(()),
             index: Mutex::new(index),
             write,
             ttl,
@@ -105,6 +152,9 @@ impl Mount {
             .filter(|s| valid_name(s))
             .ok_or_else(|| error(libc::EINVAL))?;
         let dir = self.node(parent)?;
+        if dir.unlinked {
+            bail!(error(libc::ESTALE));
+        }
         let path = format!("{}/{name}", dir.path.trim_end_matches('/'));
         Ok(self.index.lock().register(path))
     }
@@ -121,6 +171,9 @@ impl Mount {
     }
 
     fn with_listing<T>(&self, dir: &Node, f: impl FnOnce(&Listing) -> T) -> Result<T> {
+        if dir.unlinked {
+            bail!(error(libc::ESTALE));
+        }
         let mut cached = dir.listing.lock();
         if cached
             .as_ref()
@@ -134,6 +187,9 @@ impl Mount {
     }
 
     fn lookup_item(&self, n: &Node) -> Result<Option<Item>> {
+        if n.unlinked {
+            bail!(error(libc::ESTALE));
+        }
         if n.path == "/" {
             return Ok(Some(Item {
                 version: None,
@@ -181,6 +237,9 @@ impl Mount {
     }
 
     fn begin(&self, n: &Node, flags: OpenFlags, create: bool) -> Result<FileHandle> {
+        if n.unlinked {
+            bail!(error(libc::ESTALE));
+        }
         let truncate = flags.0 & libc::O_TRUNC != 0;
         let write = create || truncate || flags.0 & libc::O_ACCMODE != libc::O_RDONLY;
         if write {
@@ -297,15 +356,193 @@ impl Mount {
         };
         if release {
             live.refs -= 1;
+            n.released.notify_all();
             if fh == WRITER {
                 live.writer = false;
             }
             if live.refs == 0 {
                 *guard = None;
-                self.cache.release(&n.path)?;
+                if !n.unlinked {
+                    self.cache.release(&n.path)?;
+                }
             }
         }
         result
+    }
+
+    /// Linux may queue RELEASE after close() has returned. Give queued closes
+    /// a chance to finish, then resolve both names again under the write lock.
+    /// Never retry a remote operation on the basis of a busy response.
+    fn change_name(
+        &self,
+        source: Option<(INodeNo, &OsStr, RenameFlags)>,
+        parent: INodeNo,
+        name: &OsStr,
+    ) -> Result<()> {
+        self.writable()?;
+        let deadline = Instant::now() + Duration::from_secs(1);
+        loop {
+            let namespace = self.namespace.write();
+            let dst = self.child(parent, name)?;
+            let src = source
+                .map(|(p, s, flags)| self.child(p, s).map(|node| (node, flags)))
+                .transpose()?;
+            let blocker = if dst.live.lock().as_ref().is_some_and(|l| l.writer) {
+                Some(dst.clone())
+            } else {
+                let index = self.index.lock();
+                index.open_descendant(&dst.path).or_else(|| {
+                    src.as_ref()
+                        .and_then(|(n, _)| index.open_descendant(&n.path))
+                })
+            };
+            let Some(blocker) = blocker else {
+                return match src {
+                    Some((src, flags)) => self.move_item(&src, &dst, flags),
+                    None => self.unlink_file(&dst),
+                };
+            };
+            if Instant::now() >= deadline {
+                event!("namespace change blocked by open handle");
+                bail!(error(libc::EBUSY));
+            }
+            let mut live = blocker.live.lock();
+            drop(namespace);
+            blocker.released.wait_until(&mut live, deadline);
+        }
+    }
+
+    /// An open source follows the rename. A reader of an overwritten or
+    /// removed file needs a complete snapshot before its remote ID goes away.
+    fn mutation_item(&self, n: &Node, removing: bool) -> Result<Option<Item>> {
+        let mut guard = n.live.lock();
+        if let Some(live) = guard.as_mut() {
+            if live.failed || (removing && live.writer) {
+                bail!(error(libc::EBUSY));
+            }
+            if live.dirty {
+                self.commit(n, live)?;
+            }
+        }
+        self.cache.require_clean(&n.path)?;
+        let Some(live) = guard.as_mut() else {
+            return self.lookup_item(n);
+        };
+        if let Contents::Ranged(item, _) = &live.contents {
+            if !removing {
+                return Ok(Some(item.clone()));
+            }
+            let file = self
+                .cache
+                .acquire(&*self.drive, &n.path, Some(item), false, false)?;
+            live.contents = Contents::Complete(file);
+        }
+        let Contents::Complete(file) = &live.contents else {
+            unreachable!()
+        };
+        let mut item = Item::local(file)?;
+        item.version = Some(self.cache.pinned(&n.path)?.0);
+        Ok(Some(item))
+    }
+
+    fn move_item(&self, src: &Node, dst: &Node, flags: RenameFlags) -> Result<()> {
+        if !(flags - RenameFlags::RENAME_NOREPLACE).is_empty() {
+            bail!(error(libc::EOPNOTSUPP));
+        }
+        if src.ino == dst.ino {
+            if flags.contains(RenameFlags::RENAME_NOREPLACE) {
+                bail!(error(libc::EEXIST));
+            }
+            return Ok(());
+        }
+        let (from, to) = (src.path.as_str(), dst.path.as_str());
+        if to.starts_with(&format!("{from}/")) || from.starts_with(&format!("{to}/")) {
+            bail!(error(libc::EINVAL));
+        }
+        let source = self
+            .mutation_item(src, false)?
+            .ok_or_else(|| error(libc::ENOENT))?;
+        let old = source.version.as_ref().context("Missing source version")?;
+        let destination = self.mutation_item(dst, true)?;
+        let mut temporary_pin = false;
+        let replacement = if let Some(target) = &destination {
+            if flags.contains(RenameFlags::RENAME_NOREPLACE) {
+                bail!(error(libc::EEXIST));
+            }
+            if target.folder || source.folder {
+                bail!(error(match (source.folder, target.folder) {
+                    (true, true) => libc::EOPNOTSUPP,
+                    (true, false) => libc::ENOTDIR,
+                    _ => libc::EISDIR,
+                }));
+            }
+            let target = target.version.as_ref().context("Missing target version")?;
+            temporary_pin = src.live.lock().is_none();
+            let file = self
+                .cache
+                .acquire(&*self.drive, from, Some(&source), false, true)?;
+            if let Some(live) = src.live.lock().as_mut() {
+                live.contents = Contents::Complete(file);
+            }
+            let (pinned, contents) = self.cache.pinned(from)?;
+            ensure!(&pinned == old, "Source cache version mismatch");
+            Some((target, contents))
+        } else {
+            None
+        };
+        let moved = self.drive.rename(
+            from,
+            to,
+            old,
+            replacement
+                .as_ref()
+                .map(|(target, contents)| Replacement { target, contents }),
+        );
+        // A transport error can also mean a lost response after a successful move.
+        *self.parent(src).listing.lock() = None;
+        *self.parent(dst).listing.lock() = None;
+        if temporary_pin && moved.is_err() {
+            self.cache.release(from)?;
+        }
+        let moved = moved?;
+        let new = moved.version.as_ref().context("Missing moved version")?;
+        let updated = self.cache.moved(from, to, old, new);
+        if let Some(live) = src.live.lock().as_mut() {
+            if updated.is_err() {
+                live.failed = true;
+            }
+            if let Contents::Ranged(item, _) = &mut live.contents {
+                *item = moved;
+            }
+        }
+        {
+            let mut index = self.index.lock();
+            index.relocate(to, None);
+            index.relocate(from, Some(to));
+        }
+        updated?;
+        if temporary_pin {
+            self.cache.release(to)?;
+        }
+        event!("rename committed replacement={}", destination.is_some());
+        Ok(())
+    }
+
+    fn unlink_file(&self, n: &Node) -> Result<()> {
+        let item = self
+            .mutation_item(n, true)?
+            .ok_or_else(|| error(libc::ENOENT))?;
+        if item.folder {
+            bail!(error(libc::EISDIR));
+        }
+        let version = item.version.as_ref().context("Missing file version")?;
+        let removed = self.drive.remove_file(&n.path, version);
+        *self.parent(n).listing.lock() = None;
+        removed?;
+        self.index.lock().relocate(&n.path, None);
+        self.cache.discard(&n.path)?;
+        event!("unlink committed");
+        Ok(())
     }
 
     fn resize(&self, n: &Node, fh: Option<FileHandle>, size: u64) -> Result<()> {
@@ -356,6 +593,7 @@ impl Filesystem for Mount {
     }
 
     fn lookup(&self, _: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
+        let _guard = self.namespace.read();
         match self.child(parent, name).and_then(|n| self.attr(&n)) {
             Ok(attr) => reply.entry(&TTL, &attr, Generation(0)),
             Err(e) => reply.error(errno(e)),
@@ -363,6 +601,7 @@ impl Filesystem for Mount {
     }
 
     fn getattr(&self, _: &Request, ino: INodeNo, _: Option<FileHandle>, reply: ReplyAttr) {
+        let _guard = self.namespace.read();
         match self.node(ino).and_then(|n| self.attr(&n)) {
             Ok(attr) => reply.attr(&TTL, &attr),
             Err(e) => reply.error(errno(e)),
@@ -378,10 +617,19 @@ impl Filesystem for Mount {
         _: bool,
         reply: ReplyAttr,
     ) {
+        let _guard = self.namespace.read();
         let result = self.node(ino).and_then(|n| {
             self.writable()?;
             if changes.mode.is_some() || changes.uid.is_some() || changes.gid.is_some() {
-                bail!(error(libc::EOPNOTSUPP));
+                // Editors commonly restore the original mode and owner on
+                // their temporary file. Accept only exact no-op requests.
+                let current = self.attr(&n)?;
+                if changes.mode.is_some_and(|m| m.bits() != current.perm)
+                    || changes.uid.is_some_and(|uid| uid != current.uid)
+                    || changes.gid.is_some_and(|gid| gid != current.gid)
+                {
+                    bail!(error(libc::EOPNOTSUPP));
+                }
             }
             if let Some(size) = changes.size {
                 self.resize(&n, fh, size)?;
@@ -402,6 +650,7 @@ impl Filesystem for Mount {
         offset: u64,
         mut reply: ReplyDirectory,
     ) {
+        let _guard = self.namespace.read();
         let result = self.node(ino).and_then(|n| {
             let mut items = self.with_listing(&n, Listing::clone)?;
             self.cache.overlay(&n.path, &mut items)?;
@@ -435,6 +684,7 @@ impl Filesystem for Mount {
     }
 
     fn open(&self, _: &Request, ino: INodeNo, flags: OpenFlags, _: bool, reply: ReplyOpen) {
+        let _guard = self.namespace.read();
         match self.node(ino).and_then(|n| self.begin(&n, flags, false)) {
             Ok(fh) => reply.opened(fh, DIRECT),
             Err(e) => reply.error(errno(e)),
@@ -454,6 +704,7 @@ impl Filesystem for Mount {
         _: &[SecurityContext<'_>],
         reply: ReplyCreate,
     ) {
+        let _guard = self.namespace.read();
         let result = self.child(parent, name).and_then(|n| {
             let fh = self.begin(&n, flags, true)?;
             Ok((self.attr(&n)?, fh))
@@ -475,6 +726,7 @@ impl Filesystem for Mount {
         _: &[SecurityContext<'_>],
         reply: ReplyEntry,
     ) {
+        let _guard = self.namespace.read();
         let result = self.child(parent, name).and_then(|n| {
             self.writable()?;
             if self.lookup_item(&n)?.is_some() {
@@ -490,6 +742,27 @@ impl Filesystem for Mount {
         }
     }
 
+    fn rename(
+        &self,
+        _: &Request,
+        parent: INodeNo,
+        name: &OsStr,
+        newparent: INodeNo,
+        newname: &OsStr,
+        flags: RenameFlags,
+        _: Option<Owner>,
+        reply: ReplyEmpty,
+    ) {
+        empty(
+            reply,
+            self.change_name(Some((parent, name, flags)), newparent, newname),
+        );
+    }
+
+    fn unlink(&self, _: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
+        empty(reply, self.change_name(None, parent, name));
+    }
+
     fn read(
         &self,
         _: &Request,
@@ -501,6 +774,7 @@ impl Filesystem for Mount {
         _: Option<LockOwner>,
         reply: ReplyData,
     ) {
+        let _guard = self.namespace.read();
         let mut buf = vec![0; size as usize];
         let result = self.node(ino).and_then(|n| {
             let mut guard = n.live.lock();
@@ -531,6 +805,7 @@ impl Filesystem for Mount {
         _: Option<LockOwner>,
         reply: ReplyWrite,
     ) {
+        let _guard = self.namespace.read();
         let result = self.node(ino).and_then(|n| {
             if fh != WRITER {
                 bail!(error(libc::EBADF));
@@ -546,6 +821,7 @@ impl Filesystem for Mount {
     }
 
     fn flush(&self, _: &Request, ino: INodeNo, fh: FileHandle, _: LockOwner, reply: ReplyEmpty) {
+        let _guard = self.namespace.read();
         empty(
             reply,
             self.node(ino).and_then(|n| self.finish(&n, fh, false)),
@@ -553,6 +829,7 @@ impl Filesystem for Mount {
     }
 
     fn fsync(&self, _: &Request, ino: INodeNo, fh: FileHandle, _: bool, reply: ReplyEmpty) {
+        let _guard = self.namespace.read();
         empty(
             reply,
             self.node(ino).and_then(|n| self.finish(&n, fh, false)),
@@ -569,6 +846,7 @@ impl Filesystem for Mount {
         _: bool,
         reply: ReplyEmpty,
     ) {
+        let _guard = self.namespace.read();
         empty(
             reply,
             self.node(ino).and_then(|n| self.finish(&n, fh, true)),

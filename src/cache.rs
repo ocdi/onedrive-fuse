@@ -153,6 +153,66 @@ impl Cache {
             .collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Namespace changes must never hide, overwrite or strand a journal entry.
+    /// Include descendants, matching path components literally (including % and _).
+    pub(crate) fn require_clean(&self, path: &str) -> Result<()> {
+        let busy: bool = self.db.lock().query_row(
+            "SELECT EXISTS(SELECT 1 FROM files WHERE state!='clean'
+               AND (path=?1 OR instr(path, ?1 || '/')=1))",
+            [path],
+            |r| r.get(0),
+        )?;
+        if busy {
+            bail!(error(libc::EBUSY));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn pinned(&self, path: &str) -> Result<(Version, PathBuf)> {
+        let entry = self.db.lock().query_row(
+            "SELECT * FROM files WHERE path=? AND pinned=1 AND state='clean'",
+            [path],
+            Entry::row,
+        )?;
+        Ok((
+            entry.version.context("Missing pinned version")?,
+            self.blobs.join(entry.blob),
+        ))
+    }
+
+    /// Remove an obsolete clean copy. Open readers retain their file descriptor.
+    pub(crate) fn discard(&self, path: &str) -> Result<()> {
+        let db = self.db.lock();
+        self.clear_ranges(&db, path)?;
+        if let Some(entry) = Self::get(&db, path)? {
+            if entry.state != "clean" {
+                bail!(error(libc::EBUSY));
+            }
+            db.execute("DELETE FROM files WHERE path=?", [path])?;
+            let _ = fs::remove_file(self.blobs.join(entry.blob));
+        }
+        Ok(())
+    }
+
+    /// Only relabel bytes belonging to the exact source version we moved.
+    /// Other clean entries remain subject to the usual version check and LRU.
+    pub(crate) fn moved(&self, from: &str, to: &str, old: &Version, new: &Version) -> Result<()> {
+        self.discard(to)?;
+        let mut db = self.db.lock();
+        let tx = db.transaction()?;
+        tx.execute(
+            "UPDATE files SET path=?,parent=?,id=?,etag=?
+             WHERE path=? AND state='clean' AND id=? AND etag=?",
+            params![to, split(to).0, new.id, new.etag, from, old.id, old.etag],
+        )?;
+        tx.execute(
+            "UPDATE ranges SET path=?,id=?,etag=? WHERE path=? AND id=? AND etag=?",
+            params![to, new.id, new.etag, from, old.id, old.etag],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn unsynced(&self, path: &str) -> Result<Option<Item>> {
         let db = self.db.lock();
         let Some(entry) = Self::get(&db, path)?.filter(|e| e.state != "clean") else {

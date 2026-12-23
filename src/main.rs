@@ -41,7 +41,7 @@ enum Command {
         mountpoint: PathBuf,
         #[command(flatten)]
         source: Source,
-        /// Allow uploads of new and modified files.
+        /// Allow uploads, folder creation, renames, moves and file removal.
         #[arg(long)]
         write: bool,
         /// Refresh directory listings on access after this many seconds.

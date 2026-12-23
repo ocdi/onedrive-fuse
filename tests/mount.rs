@@ -2,7 +2,7 @@
 use anyhow::{Result, ensure};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::time::{Duration, Instant};
@@ -50,6 +50,10 @@ impl Drop for Session {
                 .status()
                 .is_ok_and(|s| s.success());
             if !unmounted {
+                let _ = Command::new("fusermount3")
+                    .arg("-uz")
+                    .arg(&self.mount)
+                    .status();
                 let _ = self.child.kill();
             }
             let _ = self.child.wait();
@@ -58,6 +62,10 @@ impl Drop for Session {
 }
 
 fn start(root: &Path, write: bool) -> Result<Session> {
+    start_with_ttl(root, write, "0")
+}
+
+fn start_with_ttl(root: &Path, write: bool, ttl: &str) -> Result<Session> {
     let mount = root.join("mnt");
     let mut cmd = Command::new(BIN);
     cmd.arg("--state")
@@ -68,7 +76,7 @@ fn start(root: &Path, write: bool) -> Result<Session> {
         .arg(&mount)
         .arg("--local")
         .arg(root.join("remote"))
-        .args(["--ttl", "0"]);
+        .args(["--ttl", ttl]);
     if write {
         cmd.arg("--write");
     }
@@ -188,6 +196,8 @@ fn kernel_mount() -> Result<()> {
         assert_eq!(fs::read_to_string(m.join("notes"))?, "initial");
         assert_eq!(fs::read_dir(state.join("files"))?.count(), 1);
         assert!(fs::write(m.join("notes"), "denied").is_err());
+        assert!(fs::rename(m.join("notes"), m.join("other")).is_err());
+        assert!(fs::remove_file(m.join("notes")).is_err());
     }
     fs::write(r.join("notes"), "online change")?;
     {
@@ -212,6 +222,10 @@ fn kernel_mount() -> Result<()> {
         let _reader = File::open(m.join("notes"))?;
         assert!(File::create(m.join("notes")).is_err());
         assert_eq!(fs::read_to_string(m.join("notes"))?, "local edit");
+        assert!(fs::rename(m.join("notes"), m.join("hidden")).is_err());
+        assert!(fs::rename(m.join("dir/new"), m.join("notes")).is_err());
+        assert!(fs::remove_file(m.join("notes")).is_err());
+        assert_eq!(fs::read_to_string(r.join("dir/new"))?, "hello");
     }
     let saved = root.join("saved");
     let status = Command::new(BIN)
@@ -227,6 +241,155 @@ fn kernel_mount() -> Result<()> {
     assert!(log.contains("upload conflict"));
     assert!(!log.contains("notes"));
     assert!(!log.contains("local edit"));
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires /dev/fuse and fusermount3"]
+fn rename_and_move_preserve_open_handles_and_inodes() -> Result<()> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let m = root.join("mnt");
+    let r = root.join("remote");
+    fs::create_dir(&m)?;
+    fs::create_dir_all(r.join("dir"))?;
+    let mut bytes = vec![0; 1024 * 1024];
+    bytes[0] = 42;
+    bytes[900_000] = 78;
+    fs::write(r.join("notes"), bytes)?;
+    fs::write(r.join("dir/existing"), "original")?;
+    let _session = start_with_ttl(root, true, "60")?;
+    let reader = File::open(m.join("notes"))?;
+    let ino = reader.metadata()?.ino();
+    let mut buf = [0];
+    reader.read_exact_at(&mut buf, 0)?;
+    assert_eq!(buf, [42]);
+    assert_eq!(
+        renameat_with(
+            CWD,
+            m.join("notes"),
+            CWD,
+            m.join("dir/existing"),
+            RenameFlags::NOREPLACE
+        ),
+        Err(rustix::io::Errno::EXIST)
+    );
+    assert_eq!(fs::read(r.join("dir/existing"))?, b"original");
+    let moved = m.join("dir/Notes #1");
+    renameat_with(CWD, m.join("notes"), CWD, &moved, RenameFlags::NOREPLACE)?;
+    assert!(!m.join("notes").try_exists()?);
+    assert_eq!(moved.metadata()?.ino(), ino);
+    assert_eq!(r.join("dir/Notes #1").metadata()?.len(), 1024 * 1024);
+    reader.read_exact_at(&mut buf, 900_000)?;
+    assert_eq!(buf, [78]);
+    let reader2 = File::open(&moved)?;
+    reader2.read_exact_at(&mut buf, 0)?;
+    assert_eq!(buf, [42]);
+    let log = fs::read_to_string(root.join("events.log"))?;
+    assert!(log.contains("range hit offset=0"));
+    assert!(!log.contains("cache miss download=true"));
+    assert!(fs::rename(m.join("dir"), m.join("busy")).is_err());
+    drop(reader2);
+    drop(reader);
+
+    let mut writer = File::create(m.join("notes"))?;
+    assert_ne!(writer.metadata()?.ino(), ino);
+    writer.write_all(b"first")?;
+    fs::rename(m.join("notes"), m.join("Notes"))?;
+    writer.write_all(b" second")?;
+    writer.sync_all()?;
+    assert_eq!(fs::read(r.join("Notes"))?, b"first second");
+    assert!(!r.join("notes").try_exists()?);
+    fs::rename(m.join("dir"), m.join("folder"))?;
+    assert_eq!(m.join("folder/Notes #1").metadata()?.ino(), ino);
+    assert!(!m.join("dir").try_exists()?);
+    fs::rename(m.join("folder/existing"), m.join("returned"))?;
+    assert_eq!(fs::read(r.join("returned"))?, b"original");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires /dev/fuse and fusermount3"]
+fn editor_replace_and_unlink_keep_old_readers_isolated() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let m = root.join("mnt");
+    let r = root.join("remote");
+    fs::create_dir(&m)?;
+    fs::create_dir(&r)?;
+    fs::write(r.join("notes"), "before")?;
+    let _session = start_with_ttl(root, true, "60")?;
+    let notes = m.join("notes");
+    let temp = m.join(".save.tmp");
+    let old = File::open(&notes)?;
+    let mut pending = File::create(&temp)?;
+    pending.set_permissions(old.metadata()?.permissions())?;
+    assert!(
+        pending
+            .set_permissions(fs::Permissions::from_mode(0o644))
+            .is_err()
+    );
+    pending.write_all(b"edited")?;
+    fs::rename(&temp, &notes)?;
+    assert!(!temp.try_exists()?);
+    assert_eq!(fs::read(r.join("notes"))?, b"edited");
+    assert_eq!(notes.metadata()?.ino(), pending.metadata()?.ino());
+    assert_ne!(notes.metadata()?.ino(), old.metadata()?.ino());
+    let mut buf = [0; 6];
+    old.read_exact_at(&mut buf, 0)?;
+    assert_eq!(&buf, b"before");
+    pending.write_all(b"!")?;
+    pending.sync_all()?;
+    assert_eq!(fs::read(r.join("notes"))?, b"edited!");
+    assert!(fs::remove_file(&notes).is_err());
+    drop(pending);
+    drop(old);
+    let reader = File::open(&notes)?;
+    fs::remove_file(&notes)?;
+    assert!(!notes.try_exists()?);
+    assert!(!r.join("notes").try_exists()?);
+    fs::write(&notes, "reused")?;
+    reader.read_exact_at(&mut buf, 0)?;
+    assert_eq!(&buf, b"edited");
+    assert_eq!(fs::read(&notes)?, b"reused");
+    fs::write(&temp, "closed save")?;
+    fs::rename(&temp, &notes)?;
+    assert_eq!(fs::read(&notes)?, b"closed save");
+    assert_eq!(fs::read(r.join("notes"))?, b"closed save");
+    assert!(!r.join(".save.tmp").try_exists()?);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires /dev/fuse and fusermount3"]
+fn remote_changes_and_unsynced_children_block_mutations() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let m = root.join("mnt");
+    let r = root.join("remote");
+    fs::create_dir(&m)?;
+    fs::create_dir_all(r.join("dir_%"))?;
+    fs::write(r.join("notes"), "old")?;
+    fs::write(r.join("temp"), "save")?;
+    fs::write(r.join("dir_%/draft"), "initial")?;
+    let _session = start_with_ttl(root, true, "60")?;
+    let notes = m.join("notes");
+    let temp = m.join("temp");
+    let _original = File::open(&notes)?;
+    fs::write(r.join("notes"), "another device")?;
+    assert!(fs::rename(&temp, &notes).is_err());
+    assert!(fs::remove_file(&notes).is_err());
+    assert_eq!(fs::read(r.join("notes"))?, b"another device");
+    assert_eq!(fs::read(r.join("temp"))?, b"save");
+    let mut writer = File::create(m.join("dir_%/draft"))?;
+    writer.write_all(b"pending")?;
+    fs::write(r.join("dir_%/draft"), "remote version")?;
+    assert!(writer.sync_all().is_err());
+    drop(writer);
+    assert!(fs::rename(m.join("dir_%"), m.join("hidden")).is_err());
+    assert_eq!(fs::read(m.join("dir_%/draft"))?, b"pending");
+    assert_eq!(fs::read(r.join("dir_%/draft"))?, b"remote version");
     Ok(())
 }
 

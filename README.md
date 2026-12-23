@@ -4,10 +4,11 @@ An experimental Rust client that mounts OneDrive as a Linux filesystem. Browse a
 folder without downloading its contents. Read a file to fetch the needed byte
 ranges, then reuse them while its OneDrive item ID and eTag still match.
 
-The mount is **read-only by default**. Writable mode supports new directories,
-new files, and in-place edits. Try it with disposable files first. The kernel
-mount has been tested with the local backend. Live Microsoft sign-in and Graph
-transfers still need validation.
+The mount is **read-only by default**. With `--write` you can create files
+and folders, edit files, rename or move items, and remove files. Try it with
+disposable files first. Personal sign-in and a Graph range read have been
+observed live. Writable operations have been tested on local FUSE mounts;
+live Graph writes still need validation.
 
 ## Build and try it locally
 
@@ -32,7 +33,8 @@ ls -A "$demo/state/files"       # empty: listing only fetched metadata
 cat "$demo/mnt/notes.txt"
 ls -A "$demo/state/files"       # one cached file
 echo "Edited through FUSE" >> "$demo/mnt/notes.txt"
-cat "$demo/remote/notes.txt"
+mv "$demo/mnt/notes.txt" "$demo/mnt/ideas.txt"
+cat "$demo/remote/ideas.txt"
 fusermount3 -u "$demo/mnt"
 wait
 target/debug/onedrive-fuse --state "$demo/state" status
@@ -83,7 +85,7 @@ filesystem. Reopen any file manager tabs or terminals still referring
 to the disconnected directory.
 
 Omit `--folder` to mount the whole default drive. Add `--write` to enable
-uploads. The folder option limits what appears in the mount; the delegated
+changes, including file removal. The folder option limits what appears in the mount; the delegated
 Graph permission covers the user's files. This client uses the global Microsoft
 Graph endpoint and signs in independently of `abraunegg/onedrive`. Keep the
 mount and state directory outside any existing sync tree.
@@ -194,6 +196,28 @@ redirecting all stderr to a shared log. Log files do not rotate automatically.
   headers. Avoid simultaneous writers on other devices: these checks do
   not lock the remote item for the duration of a transfer.
 
+### Renaming, saving and removing files
+
+- **Rename or move to an unused name:** `notes.txt` → `ideas.txt`. Graph
+  updates the item by ID with an eTag check. A clean file can move without
+  a download. Open handles follow the move; pending writes on the source
+  must upload successfully first. Close files inside a folder before moving it.
+- **Replace an existing file:** some editors write changes to `.notes.tmp`
+  and rename it over `notes.txt` when you click Save. On OneDrive the client
+  uploads the complete contents to the existing `notes.txt`, verifies the
+  result and then recycles `.notes.tmp`. This preserves the destination's
+  OneDrive ID. **These steps are not atomic.** An error can leave both names
+  present, with the new contents already saved. Check both before retrying.
+  An application requesting `RENAME_NOREPLACE` gets an error on collision.
+- **Remove a file:** `rm` sends the OneDrive file to its recycle bin.
+  On `--local` it removes the test file directly. An open reader keeps
+  access to the previous bytes after removal or replacement; this may
+  require a full download. Close writable handles on the destination first.
+- Unsynced edits block removal, replacement and moves of their containing
+  folders. The client checks versions during each operation. It cannot
+  tell which version an editor originally read when saving via a temporary
+  file. Avoid editing the same file on another device at the same time.
+
 ### Nautilus and previews
 
 Nautilus may ask a thumbnailer to read portions of a PDF while you browse.
@@ -231,9 +255,9 @@ is untouched. Remount and compare the two copies before merging.
 
 ## Current limits
 
-No rename, deletion, links, POSIX permission changes, timestamp preservation,
-or shared-drive shortcuts. Editors that save by renaming a temporary file
-may fail. Directory metadata and inode mappings live in memory for the
+No directory removal, directory replacement, rename exchange, links, POSIX
+permission changes, timestamp preservation, or shared-drive shortcuts.
+Directory metadata and inode mappings live in memory for the
 mount's lifetime. Browsing requires connectivity. Background delta tracking,
 offline mounts and resuming interrupted upload sessions are
 future work.
@@ -250,6 +274,8 @@ cargo clippy --locked --all-targets -- -D warnings
 The implementation uses the public Graph documentation for
 [listing children](https://learn.microsoft.com/en-us/graph/api/driveitem-list-children?view=graph-rest-1.0),
 [downloads](https://learn.microsoft.com/en-us/graph/api/driveitem-get-content?view=graph-rest-1.0),
+[moving and renaming](https://learn.microsoft.com/en-us/graph/api/driveitem-move?view=graph-rest-1.0),
+[recycling files](https://learn.microsoft.com/en-us/graph/api/driveitem-delete?view=graph-rest-1.0),
 [upload sessions](https://learn.microsoft.com/en-us/graph/api/driveitem-createuploadsession?view=graph-rest-1.0),
 and [PUT content](https://learn.microsoft.com/en-us/graph/api/driveitem-put-content?view=graph-rest-1.0).
 The [Linux sync client's architecture](https://github.com/abraunegg/onedrive/blob/master/docs/client-architecture.md)

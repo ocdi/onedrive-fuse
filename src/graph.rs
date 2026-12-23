@@ -694,7 +694,13 @@ impl Drive for Graph {
                         .is_some_and(|v| v.id == replace.target.id),
                 "Unexpected OneDrive replacement result; source retained"
             );
-            self.remove_file(from, version).inspect_err(|_| {
+            let saved_version = saved
+                .version
+                .as_ref()
+                .context("Missing replacement version")?;
+            self.verify_path(to, saved_version)
+                .and_then(|_| self.remove_file(from, version))
+                .inspect_err(|_| {
                 event!("replacement uploaded; source removal failed");
                 eprintln!("OneDrive saved the destination but could not confirm removal of the source. Check both files.");
             })?;
