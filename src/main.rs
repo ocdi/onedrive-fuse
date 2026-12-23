@@ -13,6 +13,9 @@ use std::time::Duration;
 #[derive(Parser)]
 #[command(version, about)]
 struct Cli {
+    /// Separate cache, upload journal and saved login, e.g. personal or work.
+    #[arg(long, global = true, value_parser = profile_name)]
+    profile: Option<String>,
     /// Write timestamped diagnostic events to stderr.
     #[arg(short, long, global = true)]
     verbose: bool,
@@ -47,6 +50,8 @@ enum Command {
     Status,
     /// Retry completed edits whose upload failed (unmount first).
     Sync(Source),
+    /// Remove this profile's saved read and write credentials (unmount first).
+    Logout,
     /// Save an unsynced file outside the cache and remove it from the queue.
     Rescue {
         /// Absolute path inside the mount, for example /notes.txt.
@@ -58,6 +63,9 @@ enum Command {
 
 #[derive(Args)]
 struct Source {
+    /// Reuse this profile's sign-in via the desktop Secret Service keyring.
+    #[arg(long, conflicts_with = "local")]
+    remember: bool,
     /// Microsoft public client application ID.
     #[arg(
         long,
@@ -75,6 +83,18 @@ struct Source {
     /// Use a private test directory instead of OneDrive.
     #[arg(long)]
     local: Option<PathBuf>,
+}
+
+fn profile_name(name: &str) -> std::result::Result<String, String> {
+    if name.is_empty()
+        || name.len() > 64
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err("Use 1-64 letters, digits, hyphens or underscores".into());
+    }
+    Ok(name.to_owned())
 }
 
 fn separate(a: &Path, b: &Path) -> Result<()> {
@@ -107,6 +127,7 @@ impl Source {
                 &self.tenant,
                 &self.folder,
                 write,
+                self.remember.then_some(state),
             )?))
         }
     }
@@ -115,15 +136,24 @@ impl Source {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     onedrive_fuse::logging::init(cli.verbose, cli.log_file.as_deref())?;
-    let state = match cli.state {
+    let mut state = match cli.state {
         Some(path) => path,
         None => std::env::home_dir()
             .context("Set --state")?
             .join(".local/state/onedrive-fuse"),
     };
+    if let Some(profile) = cli.profile {
+        state = state.join("profiles").join(profile);
+    }
     let cache = Cache::open(&state, u64::from(cli.cache_mib) * 1024 * 1024)?;
     let state = state.canonicalize()?;
     match cli.command {
+        Command::Logout => {
+            onedrive_fuse::credentials::forget(&state)?;
+            println!(
+                "Removed saved sign-in for this profile. Cached files and unsynced edits are unchanged."
+            );
+        }
         Command::Status => {
             let edits = cache.pending()?;
             println!("{} unsynced file(s)", edits.len());

@@ -43,13 +43,14 @@ affect that directory. Keep it separate from the mount and state directories.
 
 ## Connect to OneDrive
 
-1. Register a public client application in Microsoft Entra. Choose account
-   types including your account (personal Microsoft accounts and/or work or
-   school accounts). Under **Authentication**, enable **Allow public client
+1. Register a public client application in Microsoft Entra. To use both a
+   personal and work account, choose **Accounts in any organizational
+   directory and personal Microsoft accounts**. Under **Authentication**, enable **Allow public client
    flows** for [device code sign-in](https://learn.microsoft.com/en-us/entra/identity-platform/v2-oauth2-device-code).
 2. Add Microsoft Graph **delegated** `Files.Read` permission. For uploads add
    `Files.ReadWrite`. The client requests `offline_access` to refresh tokens
-   during a mount. It keeps tokens in memory and prompts again on restart.
+   during a mount. By default, it keeps tokens in memory and prompts again
+   on restart. See `--remember` below for optional keyring storage.
    No client secret is needed. Some organizations block device sign-in.
 3. In **App registrations → your app → Overview**, copy the **Application
    (client) ID**. For a single-tenant registration, also copy the **Directory
@@ -59,19 +60,10 @@ affect that directory. Keep it separate from the mount and state directories.
 ```sh
 read -rp 'Application (client) ID: ' ONEDRIVE_CLIENT_ID
 export ONEDRIVE_CLIENT_ID
-# Single-tenant apps only:
-read -rp 'Directory (tenant) ID [common]: ' ONEDRIVE_TENANT
-export ONEDRIVE_TENANT="${ONEDRIVE_TENANT:-common}"
+export ONEDRIVE_TENANT=consumers    # personal OneDrive
 mkdir -p "$HOME/OneDriveMount"
-target/debug/onedrive-fuse mount "$HOME/OneDriveMount" --folder /FuseTest
+target/debug/onedrive-fuse --profile personal-test mount "$HOME/OneDriveMount" --folder /FuseTest
 ```
-
-`--tenant` overrides `ONEDRIVE_TENANT` for both `mount` and `sync`. The
-default is `common`. If sign-in returns **AADSTS50059** or **AADSTS50194**,
-use your app's Directory (tenant) ID. For **AADSTS700016**, check that the
-Application (client) ID belongs to that directory. If token exchange returns
-**AADSTS7000218**, check **Allow public client flows** in the app's
-authentication settings.
 
 Follow the sign-in prompt. The process stays in the foreground. From a second
 terminal, inspect `$HOME/OneDriveMount` and unmount when done:
@@ -85,6 +77,75 @@ uploads. The folder option limits what appears in the mount; the delegated
 Graph permission covers the user's files. This client uses the global Microsoft
 Graph endpoint and signs in independently of `abraunegg/onedrive`. Keep the
 mount and state directory outside any existing sync tree.
+
+### Personal and work profiles
+
+Use separate names, directories and terminals to mount both accounts:
+
+```sh
+mkdir -p "$HOME/OneDrivePersonal" "$HOME/OneDriveWork"
+target/debug/onedrive-fuse --profile personal mount "$HOME/OneDrivePersonal" \
+    --tenant consumers --remember
+```
+
+```sh
+target/debug/onedrive-fuse --profile work mount "$HOME/OneDriveWork" \
+    --tenant organizations --remember
+```
+
+Set `ONEDRIVE_CLIENT_ID` in both shells. Work sign-in depends on your
+organization's consent policy. For a single-tenant work app, supply its
+Directory (tenant) ID instead of `organizations` and its application ID via
+`--client-id`. The `--tenant` flag overrides `ONEDRIVE_TENANT`; the default
+is `common`. Profiles separate data, but do not set the sign-in tenant.
+Use the same profile for `status`, `sync`, `rescue` and `logout`, and repeat
+the tenant and any folder selection for `sync`. Each profile uses
+`<state>/profiles/<name>/`. Omitting `--profile` uses the original state
+directory directly.
+
+### Sign-in troubleshooting
+
+- **Tenant does not have a SPO license** means Graph looked for a
+  work/school OneDrive in a directory without SharePoint Online. Personal
+  OneDrive uses `--tenant consumers`, even if you created the app in your
+  own Entra directory. The registration must accept personal accounts.
+- **Property api.requestedAccessTokenVersion is invalid**: in **Entra →
+  App registrations → your app → Manifest**, edit the existing fields.
+  For both account types set `requestedAccessTokenVersion` **inside `api`**
+  to the number `2` and top-level `signInAudience` to
+  `"AzureADandPersonalMicrosoftAccount"`. Save both changes together.
+  [Microsoft manifest reference](https://learn.microsoft.com/en-us/entra/identity-platform/reference-app-manifest#requestedaccesstokenversion-attribute).
+- **AADSTS50059 / AADSTS50194**: a single-tenant app needs its Directory
+  (tenant) ID. **AADSTS700016**: check that the application ID is correct
+  and the app supports the chosen account type. **AADSTS7000218**: check
+  **Allow public client flows**.
+
+### Credentials and logging
+
+`--remember` uses the Linux desktop Secret Service (e.g. GNOME Keyring) to
+store the refresh token with its application ID and authority. Access
+tokens stay in process memory. Use `--remember` on subsequent mounts and
+syncs to reuse the saved sign-in. Read-only and writable access have
+separate entries. A locked or unavailable keyring can cause an error;
+there is no plaintext fallback. Credentials are protected by your desktop
+keyring and accessible to applications with access to that unlocked keyring.
+After unmounting, remove both entries for a profile with:
+
+```sh
+target/debug/onedrive-fuse --profile personal logout
+```
+
+This removes local credentials only. It leaves the cache, unsynced edits
+and Microsoft consent intact. Log out before moving a profile directory,
+since its absolute location identifies the keyring entries.
+
+Use `-v` for timestamped diagnostic events on stderr, or
+`--log-file "$HOME/onedrive-fuse.log"` to append them to a private file
+(0600). Events include the operation, HTTP status and timing, Graph error
+codes, cache activity and upload outcomes. The log file excludes file paths,
+HTTP bodies, URLs and sign-in codes. The terminal separately displays the
+interactive device code and may print file paths and Graph messages. Avoid
+redirecting all stderr to a shared log. Log files do not rotate automatically.
 
 ## Cache and sync behavior
 
@@ -146,6 +207,7 @@ future work.
 ```sh
 cargo test --locked
 cargo test --locked --test mount -- --ignored  # exercises Linux FUSE locally
+cargo test --locked --lib secret_service_profiles -- --ignored  # private D-Bus session with GNOME Keyring
 cargo clippy --locked --all-targets -- -D warnings
 ```
 

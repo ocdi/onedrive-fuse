@@ -8,6 +8,33 @@ use std::time::{Duration, Instant};
 
 const BIN: &str = env!("CARGO_BIN_EXE_onedrive-fuse");
 
+#[test]
+fn named_profiles_do_not_share_state() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    for name in ["personal", "work"] {
+        let result = Command::new(BIN)
+            .arg("--state")
+            .arg(tmp.path())
+            .args(["--profile", name, "status"])
+            .output()?;
+        assert!(result.status.success());
+        assert!(
+            tmp.path()
+                .join("profiles")
+                .join(name)
+                .join("index.sqlite")
+                .exists()
+        );
+    }
+    let invalid = Command::new(BIN)
+        .arg("--state")
+        .arg(tmp.path())
+        .args(["--profile", "../outside", "status"])
+        .output()?;
+    assert!(!invalid.status.success());
+    Ok(())
+}
+
 struct Session {
     child: Child,
     mount: PathBuf,

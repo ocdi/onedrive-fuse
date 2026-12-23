@@ -107,7 +107,8 @@ impl Cache {
                 db.execute("INSERT INTO drive VALUES (?)", [id])?;
             }
         }
-        Ok(())
+        drop(db);
+        drive.save_login()
     }
 
     fn get(db: &Connection, path: &str) -> Result<Option<Entry>> {

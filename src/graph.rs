@@ -1,3 +1,4 @@
+use crate::credentials::Credential;
 use crate::drive::{Drive, Item, Listing, Version, check, error, split, valid_name};
 use anyhow::{Context, Result, bail, ensure};
 use parking_lot::Mutex;
@@ -32,6 +33,8 @@ struct Tokens {
 struct Auth {
     client_id: String,
     authority: String,
+    credential: Option<Credential>,
+    scope: &'static str,
     tokens: Tokens,
     issued: Instant,
 }
@@ -145,7 +148,13 @@ fn text<'a>(value: &'a Value, key: &str) -> Result<&'a str> {
 }
 
 impl Auth {
-    fn login(http: &Client, client_id: String, tenant: &str, write: bool) -> Result<Self> {
+    fn login(
+        http: &Client,
+        client_id: String,
+        tenant: &str,
+        write: bool,
+        state: Option<&Path>,
+    ) -> Result<Self> {
         let client_id = application_id(&client_id)?;
         let authority = authority(tenant)?;
         let audience = match tenant {
@@ -158,6 +167,22 @@ impl Auth {
         } else {
             "Files.Read offline_access"
         };
+        let credential = state.map(|s| Credential::new(s, write)).transpose()?;
+        if let Some(store) = &credential
+            && let Some(refresh) = store.load(&client_id, &authority)?
+        {
+            event!("auth using saved sign-in");
+            let tokens = Self::refresh(http, &client_id, &authority, scope, refresh)
+                .context("Saved sign-in could not be refreshed. If expired, run logout for this profile and sign in again.")?;
+            return Ok(Self {
+                client_id,
+                authority,
+                credential,
+                scope,
+                tokens,
+                issued: Instant::now(),
+            });
+        }
         let response = http
             .post(format!("{authority}/devicecode"))
             .form(&[("client_id", client_id.as_str()), ("scope", scope)])
@@ -185,6 +210,8 @@ impl Auth {
                     return Ok(Self {
                         client_id,
                         authority,
+                        credential,
+                        scope,
                         tokens: serde_json::from_value(response)?,
                         issued: Instant::now(),
                     });
@@ -194,28 +221,53 @@ impl Auth {
         bail!("Device code expired")
     }
 
+    fn refresh(
+        http: &Client,
+        client_id: &str,
+        authority: &str,
+        scope: &str,
+        refresh: String,
+    ) -> Result<Tokens> {
+        let response = http
+            .post(format!("{authority}/token"))
+            .form(&[
+                ("client_id", client_id),
+                ("grant_type", "refresh_token"),
+                ("refresh_token", refresh.as_str()),
+                ("scope", scope),
+            ])
+            .send()?;
+        let mut tokens: Tokens =
+            serde_json::from_value(auth_response(response, "token refresh", false)?)?;
+        if tokens.refresh_token.is_none() {
+            tokens.refresh_token = Some(refresh);
+        }
+        Ok(tokens)
+    }
+
+    fn save(&self) -> Result<()> {
+        if let Some(store) = &self.credential {
+            let refresh = self
+                .tokens
+                .refresh_token
+                .as_deref()
+                .context("Microsoft did not issue a refresh token for --remember")?;
+            store.store(&self.client_id, &self.authority, refresh)?;
+        }
+        Ok(())
+    }
+
     fn token(&mut self, http: &Client) -> Result<&str> {
         if self.issued.elapsed().as_secs() + 90 >= self.tokens.expires_in {
             let refresh = self
                 .tokens
                 .refresh_token
-                .as_deref()
+                .clone()
                 .context("Remount to sign in again")?;
-            let response = http
-                .post(format!("{}/token", self.authority))
-                .form(&[
-                    ("client_id", self.client_id.as_str()),
-                    ("grant_type", "refresh_token"),
-                    ("refresh_token", refresh),
-                ])
-                .send()?;
-            let mut tokens: Tokens =
-                serde_json::from_value(auth_response(response, "token refresh", false)?)?;
-            if tokens.refresh_token.is_none() {
-                tokens.refresh_token = self.tokens.refresh_token.take();
-            }
-            self.tokens = tokens;
+            self.tokens =
+                Self::refresh(http, &self.client_id, &self.authority, self.scope, refresh)?;
             self.issued = Instant::now();
+            self.save()?;
         }
         Ok(&self.tokens.access_token)
     }
@@ -338,7 +390,13 @@ fn send(operation: &'static str, request: RequestBuilder) -> Result<Response> {
 }
 
 impl Graph {
-    pub fn login(client_id: String, tenant: &str, folder: &str, write: bool) -> Result<Self> {
+    pub fn login(
+        client_id: String,
+        tenant: &str,
+        folder: &str,
+        write: bool,
+        remember_in: Option<&Path>,
+    ) -> Result<Self> {
         ensure!(
             folder == "/" || (folder.starts_with('/') && folder[1..].split('/').all(valid_name)),
             "Use an absolute OneDrive folder path"
@@ -349,7 +407,7 @@ impl Graph {
             .connect_timeout(Duration::from_secs(15))
             .timeout(Duration::from_secs(600))
             .build()?;
-        let auth = Mutex::new(Auth::login(&http, client_id, tenant, write)?);
+        let auth = Mutex::new(Auth::login(&http, client_id, tenant, write, remember_in)?);
         let mut graph = Self {
             http,
             auth,
@@ -398,6 +456,10 @@ impl Graph {
 }
 
 impl Drive for Graph {
+    fn save_login(&self) -> Result<()> {
+        self.auth.lock().save()
+    }
+
     fn identity(&self) -> String {
         self.root.clone()
     }

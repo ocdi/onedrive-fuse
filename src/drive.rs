@@ -41,6 +41,10 @@ pub type Listing = BTreeMap<String, Item>;
 
 pub trait Drive: Send + Sync {
     fn identity(&self) -> String;
+    /// Persist a requested login only once the cache has verified the drive.
+    fn save_login(&self) -> Result<()> {
+        Ok(())
+    }
     fn list(&self, path: &str) -> Result<Listing>;
     fn download(&self, path: &str, version: &Version, dest: &mut File) -> Result<()>;
     /// None means create exclusively. Some means replace only this version.
