@@ -107,7 +107,7 @@ fn auth_error(stage: &str, status: StatusCode, body: &Value) -> anyhow::Error {
             "Check the app's Microsoft Graph delegated Files.Read or Files.ReadWrite permission."
         }
         Some(9002332) => {
-            "Use --tenant organizations or your Directory (tenant) ID for this work or school app."
+            "Microsoft treated the app as work/school-only. For personal OneDrive, verify that the app supports personal accounts. For a mixed registration (AzureADandPersonalMicrosoftAccount), retry with --tenant common and select Personal account in the browser."
         }
         _ if reason == "authorization_declined" => "The sign-in request was declined.",
         _ if reason == "expired_token" => "Restart the command to obtain a new sign-in code.",
@@ -121,20 +121,33 @@ fn auth_error(stage: &str, status: StatusCode, body: &Value) -> anyhow::Error {
 
 fn auth_response(response: Response, stage: &str, polling: bool) -> Result<Value> {
     let status = response.status();
-    event!("auth stage={stage} http={}", status.as_u16());
     let body: Value = response
         .json()
         .with_context(|| format!("Microsoft {stage} returned invalid JSON (HTTP {status})"))?;
+    check_auth_response(status, stage, polling, body)
+}
+
+fn check_auth_response(
+    status: StatusCode,
+    stage: &str,
+    polling: bool,
+    body: Value,
+) -> Result<Value> {
     // Microsoft uses HTTP 400 for the ordinary wait between polling attempts.
-    if polling
-        && status == StatusCode::BAD_REQUEST
-        && matches!(
-            body["error"].as_str(),
-            Some("authorization_pending" | "slow_down")
-        )
-    {
-        return Ok(body);
+    if polling && status == StatusCode::BAD_REQUEST {
+        match body["error"].as_str() {
+            Some("authorization_pending") => {
+                event!("auth stage={stage} waiting for user consent");
+                return Ok(body);
+            }
+            Some("slow_down") => {
+                event!("auth stage={stage} increasing polling interval");
+                return Ok(body);
+            }
+            _ => {}
+        }
     }
+    event!("auth stage={stage} http={}", status.as_u16());
     if !status.is_success() || body.get("error").is_some() {
         return Err(auth_error(stage, status, &body));
     }
@@ -592,6 +605,29 @@ fn text_range(data: &Value) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn consent_waits_are_only_normal_during_polling() {
+        for name in ["authorization_pending", "slow_down"] {
+            let reply = json!({"error": name});
+            let status = StatusCode::BAD_REQUEST;
+            let result = check_auth_response(status, "device sign-in", true, reply.clone());
+            assert_eq!(result.unwrap(), reply);
+            assert!(check_auth_response(status, "token refresh", false, reply).is_err());
+        }
+    }
+
+    #[test]
+    fn personal_account_rejection_stops_polling_and_explains_mixed_sign_in() {
+        let reply = json!({"error":"invalid_request", "error_codes":[9002332]});
+        let message = check_auth_response(StatusCode::BAD_REQUEST, "device sign-in", true, reply)
+            .unwrap_err()
+            .to_string();
+        assert!(message.contains("AADSTS9002332"));
+        assert!(message.contains("--tenant common"));
+        assert!(message.contains("Personal account"));
+        assert!(!message.contains("--tenant organizations"));
+    }
 
     #[test]
     fn validate_sign_in_parameters() {

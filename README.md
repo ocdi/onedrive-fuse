@@ -119,6 +119,13 @@ directory directly.
   (tenant) ID. **AADSTS700016**: check that the application ID is correct
   and the app supports the chosen account type. **AADSTS7000218**: check
   **Allow public client flows**.
+- **AADSTS9002332 during device sign-in**: Microsoft treated the registration
+  as work/school-only at token exchange. Check the saved `signInAudience`
+  and the application ID. For `AzureADandPersonalMicrosoftAccount`, start
+  a fresh sign-in with `--tenant common` and select **Personal account**.
+  A private browser window can help if a work account signs in automatically.
+  Keep the same `--tenant` on later runs with `--remember`. Ordinary
+  `authorization_pending` responses during consent are expected.
 
 ### Credentials and logging
 
