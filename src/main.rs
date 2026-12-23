@@ -1,0 +1,177 @@
+use anyhow::{Context, Result, ensure};
+use clap::{Args, Parser, Subcommand};
+use fuser::{Config, MountOption};
+use onedrive_fuse::{
+    cache::Cache,
+    drive::{Drive, Local},
+    fs::Mount,
+    graph::Graph,
+};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+#[derive(Parser)]
+#[command(version, about)]
+struct Cli {
+    /// Private directory for this drive's journal and cached files.
+    #[arg(long, global = true, env = "ONEDRIVE_FUSE_STATE")]
+    state: Option<PathBuf>,
+    /// Soft limit on clean cached content, in MiB.
+    #[arg(long, global = true, default_value_t = 1024)]
+    cache_mib: u32,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Mount in the foreground. Unmount with fusermount3 -u MOUNTPOINT.
+    Mount {
+        mountpoint: PathBuf,
+        #[command(flatten)]
+        source: Source,
+        /// Allow uploads of new and modified files.
+        #[arg(long)]
+        write: bool,
+        /// Refresh directory listings on access after this many seconds.
+        #[arg(long, default_value_t = 15)]
+        ttl: u64,
+    },
+    /// Show unsynced files without signing in (unmount first).
+    Status,
+    /// Retry completed edits whose upload failed (unmount first).
+    Sync(Source),
+    /// Save an unsynced file outside the cache and remove it from the queue.
+    Rescue {
+        /// Absolute path inside the mount, for example /notes.txt.
+        path: String,
+        /// New local filename. Must not exist.
+        destination: PathBuf,
+    },
+}
+
+#[derive(Args)]
+struct Source {
+    /// Microsoft public client application ID.
+    #[arg(long, env = "ONEDRIVE_CLIENT_ID", required_unless_present = "local")]
+    client_id: Option<String>,
+    /// Mount an existing folder in your OneDrive.
+    #[arg(long, default_value = "/")]
+    folder: String,
+    /// Use a private test directory instead of OneDrive.
+    #[arg(long)]
+    local: Option<PathBuf>,
+}
+
+fn separate(a: &Path, b: &Path) -> Result<()> {
+    ensure!(
+        !a.starts_with(b) && !b.starts_with(a),
+        "Mount, state and test directories must be separate: {} and {}",
+        a.display(),
+        b.display()
+    );
+    Ok(())
+}
+
+impl Source {
+    fn connect(self, state: &Path, mount: Option<&Path>, write: bool) -> Result<Box<dyn Drive>> {
+        if let Some(local) = self.local {
+            ensure!(self.folder == "/", "--folder only applies to OneDrive");
+            let root = local.canonicalize()?;
+            ensure!(
+                root.is_dir() && root.to_str().is_some(),
+                "Expected a UTF-8 test directory"
+            );
+            separate(&root, state)?;
+            if let Some(mount) = mount {
+                separate(&root, mount)?;
+            }
+            Ok(Box::new(Local(root)))
+        } else {
+            Ok(Box::new(Graph::login(
+                self.client_id.context("Missing client ID")?,
+                &self.folder,
+                write,
+            )?))
+        }
+    }
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    let state = match cli.state {
+        Some(path) => path,
+        None => std::env::home_dir()
+            .context("Set --state")?
+            .join(".local/state/onedrive-fuse"),
+    };
+    let cache = Cache::open(&state, u64::from(cli.cache_mib) * 1024 * 1024)?;
+    let state = state.canonicalize()?;
+    match cli.command {
+        Command::Status => {
+            let edits = cache.pending()?;
+            println!("{} unsynced file(s)", edits.len());
+            for entry in edits {
+                println!("{}\t{:?}", entry.state, entry.path);
+            }
+        }
+        Command::Rescue { path, destination } => {
+            cache.rescue(&path, &destination)?;
+            println!("Saved {path:?} to {destination:?}");
+        }
+        Command::Sync(source) => {
+            let drive = source.connect(&state, None, true)?;
+            cache.bind(&*drive)?;
+            for entry in cache.pending()? {
+                if entry.state == "pending"
+                    && let Err(e) = cache.upload(&*drive, &entry.path)
+                {
+                    eprintln!("{:?}: {e:#}", entry.path);
+                }
+            }
+            cache.evict()?;
+            ensure!(
+                cache.pending()?.is_empty(),
+                "Unsynced edits remain; see status"
+            );
+        }
+        Command::Mount {
+            mountpoint,
+            source,
+            write,
+            ttl,
+        } => {
+            let mount = mountpoint
+                .canonicalize()
+                .context("Create the empty mount directory first")?;
+            separate(&state, &mount)?;
+            ensure!(
+                mount.read_dir()?.next().is_none(),
+                "Mount directory must be empty"
+            );
+            let drive = source.connect(&state, Some(&mount), write)?;
+            let fs = Mount::new(drive, cache, write, Duration::from_secs(ttl))?;
+            let mut config = Config::default();
+            config.n_threads = Some(8);
+            config.mount_options = vec![
+                MountOption::FSName("onedrive-fuse".into()),
+                MountOption::NoDev,
+                MountOption::NoSuid,
+                MountOption::NoExec,
+                MountOption::DefaultPermissions,
+                if write {
+                    MountOption::RW
+                } else {
+                    MountOption::RO
+                },
+            ];
+            eprintln!(
+                "Mounting {} ({})",
+                mount.display(),
+                if write { "read/write" } else { "read-only" }
+            );
+            fuser::mount(fs, mount, &config)?;
+        }
+    }
+    Ok(())
+}
