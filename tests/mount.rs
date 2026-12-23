@@ -66,6 +66,14 @@ fn start(root: &Path, write: bool) -> Result<Session> {
 }
 
 fn start_with_ttl(root: &Path, write: bool, ttl: &str) -> Result<Session> {
+    start_config(root, write, ttl, false)
+}
+
+fn start_cached(root: &Path) -> Result<Session> {
+    start_config(root, true, "60", true)
+}
+
+fn start_config(root: &Path, write: bool, ttl: &str, write_back: bool) -> Result<Session> {
     let mount = root.join("mnt");
     let mut cmd = Command::new(BIN);
     cmd.arg("--state")
@@ -79,6 +87,9 @@ fn start_with_ttl(root: &Path, write: bool, ttl: &str) -> Result<Session> {
         .args(["--ttl", ttl]);
     if write {
         cmd.arg("--write");
+    }
+    if write_back {
+        cmd.args(["--write-back", "--cache-mib", "0"]);
     }
     let mut session = Session {
         child: cmd.spawn()?,
@@ -109,6 +120,128 @@ fn start_with_ttl(root: &Path, write: bool, ttl: &str) -> Result<Session> {
         std::thread::sleep(Duration::from_millis(20));
     }
     Ok(session)
+}
+
+fn status(root: &Path) -> Result<String> {
+    let out = Command::new(BIN)
+        .arg("--state")
+        .arg(root.join("state"))
+        .arg("status")
+        .output()?;
+    ensure!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Ok(String::from_utf8(out.stdout)?)
+}
+
+fn write_back_fixture() -> Result<tempfile::TempDir> {
+    let tmp = tempfile::tempdir()?;
+    fs::create_dir(tmp.path().join("mnt"))?;
+    fs::create_dir(tmp.path().join("remote"))?;
+    fs::write(tmp.path().join("remote/notes"), b"before")?;
+    Ok(tmp)
+}
+
+#[test]
+#[ignore = "requires /dev/fuse and fusermount3"]
+fn write_back_combines_editor_saves_and_drains_on_exit() -> Result<()> {
+    let tmp = write_back_fixture()?;
+    let root = tmp.path();
+    let notes = root.join("mnt/notes");
+    let remote = root.join("remote/notes");
+    {
+        let _session = start_cached(root)?;
+        let cancelled = root.join("mnt/.cancel");
+        fs::write(&cancelled, "discard")?;
+        fs::remove_file(&cancelled)?;
+        for (name, text) in [(".first", "edit one"), (".second", "edit two")] {
+            let path = root.join("mnt").join(name);
+            let mut file = File::create(&path)?;
+            file.write_all(text.as_bytes())?;
+            file.sync_all()?;
+            fs::rename(&path, &notes)?;
+            assert!(!path.try_exists()?);
+            assert_eq!(fs::read_to_string(&notes)?, text);
+            assert_eq!(fs::read(&remote)?, b"before");
+            assert_eq!(status(root)?, "1 unsynced file(s)\nqueued\t\"/notes\"\n");
+        }
+    }
+    assert_eq!(fs::read(&remote)?, b"edit two");
+    assert_eq!(fs::read_dir(root.join("remote"))?.count(), 1);
+    assert_eq!(status(root)?, "0 unsynced file(s)\n");
+    let events = fs::read_to_string(root.join("events.log"))?;
+    assert_eq!(events.matches("upload committed").count(), 1);
+    assert!(events.contains("write-back creation cancelled"));
+    assert_eq!(events.matches("write-back retargeted").count(), 2);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires /dev/fuse and fusermount3"]
+fn write_back_recovers_the_last_fsync_after_a_crash() -> Result<()> {
+    let tmp = write_back_fixture()?;
+    let root = tmp.path();
+    let path = root.join("mnt/new");
+    let remote = root.join("remote/new");
+    let mut first = start_cached(root)?;
+    let mut writer = File::create(&path)?;
+    writer.write_all(b"one")?;
+    writer.sync_all()?;
+    writer.write_all(b" two")?;
+    writer.sync_all()?;
+    writer.write_all(b" unfinished")?;
+    first.child.kill()?;
+    first.child.wait()?;
+    drop(writer);
+    let _session = start_cached(root).inspect_err(|_| {
+        let _ = Command::new("fusermount3")
+            .arg("-uz")
+            .arg(root.join("mnt"))
+            .status();
+    })?;
+    assert_eq!(fs::read(&path)?, b"one two");
+    assert!(fs::read_dir(root.join("mnt"))?.any(|e| e.unwrap().file_name() == "new"));
+    let start = Instant::now();
+    while !remote.try_exists()? {
+        ensure!(
+            start.elapsed() < Duration::from_secs(8),
+            "Upload was not resumed"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert_eq!(fs::read(&remote)?, b"one two");
+    assert_eq!(fs::read(&path)?, b"one two");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires /dev/fuse and fusermount3"]
+fn write_back_preserves_remote_and_local_versions_on_conflict() -> Result<()> {
+    let tmp = write_back_fixture()?;
+    let root = tmp.path();
+    let notes = root.join("mnt/notes");
+    let remote = root.join("remote/notes");
+    {
+        let _session = start_cached(root)?;
+        fs::write(&notes, b"local")?;
+        fs::write(&remote, b"remote change")?;
+        let start = Instant::now();
+        while !status(root)?.contains("conflict") {
+            ensure!(
+                start.elapsed() < Duration::from_secs(8),
+                "Expected a conflict"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert_eq!(fs::read(&notes)?, b"local");
+        assert!(fs::write(&notes, b"lost").is_err());
+        assert!(fs::remove_file(&notes).is_err());
+    }
+    assert!(status(root)?.contains("conflict"));
+    assert_eq!(fs::read(&remote)?, b"remote change");
+    Ok(())
 }
 
 #[test]

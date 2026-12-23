@@ -44,11 +44,14 @@ enum Command {
         /// Allow uploads, folder creation, renames, moves and file removal.
         #[arg(long)]
         write: bool,
+        /// Save locally on fsync/close and upload in the background after 2 seconds.
+        #[arg(long, requires = "write")]
+        write_back: bool,
         /// Refresh directory listings on access after this many seconds.
         #[arg(long, default_value_t = 15)]
         ttl: u64,
     },
-    /// Show unsynced files without signing in (unmount first).
+    /// Show unsynced files without signing in, including while mounted.
     Status,
     /// Retry completed edits whose upload failed (unmount first).
     Sync(Source),
@@ -147,7 +150,22 @@ fn main() -> Result<()> {
     if let Some(profile) = cli.profile {
         state = state.join("profiles").join(profile);
     }
-    let cache = Cache::open(&state, u64::from(cli.cache_mib) * 1024 * 1024)?;
+    let limit = u64::from(cli.cache_mib) * 1024 * 1024;
+    if matches!(cli.command, Command::Status) {
+        let edits = match Cache::open(&state, limit) {
+            Ok(cache) => cache.pending()?,
+            Err(err) if err.downcast_ref::<std::fs::TryLockError>().is_some() => {
+                Cache::live_status(&state)?
+            }
+            Err(err) => return Err(err),
+        };
+        println!("{} unsynced file(s)", edits.len());
+        for entry in edits {
+            println!("{}\t{:?}", entry.state, entry.path);
+        }
+        return Ok(());
+    }
+    let cache = Cache::open(&state, limit)?;
     let state = state.canonicalize()?;
     match cli.command {
         Command::Logout => {
@@ -156,13 +174,7 @@ fn main() -> Result<()> {
                 "Removed saved sign-in for this profile. Cached files and unsynced edits are unchanged."
             );
         }
-        Command::Status => {
-            let edits = cache.pending()?;
-            println!("{} unsynced file(s)", edits.len());
-            for entry in edits {
-                println!("{}\t{:?}", entry.state, entry.path);
-            }
-        }
+        Command::Status => unreachable!(),
         Command::Rescue { path, destination } => {
             cache.rescue(&path, &destination)?;
             println!("Saved {path:?} to {destination:?}");
@@ -171,7 +183,7 @@ fn main() -> Result<()> {
             let drive = source.connect(&state, None, true)?;
             cache.bind(&*drive)?;
             for entry in cache.pending()? {
-                if entry.state == "pending"
+                if matches!(entry.state.as_str(), "pending" | "queued")
                     && let Err(e) = cache.upload(&*drive, &entry.path)
                 {
                     eprintln!("{:?}: {e:#}", entry.path);
@@ -187,12 +199,18 @@ fn main() -> Result<()> {
             mountpoint,
             source,
             write,
+            write_back,
             ttl,
         } => {
             let mount = mountpoint::prepare(&mountpoint)?;
             separate(&state, &mount)?;
             let drive = source.connect(&state, Some(&mount), write)?;
             let fs = Mount::new(drive, cache, write, Duration::from_secs(ttl))?;
+            let fs = if write_back {
+                fs.with_write_back()?
+            } else {
+                fs
+            };
             let mut config = Config::default();
             config.n_threads = Some(8);
             config.mount_options = vec![

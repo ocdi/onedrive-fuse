@@ -6,9 +6,9 @@ ranges, then reuse them while its OneDrive item ID and eTag still match.
 
 The mount is **read-only by default**. With `--write` you can create files
 and folders, edit files, rename or move items, and remove files. Try it with
-disposable files first. Personal sign-in and a Graph range read have been
-observed live. Writable operations have been tested on local FUSE mounts;
-live Graph writes still need validation.
+disposable files first. Personal sign-in, a range read, uploads and renames
+have been observed live. The optional write-back cache has been tested
+with the local backend.
 
 ## Build and try it locally
 
@@ -189,12 +189,44 @@ redirecting all stderr to a shared log. Log files do not rotate automatically.
   A mount owns its state directory exclusively. The default is
   `~/.local/state/onedrive-fuse`. Use a unique `--state` directory per drive
   and mounted folder. It must be private (0700); its files are **unencrypted**.
-- One writer per file is allowed. `fsync` and closing a writable handle
+- One writer per file is allowed. By default `fsync` and closing a writable handle
   synchronously upload changes. Nonempty files use a Graph upload session
   with sequential 3.125 MiB fragments. Empty files use a single PUT. The
   client checks the remote version before uploading and sends conditional
   headers. Avoid simultaneous writers on other devices: these checks do
   not lock the remote item for the duration of a transfer.
+
+### Faster saves with `--write-back`
+
+Add `--write-back` alongside `--write` to upload in the background:
+
+```sh
+target/debug/onedrive-fuse --profile personal --verbose --log-file "$HOME/onedrive-fuse.log" \
+    mount "$HOME/OneDriveMount" --tenant common --remember --write --write-back
+```
+
+**In this mode a successful `fsync` or close confirms a local save.**
+The file and journal are synced to disk and the new contents are visible
+through the mount. Other devices see the change after OneDrive accepts it.
+Keep the state directory on reliable local storage with room for unsynced
+files and a working copy when editing an already queued file.
+
+- One worker per mount waits for two seconds of inactivity per file.
+  Rapid saves can share one upload. If an editor renames a new temporary
+  file over a document before upload starts, the journal switches to the
+  final name and keeps the document's original ID and eTag. Only the final
+  contents need uploading. Removing a new file before upload cancels it.
+- Access to a file can wait for an upload already in progress on that file.
+  Metadata requests, downloads, folder creation, and operations such as
+  moving an existing remote file still use the network synchronously.
+- Check progress **while mounted** from another terminal with
+  `target/debug/onedrive-fuse --profile personal status`. Look for
+  `0 unsynced file(s)` after closing documents. A normal shutdown skips
+  the delay and waits for queued uploads to finish. Wait for the foreground
+  client to exit and check `status` for any failures.
+- After a crash the next `--write --write-back` mount of the same profile
+  resumes queued saves. Uploads interrupted after they started require
+  manual review. Keep `--write` alone for synchronous upload errors.
 
 ### Renaming, saving and removing files
 
@@ -203,7 +235,8 @@ redirecting all stderr to a shared log. Log files do not rotate automatically.
   a download. Open handles follow the move; pending writes on the source
   must upload successfully first. Close files inside a folder before moving it.
 - **Replace an existing file:** some editors write changes to `.notes.tmp`
-  and rename it over `notes.txt` when you click Save. On OneDrive the client
+  and rename it over `notes.txt` when you click Save. If `.notes.tmp`
+  has already reached OneDrive, the client
   uploads the complete contents to the existing `notes.txt`, verifies the
   result and then recycles `.notes.tmp`. This preserves the destination's
   OneDrive ID. **These steps are not atomic.** An error can leave both names
@@ -230,11 +263,11 @@ Repeated reads inside the current open block require no new event.
 ### Failed uploads and conflicts
 
 Unsynced edits stay in the state directory and take precedence over the
-remote version in the mount. They are protected from eviction and further
-writes. **Keep the state directory** until you have checked `status`. Some
+remote version in the mount. They are protected from eviction. Failed
+uploads block further edits. **Keep the state directory** until you have checked `status`. Some
 programs ignore errors returned by `close`.
 
-Unmount before using these commands. Use the same `--state` as the mount.
+Unmount before `sync` or `rescue`. Use the same profile and `--state` as the mount.
 
 ```sh
 target/debug/onedrive-fuse status
@@ -242,7 +275,9 @@ target/debug/onedrive-fuse sync --folder /FuseTest
 target/debug/onedrive-fuse rescue /notes.txt "$HOME/notes-recovered.txt"
 ```
 
-- `pending`: upload failed or its result is uncertain. `sync` checks the
+- `editing`: a file is being edited on the mount.
+- `queued`: saved locally for background upload. `sync` can also upload it.
+- `pending`: upload in progress, failed or its result is uncertain. `sync` checks the
   remote version again and retries from the beginning. For a local demo, use
   `sync --local "$demo/remote"` with `--state "$demo/state"`.
 - `conflict`: the server version changed or another file took the name.

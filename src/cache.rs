@@ -7,7 +7,7 @@ use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
-use tempfile::NamedTempFile;
+use tempfile::{NamedTempFile, TempPath};
 
 const BLOCK: u64 = 256 * 1024;
 const MAX_READ_AHEAD: u64 = 4 * 1024 * 1024;
@@ -35,7 +35,7 @@ pub struct Entry {
     pub path: String,
     pub blob: String,
     pub state: String,
-    version: Option<Version>,
+    pub(crate) version: Option<Version>,
 }
 
 impl Entry {
@@ -90,6 +90,18 @@ impl Cache {
         lock.try_lock().context("State directory already in use")?;
         let blobs = root.join("files");
         fs::create_dir_all(&blobs)?;
+        // Private working copies of already queued files are never indexed.
+        // If killed before the atomic save, the last durable blob still wins.
+        for entry in fs::read_dir(&blobs)? {
+            let entry = entry?;
+            if entry
+                .file_name()
+                .as_encoded_bytes()
+                .starts_with(b".working-")
+            {
+                fs::remove_file(entry.path())?;
+            }
+        }
         let db = Connection::open(root.join("index.sqlite"))?;
         event!("cache opened limit_bytes={limit}");
         db.execute_batch(
@@ -146,11 +158,120 @@ impl Cache {
     }
 
     pub fn pending(&self) -> Result<Vec<Entry>> {
-        let db = self.db.lock();
+        Self::list_pending(&self.db.lock())
+    }
+
+    /// Inspect a live mount without acquiring the writer lock or running recovery.
+    pub fn live_status(root: &Path) -> Result<Vec<Entry>> {
+        let db = Connection::open_with_flags(
+            root.join("index.sqlite"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        Self::list_pending(&db)
+    }
+
+    fn list_pending(db: &Connection) -> Result<Vec<Entry>> {
         let mut stmt = db.prepare("SELECT * FROM files WHERE state!='clean' ORDER BY path")?;
         Ok(stmt
             .query_map([], Entry::row)?
             .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub(crate) fn queued(&self, path: &str) -> Result<Option<Entry>> {
+        Ok(Self::get(&self.db.lock(), path)?.filter(|e| e.state == "queued"))
+    }
+
+    /// An explicit unlink of an unsubmitted creation cancels it locally.
+    /// Never delete a remote file that might have appeared under this name.
+    pub(crate) fn cancel_creation(&self, path: &str) -> Result<bool> {
+        let blob: Option<String> = self
+            .db
+            .lock()
+            .query_row(
+                "DELETE FROM files WHERE path=? AND state='queued' AND id IS NULL RETURNING blob",
+                [path],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(blob) = blob {
+            let _ = fs::remove_file(self.blobs.join(blob));
+            event!("write-back creation cancelled");
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// A new edit must not truncate the previous acknowledged save. The
+    /// worker checks the inode's dirty flag before touching this queued row.
+    pub(crate) fn working_copy(
+        &self,
+        path: &str,
+        truncate: bool,
+    ) -> Result<Option<(File, TempPath)>> {
+        let Some(entry) = self.queued(path)? else {
+            return Ok(None);
+        };
+        let mut tmp = tempfile::Builder::new()
+            .prefix(".working-")
+            .tempfile_in(&self.blobs)?;
+        if !truncate {
+            io::copy(&mut File::open(self.blobs.join(entry.blob))?, &mut tmp)?;
+        }
+        Ok(Some(tmp.into_parts()))
+    }
+
+    /// fsync the bytes before acknowledging an edit. Subsequent saves swap
+    /// the blob in place, keeping the original remote ID and eTag.
+    pub(crate) fn enqueue(&self, path: &str, file: &File, working: Option<TempPath>) -> Result<()> {
+        file.sync_all()?;
+        if let Some(tmp) = working {
+            let entry = self.queued(path)?.context("Missing previous save")?;
+            tmp.persist(self.blobs.join(entry.blob))?;
+            File::open(&self.blobs)?.sync_all()?;
+        } else {
+            let n = self.db.lock().execute(
+                "UPDATE files SET state='queued' WHERE path=? AND state='editing'",
+                [path],
+            )?;
+            ensure!(n == 1, "Missing edit to queue");
+        }
+        event!("write-back queued");
+        Ok(())
+    }
+
+    /// Fold an editor's never-uploaded temporary file into its final name.
+    /// Either the old names or the new save survive a crash, never a gap.
+    pub(crate) fn retarget(&self, from: &str, to: &str, target: Option<&Version>) -> Result<()> {
+        let mut db = self.db.lock();
+        let tx = db.transaction()?;
+        let old = Self::get(&tx, to)?;
+        if old
+            .as_ref()
+            .is_some_and(|e| e.state != "clean" && e.state != "queued")
+        {
+            bail!(error(libc::EBUSY));
+        }
+        self.clear_ranges(&tx, to)?;
+        tx.execute("DELETE FROM files WHERE path=?", [to])?;
+        let count = tx.execute(
+            "UPDATE files SET path=?,parent=?,id=?,etag=?,touched=?
+             WHERE path=? AND state='queued' AND id IS NULL",
+            params![
+                to,
+                split(to).0,
+                target.map(|v| &v.id),
+                target.map(|v| &v.etag),
+                now(),
+                from
+            ],
+        )?;
+        ensure!(count == 1, "Missing queued temporary file");
+        tx.commit()?;
+        if let Some(old) = old {
+            let _ = fs::remove_file(self.blobs.join(old.blob));
+        }
+        event!("write-back retargeted");
+        Ok(())
     }
 
     /// Namespace changes must never hide, overwrite or strand a journal entry.
@@ -241,7 +362,7 @@ impl Cache {
         if let Some(e) = Self::get(&db, path)? {
             let blob = self.blobs.join(&e.blob);
             let dirty = e.state != "clean";
-            if dirty && write {
+            if dirty && write && e.state != "queued" {
                 bail!(error(libc::EBUSY));
             }
             if dirty
@@ -485,7 +606,7 @@ impl Cache {
     pub fn upload(&self, drive: &dyn Drive, path: &str) -> Result<Item> {
         let entry = Self::get(&self.db.lock(), path)?.context("Missing upload")?;
         ensure!(
-            matches!(entry.state.as_str(), "editing" | "pending"),
+            matches!(entry.state.as_str(), "editing" | "pending" | "queued"),
             "Not eligible for upload"
         );
         let blob = self.blobs.join(entry.blob);
