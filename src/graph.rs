@@ -16,8 +16,17 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 use url::Url;
 
+mod target;
+mod transfer;
+pub use target::{Library, Target};
+
 const GRAPH: &str = "https://graph.microsoft.com/v1.0";
 const CHUNK: usize = 10 * 320 * 1024;
+
+fn graph_url(url: &str) -> bool {
+    url.strip_prefix(GRAPH)
+        .is_some_and(|path| path.starts_with('/'))
+}
 
 #[derive(Deserialize)]
 struct DeviceCode {
@@ -77,7 +86,7 @@ pub fn validate_settings(client_id: &str, tenant: &str, folder: &str) -> Result<
     authority(tenant)?;
     ensure!(
         folder == "/" || (folder.starts_with('/') && folder[1..].split('/').all(valid_name)),
-        "Use an absolute OneDrive folder path"
+        "Use an absolute path within the drive or library"
     );
     Ok(())
 }
@@ -118,7 +127,7 @@ fn auth_error(stage: &str, status: StatusCode, body: &Value) -> anyhow::Error {
             "Enable Allow public client flows under the app's Authentication settings in Entra."
         }
         Some(70011) => {
-            "Check the app's Microsoft Graph delegated Files.Read or Files.ReadWrite permission."
+            "Check the app's delegated Graph permissions for this account and access mode. SharePoint discovery also needs Sites.Read.All."
         }
         Some(9002332) => {
             "Microsoft treated the app as work/school-only. For personal OneDrive, verify that the app supports personal accounts. For a mixed registration (AzureADandPersonalMicrosoftAccount), retry with --tenant common and select Personal account in the browser."
@@ -180,6 +189,7 @@ impl Auth {
         client_id: String,
         tenant: &str,
         write: bool,
+        scope: &'static str,
         state: Option<&Path>,
         interactive: bool,
     ) -> Result<Self> {
@@ -190,11 +200,6 @@ impl Auth {
             _ => "directory",
         };
         event!("auth audience={audience} writable={write}");
-        let scope = if write {
-            "Files.ReadWrite offline_access"
-        } else {
-            "Files.Read offline_access"
-        };
         let credential = state.map(|s| Credential::new(s, write)).transpose()?;
         if let Some(store) = &credential
             && let Some(refresh) = store.load(&client_id, &authority)?
@@ -308,10 +313,13 @@ impl Auth {
 pub struct Graph {
     http: Client,
     auth: Mutex<Auth>,
+    sharepoint: Mutex<Option<transfer::SharePoint>>,
+    drive_id: String,
+    library_user: Option<String>,
     base: String,
     root: String,
     sessions: Option<Sessions>,
-    quota: Mutex<Option<(Instant, u64, u64)>>,
+    quota: Mutex<(Instant, Option<(u64, u64)>)>,
 }
 
 fn item(row: &Value) -> Result<Item> {
@@ -376,6 +384,7 @@ fn graph_error(status: StatusCode, body: &Value) -> anyhow::Error {
             "access_token",
             "refresh_token",
             "authkey=",
+            "tempauth=",
             "sig=",
         ]
         .iter()
@@ -403,8 +412,6 @@ fn graph_error(status: StatusCode, body: &Value) -> anyhow::Error {
     error(code).context(detail)
 }
 
-// Signed transfer URLs are credentials. Suppress them in errors, and use
-// separate requests without Authorization for the actual file bytes.
 fn retry_delay(attempt: u32, after: Option<&str>) -> Option<Duration> {
     if attempt >= 3 {
         return None;
@@ -475,11 +482,7 @@ fn send(operation: &'static str, mut request: RequestBuilder) -> Result<Response
         return Ok(response);
     }
     let mut body = Value::Null;
-    if response
-        .url()
-        .as_str()
-        .starts_with("https://graph.microsoft.com/v1.0/")
-    {
+    if graph_url(response.url().as_str()) {
         body = serde_json::from_reader(response.take(16 * 1024)).unwrap_or_default();
     }
     Err(graph_error(status, &body))
@@ -516,7 +519,28 @@ impl Graph {
         remember_in: Option<&Path>,
         interactive: bool,
     ) -> Result<Self> {
+        Self::login_target(
+            client_id,
+            tenant,
+            Target::OneDrive,
+            folder,
+            write,
+            remember_in,
+            interactive,
+        )
+    }
+
+    pub fn login_target(
+        client_id: String,
+        tenant: &str,
+        target: Target<'_>,
+        folder: &str,
+        write: bool,
+        remember_in: Option<&Path>,
+        interactive: bool,
+    ) -> Result<Self> {
         validate_settings(&client_id, tenant, folder)?;
+        target.validate(tenant)?;
         let http = Client::builder()
             .https_only(true)
             .redirect(Policy::none())
@@ -528,33 +552,43 @@ impl Graph {
             client_id,
             tenant,
             write,
+            target.scope(write),
             remember_in,
             interactive,
         )?);
         let mut graph = Self {
             http,
             auth,
+            sharepoint: Mutex::new(None),
+            drive_id: String::new(),
+            library_user: None,
             base: String::new(),
             root: String::new(),
             sessions: Sessions::open(remember_in.filter(|_| write))?,
-            quota: Mutex::new(None),
+            quota: Mutex::new((Instant::now(), None)),
         };
-        let drive = graph.get("default_drive", &format!("{GRAPH}/me/drive"))
-            .context("Signed in, but Microsoft Graph could not open the account's default OneDrive (GET /me/drive)")?;
-        graph.base = format!("{GRAPH}/drives/{}", encode(text(&drive, "id")?));
-        *graph.quota.lock() = quota(&drive);
+        let (drive, user) = target.resolve(|op, url| graph.get(op, url))?;
+        *graph.sharepoint.get_mut() = transfer::SharePoint::from_drive(&drive);
+        graph.library_user = user;
+        graph.drive_id = text(&drive, "id")?.into();
+        graph.base = format!("{GRAPH}/drives/{}", encode(&graph.drive_id));
+        *graph.quota.get_mut() = (Instant::now(), quota(&drive));
         graph.root = format!("{}/root", graph.base);
         if folder != "/" {
             let root = graph
                 .get("resolve_folder", &endpoint(&graph.root, folder, ""))
-                .context("OneDrive opened, but Graph could not resolve the requested --folder")?;
+                .context("Drive opened, but Graph could not resolve the requested --folder")?;
             ensure!(
                 root["folder"].is_object() && root["remoteItem"].is_null(),
-                "Expected a folder in your own drive"
+                "Expected a folder in the selected drive or library"
             );
             graph.root = graph.by_id(text(&root, "id")?);
         }
         Ok(graph)
+    }
+
+    pub fn drive_id(&self) -> &str {
+        &self.drive_id
     }
 
     fn by_id(&self, id: &str) -> String {
@@ -563,11 +597,7 @@ impl Graph {
 
     fn request(&self, method: Method, url: &str) -> Result<RequestBuilder> {
         let url = Url::parse(url)?;
-        ensure!(
-            url.as_str()
-                .starts_with("https://graph.microsoft.com/v1.0/"),
-            "Unexpected Graph URL"
-        );
+        ensure!(graph_url(url.as_str()), "Unexpected Graph URL");
         Ok(self
             .http
             .request(method, url)
@@ -590,7 +620,7 @@ impl Graph {
     }
 
     fn resume_offset(&self, url: &str, size: u64) -> Result<u64> {
-        let data = send("upload_status", self.http.get(url))?
+        let data = send("upload_status", self.transfer(Method::GET, url)?)?
             .json()
             .map_err(reqwest::Error::without_url)?;
         resume_offset(&data, size)
@@ -622,10 +652,7 @@ fn parse_delta(page: &Value) -> Result<DeltaPage> {
         (None, Some(link)) => (link, false),
         _ => bail!("Missing or ambiguous Graph delta link"),
     };
-    ensure!(
-        link.starts_with("https://graph.microsoft.com/v1.0/"),
-        "Unexpected delta URL"
-    );
+    ensure!(graph_url(link), "Unexpected delta URL");
     let changes = page["value"]
         .as_array()
         .context("Missing changes")?
@@ -654,13 +681,9 @@ fn parse_delta(page: &Value) -> Result<DeltaPage> {
     })
 }
 
-fn quota(drive: &Value) -> Option<(Instant, u64, u64)> {
+fn quota(drive: &Value) -> Option<(u64, u64)> {
     let q = &drive["quota"];
-    Some((
-        Instant::now(),
-        q["total"].as_u64()?,
-        q["remaining"].as_u64()?,
-    ))
+    Some((q["total"].as_u64()?, q["remaining"].as_u64()?))
 }
 
 fn empty_folder<'a>(row: &'a Value, children: &Value, expected: &Version) -> Result<&'a str> {
@@ -686,11 +709,13 @@ fn empty_folder<'a>(row: &'a Value, children: &Value, expected: &Version) -> Res
 impl Drive for Graph {
     fn quota(&self) -> Result<Option<(u64, u64)>> {
         let mut snapshot = self.quota.lock();
-        if snapshot.is_none_or(|(at, _, _)| at.elapsed() >= Duration::from_secs(300)) {
+        // Some libraries omit quota. Cache that result too so each statfs
+        // from the file manager doesn't trigger another network request.
+        if snapshot.0.elapsed() >= Duration::from_secs(300) {
             let row = self.get("quota", &format!("{}?$select=quota", self.base))?;
-            *snapshot = quota(&row);
+            *snapshot = (Instant::now(), quota(&row));
         }
-        Ok(snapshot.map(|(_, total, remaining)| (total, remaining)))
+        Ok(snapshot.1)
     }
 
     fn remove_dir(&self, path: &str, version: &Version) -> Result<()> {
@@ -722,7 +747,10 @@ impl Drive for Graph {
     fn delta_page(&self, link: Option<&str>) -> Result<DeltaPage> {
         // Graph's documented delta endpoint is drive-wide. Filter by the
         // mounted folder's ID and previously visited directories locally.
-        let initial = format!("{}/root/delta?token=latest", self.base);
+        let initial = format!(
+            "{}/root/delta?token=latest&$select=id,name,parentReference,deleted",
+            self.base
+        );
         let request = self
             .request(Method::GET, link.unwrap_or(&initial))?
             .header("deltaExcludeParent", "true")
@@ -737,7 +765,10 @@ impl Drive for Graph {
     }
 
     fn identity(&self) -> String {
-        self.root.clone()
+        match &self.library_user {
+            Some(user) => format!("{}#user={}", self.root, encode(user)),
+            None => self.root.clone(),
+        }
     }
 
     fn list(&self, path: &str) -> Result<Listing> {
@@ -769,7 +800,7 @@ impl Drive for Graph {
         check(Some(&item(&row)?), Some(version))?;
         let mut response = send(
             "download",
-            self.http.get(text(&row, "@microsoft.graph.downloadUrl")?),
+            self.transfer(Method::GET, text(&row, "@microsoft.graph.downloadUrl")?)?,
         )?;
         let mut progress = activity::DOWNLOAD.start(item(&row)?.size);
         let mut buf = vec![0; 256 * 1024];
@@ -795,11 +826,10 @@ impl Drive for Graph {
         let mut progress = activity::DOWNLOAD.start(dest.len() as u64);
         let row = self.get("range_metadata", &self.by_id(&version.id))?;
         check(Some(&item(&row)?), Some(version))?;
-        // Graph only supports Range on the preauthenticated download URL.
+        // Send Range directly to the content URL to avoid any redirects.
         let response = send(
             "download_range",
-            self.http
-                .get(text(&row, "@microsoft.graph.downloadUrl")?)
+            self.transfer(Method::GET, text(&row, "@microsoft.graph.downloadUrl")?)?
                 .header(RANGE, format!("bytes={offset}-{end}"))
                 .header(ACCEPT_ENCODING, "identity"),
         )?;
@@ -861,7 +891,7 @@ impl Drive for Graph {
         }
         let meta = file.metadata()?;
         let key = serde_json::to_string(&(
-            &self.root,
+            self.identity(),
             path,
             version,
             size,
@@ -920,7 +950,7 @@ impl Drive for Graph {
             file.read_exact(&mut bytes)?;
             let result = send(
                 "upload_chunk",
-                self.http.put(&url).body(bytes).header(
+                self.transfer(Method::PUT, &url)?.body(bytes).header(
                     "Content-Range",
                     format!("bytes {offset}-{}/{size}", end - 1),
                 ),
@@ -1092,17 +1122,30 @@ mod tests {
         let identity: String = db.query_row("SELECT identity FROM drive", [], |r| r.get(0))?;
         let write = env::var("ONEDRIVE_TEST_CREDENTIAL").as_deref() == Ok("write");
         let (app, tenant) = Credential::new(&state, write)?.registration()?;
-        let mut graph = Graph::login(app, &tenant, "/", write, Some(&state), false)?;
-        if identity != graph.root {
-            let id = identity
+        let drive_id = env::var("ONEDRIVE_TEST_DRIVE_ID").ok();
+        ensure!(
+            identity.contains("#user=") == drive_id.is_some(),
+            "Set ONEDRIVE_TEST_DRIVE_ID only for a SharePoint profile"
+        );
+        let target = drive_id
+            .as_deref()
+            .map_or(Target::OneDrive, Target::Library);
+        let mut graph = Graph::login_target(app, &tenant, target, "/", write, Some(&state), false)?;
+        let root = identity.split('#').next().unwrap();
+        if root != graph.root {
+            let id = root
                 .strip_prefix(&format!("{}/items/", graph.base))
                 .context("Saved drive does not match the authenticated account")?;
             ensure!(
                 !id.is_empty() && !id.contains(['/', '?', '#']) && id != "." && id != "..",
                 "Invalid folder binding"
             );
-            graph.root = identity;
+            graph.root = root.into();
         }
+        ensure!(
+            identity == graph.identity(),
+            "Saved profile does not match this account"
+        );
         graph.save_login()?;
         ensure!(graph.delta_root()?.is_some(), "Missing root ID");
         let mut link = None;

@@ -1,14 +1,16 @@
 # onedrive-fuse
 
-An experimental Rust client that mounts OneDrive as a Linux filesystem. Browse a
-folder without downloading its contents. Read a file to fetch the needed byte
-ranges, then reuse them while its OneDrive item ID and eTag still match.
+An experimental Rust client that mounts OneDrive and
+[SharePoint Online document libraries](#sharepoint-online) on Linux. Browse
+folders without downloading their contents. Read a file to fetch the needed
+byte ranges, then reuse them while its Microsoft Graph item ID and eTag match.
 
 The mount is **read-only by default**. With `--write` you can create files
 and folders, edit files, rename or move items, and remove files. Try it with
 disposable files first. Personal sign-in, a range read, uploads, renames and
 a delta cursor round trip have been observed live. The write-back cache has been tested
-with the local backend.
+with the local backend. SharePoint discovery and transfer authentication have
+local tests and still need verification with a real Microsoft 365 tenant.
 
 ## Build and try it locally
 
@@ -178,7 +180,7 @@ directory exactly. It refuses to mount over an active mount or another
 filesystem. Reopen any file manager tabs or terminals still referring
 to the disconnected directory.
 
-Omit `--folder` to mount the whole default drive. Add `--write` to enable
+With the default settings, omit `--folder` to mount the whole default drive. Add `--write` to enable
 changes, including file removal. The folder option limits what appears in the mount; the delegated
 Graph permission covers the user's files. This client uses the global Microsoft
 Graph endpoint and signs in independently of `abraunegg/onedrive`. Keep the
@@ -208,6 +210,51 @@ Use the same profile for `status`, `sync`, `rescue` and `logout`, and repeat
 the tenant and any folder selection for `sync`. Each profile uses
 `<state>/profiles/<name>/`. Omitting `--profile` uses the original state
 directory directly.
+
+### SharePoint Online
+
+Use a new profile for each document library. For example, to mount a library
+from the Engineering team site alongside your personal and work OneDrives:
+
+```sh
+target/debug/onedrive-fuse --profile engineering setup \
+    --sharepoint https://contoso.sharepoint.com/sites/Engineering
+```
+
+1. Use the public client registration described above with a work or school
+   account. For this profile, configure delegated Microsoft Graph permissions
+   `User.Read`, `Sites.Read.All` and `Files.Read.All` (use `Files.ReadWrite.All`
+   for writes). Your organization may require administrator consent. These
+   grants cover data the signed-in user can access beyond the mounted folder.
+2. Supply the **site URL** such as `https://contoso.sharepoint.com/teams/Design`.
+   Remove any library, page, sharing link or query string from the URL first.
+   Keep `organizations` or specify your directory ID. Use `/` for the whole
+   library or a folder within it such as `/General`. Start with `read-only`.
+3. Sign in and pick a document library by number. Setup saves its Graph
+   `drive_id` and defaults to `~/SharePoint/engineering`. Later mounts skip
+   site discovery, even if the library was renamed. Enable the user service
+   for login startup, or run `target/debug/onedrive-fuse --profile engineering mount`.
+
+If you have the Graph **drive ID** already, use `setup --drive-id 'b!…'`
+in place of `setup --sharepoint URL`. This skips the `Sites.Read.All` request
+and defers sign-in until service installation or first use. `mount`, `cache pin`
+and `sync` also accept `--drive-id` for use without a saved configuration.
+Use the same profile, drive and folder for each operation. OneDrive profiles
+continue to request their original permissions.
+
+The cache, delta cursor and queued edits are bound to the signed-in user's
+Graph ID, library and folder. Changing any of these requires a new profile.
+Offline mode reads the last saved state without checking the network or
+current SharePoint permissions. Use local storage approved for this data.
+Cross-library shortcuts, SharePoint lists and on-premises sites are unsupported.
+Graph normally omits the folder `cTag` on SharePoint, so `rmdir` is unavailable.
+
+Microsoft is [retiring pre-authenticated transfer URLs](https://devblogs.microsoft.com/microsoft365dev/pre-authenticated-tempauth-urls-are-retiring-move-to-microsoft-entra-id-tokens-before-april-1-2027/)
+starting April 1, 2027. Signed links are used directly. When a download or
+upload session requires authorization at the drive's SharePoint host, the
+client requests a separate token using that host's existing delegated grants.
+Your app may also need consent for equivalent **SharePoint Online** permissions.
+The client never sends its Graph token to the SharePoint host.
 
 ### Sign-in troubleshooting
 
@@ -527,6 +574,8 @@ sign-in, point the test at that profile's own state directory. It checks
 the bound root or folder, requests a fresh cursor, then follows it. It can
 refresh the keyring login. It leaves the cached cursor and OneDrive files
 unchanged. Omit `ONEDRIVE_TEST_CREDENTIAL` to use the read-only sign-in.
+For a SharePoint profile, also set `ONEDRIVE_TEST_DRIVE_ID` to its saved
+`drive_id`. The test checks the user and library against the cache binding.
 
 ```sh
 ONEDRIVE_TEST_PROFILE_STATE="$HOME/.local/state/onedrive-fuse/profiles/personal" \

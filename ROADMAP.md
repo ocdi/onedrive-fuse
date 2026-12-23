@@ -1,8 +1,24 @@
 # OneDrive FUSE roadmap
 
-Work in priority order. Keep personal and work state separate, fetch file
-contents on demand and preserve unsynced changes through crashes, conflicts
-and cache maintenance.
+Keep personal, work and SharePoint libraries separate. Fetch file contents
+on demand and preserve unsynced changes through crashes, conflicts and cache
+maintenance.
+
+## Next: everyday Linux desktop use
+
+- [x] Select a SharePoint Online document library by site URL or drive ID.
+  Reuse the selected ID across logins and isolate cached data by user.
+- [ ] Verify library discovery, range reads, delta updates and uploads on a
+  test tenant, including transfers with pre-authentication disabled. Test
+  concurrent edits, a locked Office file and revoked access.
+- [ ] Keep the same mount alive across suspend and network loss. Allow
+  cached reads and queued saves, then check remote versions before uploading
+  on reconnect. Distinguish lost connectivity from access being denied.
+- [ ] Let users pin and unpin from the running mount. Show offline
+  availability, queued changes and conflicts in the file manager.
+- [ ] Measure requests, transferred bytes and latency for a cold and warm
+  folder listing, thumbnail previews, sequential reads and editor saves.
+  Include idle traffic with multiple libraries mounted.
 
 ## 1. Persistent metadata and remote changes
 

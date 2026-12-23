@@ -160,7 +160,7 @@ impl Cache {
         match stored {
             Some(old) => ensure!(
                 old == id,
-                "State belongs to another drive or folder. Choose another --state."
+                "State belongs to another account, drive or folder. Choose another --profile or --state."
             ),
             None => {
                 db.execute("INSERT INTO drive VALUES (?)", [id])?;

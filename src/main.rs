@@ -9,7 +9,7 @@ use onedrive_fuse::{
     cache::Cache,
     drive::{Drive, Local},
     fs::Mount,
-    graph::Graph,
+    graph::{Graph, Target},
 };
 use settings::{Mode, Settings};
 use std::path::{Path, PathBuf};
@@ -40,7 +40,14 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Configure this profile interactively.
-    Setup,
+    Setup {
+        /// Choose a document library from a SharePoint Online site.
+        #[arg(long, value_name = "SITE_URL", conflicts_with = "drive_id")]
+        sharepoint: Option<String>,
+        /// Configure a SharePoint library by its Graph drive ID, skipping discovery.
+        #[arg(long)]
+        drive_id: Option<String>,
+    },
     /// Preview local-only rules for new paths without signing in. End directories with /.
     Preview {
         #[arg(required = true)]
@@ -70,7 +77,7 @@ enum Command {
         #[arg(long)]
         delta_interval: Option<u64>,
         /// Use only this profile's cached data. Offline edits require --write --write-back.
-        #[arg(long,conflicts_with_all=["local","folder","remember"])]
+        #[arg(long,conflicts_with_all=["local","folder","remember","drive_id"])]
         offline: bool,
     },
     /// Show unsynced files without signing in, including while mounted.
@@ -131,7 +138,10 @@ struct Source {
     /// Microsoft sign-in tenant: common, consumers, organizations, or your directory ID/domain.
     #[arg(long, env = "ONEDRIVE_TENANT")]
     tenant: Option<String>,
-    /// Mount an existing folder in your OneDrive.
+    /// Use a SharePoint document library by its Graph drive ID.
+    #[arg(long, conflicts_with = "local")]
+    drive_id: Option<String>,
+    /// Mount an existing folder in your OneDrive or selected library.
     #[arg(long)]
     folder: Option<String>,
     /// Use a private test directory instead of OneDrive.
@@ -172,8 +182,8 @@ impl Source {
         let folder = self.folder.as_deref().unwrap_or(&settings.folder);
         if let Some(local) = self.local.as_ref().or(settings.local.as_ref()) {
             ensure!(
-                folder == "/" && !self.remember,
-                "Folder selection and sign-in only apply to OneDrive"
+                folder == "/" && self.drive_id.is_none() && !self.remember,
+                "Library selection, folder selection and sign-in require Microsoft Graph"
             );
             let root = local.canonicalize()?;
             ensure!(
@@ -186,11 +196,13 @@ impl Source {
             }
             Ok(Box::new(Local(root)))
         } else {
-            Ok(Box::new(Graph::login(
+            let id = self.drive_id.as_deref().or(settings.drive_id.as_deref());
+            Ok(Box::new(Graph::login_target(
                 self.client_id
                     .or_else(|| settings.client_id.clone())
                     .context("Run setup or set ONEDRIVE_CLIENT_ID or --client-id")?,
                 self.tenant.as_deref().unwrap_or(&settings.tenant),
+                id.map_or(Target::OneDrive, Target::Library),
                 folder,
                 write,
                 ((self.remember || settings.remember) && !self.no_remember).then_some(state),
@@ -241,11 +253,25 @@ fn main() -> Result<()> {
         }
         return Ok(());
     }
-    if matches!(cli.command, Command::Setup) {
+    if let Command::Setup {
+        sharepoint,
+        drive_id,
+    } = cli.command
+    {
+        if sharepoint.is_some() || drive_id.is_some() {
+            ensure!(
+                !path.try_exists()?,
+                "Choose a new --profile for this SharePoint library"
+            );
+            settings.drive_id = drive_id;
+            settings.tenant = "organizations".into();
+            settings.mountpoint =
+                Some(Path::new("~/SharePoint").join(profile.unwrap_or("Documents")));
+        }
         if let Some(state) = cli.state {
             settings.state = Some(std::path::absolute(state)?);
         }
-        settings.setup(&path)?;
+        settings.setup(&path, profile, sharepoint.as_deref())?;
         if settings.remember
             && settings::confirm("Install and start a systemd user service at login", false)?
         {
@@ -319,7 +345,7 @@ fn main() -> Result<()> {
             cache.pin(&*drive, &path)?;
         }
         Command::Cache(CacheCommand::Unpin { path }) => cache.unpin(&path)?,
-        Command::Setup
+        Command::Setup { .. }
         | Command::Preview { .. }
         | Command::Status { .. }
         | Command::Service(_)

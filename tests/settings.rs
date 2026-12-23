@@ -49,12 +49,84 @@ fn setup_creates_private_named_profile_and_keeps_existing_settings_on_cancel() -
 }
 
 #[test]
+fn known_library_setup_is_read_only_and_preserves_the_selected_id() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let home = tmp.path();
+    let mut setup = client(home)
+        .args(["setup", "--drive-id", "b!team_1"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()?;
+    setup
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"00001111-aaaa-2222-bbbb-3333cccc4444\n\n/Design Team\n\n\nn\n\n\n")?;
+    assert!(setup.wait()?.success());
+    let path = home.join("config/onedrive-fuse/profiles/personal.toml");
+    let original = fs::read_to_string(&path)?;
+    let config: toml::Value = toml::from_str(&original)?;
+    assert_eq!(config["drive_id"].as_str(), Some("b!team_1"));
+    assert_eq!(config["folder"].as_str(), Some("/Design Team"));
+    assert_eq!(config["tenant"].as_str(), Some("organizations"));
+    assert_eq!(config["mode"].as_str(), Some("read-only"));
+    assert!(home.join("SharePoint/personal").is_dir());
+    let out = client(home)
+        .args(["setup", "--drive-id", "other"])
+        .output()?;
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("new --profile"));
+    assert_eq!(fs::read_to_string(path)?, original);
+    for args in [
+        &["mount", "--non-interactive"][..],
+        &["cache", "pin", "/", "--non-interactive"],
+        &["sync", "--non-interactive"],
+    ] {
+        let out = client(home)
+            .args(args)
+            .env("ONEDRIVE_TENANT", "consumers")
+            .output()?;
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("work or school"));
+    }
+    Ok(())
+}
+
+#[test]
+fn sharepoint_selection_cannot_be_ignored_on_a_local_or_offline_mount() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    for args in [
+        &["mount", "--local", "test", "--drive-id", "b!lib"][..],
+        &["mount", "--offline", "--drive-id", "b!lib"],
+        &[
+            "setup",
+            "--sharepoint",
+            "https://team.sharepoint.com",
+            "--drive-id",
+            "b!lib",
+        ],
+    ] {
+        let output = client(tmp.path()).args(args).output()?;
+        assert_eq!(output.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&output.stderr).contains("cannot be used with"));
+    }
+    Ok(())
+}
+
+#[test]
 fn unsafe_or_misspelled_settings_fail_closed() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let home = tmp.path();
     let path = home.join("config/onedrive-fuse/profiles/personal.toml");
     fs::create_dir_all(path.parent().unwrap())?;
-    for contents in ["mod = 'write'", "mode = 'rw'", "mountpoint = 'relative'"] {
+    for contents in [
+        "mod = 'write'",
+        "mode = 'rw'",
+        "mountpoint = 'relative'",
+        "drive_id = ''",
+        "drive_id = 'b!lib'\nlocal = '~/test'",
+        "drive_id = 'b!lib'\ntenant = 'consumers'",
+    ] {
         fs::write(&path, contents)?;
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
         assert!(!client(home).arg("status").output()?.status.success());

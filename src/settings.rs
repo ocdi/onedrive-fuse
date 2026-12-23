@@ -1,6 +1,7 @@
 //! Profile defaults for the CLI and the user service. Never store OAuth tokens here.
 use anyhow::{Context, Result, bail, ensure};
-use onedrive_fuse::graph::validate_settings;
+use onedrive_fuse::cache::Cache;
+use onedrive_fuse::graph::{Graph, Library, Target, validate_settings};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
 use std::io::{self, Write};
@@ -23,6 +24,7 @@ pub struct Settings {
     pub mountpoint: Option<PathBuf>,
     pub client_id: Option<String>,
     pub tenant: String,
+    pub drive_id: Option<String>,
     pub folder: String,
     pub remember: bool,
     pub mode: Mode,
@@ -43,6 +45,7 @@ impl Default for Settings {
             mountpoint: None,
             client_id: None,
             tenant: "common".into(),
+            drive_id: None,
             folder: "/".into(),
             remember: false,
             mode: Mode::ReadOnly,
@@ -123,9 +126,15 @@ impl Settings {
         }
         ensure!(
             config.local.is_none()
-                || (config.client_id.is_none() && !config.remember && config.folder == "/"),
-            "A local test profile cannot use OneDrive credentials or a remote folder"
+                || (config.client_id.is_none()
+                    && config.drive_id.is_none()
+                    && !config.remember
+                    && config.folder == "/"),
+            "A local test profile cannot use Microsoft credentials, a library or a remote folder"
         );
+        if let Some(id) = &config.drive_id {
+            Target::Library(id).validate(&config.tenant)?;
+        }
         Ok(config)
     }
 
@@ -147,14 +156,16 @@ impl Settings {
         Ok(())
     }
 
-    pub fn setup(&mut self, path: &Path) -> Result<()> {
+    pub fn setup(&mut self, path: &Path, profile: Option<&str>, site: Option<&str>) -> Result<()> {
         ensure!(
             self.local.is_none(),
             "Edit a local test profile directly: {}",
             path.display()
         );
+        let library = site.is_some() || self.drive_id.is_some();
+        let provider = if library { "SharePoint" } else { "OneDrive" };
         println!(
-            "OneDrive setup: {}\nPress Enter to keep each default.",
+            "{provider} setup: {}\nPress Enter to keep each default.",
             path.display()
         );
         if path.try_exists()? {
@@ -169,10 +180,32 @@ impl Settings {
             .or_else(|| std::env::var("ONEDRIVE_CLIENT_ID").ok());
         self.client_id = Some(ask("Application (client) ID", id.as_deref().unwrap_or(""))?);
         self.tenant = ask(
-            "Tenant (common supports both personal and work accounts)",
+            if library {
+                "Work or school tenant (organizations or directory ID)"
+            } else {
+                "Tenant (common supports both personal and work accounts)"
+            },
             &self.tenant,
         )?;
-        self.folder = ask("OneDrive folder", &self.folder)?;
+        let target = match site {
+            Some(url) => Target::Site {
+                url,
+                select: choose_library,
+            },
+            None => self
+                .drive_id
+                .as_deref()
+                .map_or(Target::OneDrive, Target::Library),
+        };
+        target.validate(&self.tenant)?;
+        self.folder = ask(
+            if library {
+                "Folder within the document library"
+            } else {
+                "OneDrive folder"
+            },
+            &self.folder,
+        )?;
         validate_settings(
             self.client_id.as_deref().unwrap(),
             &self.tenant,
@@ -228,10 +261,47 @@ impl Settings {
                 .create(&mount)?;
         }
         ensure!(mount.is_dir(), "The mountpoint must be a directory");
+        if site.is_some() {
+            super::mountpoint::check_empty(&mount.canonicalize()?)?;
+            let state = super::state_path(self.state.clone(), profile)?;
+            let cache = Cache::open(&state, u64::from(self.cache_mib) * 1024 * 1024)?;
+            let state = state.canonicalize()?;
+            super::separate(&mount.canonicalize()?, &state)?;
+            let graph = Graph::login_target(
+                self.client_id.clone().unwrap(),
+                &self.tenant,
+                target,
+                &self.folder,
+                self.mode != Mode::ReadOnly,
+                self.remember.then_some(state.as_path()),
+                true,
+            )?;
+            cache.bind(&graph)?;
+            self.drive_id = Some(graph.drive_id().to_owned());
+        }
         self.mountpoint = Some(mount);
         self.save(path)?;
         println!("Saved {}", path.display());
         Ok(())
+    }
+}
+
+fn choose_library(libraries: &[Library]) -> Result<usize> {
+    println!("Available SharePoint document libraries:");
+    for (i, library) in libraries.iter().enumerate() {
+        println!("  {}. {:?} ({})", i + 1, library.name, library.id);
+    }
+    loop {
+        let answer = ask(
+            "Library number",
+            if libraries.len() == 1 { "1" } else { "" },
+        )?;
+        if let Ok(n) = answer.parse::<usize>()
+            && (1..=libraries.len()).contains(&n)
+        {
+            return Ok(n - 1);
+        }
+        println!("Enter a number from 1 to {}.", libraries.len());
     }
 }
 
