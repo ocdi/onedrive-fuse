@@ -188,6 +188,80 @@ fn write_back_fixture() -> Result<tempfile::TempDir> {
 
 #[test]
 #[ignore = "requires /dev/fuse and fusermount3"]
+fn local_only_trees_survive_policy_changes_and_cache_clear() -> Result<()> {
+    let tmp = write_back_fixture()?;
+    let root = tmp.path();
+    let profile = root.join("config/onedrive-fuse/config.toml");
+    fs::create_dir_all(profile.parent().unwrap())?;
+    let base = "local='~/remote'\nmountpoint='~/mnt'\nmode='write-back'\nstate='~/state'\n";
+    fs::write(
+        &profile,
+        format!("{base}local_only=['target']\nignore_file='~/.gitignore'\n"),
+    )?;
+    fs::set_permissions(&profile, fs::Permissions::from_mode(0o600))?;
+    fs::write(root.join(".gitignore"), "/build/\n*.tmp\n")?;
+    fs::create_dir_all(root.join("remote/project"))?;
+    fs::create_dir_all(root.join("remote/old/target"))?;
+    fs::write(root.join("remote/old/target/existing"), "cloud")?;
+    let cmd = |args: &[&str]| {
+        let mut cmd = Command::new(BIN);
+        cmd.env("HOME", root)
+            .env("XDG_CONFIG_HOME", root.join("config"))
+            .env_remove("ONEDRIVE_FUSE_STATE")
+            .args(args);
+        cmd
+    };
+    let out = cmd(&["preview", "project/target/out", "/build/", "/x.tmp"]).output()?;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(out.stdout)?,
+        "local-only\t\"project/target/out\"\nlocal-only\t\"/build/\"\nOneDrive\t\"/x.tmp\"\n"
+    );
+    let mount = root.join("mnt");
+    let tree = mount.join("project/target");
+    {
+        let _session = start_command(cmd(&["mount"]), mount.clone())?;
+        fs::create_dir_all(tree.join("debug"))?;
+        fs::write(tree.join("debug/output"), "test")?;
+        fs::rename(tree.join("debug/output"), tree.join("saved"))?;
+        fs::remove_dir(tree.join("debug"))?;
+        assert_eq!(fs::read(tree.join("saved"))?, b"test");
+        assert!(
+            fs::read_dir(mount.join("project"))?
+                .any(|entry| entry.unwrap().file_name() == "target")
+        );
+        assert_eq!(
+            fs::rename(tree.join("saved"), mount.join("leak"))
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::EXDEV)
+        );
+        assert!(fs::rename(mount.join("project"), mount.join("moved")).is_err());
+        assert_eq!(fs::read(mount.join("old/target/existing"))?, b"cloud");
+        fs::create_dir(mount.join("build"))?;
+        fs::write(mount.join("build/obj"), "local")?;
+    }
+    assert!(!root.join("remote/project/target").exists());
+    assert!(!root.join("remote/build").exists());
+    assert!(status(root)?.contains("0 unsynced"));
+    fs::write(&profile, base)?;
+    assert!(cmd(&["cache", "clear"]).status()?.success());
+    {
+        let _session = start_command(cmd(&["mount"]), mount.clone())?;
+        assert_eq!(fs::read(tree.join("saved"))?, b"test");
+        assert_eq!(fs::read(mount.join("build/obj"))?, b"local");
+        fs::remove_file(tree.join("saved"))?;
+        fs::remove_dir(tree)?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires /dev/fuse and fusermount3"]
 fn pin_offline_edit_reconnect_and_unpin() -> Result<()> {
     let tmp = write_back_fixture()?;
     let root = tmp.path();

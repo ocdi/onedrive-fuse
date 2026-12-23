@@ -7,6 +7,7 @@ mod delta;
 pub mod drive;
 pub mod fs;
 pub mod graph;
+pub mod local_only;
 mod metadata;
 pub mod offline;
 pub mod shutdown;

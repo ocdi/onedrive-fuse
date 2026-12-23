@@ -41,6 +41,11 @@ struct Cli {
 enum Command {
     /// Configure this profile interactively.
     Setup,
+    /// Preview local-only rules for new paths without signing in. End directories with /.
+    Preview {
+        #[arg(required = true)]
+        paths: Vec<String>,
+    },
     /// Manage this profile's systemd user service.
     #[command(subcommand)]
     Service(service::Action),
@@ -224,6 +229,18 @@ fn main() -> Result<()> {
         }
         _ => Settings::load(&path)?,
     };
+    if let Command::Preview { paths } = cli.command {
+        let rules = settings.rules()?;
+        for path in paths {
+            let outcome = if rules.excluded(&path)? {
+                "local-only"
+            } else {
+                "OneDrive"
+            };
+            println!("{outcome}\t{path:?}");
+        }
+        return Ok(());
+    }
     if matches!(cli.command, Command::Setup) {
         if let Some(state) = cli.state {
             settings.state = Some(std::path::absolute(state)?);
@@ -303,6 +320,7 @@ fn main() -> Result<()> {
         }
         Command::Cache(CacheCommand::Unpin { path }) => cache.unpin(&path)?,
         Command::Setup
+        | Command::Preview { .. }
         | Command::Status { .. }
         | Command::Service(_)
         | Command::Cache(CacheCommand::Stats) => unreachable!(),
@@ -350,6 +368,7 @@ fn main() -> Result<()> {
                 .context("Specify MOUNTPOINT or run setup first")?;
             let mount = mountpoint::prepare(mountpoint)?;
             separate(&state, &mount)?;
+            let rules = settings.rules()?;
             let drive = if offline {
                 cache.offline()?
             } else {
@@ -364,7 +383,8 @@ fn main() -> Result<()> {
                 } else {
                     Duration::from_secs(ttl)
                 },
-            )?;
+            )?
+            .with_rules(rules);
             let fs = if offline {
                 eprintln!(
                     "Offline: using cached data only. Edits stay queued until an online sync."

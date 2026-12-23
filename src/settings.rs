@@ -29,6 +29,8 @@ pub struct Settings {
     pub cache_mib: u32,
     pub ttl: u64,
     pub delta_interval: u64,
+    pub local_only: Vec<String>,
+    pub ignore_file: Option<PathBuf>,
     pub verbose: bool,
     pub log_file: Option<PathBuf>,
     pub state: Option<PathBuf>,
@@ -47,6 +49,8 @@ impl Default for Settings {
             cache_mib: 1024,
             ttl: 15,
             delta_interval: 30,
+            local_only: Vec::new(),
+            ignore_file: None,
             verbose: false,
             log_file: None,
             state: None,
@@ -110,6 +114,7 @@ impl Settings {
             &mut config.log_file,
             &mut config.state,
             &mut config.local,
+            &mut config.ignore_file,
         ]
         .into_iter()
         .flatten()
@@ -122,6 +127,10 @@ impl Settings {
             "A local test profile cannot use OneDrive credentials or a remote folder"
         );
         Ok(config)
+    }
+
+    pub fn rules(&self) -> Result<onedrive_fuse::local_only::Rules> {
+        onedrive_fuse::local_only::Rules::new(self.local_only.clone(), self.ignore_file.as_deref())
     }
 
     fn save(&self, path: &Path) -> Result<()> {

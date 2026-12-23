@@ -11,6 +11,7 @@ chrono = { version = "0.4", default-features = false, features = ["std"] }
 clap = { version = "4", features = ["derive", "env"] }
 ctrlc = { version = "3.5", features = ["termination"] }
 fuser = "0.23"
+ignore = "0.4.23"
 keyring = { version = "3.6", features = ["sync-secret-service", "crypto-rust", "vendored"] }
 libc = "0.2"
 parking_lot = "0.12"

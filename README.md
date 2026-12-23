@@ -308,6 +308,40 @@ unsynced edits.
   headers. Avoid simultaneous writers on other devices: these checks do
   not lock the remote item for the duration of a transfer.
 
+### Local-only directories
+
+To keep new build directories on this machine, add either option to a profile
+and remount:
+
+```toml
+local_only = ["node_modules", ".venv", "__pycache__", "target"]
+ignore_file = "~/projects/example/.gitignore"
+```
+
+`local_only` matches directory names at any depth. `ignore_file` reads one
+trusted local file with Git ignore syntax at startup, relative to the mount
+root. The mount never discovers rules from remote files. Both options apply
+only when creating a directory. A file pattern such as `*.log` won't exclude
+individual log files. Once a directory is local, its entire tree stays local.
+Preview hypothetical new paths without connecting (end directories with `/`):
+
+```sh
+target/debug/onedrive-fuse --profile personal preview /app/target/ /app/target/test /app/src/main.rs
+```
+
+Existing OneDrive directories keep syncing. Existing local-only directories
+stay local even if you remove a rule. Their contents live in the profile's
+`local-only/` directory, survive `cache clear`, and have **no cloud backup**.
+`cache stats` lists the backing paths. Back up the state directory before
+removing it. Local-only roots and their ancestors cannot be renamed through
+the mount. Moving files across the boundary requires a copy; some tools
+automatically copy and delete on a cross-device rename error.
+
+Local-only roots are tied to paths. A later OneDrive item of the same name
+is hidden until the local directory is removed. If a remote parent moves
+or disappears, the local tree remains in the state directory at the path
+shown by `cache stats`.
+
 ### Pinning and offline access
 
 Stop the mount before changing pins. Paths start at the mounted OneDrive

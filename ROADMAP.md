@@ -41,8 +41,9 @@ and cache maintenance.
   outstanding local changes before recycling anything.
 - [x] Report OneDrive quota and available space in Nautilus and `df`;
   distinguish local space needed for staging writes.
-- [ ] Offer opt-in local-only directories such as `node_modules`, `.venv`,
+- [x] Offer opt-in local-only directories such as `node_modules`, `.venv`,
   `__pycache__` and `target`. Keep their contents outside the evictable cache.
-- [ ] Explore opt-in `.gitignore` rules with a preview of excluded files.
+- [x] Explore opt-in `.gitignore` rules with a preview of excluded files.
+  `preview` evaluates new paths using explicit, directory-only rules.
 - [ ] Evaluate symlinks, timestamp preservation and Linux permissions,
   including interoperability and safe handling of links from remote devices.

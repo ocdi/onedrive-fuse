@@ -130,6 +130,7 @@ impl Cache {
             );
             CREATE INDEX IF NOT EXISTS range_age ON ranges(touched);
             CREATE TABLE IF NOT EXISTS pins(path TEXT PRIMARY KEY, complete INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS local_dirs(path TEXT PRIMARY KEY, dir TEXT NOT NULL UNIQUE);
             CREATE VIEW IF NOT EXISTS evictable AS SELECT * FROM files f
                 WHERE state='clean' AND pinned=0 AND NOT EXISTS(
                     SELECT 1 FROM pins p WHERE p.path='/' OR f.path=p.path OR instr(f.path,p.path||'/')=1
@@ -185,6 +186,16 @@ impl Cache {
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
         )?;
         let mut text = String::new();
+        for row in db
+            .prepare("SELECT path,dir FROM local_dirs ORDER BY path")?
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+        {
+            let (path, dir) = row?;
+            text.push_str(&format!(
+                "Local-only {path:?}: {:?}\n",
+                root.join("local-only").join(dir)
+            ));
+        }
         for (label, table) in [
             ("Clean full files", "files WHERE state='clean'"),
             ("Cached ranges", "ranges"),

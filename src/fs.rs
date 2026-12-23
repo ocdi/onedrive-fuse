@@ -1,5 +1,7 @@
 use crate::cache::{Cache, Window};
+use crate::drive::Local;
 use crate::drive::{Drive, Item, Listing, Replacement, error, split, valid_name};
+use crate::local_only::{Overlay, Rules};
 use crate::writeback::WriteBack;
 use anyhow::{Context, Result, bail, ensure};
 use fuser::*;
@@ -24,6 +26,7 @@ enum Contents {
 // We share one cached file among all readers and allow one writer per inode.
 // FUSE supplies the inode on every call, so the handle only needs the access mode.
 struct Live {
+    native: bool,
     contents: Contents,
     refs: usize,
     writer: bool,
@@ -112,6 +115,7 @@ impl Index {
 }
 
 pub struct Mount {
+    local: Overlay,
     delta: Option<crate::delta::Worker>,
     pub(crate) notifier: Arc<std::sync::OnceLock<Notifier>>,
     uploads: Option<WriteBack>,
@@ -138,6 +142,7 @@ impl Mount {
         let mut index = Index::default();
         index.register("/".into());
         Ok(Self {
+            local: Overlay::load(&cache, Rules::new(Vec::new(), None)?)?,
             delta: None,
             notifier: Arc::default(),
             uploads: None,
@@ -150,6 +155,11 @@ impl Mount {
             ttl,
             started: SystemTime::now(),
         })
+    }
+
+    pub fn with_rules(mut self, rules: Rules) -> Self {
+        self.local.rules = rules;
+        self
     }
 
     pub fn with_delta(mut self, interval: Duration) -> Result<Self> {
@@ -276,6 +286,9 @@ impl Mount {
             bail!(error(libc::ESTALE));
         }
         let mut cached = dir.listing.lock();
+        if let Some(path) = self.local.path(&dir.path)? {
+            return Ok(f(&Local(path).list("/")?));
+        }
         let ttl = if self.delta.as_ref().is_some_and(|w| w.healthy()) {
             self.ttl.max(Duration::from_secs(3600))
         } else {
@@ -317,6 +330,9 @@ impl Mount {
                 size: 0,
                 modified: self.started,
             }));
+        }
+        if let Some(path) = self.local.path(&n.path)? {
+            return path.try_exists()?.then(|| Local::item(&path)).transpose();
         }
         let (_, name) = split(&n.path);
         if let Some(item) = self.cache.unsynced(&n.path)? {
@@ -366,7 +382,9 @@ impl Mount {
             self.writable()?;
         }
         let mut guard = n.live.lock();
+        let native = self.local.path(&n.path)?;
         if write
+            && native.is_none()
             && self.cache.unsynced(&n.path)?.is_some()
             && (self.uploads.is_none() || self.cache.queued(&n.path)?.is_none())
         {
@@ -398,7 +416,17 @@ impl Mount {
             if item.as_ref().is_some_and(|i| i.folder) {
                 bail!(error(libc::EISDIR));
             }
-            let contents = if write {
+            let contents = if let Some(path) = &native {
+                use std::os::unix::fs::OpenOptionsExt;
+                let file = File::options()
+                    .read(true)
+                    .write(self.write)
+                    .create_new(create)
+                    .mode(0o600)
+                    .custom_flags(libc::O_NOFOLLOW)
+                    .open(path)?;
+                Contents::Complete(file.into())
+            } else if write {
                 Contents::Complete(Arc::new(self.cache.acquire(
                     &*self.drive,
                     &n.path,
@@ -412,6 +440,7 @@ impl Mount {
                 Contents::Ranged(item.ok_or_else(|| error(libc::ENOENT))?, Window::default())
             };
             *guard = Some(Live {
+                native: native.is_some(),
                 contents,
                 refs: 0,
                 writer: false,
@@ -424,7 +453,9 @@ impl Mount {
         if truncate && let Err(e) = self.modify(n, live, true, |f| f.set_len(0)) {
             if live.refs == 0 {
                 *guard = None;
-                self.cache.release(&n.path)?;
+                if native.is_none() {
+                    self.cache.release(&n.path)?;
+                }
             }
             return Err(e);
         }
@@ -447,6 +478,11 @@ impl Mount {
         let Contents::Complete(file) = &mut live.contents else {
             bail!(error(libc::EBADF));
         };
+        if live.native {
+            op(file)?;
+            live.dirty = true;
+            return Ok(());
+        }
         if !live.dirty {
             if self.uploads.is_some()
                 && let Some((copy, tmp)) = self.cache.working_copy(&n.path, truncate)?
@@ -477,6 +513,14 @@ impl Mount {
             bail!(error(libc::EIO));
         }
         if live.dirty {
+            if live.native {
+                let Contents::Complete(file) = &live.contents else {
+                    unreachable!()
+                };
+                file.sync_all()?;
+                live.dirty = false;
+                return Ok(());
+            }
             let result = if let Some(uploads) = &self.uploads {
                 let Contents::Complete(file) = &live.contents else {
                     bail!(error(libc::EBADF));
@@ -522,8 +566,9 @@ impl Mount {
                 live.writer = false;
             }
             if live.refs == 0 {
+                let native = live.native;
                 *guard = None;
-                if !n.unlinked {
+                if !n.unlinked && !native {
                     self.cache.release(&n.path)?;
                 }
             }
@@ -671,6 +716,26 @@ impl Mount {
         if to.starts_with(&format!("{from}/")) || from.starts_with(&format!("{to}/")) {
             bail!(error(libc::EINVAL));
         }
+        if self.local.contains_root(from) || self.local.contains_root(to) {
+            bail!(error(libc::EBUSY));
+        }
+        match (self.local.path(from)?, self.local.path(to)?) {
+            (Some(a), Some(b)) => {
+                use rustix::fs::{CWD, renameat_with};
+                let flag = if flags.contains(RenameFlags::RENAME_NOREPLACE) {
+                    rustix::fs::RenameFlags::NOREPLACE
+                } else {
+                    rustix::fs::RenameFlags::empty()
+                };
+                renameat_with(CWD, a, CWD, b, flag).map_err(io::Error::from)?;
+                let mut index = self.index.lock();
+                index.relocate(to, None);
+                index.relocate(from, Some(to));
+                return Ok(());
+            }
+            (None, None) => {}
+            _ => bail!(error(libc::EXDEV)),
+        }
         if let Some(uploads) = &self.uploads
             && self.move_new_save(src, dst, flags, uploads)?
         {
@@ -682,6 +747,9 @@ impl Mount {
         let source = self
             .mutation_item(src, false)?
             .ok_or_else(|| error(libc::ENOENT))?;
+        if source.folder && self.local.rules.matches(to) {
+            bail!(error(libc::EXDEV));
+        }
         let old = source.version.as_ref().context("Missing source version")?;
         let destination = self.mutation_item(dst, true)?;
         let mut temporary_pin = false;
@@ -751,6 +819,11 @@ impl Mount {
     }
 
     fn unlink_file(&self, n: &Node) -> Result<()> {
+        if let Some(path) = self.local.path(&n.path)? {
+            std::fs::remove_file(path)?;
+            self.index.lock().relocate(&n.path, None);
+            return Ok(());
+        }
         if self.uploads.is_some() && self.cache.cancel_creation(&n.path)? {
             self.index.lock().relocate(&n.path, None);
             return Ok(());
@@ -843,10 +916,18 @@ impl Filesystem for Mount {
         let _guard = self.namespace.write();
         let result = (|| -> Result<()> {
             self.writable()?;
+            let n = self.child(parent, name)?;
+            if let Some(path) = self.local.path(&n.path)? {
+                self.local.rmdir(&self.cache, &n.path, &path)?;
+                self.index.lock().relocate(&n.path, None);
+                return Ok(());
+            }
+            if self.local.contains_root(&n.path) {
+                bail!(error(libc::ENOTEMPTY));
+            }
             if self.drive.offline() {
                 bail!(error(libc::ENETDOWN));
             }
-            let n = self.child(parent, name)?;
             if self.index.lock().open_descendant(&n.path).is_some() {
                 bail!(error(libc::EBUSY));
             }
@@ -947,7 +1028,10 @@ impl Filesystem for Mount {
         let _guard = self.namespace.read();
         let result = self.node(ino).and_then(|n| {
             let mut items = self.with_listing(&n, Listing::clone)?;
-            self.cache.overlay(&n.path, &mut items)?;
+            if self.local.path(&n.path)?.is_none() {
+                self.cache.overlay(&n.path, &mut items)?;
+                self.local.merge(&n.path, &mut items)?;
+            }
             if offset == 0 && reply.add(ino, 1, FileType::Directory, ".") {
                 return Ok(());
             }
@@ -1020,14 +1104,22 @@ impl Filesystem for Mount {
         _: &[SecurityContext<'_>],
         reply: ReplyEntry,
     ) {
-        let _guard = self.namespace.read();
+        let _guard = self.namespace.write();
         let result = self.child(parent, name).and_then(|n| {
             self.writable()?;
-            if self.drive.offline() {
-                bail!(error(libc::ENETDOWN));
-            }
             if self.lookup_item(&n)?.is_some() {
                 bail!(error(libc::EEXIST));
+            }
+            if let Some(path) = self.local.path(&n.path)? {
+                std::fs::create_dir(path)?;
+                return self.attr(&n);
+            }
+            if self.local.rules.matches(&n.path) {
+                self.local.create(&self.cache, &n.path)?;
+                return self.attr(&n);
+            }
+            if self.drive.offline() {
+                bail!(error(libc::ENETDOWN));
             }
             self.cache.invalidate(&n.path)?;
             self.drive.mkdir(&n.path)?;

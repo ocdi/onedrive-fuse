@@ -142,7 +142,7 @@ pub fn valid_name(name: &str) -> bool {
 pub struct Local(pub PathBuf);
 
 impl Local {
-    fn path(&self, path: &str) -> Result<PathBuf> {
+    pub(crate) fn path(&self, path: &str) -> Result<PathBuf> {
         let mut p = self.0.clone();
         for name in path.split('/').filter(|s| !s.is_empty()) {
             ensure!(valid_name(name), "Invalid component");
@@ -154,7 +154,7 @@ impl Local {
         Ok(p)
     }
 
-    fn item(p: &Path) -> Result<Item> {
+    pub(crate) fn item(p: &Path) -> Result<Item> {
         let m = p.symlink_metadata()?;
         ensure!(m.is_file() || m.is_dir(), "Unsupported file type");
         Ok(Item {
