@@ -3,6 +3,7 @@ use crate::drive::{Drive, Item, Listing, Version, check, error, split, valid_nam
 use anyhow::{Context, Result, bail, ensure};
 use parking_lot::Mutex;
 use reqwest::blocking::{Client, RequestBuilder, Response};
+use reqwest::header::{ACCEPT_ENCODING, CONTENT_RANGE, RANGE};
 use reqwest::{Method, StatusCode, redirect::Policy};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -402,6 +403,28 @@ fn send(operation: &'static str, request: RequestBuilder) -> Result<Response> {
     Err(graph_error(status, &body))
 }
 
+fn verify_range(
+    status: StatusCode,
+    content_range: Option<&str>,
+    start: u64,
+    end: u64,
+    size: u64,
+) -> Result<()> {
+    match status {
+        StatusCode::PARTIAL_CONTENT => {
+            let expected = format!("bytes {start}-{end}/{size}");
+            ensure!(
+                content_range == Some(&expected),
+                "OneDrive returned an unexpected Content-Range"
+            );
+        }
+        // Graph may ignore Range. Never silently download a large file for a thumbnail.
+        StatusCode::OK if start == 0 && end + 1 == size => {}
+        _ => bail!("OneDrive did not honor the requested byte range"),
+    }
+    Ok(())
+}
+
 impl Graph {
     pub fn login(
         client_id: String,
@@ -513,6 +536,42 @@ impl Drive for Graph {
         check(Some(&item(&after)?), Some(version))
     }
 
+    fn read_range(&self, path: &str, remote: &Item, offset: u64, dest: &mut [u8]) -> Result<()> {
+        let version = remote.version.as_ref().context("Missing range version")?;
+        ensure!(
+            !dest.is_empty() && dest.len() as u64 <= remote.size.saturating_sub(offset),
+            "Invalid range"
+        );
+        let end = offset + dest.len() as u64 - 1;
+        let row = self.get("range_metadata", &self.by_id(&version.id))?;
+        check(Some(&item(&row)?), Some(version))?;
+        // Graph only supports Range on the preauthenticated download URL.
+        let response = send(
+            "download_range",
+            self.http
+                .get(text(&row, "@microsoft.graph.downloadUrl")?)
+                .header(RANGE, format!("bytes={offset}-{end}"))
+                .header(ACCEPT_ENCODING, "identity"),
+        )?;
+        verify_range(
+            response.status(),
+            response
+                .headers()
+                .get(CONTENT_RANGE)
+                .and_then(|h| h.to_str().ok()),
+            offset,
+            end,
+            remote.size,
+        )?;
+        let mut response = response;
+        response
+            .read_exact(dest)
+            .context("Incomplete OneDrive range")?;
+        ensure!(response.read(&mut [0])? == 0, "Oversized OneDrive range");
+        let after = self.get("verify_range", &endpoint(&self.root, path, ""))?;
+        check(Some(&item(&after)?), Some(version))
+    }
+
     fn upload(&self, path: &str, version: Option<&Version>, source: &Path) -> Result<Item> {
         let current = match self.get("check_upload", &endpoint(&self.root, path, "")) {
             Ok(row) => Some(item(&row)?),
@@ -605,6 +664,18 @@ fn text_range(data: &Value) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_accept_exact_ranges_or_a_requested_whole_file() {
+        let partial = StatusCode::PARTIAL_CONTENT;
+        assert!(verify_range(partial, Some("bytes 64-99/100"), 64, 99, 100).is_ok());
+        for header in [None, Some("bytes 0-35/100"), Some("bytes 64-99/101")] {
+            assert!(verify_range(partial, header, 64, 99, 100).is_err());
+        }
+        assert!(verify_range(StatusCode::OK, None, 64, 99, 100).is_err());
+        assert!(verify_range(StatusCode::OK, None, 0, 35, 100).is_err());
+        assert!(verify_range(StatusCode::OK, None, 0, 99, 100).is_ok());
+    }
 
     #[test]
     fn consent_waits_are_only_normal_during_polling() {

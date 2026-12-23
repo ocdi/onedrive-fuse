@@ -2,7 +2,7 @@ use anyhow::{Result, bail, ensure};
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 use tempfile::NamedTempFile;
@@ -47,6 +47,8 @@ pub trait Drive: Send + Sync {
     }
     fn list(&self, path: &str) -> Result<Listing>;
     fn download(&self, path: &str, version: &Version, dest: &mut File) -> Result<()>;
+    /// Fill exactly `dest.len()` bytes from the specified version, or fail.
+    fn read_range(&self, path: &str, item: &Item, offset: u64, dest: &mut [u8]) -> Result<()>;
     /// None means create exclusively. Some means replace only this version.
     fn upload(&self, path: &str, version: Option<&Version>, source: &Path) -> Result<Item>;
     fn mkdir(&self, path: &str) -> Result<()>;
@@ -122,6 +124,13 @@ impl Drive for Local {
         let p = self.path(path)?;
         io::copy(&mut File::open(&p)?, dest)?;
         check(Some(&Self::item(&p)?), Some(version))
+    }
+
+    fn read_range(&self, path: &str, item: &Item, offset: u64, dest: &mut [u8]) -> Result<()> {
+        let p = self.path(path)?;
+        check(Some(&Self::item(&p)?), item.version.as_ref())?;
+        File::open(&p)?.read_exact_at(dest, offset)?;
+        check(Some(&Self::item(&p)?), item.version.as_ref())
     }
 
     fn upload(&self, path: &str, version: Option<&Version>, source: &Path) -> Result<Item> {
