@@ -1,0 +1,23 @@
+[package]
+name = "onedrive-fuse"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "On-demand Linux filesystem for Microsoft OneDrive"
+
+[dependencies]
+anyhow = "1"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+clap = { version = "4", features = ["derive", "env"] }
+fuser = "0.23"
+libc = "0.2"
+parking_lot = "0.12"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+rusqlite = { version = "0.38", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+url = "2"
+
+[profile.dev]
+debug = 1
