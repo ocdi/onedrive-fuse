@@ -23,6 +23,7 @@ pub use target::{Library, Target};
 
 const GRAPH: &str = "https://graph.microsoft.com/v1.0";
 const CHUNK: usize = 10 * 320 * 1024;
+const CHECK_NEW_UPLOAD: &str = "check_new_upload";
 
 fn graph_url(url: &str) -> bool {
     url.strip_prefix(GRAPH)
@@ -430,6 +431,14 @@ fn retry_delay(attempt: u32, after: Option<&str>) -> Option<Duration> {
     (seconds <= 30).then(|| Duration::from_secs(seconds))
 }
 
+// Only a new file is expected to be absent. The same response when
+// replacing a file is evidence of a conflict and needs full diagnostics.
+fn expected_absence(operation: &str, status: StatusCode, body: &Value) -> bool {
+    operation == CHECK_NEW_UPLOAD
+        && status == StatusCode::NOT_FOUND
+        && body["error"]["code"] == "itemNotFound"
+}
+
 fn send(operation: &'static str, mut request: RequestBuilder) -> Result<Response> {
     event!("graph operation={operation} started");
     let start = Instant::now();
@@ -438,7 +447,7 @@ fn send(operation: &'static str, mut request: RequestBuilder) -> Result<Response
         .and_then(|r| r.build().ok())
         .is_some_and(|r| r.method() == Method::GET);
     let mut attempt = 0;
-    let response = loop {
+    let mut response = loop {
         let next = request.try_clone();
         let result = request.send().map_err(reqwest::Error::without_url);
         activity::network(result.is_ok());
@@ -474,17 +483,23 @@ fn send(operation: &'static str, mut request: RequestBuilder) -> Result<Response
         }
     };
     let status = response.status();
+    let elapsed_ms = start.elapsed().as_millis();
+    let mut body = Value::Null;
+    if !status.is_success() && graph_url(response.url().as_str()) {
+        body = serde_json::from_reader(response.by_ref().take(16 * 1024)).unwrap_or_default();
+        if expected_absence(operation, status, &body) {
+            event!(
+                "graph operation={operation} http=404 elapsed_ms={elapsed_ms} result=absent expected=true"
+            );
+            return Err(error(libc::ENOENT));
+        }
+    }
     event!(
-        "graph operation={operation} http={} elapsed_ms={}",
+        "graph operation={operation} http={} elapsed_ms={elapsed_ms}",
         status.as_u16(),
-        start.elapsed().as_millis()
     );
     if status.is_success() {
         return Ok(response);
-    }
-    let mut body = Value::Null;
-    if graph_url(response.url().as_str()) {
-        body = serde_json::from_reader(response.take(16 * 1024)).unwrap_or_default();
     }
     Err(graph_error(status, &body))
 }
@@ -867,7 +882,12 @@ impl Drive for Graph {
     }
 
     fn upload(&self, path: &str, version: Option<&Version>, source: &Path) -> Result<Item> {
-        let current = match self.get("check_upload", &endpoint(&self.root, path, "")) {
+        let operation = if version.is_none() {
+            CHECK_NEW_UPLOAD
+        } else {
+            "check_upload"
+        };
+        let current = match self.get(operation, &endpoint(&self.root, path, "")) {
             Ok(row) => Some(item(&row)?),
             Err(e)
                 if e.downcast_ref::<io::Error>()
@@ -1309,6 +1329,32 @@ mod tests {
         assert!(message.contains("AADSTS7000218"));
         assert!(message.contains("Allow public client flows"));
         assert!(!message.contains("private details"));
+    }
+
+    #[test]
+    fn only_a_new_upload_expects_item_not_found() {
+        let missing = json!({"error":{"code":"itemNotFound"}});
+        let status = StatusCode::NOT_FOUND;
+        assert!(expected_absence(CHECK_NEW_UPLOAD, status, &missing));
+        for operation in [
+            "check_upload",
+            "create_upload_session",
+            "verify_range",
+            "list_children",
+        ] {
+            assert!(!expected_absence(operation, status, &missing));
+        }
+        assert!(!expected_absence(
+            CHECK_NEW_UPLOAD,
+            StatusCode::FORBIDDEN,
+            &missing
+        ));
+        assert!(!expected_absence(CHECK_NEW_UPLOAD, status, &Value::Null));
+        assert!(!expected_absence(
+            CHECK_NEW_UPLOAD,
+            status,
+            &json!({"error":{"code":"other"}})
+        ));
     }
 
     #[test]

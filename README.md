@@ -333,6 +333,12 @@ HTTP bodies, URLs and sign-in codes. The terminal separately displays the
 interactive device code and may print file paths and Graph messages. Avoid
 redirecting all stderr to a shared log. Log files do not rotate automatically.
 
+Before creating a file, the client checks whether the name is already in use.
+`check_new_upload http=404` with `result=absent expected=true` means Graph
+found no item at that path. Look for `upload committed` to confirm completion.
+An `itemNotFound` when updating an existing file can indicate a remote move
+or deletion; check `status` for unsynced edits.
+
 ## Cache and sync behavior
 
 `status --details` and `status --watch` report the last Graph connection
