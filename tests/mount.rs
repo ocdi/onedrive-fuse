@@ -78,7 +78,16 @@ fn start(root: &Path, write: bool) -> Result<Session> {
     };
     let start = Instant::now();
     loop {
-        match session.mount.join("notes").try_exists() {
+        // A cached lookup can still succeed on a disconnected mount.
+        // Require a fresh directory read from the new session.
+        match fs::read_dir(&session.mount).and_then(|entries| {
+            for entry in entries {
+                if entry?.file_name() == "notes" {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }) {
             Ok(true) => break,
             Ok(false) => {}
             Err(e) if e.raw_os_error() == Some(libc::ENOTCONN) => {}
