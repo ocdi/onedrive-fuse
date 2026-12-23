@@ -1,5 +1,6 @@
 use crate::activity;
 use crate::drive::{Drive, Item, Listing, Version, error, split};
+use crate::scope;
 use anyhow::{Context, Result, bail, ensure};
 use parking_lot::Mutex;
 use rusqlite::{Connection, OptionalExtension, Row, params};
@@ -62,6 +63,7 @@ impl Entry {
 /// serializes pinning against eviction, and never spans a network request.
 pub struct Cache {
     _lock: File,
+    pub(crate) scope: std::sync::OnceLock<String>,
     pub(crate) db: Mutex<Connection>,
     pub(crate) lookup: Mutex<Connection>,
     pub(crate) blobs: PathBuf,
@@ -112,6 +114,7 @@ impl Cache {
         db.pragma_update(None, "journal_mode", "WAL")?;
         db.pragma_update(None, "synchronous", "FULL")?;
         crate::metadata::init(&db)?;
+        scope::init(&db)?;
         event!("cache opened limit_bytes={limit}");
         db.execute_batch(
             "
@@ -141,6 +144,7 @@ impl Cache {
         )?;
         Ok(Self {
             _lock: lock,
+            scope: Default::default(),
             db: Mutex::new(db),
             lookup: Mutex::new(Connection::open_with_flags(
                 path,
@@ -152,21 +156,7 @@ impl Cache {
     }
 
     pub fn bind(&self, drive: &dyn Drive) -> Result<()> {
-        let db = self.db.lock();
-        let id = drive.identity();
-        let stored: Option<String> = db
-            .query_row("SELECT identity FROM drive", [], |r| r.get(0))
-            .optional()?;
-        match stored {
-            Some(old) => ensure!(
-                old == id,
-                "State belongs to another account, drive or folder. Choose another --profile or --state."
-            ),
-            None => {
-                db.execute("INSERT INTO drive VALUES (?)", [id])?;
-            }
-        }
-        drop(db);
+        self.bind_scope(drive)?;
         drive.save_login()
     }
 
@@ -186,6 +176,13 @@ impl Cache {
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
         )?;
         let mut text = String::new();
+        let selection = scope::last_scope(&db)?;
+        let selected = if let Some((_, path)) = selection {
+            text.push_str(&format!("Selected drive folder: {path:?}\n"));
+            path
+        } else {
+            "/".into()
+        };
         for row in db
             .prepare("SELECT path,dir FROM local_dirs ORDER BY path")?
             .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
@@ -228,8 +225,15 @@ impl Cache {
             })?
         {
             let (path, complete) = pin?;
+            let view = if selected == "/" {
+                String::new()
+            } else if let Ok(name) = scope::relative(&selected, &path) {
+                format!(" (mounted as {name:?})")
+            } else {
+                " (outside selected folder)".into()
+            };
             text.push_str(&format!(
-                "Pin {path:?}: {}\n",
+                "Pin {path:?}{view}: {}\n",
                 if complete {
                     "downloaded"
                 } else {
@@ -281,7 +285,13 @@ impl Cache {
             root.join("index.sqlite"),
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
         )?;
-        Self::list_pending(&db)
+        let tx = db.unchecked_transaction()?;
+        let selected = scope::selected(&tx)?;
+        let mut entries = Self::list_pending(&tx)?;
+        for entry in &mut entries {
+            entry.path = scope::relative(&selected, &entry.path)?.to_owned();
+        }
+        Ok(entries)
     }
 
     fn list_pending(db: &Connection) -> Result<Vec<Entry>> {
@@ -471,6 +481,8 @@ impl Cache {
     /// Pin a complete cached copy, including any local changes. A miss does
     /// not allocate a file or require network access.
     pub fn cached(&self, path: &str, remote: Option<&Item>, write: bool) -> Result<Option<File>> {
+        // The profile can also hold data for folders outside this mount.
+        self.relative(path)?;
         let version = remote.and_then(|m| m.version.as_ref());
         let db = self.db.lock();
         if let Some(e) = Self::get(&db, path)? {
@@ -518,7 +530,11 @@ impl Cache {
         event!("cache miss download={}", !editing);
         if !editing {
             activity::MISSES.fetch_add(1, Relaxed);
-            drive.download(path, version.context("Missing version")?, tmp.as_file_mut())?;
+            drive.download(
+                self.relative(path)?,
+                version.context("Missing version")?,
+                tmp.as_file_mut(),
+            )?;
             ensure!(
                 Some(tmp.as_file().metadata()?.len()) == remote.map(|r| r.size),
                 "Incomplete download"
@@ -637,7 +653,7 @@ impl Cache {
         let mut bytes = vec![0; size as usize];
         event!("range miss offset={start} bytes={size}");
         activity::MISSES.fetch_add(1, Relaxed);
-        drive.read_range(path, item, start, &mut bytes)?;
+        drive.read_range(self.relative(path)?, item, start, &mut bytes)?;
         let mut tmp = NamedTempFile::new_in(&self.blobs)?;
         tmp.write_all(&bytes)?;
         if size > self.limit {
@@ -678,6 +694,7 @@ impl Cache {
         offset: u64,
         dest: &mut [u8],
     ) -> Result<usize> {
+        self.relative(path)?;
         let count = item.size.saturating_sub(offset).min(dest.len() as u64) as usize;
         let mut done = 0;
         while done < count {
@@ -727,6 +744,7 @@ impl Cache {
     }
 
     pub fn upload(&self, drive: &dyn Drive, path: &str) -> Result<Item> {
+        let relative = self.relative(path)?;
         let entry = Self::get(&self.db.lock(), path)?.context("Missing upload")?;
         ensure!(
             matches!(entry.state.as_str(), "editing" | "pending" | "queued"),
@@ -738,7 +756,7 @@ impl Cache {
         self.mark(path, "pending")?;
         event!("upload pending");
         let item = drive
-            .upload(path, entry.version.as_ref(), &blob)
+            .upload(relative, entry.version.as_ref(), &blob)
             .inspect_err(|err| {
                 let code = err
                     .downcast_ref::<io::Error>()
@@ -783,6 +801,8 @@ impl Cache {
 
     pub fn rescue(&self, path: &str, destination: &Path) -> Result<()> {
         let mut db = self.db.lock();
+        let absolute = scope::absolute(&scope::selected(&db)?, path)?;
+        let path = absolute.as_str();
         let e = Self::get(&db, path)?.context("Unknown file")?;
         ensure!(
             e.state != "clean" && destination.file_name().is_some(),

@@ -80,14 +80,17 @@ impl Cache {
         let tx = db.transaction()?;
         let mut dirty = HashSet::new();
         if batch.reset || batch.changes.contains_key(root) {
-            // A mounted subfolder can itself be deleted or moved without
-            // Graph sending any events for its descendants.
+            // A new baseline or a change to the drive root affects all views.
             dirty = tx
                 .prepare("SELECT path FROM directories")?
                 .query_map([], |r| r.get(0))?
                 .collect::<rusqlite::Result<_>>()?;
         } else {
             let mut members = tx.prepare("SELECT parent,name,folder FROM members WHERE id=?")?;
+            // A directly mounted folder and its ancestors need not appear
+            // in a previously browsed listing. Keep tracking them even when
+            // this poll runs from a different mount of the same drive.
+            let mut roots = tx.prepare("SELECT path FROM folder_roots WHERE id=?")?;
             let mut descendants =
                 tx.prepare("SELECT path FROM directories WHERE instr(path, ? || '/')=1")?;
             for change in batch.changes.values() {
@@ -96,6 +99,9 @@ impl Cache {
                     if id == root {
                         parents.insert("/".to_owned());
                     }
+                    for row in roots.query_map([id], |r| r.get::<_, String>(0))? {
+                        parents.insert(row?);
+                    }
                     for row in members.query_map([id], |r| {
                         Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
                     })? {
@@ -103,13 +109,24 @@ impl Cache {
                         parents.insert(format!("{}/{name}", parent.trim_end_matches('/')));
                     }
                 }
-                for row in members.query_map([&change.id], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, bool>(2)?,
-                    ))
-                })? {
+                let direct = roots
+                    .query_map([&change.id], |r| r.get::<_, String>(0))?
+                    .map(|row| {
+                        row.map(|path| {
+                            let (parent, name) = crate::drive::split(&path);
+                            (parent.to_owned(), name.to_owned(), true)
+                        })
+                    });
+                for row in members
+                    .query_map([&change.id], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, bool>(2)?,
+                        ))
+                    })?
+                    .chain(direct)
+                {
                     let (parent, name, folder) = row?;
                     if folder {
                         let path = format!("{}/{name}", parent.trim_end_matches('/'));
@@ -318,6 +335,41 @@ mod tests {
                 .is_none()
         );
         assert!(cache.directory("/sub", Duration::MAX)?.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn drive_cursor_covers_directly_mounted_folders_and_unmounted_siblings() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let cache = Cache::open(&tmp.path().join("state"), 0)?;
+        for path in ["/", "/A/B", "/A/B/sub", "/Other"] {
+            cache.store_directory(path, &Default::default())?;
+        }
+        cache.db.lock().execute_batch(
+            "INSERT INTO folder_roots VALUES('/A','a'),('/A/B','b'),('/Other','other')",
+        )?;
+        let (_tx, rx) = mpsc::channel();
+        let changed = collect(
+            |_| Ok(page("new", Some("b"), false)),
+            Some("cursor".into()),
+            &rx,
+        )?;
+        assert_eq!(
+            cache.apply_delta("root", changed)?,
+            HashSet::from(["/A/B".into()])
+        );
+        let other = collect(
+            |_| Ok(page("new2", Some("other"), false)),
+            cache.cursor()?,
+            &rx,
+        )?;
+        assert_eq!(
+            cache.apply_delta("root", other)?,
+            HashSet::from(["/Other".into()])
+        );
+        let deleted = collect(|_| Ok(page("a", None, false)), cache.cursor()?, &rx)?;
+        let dirty = cache.apply_delta("root", deleted)?;
+        assert!(dirty.contains("/A/B/sub") && dirty.contains("/") && !dirty.contains("/Other"));
         Ok(())
     }
 

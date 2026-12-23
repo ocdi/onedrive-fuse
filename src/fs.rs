@@ -140,7 +140,7 @@ impl Mount {
             ttl.as_secs()
         );
         let mut index = Index::default();
-        index.register("/".into());
+        index.register(cache.root().to_owned());
         Ok(Self {
             local: Overlay::load(&cache, Rules::new(Vec::new(), None)?)?,
             delta: None,
@@ -271,7 +271,12 @@ impl Mount {
     }
 
     fn parent(&self, n: &Node) -> Arc<Node> {
-        self.index.lock().register(split(&n.path).0.to_owned())
+        let parent = if n.path == self.cache.root() {
+            self.cache.root()
+        } else {
+            split(&n.path).0
+        };
+        self.index.lock().register(parent.to_owned())
     }
 
     fn writable(&self) -> Result<()> {
@@ -308,7 +313,7 @@ impl Mount {
                     items,
                 ));
             } else {
-                let items = self.drive.list(&dir.path)?;
+                let items = self.drive.list(self.cache.relative(&dir.path)?)?;
                 if !self.ttl.is_zero() {
                     self.cache.store_directory(&dir.path, &items)?;
                 }
@@ -323,7 +328,7 @@ impl Mount {
         if n.unlinked {
             bail!(error(libc::ESTALE));
         }
-        if n.path == "/" {
+        if n.path == self.cache.root() {
             return Ok(Some(Item {
                 version: None,
                 folder: true,
@@ -747,7 +752,7 @@ impl Mount {
         let source = self
             .mutation_item(src, false)?
             .ok_or_else(|| error(libc::ENOENT))?;
-        if source.folder && self.local.rules.matches(to) {
+        if source.folder && self.local.rules.matches(self.cache.relative(to)?) {
             bail!(error(libc::EXDEV));
         }
         let old = source.version.as_ref().context("Missing source version")?;
@@ -781,8 +786,8 @@ impl Mount {
         self.cache.invalidate(from)?;
         self.cache.invalidate(to)?;
         let moved = self.drive.rename(
-            from,
-            to,
+            self.cache.relative(from)?,
+            self.cache.relative(to)?,
             old,
             replacement
                 .as_ref()
@@ -839,7 +844,9 @@ impl Mount {
         }
         let version = item.version.as_ref().context("Missing file version")?;
         self.cache.invalidate(&n.path)?;
-        let removed = self.drive.remove_file(&n.path, version);
+        let removed = self
+            .drive
+            .remove_file(self.cache.relative(&n.path)?, version);
         *self.parent(n).listing.lock() = None;
         removed?;
         self.index.lock().relocate(&n.path, None);
@@ -938,7 +945,9 @@ impl Filesystem for Mount {
             }
             let version = item.version.context("Missing directory version")?;
             self.cache.invalidate(&n.path)?;
-            let removed = self.drive.remove_dir(&n.path, &version);
+            let removed = self
+                .drive
+                .remove_dir(self.cache.relative(&n.path)?, &version);
             *self.parent(&n).listing.lock() = None;
             *n.listing.lock() = None;
             removed?;
@@ -1148,7 +1157,7 @@ impl Filesystem for Mount {
                 std::fs::create_dir(path)?;
                 return self.attr(&n);
             }
-            if self.local.rules.matches(&n.path) {
+            if self.local.rules.matches(self.cache.relative(&n.path)?) {
                 self.local.create(&self.cache, &n.path)?;
                 return self.attr(&n);
             }
@@ -1156,7 +1165,7 @@ impl Filesystem for Mount {
                 bail!(error(libc::ENETDOWN));
             }
             self.cache.invalidate(&n.path)?;
-            self.drive.mkdir(&n.path)?;
+            self.drive.mkdir(self.cache.relative(&n.path)?)?;
             *self.parent(&n).listing.lock() = None;
             self.attr(&n)
         });

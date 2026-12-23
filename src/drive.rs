@@ -76,6 +76,12 @@ pub struct DeltaPage {
     pub more: bool,
 }
 
+/// A verified ancestor of a selected mount, in drive-root order.
+pub struct Folder {
+    pub name: String,
+    pub id: String,
+}
+
 /// Replacing an existing file requires checking both versions. Graph needs
 /// the complete source bytes to update the destination conditionally.
 pub struct Replacement<'a> {
@@ -84,7 +90,17 @@ pub struct Replacement<'a> {
 }
 
 pub trait Drive: Send + Sync {
+    /// The selected remote root (including any account discriminator).
     fn identity(&self) -> String;
+    /// Stable across mounts of different folders in the same drive.
+    fn drive_identity(&self) -> String {
+        self.identity()
+    }
+    /// Resolve a current or legacy subfolder binding. Reject foreign
+    /// identities before sending any request.
+    fn folder_chain(&self, _identity: &str) -> Result<Vec<Folder>> {
+        bail!("State belongs to another drive. Choose another --profile or --state.")
+    }
     fn offline(&self) -> bool {
         false
     }

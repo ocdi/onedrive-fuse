@@ -10,5 +10,6 @@ pub mod graph;
 pub mod local_only;
 mod metadata;
 pub mod offline;
+mod scope;
 pub mod shutdown;
 mod writeback;

@@ -16,6 +16,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 use url::Url;
 
+mod folders;
 mod target;
 mod transfer;
 pub use target::{Library, Target};
@@ -734,9 +735,22 @@ impl Drive for Graph {
         );
         Ok(())
     }
+    fn drive_identity(&self) -> String {
+        match &self.library_user {
+            Some(user) => format!("{}/root#user={}", self.base, encode(user)),
+            None => format!("{}/root", self.base),
+        }
+    }
+
+    fn folder_chain(&self, identity: &str) -> Result<Vec<crate::drive::Folder>> {
+        folders::resolve(&self.base, &self.drive_identity(), identity, |url| {
+            self.get("resolve_cache_folder", url)
+        })
+    }
+
     fn delta_root(&self) -> Result<Option<String>> {
         let request = self
-            .request(Method::GET, &format!("{}?$select=id", self.root))?
+            .request(Method::GET, &format!("{}/root?$select=id", self.base))?
             .timeout(Duration::from_secs(15));
         let row = send("delta_root", request)?
             .json()
@@ -745,8 +759,7 @@ impl Drive for Graph {
     }
 
     fn delta_page(&self, link: Option<&str>) -> Result<DeltaPage> {
-        // Graph's documented delta endpoint is drive-wide. Filter by the
-        // mounted folder's ID and previously visited directories locally.
+        // A single drive-wide cursor covers every cached view of the drive.
         let initial = format!(
             "{}/root/delta?token=latest&$select=id,name,parentReference,deleted",
             self.base
@@ -1119,7 +1132,10 @@ mod tests {
             state.join("index.sqlite"),
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
         )?;
-        let identity: String = db.query_row("SELECT identity FROM drive", [], |r| r.get(0))?;
+        let identity: String = match crate::scope::last_scope(&db)? {
+            Some((identity, _)) => identity,
+            None => db.query_row("SELECT identity FROM drive", [], |r| r.get(0))?,
+        };
         let write = env::var("ONEDRIVE_TEST_CREDENTIAL").as_deref() == Ok("write");
         let (app, tenant) = Credential::new(&state, write)?.registration()?;
         let drive_id = env::var("ONEDRIVE_TEST_DRIVE_ID").ok();
@@ -1139,6 +1155,10 @@ mod tests {
             ensure!(
                 !id.is_empty() && !id.contains(['/', '?', '#']) && id != "." && id != "..",
                 "Invalid folder binding"
+            );
+            ensure!(
+                !graph.folder_chain(&identity)?.is_empty(),
+                "Missing folder ID"
             );
             graph.root = root.into();
         }

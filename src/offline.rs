@@ -1,45 +1,41 @@
 //! Explicit pins protect complete files independently of temporary open handles.
 use crate::{
     cache::Cache,
-    drive::{Drive, Item, Listing, Replacement, Version, error, space, valid_name},
+    drive::{Drive, Item, Listing, Replacement, Version, error, space},
+    scope,
 };
 use anyhow::{Context, Result, bail, ensure};
 use std::{fs::File, path::Path};
 
 impl Cache {
     pub fn unpin(&self, path: &str) -> Result<()> {
+        let absolute = scope::absolute(&scope::selected(&self.db.lock())?, path)?;
         let count = self
             .db
             .lock()
-            .execute("DELETE FROM pins WHERE path=?", [path])?;
+            .execute("DELETE FROM pins WHERE path=?", [absolute])?;
         ensure!(count == 1, "No pin at that path");
         self.evict()
     }
 
     pub fn pin(&self, drive: &dyn Drive, path: &str) -> Result<()> {
-        ensure!(
-            path == "/"
-                || path
-                    .strip_prefix('/')
-                    .is_some_and(|s| s.split('/').all(valid_name)),
-            "Use a mount-relative absolute path such as /Documents"
-        );
         self.bind(drive)?;
+        let absolute = scope::absolute(self.root(), path)?;
         self.db
             .lock()
-            .execute("INSERT OR REPLACE INTO pins VALUES(?,0)", [path])?;
+            .execute("INSERT OR REPLACE INTO pins VALUES(?,0)", [&absolute])?;
         let mut pending = Vec::new();
         let mut files = Vec::new();
         if path == "/" {
-            pending.push("/".to_owned());
+            pending.push(self.root().to_owned());
         } else {
-            let mut dir = "/".to_owned();
+            let mut dir = self.root().to_owned();
             for name in path[1..].split('/') {
-                let listing = drive.list(&dir)?;
+                let listing = drive.list(self.relative(&dir)?)?;
                 self.store_directory(&dir, &listing)?;
                 let item = listing.get(name).context("Pin target missing")?;
                 dir = format!("{}/{name}", dir.trim_end_matches('/'));
-                if dir == path {
+                if dir == absolute {
                     if item.folder {
                         pending.push(dir.clone());
                     } else {
@@ -51,7 +47,7 @@ impl Cache {
             }
         }
         while let Some(dir) = pending.pop() {
-            let listing = drive.list(&dir)?;
+            let listing = drive.list(self.relative(&dir)?)?;
             self.store_directory(&dir, &listing)?;
             for (name, item) in listing {
                 let child = format!("{}/{name}", dir.trim_end_matches('/'));
@@ -80,7 +76,7 @@ impl Cache {
         }
         self.db
             .lock()
-            .execute("UPDATE pins SET complete=1 WHERE path=?", [path])?;
+            .execute("UPDATE pins SET complete=1 WHERE path=?", [&absolute])?;
         println!("Pinned {count} file(s).");
         Ok(())
     }
@@ -91,7 +87,8 @@ impl Cache {
             .lock()
             .query_row("SELECT identity FROM drive", [], |r| r.get(0))
             .context("Open this profile online first")?;
-        self.directory("/", std::time::Duration::MAX)?
+        let root = scope::selected(&self.db.lock())?;
+        self.directory(&root, std::time::Duration::MAX)?
             .context("Browse or pin the root online first")?;
         Ok(Box::new(Offline(id)))
     }

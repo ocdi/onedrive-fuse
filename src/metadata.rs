@@ -57,6 +57,7 @@ impl Cache {
         let bytes = serde_json::to_vec(entries)?;
         let mut db = self.db.lock();
         let tx = db.transaction()?;
+        crate::scope::reconcile_listing(&tx, path, entries)?;
         tx.execute(
             "INSERT OR REPLACE INTO directories VALUES(?,?,?)",
             params![
@@ -91,6 +92,26 @@ impl Cache {
 mod tests {
     use super::*;
     use crate::drive::{Drive, Local};
+
+    #[test]
+    fn listing_a_new_parent_rejects_snapshots_of_a_replaced_mount() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let drive = Local(tmp.path().join("remote"));
+        std::fs::create_dir_all(drive.0.join("A"))?;
+        let cache = Cache::open(&tmp.path().join("state"), 0)?;
+        for path in ["/A", "/A/B", "/AB"] {
+            cache.store_directory(path, &Listing::new())?;
+        }
+        cache.db.lock().execute_batch(
+            "INSERT INTO folder_roots VALUES('/A','former-id'),('/A/B','child-id')",
+        )?;
+        cache.store_directory("/", &drive.list("/")?)?;
+        for path in ["/A", "/A/B"] {
+            assert!(cache.directory(path, Duration::MAX)?.is_none());
+        }
+        assert!(cache.directory("/AB", Duration::MAX)?.is_some());
+        Ok(())
+    }
 
     #[test]
     fn persistent_listings_expire_and_invalidate_by_component() -> Result<()> {

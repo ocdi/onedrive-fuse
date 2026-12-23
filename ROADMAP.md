@@ -22,6 +22,8 @@ maintenance.
 
 ## 1. Persistent metadata and remote changes
 
+- [x] Store drive-relative paths and reuse cached files, ranges, pins and
+  listings when [changing the mounted folder](README.md#changing-the-mounted-folder).
 - [x] Store complete directory listings in the profile's SQLite database.
   Reuse them after remounting, including empty directories. Keep a time-based
   refresh path when change tracking is unavailable.

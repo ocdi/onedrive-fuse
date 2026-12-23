@@ -186,6 +186,30 @@ Graph permission covers the user's files. This client uses the global Microsoft
 Graph endpoint and signs in independently of `abraunegg/onedrive`. Keep the
 mount and state directory outside any existing sync tree.
 
+### Changing the mounted folder
+
+Reuse the same profile to switch between a folder and the whole drive.
+For example, `/notes.txt` inside a `/Projects` mount uses the cache key
+`/Projects/notes.txt`. Mounting the drive root exposes that same file at
+`/Projects/notes.txt`, with its cached bytes, ranges and pins intact.
+The client still checks the file ID and eTag. Newly visible directories
+load on demand; switching folders does not trigger a full sync.
+
+1. Unmount and check `status`. Sync or rescue outstanding edits using the
+   previous folder first. The client refuses to switch with unsynced files.
+2. Use `mount --folder /` to override a configured subfolder, or set
+   `folder = "/"` in the profile. If the subfolder came only from a CLI
+   option, simply omit it. Switch back with `--folder /Projects`.
+3. `cache stats` shows the last selected folder and drive-relative pins.
+   `status`, `rescue` and `cache unpin` use paths relative to that selection.
+   Offline mounts reopen the last selection; change folders while online.
+
+The first online use of an older subfolder cache resolves the stored folder
+ID and its ancestors through Graph. One SQLite transaction converts the old
+keys, including local-only directory paths, without moving any file contents.
+If the folder can't be verified, the client stops. Keep the existing state
+for recovery and use a new profile if the original folder is unavailable.
+
 ### Personal and work profiles
 
 Use separate names, directories and terminals to mount both accounts:
@@ -239,11 +263,12 @@ If you have the Graph **drive ID** already, use `setup --drive-id 'b!…'`
 in place of `setup --sharepoint URL`. This skips the `Sites.Read.All` request
 and defers sign-in until service installation or first use. `mount`, `cache pin`
 and `sync` also accept `--drive-id` for use without a saved configuration.
-Use the same profile, drive and folder for each operation. OneDrive profiles
+Use the same profile and drive for each operation. OneDrive profiles
 continue to request their original permissions.
 
 The cache, delta cursor and queued edits are bound to the signed-in user's
-Graph ID, library and folder. Changing any of these requires a new profile.
+Graph ID and library. Changing either requires a new profile. You can
+[change folders](#changing-the-mounted-folder) within a library.
 Offline mode reads the last saved state without checking the network or
 current SharePoint permissions. Use local storage approved for this data.
 Cross-library shortcuts, SharePoint lists and on-premises sites are unsupported.
@@ -346,8 +371,9 @@ unsynced edits.
   version again, unless the application truncates it to zero on open.
 - SQLite records each cached file's path, OneDrive ID, eTag, and write state.
   A mount owns its state directory exclusively. The default is
-  `~/.local/state/onedrive-fuse`. Use a unique `--state` directory per drive
-  and mounted folder. It must be private (0700); its files are **unencrypted**.
+  `~/.local/state/onedrive-fuse`. Use a unique profile or `--state` directory
+  per account and drive, and separate state for simultaneous mounts. It must
+  be private (0700); its files are **unencrypted**.
 - One writer per file is allowed. By default `fsync` and closing a writable handle
   synchronously upload changes. Nonempty files use a Graph upload session
   with sequential 3.125 MiB fragments. Empty files use a single PUT. The
