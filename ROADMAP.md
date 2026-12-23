@@ -12,8 +12,10 @@ and cache maintenance.
 - [x] Poll [Graph delta](https://learn.microsoft.com/graph/api/driveitem-delta)
   in the background. Handle paging, moves, deletes, expired cursors and
   interrupted polls. Refresh affected listings and invalidate kernel caches.
-- [ ] Verify against both personal and work drives, including a folder mount,
-  changes from a second device and edits pending during a remote change.
+- [x] Verify the Graph delta baseline and next poll on a personal folder
+  binding with the [live test](README.md#development).
+- [ ] Verify the same round trip on a work drive. Check changes from a
+  second device on both account types, including a conflicting pending edit.
 
 ## 2. Visibility and recovery
 

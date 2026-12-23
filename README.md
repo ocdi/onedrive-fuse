@@ -6,8 +6,8 @@ ranges, then reuse them while its OneDrive item ID and eTag still match.
 
 The mount is **read-only by default**. With `--write` you can create files
 and folders, edit files, rename or move items, and remove files. Try it with
-disposable files first. Personal sign-in, a range read, uploads and renames
-have been observed live. The optional write-back cache has been tested
+disposable files first. Personal sign-in, a range read, uploads, renames and
+a delta cursor round trip have been observed live. The write-back cache has been tested
 with the local backend.
 
 ## Build and try it locally
@@ -520,6 +520,18 @@ cargo test --locked
 cargo test --locked --test mount -- --ignored  # exercises Linux FUSE locally
 cargo test --locked --lib secret_service_profiles -- --ignored  # private D-Bus session with GNOME Keyring
 cargo clippy --locked --all-targets -- -D warnings
+```
+
+To check Graph delta with an **unmounted** profile that has a remembered
+sign-in, point the test at that profile's own state directory. It checks
+the bound root or folder, requests a fresh cursor, then follows it. It can
+refresh the keyring login. It leaves the cached cursor and OneDrive files
+unchanged. Omit `ONEDRIVE_TEST_CREDENTIAL` to use the read-only sign-in.
+
+```sh
+ONEDRIVE_TEST_PROFILE_STATE="$HOME/.local/state/onedrive-fuse/profiles/personal" \
+ONEDRIVE_TEST_CREDENTIAL=write \
+cargo test --locked --features live-tests --lib live_delta_round_trip -- --ignored
 ```
 
 The implementation uses the public Graph documentation for

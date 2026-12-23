@@ -5,6 +5,9 @@ edition = "2024"
 rust-version = "1.89"
 description = "On-demand Linux filesystem for Microsoft OneDrive"
 
+[features]
+live-tests = []
+
 [dependencies]
 anyhow = "1"
 chrono = { version = "0.4", default-features = false, features = ["std"] }

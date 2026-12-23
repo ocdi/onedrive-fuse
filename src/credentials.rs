@@ -81,7 +81,7 @@ impl Credential {
         ))
     }
 
-    pub fn load(&self, client_id: &str, authority: &str) -> Result<Option<String>> {
+    fn saved(&self) -> Result<Option<Saved>> {
         let bytes = match self.0.get_secret() {
             Ok(bytes) => bytes,
             Err(Error::NoEntry) => return Ok(None),
@@ -89,6 +89,26 @@ impl Credential {
         };
         let saved: Saved = serde_json::from_slice(&bytes)
             .map_err(|_| anyhow::anyhow!("Invalid keyring entry. Run logout for this profile."))?;
+        Ok(Some(saved))
+    }
+
+    #[cfg(all(test, feature = "live-tests"))]
+    pub fn registration(&self) -> Result<(String, String)> {
+        let saved = self
+            .saved()?
+            .context("No remembered sign-in for the requested mode")?;
+        let tenant = saved
+            .authority
+            .strip_prefix("https://login.microsoftonline.com/")
+            .and_then(|s| s.strip_suffix("/oauth2/v2.0"))
+            .context("Unexpected authority")?;
+        Ok((saved.app, tenant.to_owned()))
+    }
+
+    pub fn load(&self, client_id: &str, authority: &str) -> Result<Option<String>> {
+        let Some(saved) = self.saved()? else {
+            return Ok(None);
+        };
         ensure!(
             saved.app.eq_ignore_ascii_case(client_id)
                 && saved.authority.eq_ignore_ascii_case(authority),

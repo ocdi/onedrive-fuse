@@ -1070,6 +1070,57 @@ fn text_range(data: &Value) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
+    /// Opt in separately from the disposable local FUSE and keyring tests.
+    /// Reuse the mount's verified drive/folder binding. Only request metadata
+    /// and start a new delta round, without changing the real cache cursor.
+    #[cfg(feature = "live-tests")]
+    #[test]
+    #[ignore = "needs an unmounted profile with a remembered Graph sign-in"]
+    fn live_delta_round_trip() -> Result<()> {
+        use std::env;
+        let state = std::path::PathBuf::from(
+            env::var_os("ONEDRIVE_TEST_PROFILE_STATE")
+                .context("Set ONEDRIVE_TEST_PROFILE_STATE to the profile's own state directory")?,
+        )
+        .canonicalize()?;
+        let lock = File::open(state.join("lock"))?;
+        lock.try_lock().context("Unmount the test profile first")?;
+        let db = rusqlite::Connection::open_with_flags(
+            state.join("index.sqlite"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        let identity: String = db.query_row("SELECT identity FROM drive", [], |r| r.get(0))?;
+        let write = env::var("ONEDRIVE_TEST_CREDENTIAL").as_deref() == Ok("write");
+        let (app, tenant) = Credential::new(&state, write)?.registration()?;
+        let mut graph = Graph::login(app, &tenant, "/", write, Some(&state), false)?;
+        if identity != graph.root {
+            let id = identity
+                .strip_prefix(&format!("{}/items/", graph.base))
+                .context("Saved drive does not match the authenticated account")?;
+            ensure!(
+                !id.is_empty() && !id.contains(['/', '?', '#']) && id != "." && id != "..",
+                "Invalid folder binding"
+            );
+            graph.root = identity;
+        }
+        graph.save_login()?;
+        ensure!(graph.delta_root()?.is_some(), "Missing root ID");
+        let mut link = None;
+        for _ in 0..2 {
+            let mut pages = 0;
+            loop {
+                let page = graph.delta_page(link.as_deref())?;
+                link = Some(page.link);
+                pages += 1;
+                ensure!(pages <= 100, "Too many pages");
+                if !page.more {
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn folder_deletion_requires_consistent_empty_results() {
         let mut row = json!({"id":"id","eTag":"new","folder":{"childCount":0},"size":0,"lastModifiedDateTime":"2026-01-01T00:00:00Z"});
