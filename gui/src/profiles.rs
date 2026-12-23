@@ -1,7 +1,7 @@
 //! Observe the existing CLI without taking the mount lock, signing in, or
 //! running cache recovery. All filesystem and socket I/O runs off the UI thread.
 use anyhow::{Context, Result, ensure};
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use rustix::{fs::OFlags, net::sockopt::socket_peercred, process::getuid};
 use serde::Deserialize;
 use std::collections::{BTreeSet, HashMap};
@@ -83,6 +83,7 @@ pub struct Profile {
     pub can_install: bool,
     pub kind: &'static str,
     pub mount: Option<PathBuf>,
+    pub web_url: Option<String>,
     pub state: Option<PathBuf>,
     pub live: Option<Activity>,
     pub unsynced: i64,
@@ -222,6 +223,7 @@ impl Activity {
 #[derive(Default, Deserialize)]
 struct Config {
     client_id: Option<String>,
+    tenant: Option<String>,
     mountpoint: Option<PathBuf>,
     state: Option<PathBuf>,
     drive_id: Option<String>,
@@ -290,7 +292,14 @@ fn stamp(path: &Path) -> io::Result<Option<Stamp>> {
 struct Counts {
     db: Stamp,
     wal: Option<Stamp>,
-    totals: (i64, i64),
+    summary: Journal,
+}
+
+#[derive(Clone, Default)]
+struct Journal {
+    unsynced: i64,
+    conflicts: i64,
+    web_url: Option<String>,
 }
 
 pub struct Paths {
@@ -316,18 +325,18 @@ impl Paths {
         })
     }
 
-    fn counts(&mut self, dir: &Path) -> Result<(i64, i64)> {
+    fn journal(&mut self, dir: &Path) -> Result<Journal> {
         let path = dir.join("index.sqlite");
         let Some(db) = stamp(&path)? else {
             self.counts.remove(dir);
-            return Ok((0, 0));
+            return Ok(Journal::default());
         };
         let wal = stamp(&dir.join("index.sqlite-wal"))?;
         if let Some(old) = self.counts.get(dir)
             && old.db == db
             && old.wal == wal
         {
-            return Ok(old.totals);
+            return Ok(old.summary.clone());
         }
         let conn = Connection::open_with_flags(
             path,
@@ -355,9 +364,33 @@ impl Paths {
             totals.0 += pending;
             totals.1 += conflicts;
         }
-        self.counts
-            .insert(dir.to_owned(), Counts { db, wal, totals });
-        Ok(totals)
+        // An older client can switch folders without updating mount_web.
+        let web_url = if tx.table_exists(None, "mount_web")? {
+            tx.query_row(
+                "SELECT url FROM mount_web JOIN mount_scope USING(singleton,identity)
+                 WHERE length(url) <= 8192",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+            .filter(|url| crate::online::browser_url(url))
+        } else {
+            None
+        };
+        let summary = Journal {
+            unsynced: totals.0,
+            conflicts: totals.1,
+            web_url,
+        };
+        self.counts.insert(
+            dir.to_owned(),
+            Counts {
+                db,
+                wal,
+                summary: summary.clone(),
+            },
+        );
+        Ok(summary)
     }
 
     fn expand(&self, path: PathBuf) -> Result<PathBuf> {
@@ -394,6 +427,19 @@ impl Paths {
         } else {
             "OneDrive"
         };
+        if p.configured && cfg.local.is_none() {
+            // Older mounts have no cached webUrl. Use the browser's session.
+            p.web_url = Some(
+                match (cfg.drive_id.as_ref(), cfg.tenant.as_deref()) {
+                    (Some(_), _) => "https://www.microsoft365.com/launch/sharepoint",
+                    (_, None | Some("common" | "consumers")) => {
+                        "https://onedrive.live.com/?id=root"
+                    }
+                    _ => "https://www.microsoft365.com/launch/onedrive",
+                }
+                .into(),
+            );
+        }
         p.can_install = cfg.mountpoint.is_some() && (cfg.remember || cfg.local.is_some());
         p.mount = cfg
             .mountpoint
@@ -428,7 +474,12 @@ impl Paths {
                 "Unsafe state directory"
             );
             p.live = Activity::read(&dir).context("Activity unavailable")?;
-            (p.unsynced, p.conflicts) = self.counts(&state).context("Journal unavailable")?;
+            let journal = self.journal(&state).context("Journal unavailable")?;
+            p.unsynced = journal.unsynced;
+            p.conflicts = journal.conflicts;
+            if cfg.local.is_none() && journal.web_url.is_some() {
+                p.web_url = journal.web_url;
+            }
             p.state = Some(state);
         }
         Ok(())

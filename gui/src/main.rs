@@ -3,6 +3,8 @@ mod commands;
 mod conflict_protocol;
 mod conflicts;
 mod icon;
+#[path = "../../src/online.rs"]
+mod online;
 mod preferences;
 mod profiles;
 #[path = "../../src/setup_protocol.rs"]
@@ -20,6 +22,7 @@ enum Action {
     Refresh,
     Conflicts(Option<String>),
     Open(PathBuf),
+    ViewOnline(Option<String>),
     Add,
     Preferences,
     Setup(Option<String>),

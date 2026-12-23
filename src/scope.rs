@@ -14,6 +14,10 @@ pub(crate) fn init(db: &Connection) -> Result<()> {
             singleton INTEGER PRIMARY KEY CHECK(singleton=1),
             identity TEXT NOT NULL, path TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS mount_web (
+            singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+            identity TEXT NOT NULL, url TEXT NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS folder_roots (
             path TEXT PRIMARY KEY, id TEXT NOT NULL
         );
@@ -253,6 +257,16 @@ impl Cache {
             "INSERT OR REPLACE INTO mount_scope VALUES(1,?,?)",
             params![identity, path],
         )?;
+        // Keep mount_scope compatible with older clients. A reader can match
+        // the identity even if an older mount subsequently changes folders.
+        if let Some(url) = drive.web_url() {
+            tx.execute(
+                "INSERT OR REPLACE INTO mount_web VALUES(1,?,?)",
+                params![identity, url],
+            )?;
+        } else {
+            tx.execute("DELETE FROM mount_web", [])?;
+        }
         self.select(path)?;
         tx.commit()?;
         Ok(())

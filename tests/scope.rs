@@ -56,6 +56,13 @@ impl Drive for View {
     fn drive_identity(&self) -> String {
         "test/root".into()
     }
+    fn web_url(&self) -> Option<&str> {
+        match self.path {
+            VIEW => Some("https://onedrive.live.com/?id=b"),
+            SIBLING => Some("https://onedrive.live.com/?id=c"),
+            _ => None,
+        }
+    }
     fn folder_chain(&self, id: &str) -> Result<Vec<Folder>> {
         ensure!(
             matches!(id, "test/items/b" | "test/items/c"),
@@ -271,6 +278,29 @@ fn legacy_edit_stays_recoverable_in_its_original_folder() -> Result<()> {
     Cache::open(&state, LIMIT)?.rescue("/draft", &dest)?;
     assert_eq!(fs::read(dest)?, b"keep this");
     Cache::open(&state, LIMIT)?.bind(&View::new(tmp.path(), "/"))?;
+    Ok(())
+}
+
+#[test]
+fn browser_link_tracks_the_last_successfully_bound_folder() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let state = tmp.path().join("state");
+    for path in [VIEW, SIBLING, "/"] {
+        let view = View::new(tmp.path(), path);
+        Cache::open(&state, LIMIT)?.bind(&view)?;
+        assert!(
+            Cache::open(&state, LIMIT)?
+                .bind(&Local(tmp.path().into()))
+                .is_err()
+        );
+        let db = Connection::open(state.join("index.sqlite"))?;
+        let link: Option<String> = db.query_row(
+            "SELECT url FROM mount_scope LEFT JOIN mount_web USING(singleton,identity)",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(link.as_deref(), view.web_url());
+    }
     Ok(())
 }
 

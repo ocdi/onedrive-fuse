@@ -360,10 +360,17 @@ pub struct Graph {
     sharepoint: Mutex<Option<transfer::SharePoint>>,
     drive_id: String,
     library_user: Option<String>,
+    drive_web_url: Option<String>,
+    folder_web_url: Option<String>,
     base: String,
     root: String,
     sessions: Option<Sessions>,
     quota: Mutex<(Instant, Option<(u64, u64)>)>,
+}
+
+fn web_url(row: &Value) -> Option<String> {
+    let url = Url::parse(row["webUrl"].as_str()?).ok()?;
+    crate::online::browser_url(url.as_str()).then(|| url.into())
 }
 
 fn item(row: &Value) -> Result<Item> {
@@ -639,6 +646,8 @@ impl Graph {
             sharepoint: Mutex::new(None),
             drive_id: String::new(),
             library_user: None,
+            drive_web_url: None,
+            folder_web_url: None,
             base: String::new(),
             root: String::new(),
             sessions,
@@ -646,6 +655,7 @@ impl Graph {
         };
         let (drive, user) = target.resolve(|op, url| graph.get(op, url))?;
         *graph.sharepoint.get_mut() = transfer::SharePoint::from_drive(&drive);
+        graph.drive_web_url = web_url(&drive);
         graph.library_user = user;
         graph.drive_id = text(&drive, "id")?.into();
         graph.base = format!("{GRAPH}/drives/{}", encode(&graph.drive_id));
@@ -667,8 +677,10 @@ impl Graph {
                 "Expected a folder in the selected drive or library"
             );
             self.root = self.by_id(text(&root, "id")?);
+            self.folder_web_url = web_url(&root);
         } else {
             self.root = root;
+            self.folder_web_url = None;
         }
         Ok(())
     }
@@ -834,6 +846,12 @@ impl Drive for Graph {
         );
         Ok(())
     }
+    fn web_url(&self) -> Option<&str> {
+        self.folder_web_url
+            .as_deref()
+            .or(self.drive_web_url.as_deref())
+    }
+
     fn drive_identity(&self) -> String {
         match &self.library_user {
             Some(user) => format!("{}/root#user={}", self.base, encode(user)),
@@ -1241,6 +1259,19 @@ fn text_range(data: &Value) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn browser_link_only_uses_web_url() {
+        let mut row = json!({"@microsoft.graph.downloadUrl":"https://onedrive.live.com/download"});
+        assert_eq!(web_url(&row), None);
+        row["webUrl"] = json!("https://team.sharepoint.com/sites/Design/Shared Documents");
+        assert_eq!(
+            web_url(&row).as_deref(),
+            Some("https://team.sharepoint.com/sites/Design/Shared%20Documents")
+        );
+        row["webUrl"] = json!("https://team.sharepoint.com/download?sig=private");
+        assert_eq!(web_url(&row), None);
+    }
+
     /// Opt in separately from the disposable local FUSE and keyring tests.
     /// Reuse the mount's verified drive/folder binding. Only request metadata
     /// and start a new delta round, without changing the real cache cursor.

@@ -13,6 +13,7 @@ pub mod local_only;
 mod metadata;
 pub mod moves;
 pub mod offline;
+mod online;
 mod scope;
 pub mod shutdown;
 mod writeback;

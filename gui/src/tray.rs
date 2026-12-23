@@ -49,9 +49,18 @@ pub fn profile_actions(
     }
     if let Some(path) = p.folder(snapshot) {
         items.push(("Open folder", "folder-open", Action::Open(path.clone())));
-        if !p.managed {
-            items.push(("Unmount", "media-eject", Action::Unmount(path.clone())));
-        }
+    }
+    if p.web_url.is_some() {
+        items.push((
+            "View online",
+            "web-browser",
+            Action::ViewOnline(p.name.clone()),
+        ));
+    }
+    if !p.managed
+        && let Some(path) = p.folder(snapshot)
+    {
+        items.push(("Unmount", "media-eject", Action::Unmount(path.clone())));
     }
     if p.managed {
         if p.live.is_some() {
@@ -197,6 +206,18 @@ impl Tray for Indicator {
                 .into(),
             ),
         }
+        let mut cloud = self
+            .snapshot
+            .profiles
+            .iter()
+            .filter(|p| p.web_url.is_some());
+        if let (Some(p), None) = (cloud.next(), cloud.next()) {
+            items.push(button(
+                "View online",
+                "web-browser",
+                Action::ViewOnline(p.name.clone()),
+            ));
+        }
         items.push(MenuItem::Separator);
         items.extend(
             self.snapshot
@@ -247,6 +268,51 @@ mod tests {
         for icon in tray.icon_pixmap() {
             assert_eq!(icon.data.len(), (icon.width * icon.height * 4) as usize);
             assert!(icon.data.chunks_exact(4).any(|p| p[0] == 255));
+        }
+    }
+
+    #[test]
+    fn online_shortcut_targets_the_only_cloud_profile() {
+        let (events, rx) = async_channel::unbounded();
+        let mut tray = Indicator {
+            snapshot: Snapshot::default(),
+            events,
+        };
+        let cloud = Profile {
+            name: Some("work".into()),
+            web_url: Some("https://team.sharepoint.com/sites/Design".into()),
+            ..Profile::default()
+        };
+        let local = Profile {
+            kind: "Local",
+            ..Profile::default()
+        };
+        let shortcut = |tray: &Indicator| {
+            tray.menu().into_iter().find_map(|item| match item {
+                MenuItem::Standard(button) if button.label == "View online" => Some(button),
+                _ => None,
+            })
+        };
+        tray.snapshot.profiles.push(local);
+        assert!(shortcut(&tray).is_none());
+        tray.snapshot.profiles.push(cloud.clone());
+        (shortcut(&tray).unwrap().activate)(&mut tray);
+        assert!(
+            matches!(rx.try_recv(), Ok(Event::Action(Action::ViewOnline(Some(n)))) if n == "work")
+        );
+        tray.snapshot.profiles.push(Profile {
+            name: Some("home".into()),
+            ..cloud
+        });
+        assert!(shortcut(&tray).is_none());
+        for p in &tray.snapshot.profiles {
+            let actions = profile_actions(p, &tray.snapshot);
+            assert_eq!(
+                actions
+                    .iter()
+                    .any(|(_, _, action)| matches!(action, Action::ViewOnline(n) if n == &p.name)),
+                p.web_url.is_some()
+            );
         }
     }
 

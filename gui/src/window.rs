@@ -271,6 +271,9 @@ pub fn run(app: &gtk::Application, show: bool) {
         events: events.clone(),
     };
     let handle = indicator
+        // Keep listening when the panel starts late. watcher_offline still
+        // opens Activity on desktops without a tray.
+        .assume_sni_available(true)
         .spawn()
         .map_err(|err| eprintln!("Tray unavailable: {err}"))
         .ok();
@@ -329,6 +332,28 @@ pub fn run(app: &gtk::Application, show: bool) {
                     let _ = wake.try_send(());
                 }
                 Event::Action(Action::Show) => window.present(),
+                Event::Action(Action::ViewOnline(name)) => {
+                    let Some(url) = current
+                        .profiles
+                        .iter()
+                        .find(|p| p.name == name)
+                        .and_then(|p| p.web_url.as_deref())
+                    else {
+                        let _ = events
+                            .try_send(Event::Error("This profile is no longer available.".into()));
+                        continue;
+                    };
+                    let parent = window.is_visible().then_some(&window);
+                    let launch = gtk::show_uri_full_future(parent, url, 0);
+                    let events = events.clone();
+                    glib::spawn_future_local(async move {
+                        if launch.await.is_err() {
+                            let _ = events.try_send(Event::Error(
+                                "Could not open the link. Check your default browser.".into(),
+                            ));
+                        }
+                    });
+                }
                 Event::Action(Action::Conflicts(name)) => {
                     window.present();
                     if let Some(dialog) = review.upgrade() {

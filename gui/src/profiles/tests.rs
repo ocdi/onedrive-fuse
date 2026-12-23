@@ -54,6 +54,10 @@ fn reads_activity_from_a_private_profile_socket() {
     assert_eq!(p.label(), "work_docs");
     assert_eq!(p.mount, Some(home.path().join("Work Docs")));
     assert_eq!(p.kind, "SharePoint");
+    assert_eq!(
+        p.web_url.as_deref(),
+        Some("https://www.microsoft365.com/launch/sharepoint")
+    );
     assert!(p.managed && p.configured && p.can_install);
     assert_eq!(p.status(), Status::Busy);
     let activity = p.live.as_ref().unwrap();
@@ -122,6 +126,51 @@ fn existing_journal_reports_conflicts_without_running_recovery() {
 }
 
 #[test]
+fn browser_links_follow_the_cache_scope_and_reject_untrusted_links() -> Result<()> {
+    let home = tempdir()?;
+    let mut paths = paths(home.path());
+    let config = paths.config.join("onedrive-fuse/config.toml");
+    write(&config, "tenant = 'organizations'");
+    fs::create_dir_all(&paths.state)?;
+    fs::set_permissions(&paths.state, fs::Permissions::from_mode(0o700))?;
+    let db = Connection::open(paths.state.join("index.sqlite"))?;
+    db.execute_batch(
+        "CREATE TABLE files(state TEXT);
+         CREATE TABLE mount_scope(singleton INTEGER, identity TEXT, path TEXT);
+         INSERT INTO mount_scope VALUES(1,'folder','/Work');",
+    )?;
+    let mut link = || {
+        let profile = paths.scan().profiles.remove(0);
+        assert!(profile.problem.is_none());
+        profile.web_url
+    };
+    let fallback = Some("https://www.microsoft365.com/launch/onedrive");
+    assert_eq!(link().as_deref(), fallback);
+    db.execute_batch(
+        "CREATE TABLE mount_web(singleton INTEGER, identity TEXT, url TEXT);
+         INSERT INTO mount_web VALUES(1,'folder','https://team-my.sharepoint.com/Work');",
+    )?;
+    assert_eq!(
+        link().as_deref(),
+        Some("https://team-my.sharepoint.com/Work")
+    );
+    db.execute("UPDATE mount_scope SET identity='other'", [])?;
+    assert_eq!(link().as_deref(), fallback);
+    db.execute(
+        "UPDATE mount_web SET identity='other',url='file:///tmp/notes'",
+        [],
+    )?;
+    assert_eq!(link().as_deref(), fallback);
+    db.execute(
+        "UPDATE mount_web SET url='https://onedrive.live.com/?id=abc'",
+        [],
+    )?;
+    write(&config, "local = '~/sandbox'");
+    assert_eq!(link(), None);
+    Ok(())
+}
+
+#[test]
 fn unsafe_profile_does_not_hide_other_profiles_or_leak_its_contents() {
     let home = tempdir().unwrap();
     let mut paths = paths(home.path());
@@ -146,6 +195,11 @@ fn unsafe_profile_does_not_hide_other_profiles_or_leak_its_contents() {
         ["Default", "bad", "other"]
     );
     assert_eq!(snapshot.profiles[0].status(), Status::Stopped);
+    assert_eq!(
+        snapshot.profiles[0].web_url.as_deref(),
+        Some("https://onedrive.live.com/?id=root")
+    );
+    assert!(snapshot.profiles[1..].iter().all(|p| p.web_url.is_none()));
     assert_eq!(snapshot.profiles[1].description(), "Check configuration");
     assert!(!snapshot.profiles[2].managed);
     assert_eq!(snapshot.profiles[2].kind, "Local");

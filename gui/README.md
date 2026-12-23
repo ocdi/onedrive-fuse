@@ -88,7 +88,12 @@ stop its service or unmount it, then choose **Configure profile**.
   warning for conflicts, interrupted edits or unreadable status. A green
   check describes the local mount; it does not certify cloud availability.
 - **Open folder** opens a mounted directory in the default file manager.
-  The profile menu offers start, stop and restart for installed user services.
+- **View online** opens the profile’s last connected folder or library in
+  your default browser, even when stopped. If the client hasn’t saved a
+  Microsoft web address yet, it opens OneDrive or SharePoint instead.
+  Your browser may ask you to sign in or switch accounts. With just one
+  cloud profile, **View online** is also on the main tray menu.
+- The profile menu offers start, stop and restart for installed user services.
   For a stopped profile with a saved mountpoint and keyring sign-in, **Install
   login service** offers to start it now and at login. Choose **Stop service**
   followed by **Disable startup** to remove the service and keep the profile,

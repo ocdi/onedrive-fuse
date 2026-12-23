@@ -1,0 +1,64 @@
+//! Browser links are separate from Graph API endpoints and signed download URLs.
+//! Check both the Graph response and the private cache before opening a link.
+pub fn browser_url(value: &str) -> bool {
+    if value.len() > 8192
+        || value.contains(['\\', '#'])
+        || value.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return false;
+    }
+    let Some(rest) = value.strip_prefix("https://") else {
+        return false;
+    };
+    let (location, query) = rest.split_once('?').unwrap_or((rest, ""));
+    let host = location.split('/').next().unwrap_or_default();
+    let sharepoint = host.strip_suffix(".sharepoint.com").is_some_and(|tenant| {
+        !tenant.is_empty()
+            && tenant
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    });
+    if !sharepoint && host != "onedrive.live.com" {
+        return false;
+    }
+    // Personal links often use cid and id instead of a folder path. Never
+    // retain arbitrary query parameters such as authkey, sig or access_token.
+    query.is_empty()
+        || query.split('&').all(|part| {
+            part.split_once('=').is_some_and(|(key, _)| {
+                matches!(
+                    key.to_ascii_lowercase().as_str(),
+                    "cid" | "id" | "resid" | "rootfolder" | "viewid"
+                )
+            })
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accepts_only_microsoft_browser_links_without_transfer_credentials() {
+        for url in [
+            "https://onedrive.live.com/?cid=abc&id=abc%2112",
+            "https://contoso-my.sharepoint.com/personal/kai/Documents",
+            "https://contoso.sharepoint.com/sites/Team/Shared%20Documents",
+        ] {
+            assert!(browser_url(url));
+        }
+        for url in [
+            "file:///tmp/notes",
+            "http://onedrive.live.com/",
+            "https://onedrive.live.com.example.org/",
+            "https://user@work.sharepoint.com/",
+            "https://example.org\\@work.sharepoint.com/",
+            "https://graph.microsoft.com/v1.0/me/drive",
+            "https://work.sharepoint.com/files?tempauth=private",
+            "https://onedrive.live.com/?id=1&authKey=private",
+            "https://onedrive.live.com/#access_token=private",
+        ] {
+            assert!(!browser_url(url));
+        }
+    }
+}

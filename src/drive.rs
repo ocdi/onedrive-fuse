@@ -96,6 +96,10 @@ pub trait Drive: Send + Sync {
     fn drive_identity(&self) -> String {
         self.identity()
     }
+    /// Browser address of the selected remote folder, if available.
+    fn web_url(&self) -> Option<&str> {
+        None
+    }
     /// Resolve a current or legacy subfolder binding. Reject foreign
     /// identities before sending any request.
     fn folder_chain(&self, _identity: &str) -> Result<Vec<Folder>> {
