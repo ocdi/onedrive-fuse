@@ -33,6 +33,18 @@ impl State {
         self.timers.insert((when, path));
     }
 
+    // A remote move needs its destination on the server now. Only advance
+    // existing deadlines: never retry a failed or conflicting creation here.
+    fn expedite_folder(&mut self, mut path: &str) {
+        let now = Instant::now();
+        while path != "/" {
+            if self.deadlines.get(path).is_some_and(|&when| when > now) {
+                self.schedule(path.into(), now);
+            }
+            path = crate::drive::split(path).0;
+        }
+    }
+
     fn take_due(&mut self) -> Option<String> {
         while let Some((when, _)) = self.timers.first() {
             if !self.stopping && *when > Instant::now() {
@@ -70,6 +82,7 @@ impl State {
 struct Queue {
     state: Mutex<State>,
     changed: Condvar,
+    finished: Condvar,
 }
 
 struct Reservation<'a>(&'a Queue, String);
@@ -78,6 +91,7 @@ impl Drop for Reservation<'_> {
     fn drop(&mut self) {
         self.0.state.lock().finish(&self.1);
         self.0.changed.notify_all();
+        self.0.finished.notify_all();
     }
 }
 
@@ -137,6 +151,22 @@ impl WriteBack {
             .schedule(path.into(), Instant::now() + DELAY);
         self.queue.changed.notify_one();
     }
+
+    // Called without namespace or inode locks so a worker can publish the
+    // folder. The caller rechecks the journal on completion or timeout.
+    pub fn wait_for_folder(&self, path: &str) {
+        let until = Instant::now() + Duration::from_secs(30);
+        let queue = &self.queue;
+        let mut state = queue.state.lock();
+        state.expedite_folder(path);
+        queue.changed.notify_all();
+        while state.running.contains(path) || state.deadlines.contains_key(path) {
+            if queue.finished.wait_until(&mut state, until).timed_out() {
+                event!("rename timed out waiting for destination folder");
+                break;
+            }
+        }
+    }
 }
 
 impl Drop for WriteBack {
@@ -155,6 +185,24 @@ impl Drop for WriteBack {
 mod tests {
     use super::*;
     use std::sync::mpsc;
+
+    #[test]
+    fn a_move_expedites_only_scheduled_destination_ancestors() {
+        let mut state = State::default();
+        let later = Instant::now() + Duration::from_secs(60);
+        for path in ["/a", "/a/b", "/a/b/file", "/other"] {
+            state.schedule(path.into(), later);
+        }
+        state.expedite_folder("/a/b");
+        state.expedite_folder("/conflict");
+        assert_eq!(state.take_due().as_deref(), Some("/a"));
+        assert!(state.take_due().is_none());
+        state.finish("/a");
+        assert_eq!(state.take_due().as_deref(), Some("/a/b"));
+        state.finish("/a/b");
+        assert!(state.take_due().is_none());
+        assert_eq!(state.deadlines.len(), 2);
+    }
 
     #[test]
     fn a_busy_parent_only_blocks_its_branch_and_keeps_the_latest_save() {

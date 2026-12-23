@@ -194,6 +194,42 @@ fn write_back_fixture() -> Result<tempfile::TempDir> {
 
 #[test]
 #[ignore = "requires /dev/fuse and fusermount3"]
+fn move_into_new_folder_waits_for_creation_and_preserves_unseen_files() -> Result<()> {
+    let tmp = write_back_fixture()?;
+    let root = tmp.path();
+    let remote = root.join("remote");
+    let m = root.join("mnt");
+    let _session = start_cached(root)?;
+    let notes = m.join("notes");
+    let ino = notes.metadata()?.ino();
+    fs::create_dir_all(m.join("new/inner"))?;
+    fs::rename(&notes, m.join("new/inner/notes"))?;
+    assert!(!notes.exists());
+    assert_eq!(m.join("new/inner/notes").metadata()?.ino(), ino);
+    assert_eq!(fs::read(remote.join("new/inner/notes"))?, b"before");
+    let entries = fs::read_dir(&m)?.collect::<std::io::Result<Vec<_>>>()?;
+    assert_eq!(entries.len(), 1);
+    assert!(entries[0].file_type()?.is_dir());
+
+    // Another device populated a destination after our last listing.
+    // Even plain rename must not overwrite a child we only discover on merge.
+    fs::create_dir(remote.join("merge"))?;
+    fs::write(remote.join("merge/notes"), b"theirs")?;
+    fs::create_dir(m.join("merge"))?;
+    assert_eq!(
+        fs::rename(m.join("new/inner/notes"), m.join("merge/notes"))
+            .unwrap_err()
+            .raw_os_error(),
+        Some(libc::EEXIST)
+    );
+    assert_eq!(fs::read(remote.join("merge/notes"))?, b"theirs");
+    assert_eq!(fs::read(remote.join("new/inner/notes"))?, b"before");
+    assert_eq!(status(root)?, "0 unsynced file(s)\n");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires /dev/fuse and fusermount3"]
 fn local_only_trees_survive_policy_changes_and_cache_clear() -> Result<()> {
     let tmp = write_back_fixture()?;
     let root = tmp.path();

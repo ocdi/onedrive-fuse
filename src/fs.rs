@@ -640,6 +640,7 @@ impl Mount {
     ) -> Result<()> {
         self.writable()?;
         let deadline = Instant::now() + Duration::from_secs(1);
+        let mut waited_for_parent = false;
         loop {
             let namespace = self.namespace.write();
             let dst = self.child(parent, name)?;
@@ -656,10 +657,34 @@ impl Mount {
                 })
             };
             let Some(blocker) = blocker else {
-                return match src {
-                    Some((src, flags)) => self.move_item(&src, &dst, flags),
-                    None => self.unlink_file(&dst),
+                let Some((src, mut flags)) = src else {
+                    return self.unlink_file(&dst);
                 };
+                if waited_for_parent {
+                    // Merging an existing remote folder may have revealed an
+                    // occupant the caller never saw. Never replace it implicitly.
+                    flags |= RenameFlags::RENAME_NOREPLACE;
+                }
+                if self.try_local_move(&src, &dst, flags)? {
+                    return Ok(());
+                }
+                if self.drive.offline() {
+                    bail!(error(libc::ENETDOWN));
+                }
+                let dir = split(&dst.path).0;
+                if !waited_for_parent
+                    && let Some(uploads) = &self.uploads
+                    && self.cache.pending_folder(dir)?
+                {
+                    // The worker needs the namespace to publish the new folder.
+                    // Re-resolve both names and check all guards after waiting.
+                    drop(namespace);
+                    event!("rename waiting for destination folder");
+                    uploads.wait_for_folder(dir);
+                    waited_for_parent = true;
+                    continue;
+                }
+                return self.move_remote(&src, &dst, flags);
             };
             if Instant::now() >= deadline {
                 event!("namespace change blocked by open handle");
@@ -755,7 +780,7 @@ impl Mount {
         Ok(true)
     }
 
-    fn move_item(&self, src: &Node, dst: &Node, flags: RenameFlags) -> Result<()> {
+    fn try_local_move(&self, src: &Node, dst: &Node, flags: RenameFlags) -> Result<bool> {
         if !(flags - RenameFlags::RENAME_NOREPLACE).is_empty() {
             bail!(error(libc::EOPNOTSUPP));
         }
@@ -763,7 +788,7 @@ impl Mount {
             if flags.contains(RenameFlags::RENAME_NOREPLACE) {
                 bail!(error(libc::EEXIST));
             }
-            return Ok(());
+            return Ok(true);
         }
         let (from, to) = (src.path.as_str(), dst.path.as_str());
         if to.starts_with(&format!("{from}/")) || from.starts_with(&format!("{to}/")) {
@@ -784,19 +809,19 @@ impl Mount {
                 let mut index = self.index.lock();
                 index.relocate(to, None);
                 index.relocate(from, Some(to));
-                return Ok(());
+                return Ok(true);
             }
             (None, None) => {}
             _ => bail!(error(libc::EXDEV)),
         }
-        if let Some(uploads) = &self.uploads
-            && self.move_new_save(src, dst, flags, uploads)?
-        {
-            return Ok(());
+        if let Some(uploads) = &self.uploads {
+            return self.move_new_save(src, dst, flags, uploads);
         }
-        if self.drive.offline() {
-            bail!(error(libc::ENETDOWN));
-        }
+        Ok(false)
+    }
+
+    fn move_remote(&self, src: &Node, dst: &Node, flags: RenameFlags) -> Result<()> {
+        let (from, to) = (src.path.as_str(), dst.path.as_str());
         self.cache.require_parent(to)?;
         let source = self
             .mutation_item(src, false)?

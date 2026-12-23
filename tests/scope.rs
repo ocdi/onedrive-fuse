@@ -320,6 +320,54 @@ fn empty_pending_folder_blocks_scope_changes_and_resumes_on_remount() -> Result<
 
 #[test]
 #[ignore = "requires /dev/fuse and fusermount3"]
+fn move_waits_for_in_flight_folder_without_blocking_other_reads() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let m = tmp.path().join("mnt");
+    let mut drive = View::new(&tmp.path().join("remote"), VIEW);
+    let dir = drive.local.0.clone();
+    fs::create_dir(&m)?;
+    fs::create_dir_all(&dir)?;
+    fs::write(dir.join("notes"), "move me")?;
+    fs::write(dir.join("other"), "read me")?;
+    let cache = Cache::open(&tmp.path().join("state"), LIMIT)?;
+    cache.pin(&drive, "/")?;
+    let (started, request) = mpsc::channel();
+    let (release, wait) = mpsc::channel();
+    drive.gate = Some((started, Mutex::new(wait)));
+    let mount =
+        Mount::new(Box::new(drive), cache, true, Duration::from_secs(3600))?.with_write_back()?;
+    let mut config = fuser::Config::default();
+    config.n_threads = Some(4);
+    let session = fuser::Session::new(mount, &m, &config)?.spawn()?;
+    let other = File::open(m.join("other"))?;
+    fs::create_dir(m.join("parent"))?;
+    request.recv_timeout(Duration::from_secs(8))?;
+    // A new local save still needs no remote parent, even during creation.
+    fs::write(m.join("parent/tmp"), "local")?;
+    fs::rename(m.join("parent/tmp"), m.join("parent/draft"))?;
+
+    let (tx, result) = mpsc::channel();
+    let src = m.join("notes");
+    let dst = m.join("parent/notes");
+    let mover = std::thread::spawn(move || tx.send(fs::rename(src, dst)));
+    assert!(matches!(
+        result.recv_timeout(Duration::from_millis(250)),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    ));
+    assert_eq!(std::io::read_to_string(other)?, "read me");
+    assert!(!dir.join("parent").exists());
+    release.send(())?;
+    result.recv_timeout(Duration::from_secs(5))??;
+    mover.join().unwrap()?;
+    session.umount_and_join()?;
+    assert_eq!(fs::read(dir.join("parent/notes"))?, b"move me");
+    assert_eq!(fs::read(dir.join("parent/draft"))?, b"local");
+    assert!(!dir.join("notes").exists());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires /dev/fuse and fusermount3"]
 fn nested_copy_can_finish_while_folder_creation_is_blocked() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let state = tmp.path().join("state");
