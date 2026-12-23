@@ -6,7 +6,7 @@ and GTK 4 for the activity window. It runs independently of the FUSE processes.
 
 ## Run from the checkout
 
-In addition to the [client build requirements](../README.md#build-and-try-it-locally),
+In addition to the [client build requirements](../docs/development.md#build-the-client),
 install GTK 4.8 or newer with development files, `pkg-config` and `xdg-utils`.
 On Debian or Ubuntu the GTK package is `libgtk-4-dev`. Run as your regular
 desktop user in a Wayland or X11 session. From the repository root:
@@ -37,7 +37,7 @@ if you want the panel icon.
   login service** offers to start it now and at login.
 - **Add profile** accepts a new profile name and optionally a SharePoint site
   URL. Setup, Microsoft sign-in and library selection continue in the CLI
-  in a terminal. Have your [application ID](../README.md#connect-to-onedrive)
+  in a terminal. Have your [application ID](../docs/setup.md#register-a-microsoft-application)
   ready. The tray tries `xdg-terminal-exec`, `x-terminal-emulator`,
   `gnome-terminal`, `konsole` and `xterm`.
 

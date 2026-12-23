@@ -23,7 +23,7 @@ maintenance.
 ## 1. Persistent metadata and remote changes
 
 - [x] Store drive-relative paths and reuse cached files, ranges, pins and
-  listings when [changing the mounted folder](README.md#changing-the-mounted-folder).
+  listings when [changing the mounted folder](docs/cache.md#changing-the-mounted-folder).
 - [x] Store complete directory listings in the profile's SQLite database.
   Reuse them after remounting, including empty directories. Keep a time-based
   refresh path when change tracking is unavailable.
@@ -31,7 +31,7 @@ maintenance.
   in the background. Handle paging, moves, deletes, expired cursors and
   interrupted polls. Refresh affected listings and invalidate kernel caches.
 - [x] Verify the Graph delta baseline and next poll on a personal folder
-  binding with the [live test](README.md#development).
+  binding with the [live test](docs/development.md#live-graph-delta-test).
 - [ ] Verify the same round trip on a work drive. Check changes from a
   second device on both account types, including a conflicting pending edit.
 
@@ -60,6 +60,8 @@ maintenance.
 - [x] Journal new folders in write-back mode. Allow local tree copies while
   Graph is busy, reconcile parents before children and sync up to three
   independent items in parallel.
+- [x] Prioritize pending destination folders for moves of existing remote
+  items. Protect files revealed by a folder merge while the move waits.
 - [x] Support safe removal of empty folders. Check remote contents and
   outstanding local changes before recycling anything.
 - [x] Report OneDrive quota and available space in Nautilus and `df`;
@@ -70,5 +72,5 @@ maintenance.
   `preview` evaluates new paths using explicit, directory-only rules.
 - [x] Evaluate symlinks, timestamp preservation and Linux permissions,
   including interoperability and safe handling of links from remote devices.
-  See [Linux metadata and interoperability](README.md#linux-metadata-and-interoperability)
+  See [Linux metadata and interoperability](docs/filesystem.md#linux-metadata-and-interoperability)
   for the supported subset and rationale.

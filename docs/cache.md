@@ -1,0 +1,169 @@
+# Caching and offline access
+
+Browsing a directory fetches metadata. Opening a file read-only fetches
+no content until something reads it. A preview can download a small part
+of a document; pinning downloads the whole file for offline use.
+
+The examples use the default profile. For a named profile, include
+`--profile NAME` before the command. See [profiles and storage paths](profiles.md).
+
+## Disk space and eviction
+
+Run `onedrive-fuse cache stats` at any time to see cached full files and
+byte ranges, visited directories, available staging space, pins and
+local-only paths. To reclaim space, **unmount first**, then run:
+
+```sh
+onedrive-fuse cache clear
+```
+
+This removes clean, unpinned content. It preserves directory metadata,
+pinned files, unsynced changes and local-only directories.
+
+`cache_mib` in the profile or `--cache-mib` on the CLI sets a soft limit
+on clean content (default 1024 MiB). The client evicts the least recently
+used ranges and closed full files first. A reader can retain its current
+range until its next read or close. Allow extra space for open files,
+temporary downloads, pinned files and [pending writes](filesystem.md#background-uploads).
+
+The state directory defaults to `~/.local/state/onedrive-fuse`. Each mount
+needs exclusive access to its own state. SQLite records paths, OneDrive
+IDs, eTags and write states. The directory must be private (`0700`).
+**Cached contents and the journal are unencrypted.** Keep them on reliable
+local storage. Never delete the state directory to clear the cache: it can
+hold your only copy of unsynced edits or local-only files.
+
+## Pin files for offline use
+
+While online, stop the mount and resolve outstanding edits in the target
+tree. Paths start at the mounted folder. To prepare `/Documents`:
+
+```sh
+onedrive-fuse cache pin /Documents
+onedrive-fuse cache stats
+```
+
+Check for `downloaded` before disconnecting. Pinning a folder recursively
+downloads complete files and protects them from eviction. A pin is a
+snapshot. Repeat `cache pin` to finish an incomplete download or include
+new and changed remote files. Pinning `/` can download the entire selection
+even if it exceeds your cache limit.
+
+After unmounting, `onedrive-fuse cache unpin /Documents` makes those files
+eligible for eviction again.
+
+## Work offline and reconnect
+
+Browse or pin the root online at least once. Stop the online mount before
+using one of the following commands:
+
+```sh
+onedrive-fuse mount --offline
+```
+
+Offline mounts reopen the last selected folder, make no Graph requests and
+default to read-only even for writable profiles. Missing directories and
+uncached byte ranges return a network error. To allow local saves instead:
+
+```sh
+onedrive-fuse mount --offline --write --write-back
+```
+
+You can edit cached files, create files and directory trees under known
+directories, and save via temporary files. Deleting or moving existing
+remote items requires connectivity.
+
+When back online, unmount and run `onedrive-fuse sync` followed by
+`onedrive-fuse status`, or start an online write-back mount. The client
+checks the remote versions before upload. [Resolve any conflicts](recovery.md)
+before changing the mounted folder. Switching between online and offline
+access requires a remount.
+
+## Changing the mounted folder
+
+One profile can switch between folders and the whole drive. For example,
+`/notes.txt` inside a `/Projects` mount uses the cache key
+`/Projects/notes.txt`. Mount the root and the file appears at
+`/Projects/notes.txt` with its cached bytes, ranges and pins. The client
+still checks the item ID and eTag. Newly visible directories load on demand.
+
+1. Unmount and run `onedrive-fuse status`. [Sync or rescue](recovery.md)
+   outstanding changes using the previous selection. The client refuses
+   to switch with unsynced files or folders, including empty folders.
+2. While online, run `onedrive-fuse mount --folder /` for the whole drive,
+   or `onedrive-fuse mount --folder /Projects` for a subfolder. To make
+   the choice permanent, change `folder` in the profile. If the previous
+   selection came only from a CLI option, omit it to restore the default.
+3. `cache stats` shows the last selected folder and drive-relative pins.
+   `status`, `rescue` and `cache unpin` use paths relative to the selection.
+
+On first online use of an older subfolder cache, the client resolves the
+stored folder ID and its ancestors through Graph. A SQLite transaction
+converts old keys, including local-only paths, without moving file contents.
+If verification fails, the client stops. Preserve the old state for
+recovery and use a new profile if the original folder is unavailable.
+
+## Local-only directories
+
+To keep newly created build directories on this computer, add either or
+both options to the [profile](profiles.md#profile-settings) and remount:
+
+```toml
+local_only = ["node_modules", ".venv", "__pycache__", "target"]
+ignore_file = "~/projects/example/.gitignore"
+```
+
+`local_only` matches directory names at any depth. `ignore_file` reads one
+trusted local file with Git ignore syntax at startup. Rules are relative to
+the mount root. Remote files never supply rules. These settings apply only
+when creating a directory; a pattern such as `*.log` will not exclude
+individual files. The whole tree under a matched directory stays local.
+
+Preview new paths without signing in. End directory paths with `/`:
+
+```sh
+onedrive-fuse preview /app/target/ /app/target/test /app/src/main.rs
+```
+
+Existing OneDrive directories keep syncing. Existing local-only directories
+stay local even after you remove a rule. Their contents live under
+`local-only/` in the profile's state directory and have **no cloud backup**.
+Use `cache stats` to find and back up the actual directories.
+
+Local-only roots and their ancestors cannot be renamed through the mount.
+Crossing the boundary requires a copy; some tools automatically copy and
+delete after a cross-device rename error. A later OneDrive item at the same
+path is hidden until the local directory is removed. If a remote parent
+moves or disappears, the local tree remains at the path shown by `cache stats`.
+
+## Directory refresh
+
+The client saves complete listings of visited directories in SQLite.
+Graph mounts check for changes at startup and every 30 seconds by default
+(`delta_interval` or `--delta-interval`). The first poll obtains a
+`token=latest` baseline. Later polls follow the drive-wide Graph delta
+feed, even for a subfolder mount, and expire affected listings by item ID.
+Delta links stay in the private database.
+
+During catch-up you may briefly see the previous mount's listings. Changes
+appear on the next lookup; an open file manager may need a refresh.
+A successful poll permits reuse for up to an hour or a longer `ttl`.
+If polling fails, is disabled (`delta_interval = 0`), or you use `--local`,
+`ttl` or `--ttl` controls refresh on access (default 15 seconds). `ttl = 0`
+bypasses listing reuse and disables polling. Linux can cache attributes
+for another second.
+
+## How reads use the cache
+
+A first read or seek into uncached data fetches a 256 KiB aligned block,
+clipped at end of file. Sequential requests grow up to 4 MiB. Graph ranges
+are checked for the requested offsets, total size and version. If the
+server ignores a partial request, the read fails to avoid an unexpected
+full download. [Range logs](diagnostics.md#read-the-log) show which reads
+used the network.
+
+Opening an existing file for writing needs a complete copy. If only preview
+ranges are cached, the client downloads the whole version again unless the
+application truncates it to zero on open.
+
+[Back to the README](../README.md)

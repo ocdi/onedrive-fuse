@@ -1,0 +1,165 @@
+# Diagnostics and troubleshooting
+
+Start with the profile that owns the mount. These examples use the default
+profile. For a named profile, use `onedrive-fuse --profile work status`
+and `onedrive-fuse@work.service`, replacing `work` with its name. If you
+used a custom `--state` directory, supply the same base directory here.
+
+## Check a running mount
+
+```sh
+onedrive-fuse status             # unsynced files and folders
+onedrive-fuse status --details   # add transfers, connectivity and cache statistics
+onedrive-fuse status --watch     # refresh every two seconds; Ctrl+C stops the watch
+onedrive-fuse cache stats        # disk usage, pins, selected folder and last delta
+```
+
+These commands work without signing in. The journal and cache statistics
+remain available after unmounting. The CLI and [desktop app](../gui/README.md)
+use the private `activity.sock` in the profile's state directory for live
+transfer counters. They reset at each mount.
+
+| What you see | What to check |
+| --- | --- |
+| `0 unsynced file(s)` with no folder count | The local upload queue is empty. Check `Last delta (UTC)` if changes from another device are missing. |
+| `0 active` uploads with unsynced items | A save may be waiting for the two-second delay, a parent folder, or [manual recovery](recovery.md). Check the individual states. |
+| `Graph: reachable` or `connection failed` | This is the last connection outcome. Check that a particular upload finished with `status`. |
+| `Graph: no requests` | No connection result yet. An offline mount makes no Graph requests. |
+| `No live activity report` | Expected when stopped. If mounted, verify the profile and state path, then check the service. |
+| Old directory contents | Refresh the file manager. Check the [polling interval and listing lifetime](cache.md#directory-refresh). |
+| Missing data offline | Check `cache stats` for incomplete pins. [Refresh the pin online](cache.md#pin-files-for-offline-use) before mounting offline again. |
+
+**If an upload failed, keep the state directory.** It may contain the
+only copy of an edit. See [Recover unsynced changes](recovery.md) before
+changing folders, deleting anything or retrying an uncertain save.
+
+## Check login startup
+
+```sh
+onedrive-fuse service status
+journalctl --user -u onedrive-fuse.service -b -n 80 --no-pager
+```
+
+`service status` reports the systemd unit. `status` reports the upload
+journal. A foreground mount can be healthy without an installed service.
+
+- **No saved mountpoint or service not installed:** check the
+  [profile name and configuration path](profiles.md#find-your-profile).
+  Omit `--profile` for `onedrive-fuse.service`, even for a personal account.
+- **Repeated startup failures:** check connectivity and unlock the desktop
+  keyring. The service retries after 30 seconds and cannot prompt for sign-in.
+  If consent expired or access changed, [refresh the sign-in](profiles.md#refresh-a-sign-in).
+- **Already mounted or directory not empty:** check
+  `findmnt --mountpoint "$HOME/OneDriveMount"` with your actual path. Stop an existing mount
+  before restarting. Choose an empty directory; keep existing files safe.
+- **FUSE unavailable:** verify `fusermount3` is on `PATH` and your regular
+  user has access to `/dev/fuse`. On Debian and Ubuntu install `fuse3`.
+
+## Collect a private log
+
+For a foreground mount, stop any existing mount of the profile first:
+
+```sh
+onedrive-fuse --verbose --log-file "$HOME/onedrive-fuse.log" mount
+```
+
+`-v` or `--verbose` prints timestamped events to stderr. `--log-file` alone
+appends events to a private file you own (mode `0600`). For a service, set
+`log_file = "~/onedrive-fuse.log"` in its [profile](profiles.md#profile-settings)
+and run `onedrive-fuse service restart`. Remove that setting and restart
+again to stop logging. Log files do not rotate automatically.
+
+Log timestamps ending in `Z` are UTC. To match them with service messages,
+use `journalctl --user -u onedrive-fuse.service --utc -o short-iso`.
+
+The file records operations, HTTP status, elapsed time, Graph error codes,
+cache activity and upload outcomes. It excludes file paths, HTTP bodies,
+URLs and sign-in codes. Shutdown messages can include process names, PIDs
+and terminal numbers. **Review output before sharing it.** Terminal output
+can include a device code, file paths and Graph messages; `status` and the
+systemd journal can also expose private paths. Avoid forwarding all stderr.
+
+### Read the log
+
+- `operation=check_new_upload http=404` with `result=absent expected=true`
+  means the name was free. The client checks for an existing item before
+  creating a file. Look for `upload committed` and confirm with `status`.
+- `itemNotFound` on an **existing** file can mean another device moved or
+  deleted it. Check [the journal](recovery.md#read-the-journal).
+- `write-back folder queued` records a local creation. `write-back folder
+  committed` means the remote parent is ready for its children. A folder
+  conflict blocks that branch.
+- `rename waiting for destination folder` means a move needs the new
+  directory's remote ID. See [moving into a new folder](#moving-into-a-new-folder).
+- `range miss` means a download; `range hit` means disk reuse. The events
+  include offsets and byte counts. Repeated reads inside the current open
+  block need no new event.
+
+## Moving into a new folder
+
+In write-back mode a new directory appears immediately. Moving an existing
+OneDrive item into it requires OneDrive to confirm the destination first.
+Older clients can return `filesystem error errno=16` (“Device or resource
+busy”) between `write-back folder queued` and `write-back folder committed`.
+The same error can also indicate an open handle or unresolved edits.
+
+If a move fails or Nautilus shows an unexpected file icon, press **F5**.
+Check the original and destination folders, then run `onedrive-fuse status`.
+An empty upload queue alone cannot confirm that a move succeeded. If the
+original is still in place and the destination is empty, retry the move
+after the folder commits. If both copies exist, compare them before deleting
+anything. For `folder-conflict`, follow [folder recovery](recovery.md#resolve-a-folder-collision).
+
+## Nautilus and previews
+
+With hidden files visible, an editor may briefly show `.goutputstream-*`
+while saving. Linux sends a rename notification when the document goes into
+place. An X badge means Nautilus could not read that name. If the row
+persists, press **F5** and check `status` before deleting anything.
+
+Thumbnailers and indexers can read files as you browse. Reading only the
+header and trailer of a 32 MiB PDF can fetch just two 256 KiB blocks, but
+a thumbnailer can also read the entire document. Use the range events
+above to see what was fetched.
+
+## Slow or disconnected unmounts
+
+Close files and file manager tabs and run `cd ~` in shells inside the mount.
+Use `onedrive-fuse service stop` for a service, or Ctrl+C in a foreground
+mount. SIGTERM and SIGHUP also request graceful shutdown.
+
+- **Waiting for FUSE to disconnect:** Linux can detach a mount while a
+  process still holds a directory or file open. After two seconds and then
+  every ten seconds the client reports progress. When possible it uses
+  `/proc` to name your processes holding the mount. Release those handles;
+  the client will finish automatically. Ctrl+C again requests an update.
+- **Still finishing saves and uploads:** wait for the final counts on stderr
+  or in the log, then check `onedrive-fuse status`. Follow the
+  [recovery guide](recovery.md) if any files or folders remain.
+- **Transport endpoint is not connected (107):** after a crash or `SIGKILL`,
+  start the same mount at the same directory. The client checks
+  `/proc/self/mountinfo` and detaches only a disconnected `onedrive-fuse`
+  mount owned by your user at that exact path. It refuses to mount over
+  active or unrelated filesystems. Reopen tabs or shells pointing at the
+  disconnected mount.
+
+## Microsoft sign-in errors
+
+Check the [app registration and tenant](setup.md#register-a-microsoft-application)
+first. `authorization_pending` is expected while you complete device sign-in.
+
+| Message | Action |
+| --- | --- |
+| Tenant does not have a SPO license | Graph looked for a work OneDrive without SharePoint Online. For a personal account, use a registration that accepts personal accounts and try tenant `consumers`. |
+| `AADSTS50059` or `AADSTS50194` | A single-tenant app needs its Directory (tenant) ID. |
+| `AADSTS700016` | Check the Application (client) ID and supported account types. |
+| `AADSTS7000218` | Enable **Allow public client flows** under **Authentication**. |
+| `AADSTS9002332` | Microsoft treated the registration as work-only. Check `signInAudience` and the client ID. For a combined registration, start a fresh sign-in with tenant `common` and select **Personal account**. A private browser window can help. |
+
+For **Property api.requestedAccessTokenVersion is invalid**, go to **Entra →
+App registrations → your app → Manifest**. For an app supporting both account
+types, set `requestedAccessTokenVersion` inside `api` to the number `2` and
+top-level `signInAudience` to `"AzureADandPersonalMicrosoftAccount"`. Save
+both changes together. See the [Microsoft manifest reference](https://learn.microsoft.com/en-us/entra/identity-platform/reference-app-manifest#requestedaccesstokenversion-attribute).
+
+[Back to the README](../README.md)

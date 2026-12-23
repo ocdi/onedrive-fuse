@@ -4,7 +4,10 @@ Each package contains `onedrive-fuse`, `onedrive-fuse-tray`, the **OneDrive
 Activity** desktop launcher and documentation. The GUI locates the CLI next
 to its own executable and monitors the user's `activity.sock`. Packages
 never contain account settings, credentials or sockets. Installation
-doesn't start a mount or enable a service.
+doesn't start a mount or enable a service. For a new installation, see the
+[quick setup guide](../README.md#quick-setup). After an upgrade,
+[refresh any installed user service](../docs/profiles.md#upgrade-an-installed-service).
+Packaged guides are under `/usr/share/doc/onedrive-fuse/docs/`.
 
 ## GitHub Actions
 
@@ -30,7 +33,7 @@ in the download directory.
 
 ## Local build
 
-Use the [client build requirements](../README.md#build-and-try-it-locally)
+Use the [client build requirements](../docs/development.md#build-the-client)
 and the [GUI requirements](../gui/README.md), Python 3.11+, Bash, binutils,
 `dpkg-deb`, `desktop-file-validate`, `bsdtar` and
 [nFPM 2.48.0](https://github.com/goreleaser/nfpm/releases/tag/v2.48.0)

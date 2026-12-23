@@ -1,0 +1,158 @@
+# Connect to OneDrive or SharePoint
+
+The [Linux packages](../packaging/README.md) include the CLI and desktop
+app. You can also [build from source or try a local directory](development.md).
+Run setup and mounts as your regular Linux user. You need `fusermount3`,
+access to `/dev/fuse` and an empty mount directory outside any existing
+sync tree.
+
+## Register a Microsoft application
+
+If your organization already supplies a public client ID for this use,
+check the permissions below with your administrator. Otherwise:
+
+1. In the [Microsoft Entra admin center](https://entra.microsoft.com/),
+   open **App registrations → New registration**. To support personal and
+   work accounts, choose **Accounts in any organizational directory and
+   personal Microsoft accounts**.
+2. Under **Authentication**, enable **Allow public client flows** for
+   [device code sign-in](https://learn.microsoft.com/en-us/entra/identity-platform/v2-oauth2-device-code).
+   You do not need a client secret.
+3. Under **API permissions**, add the Microsoft Graph **delegated**
+   permissions for your account and access mode:
+
+   | Target | Read-only | Writable |
+   | --- | --- | --- |
+   | OneDrive Personal or Business | `Files.Read` | `Files.ReadWrite` |
+   | SharePoint library by drive ID | `User.Read`, `Files.Read.All` | `User.Read`, `Files.ReadWrite.All` |
+   | SharePoint library by site URL | `User.Read`, `Files.Read.All`, `Sites.Read.All` | `User.Read`, `Files.ReadWrite.All`, `Sites.Read.All` |
+
+4. In **Overview**, copy the **Application (client) ID**. A single-tenant
+   registration also needs the **Directory (tenant) ID**. They are separate
+   values.
+
+The client requests `offline_access` to refresh tokens during a mount.
+An organization may block device sign-in or require administrator consent.
+Choosing a subfolder limits what appears in the mount; the delegated grants
+can cover other content the signed-in user can access. The client uses the
+global Microsoft Graph endpoint and signs in independently of
+`abraunegg/onedrive`.
+
+## Set up a OneDrive profile
+
+Open **OneDrive Activity → Add profile** in the [desktop app](../gui/README.md),
+or use the terminal:
+
+```sh
+onedrive-fuse setup
+```
+
+The terminal prompts for these choices. Press Enter to accept a default.
+
+- **Client ID and tenant:** use the application ID above. `common` accepts
+  both account types with a compatible registration. Use `consumers` for
+  personal accounts, `organizations` for work or school, or your directory
+  ID for a single-tenant app.
+- **OneDrive folder:** choose `/` for the entire drive or an existing folder
+  such as `/Documents`. **Local mount directory** is where that folder will
+  appear on Linux. Setup can create `~/OneDriveMount` for you.
+- **Access:** start with `read-only`. See [write modes](filesystem.md#choose-a-write-mode)
+  before enabling uploads or deletes.
+- **Remember sign-in:** choose yes to store the refresh token in the
+  [desktop keyring](profiles.md#remembered-sign-in). Keep the default
+  1024 MiB clean cache and leave logging off unless needed.
+- **Start at login:** with remembered sign-in, setup can install a
+  [systemd user service](profiles.md#start-at-login). The installer checks
+  sign-in and starts the mount immediately.
+
+If you skipped the service, start the mount in the foreground:
+
+```sh
+onedrive-fuse mount
+```
+
+When prompted, open the Microsoft sign-in page, enter the device code and
+select the intended account. Browse the local directory in your file
+manager. Check [sign-in errors](diagnostics.md#microsoft-sign-in-errors)
+if Microsoft rejects the request.
+
+To unmount, close open files and tabs and leave the mounted directory in
+all shells. Press Ctrl+C in the foreground terminal or run
+`fusermount3 -u "$HOME/OneDriveMount"` using your actual path. For a service,
+run `onedrive-fuse service stop`. Wait for the client to finish and check
+`onedrive-fuse status` for unsynced changes.
+
+## Personal and work accounts
+
+Give each account its own profile and mount directory. For example, keep
+the default profile for personal files and add a work profile:
+
+```sh
+onedrive-fuse --profile work setup
+```
+
+Choose a different mountpoint, such as `~/OneDriveWork`. If you skipped
+login startup, run `onedrive-fuse --profile work mount` in another terminal.
+The name `work` selects a [separate configuration and cache](profiles.md);
+it does not select a tenant. Use the same name for every command.
+
+## SharePoint Online
+
+Use a new profile per document library. Verify the [delegated permissions](#register-a-microsoft-application)
+and use a work or school account. To discover libraries on a site:
+
+```sh
+onedrive-fuse --profile engineering setup \
+    --sharepoint https://contoso.sharepoint.com/sites/Engineering
+```
+
+1. Supply the **site URL**, such as `https://contoso.sharepoint.com/teams/Design`.
+   Remove any library path, page name, sharing link or query string.
+2. Keep `organizations` or enter your directory ID. Choose `/` for the
+   whole library or a folder within it such as `/General`. Start read-only.
+3. Sign in and choose a document library by number. Setup saves its Graph
+   `drive_id` and suggests `~/SharePoint/engineering`. Later mounts skip
+   site discovery even if the library was renamed.
+4. Enable the login service or run `onedrive-fuse --profile engineering mount`.
+
+If you know the **drive ID**, use `setup --drive-id 'b!…'` in place of
+`setup --sharepoint URL`. This skips the `Sites.Read.All` request and
+defers sign-in until service installation or first use. `mount`, `cache pin`
+and `sync` also accept `--drive-id` for use without saved settings.
+
+The cache, change cursor and queued edits are bound to the Graph user and
+library. Use a new profile if either changes. You can [change folders](cache.md#changing-the-mounted-folder)
+within the same library. Offline access uses previously stored data without
+checking current permissions. Use storage approved for this data.
+Cross-library shortcuts, SharePoint lists and on-premises sites are
+unsupported. Graph normally omits folder `cTag` values on SharePoint,
+so [removing empty remote folders](filesystem.md#remove-files-and-folders) is unavailable.
+
+SharePoint discovery and transfer authentication have local test coverage
+and still need verification with a Microsoft 365 tenant. Microsoft is
+[retiring pre-authenticated transfer URLs](https://devblogs.microsoft.com/microsoft365dev/pre-authenticated-tempauth-urls-are-retiring-move-to-microsoft-entra-id-tokens-before-april-1-2027/)
+starting April 1, 2027. The client uses signed links directly. For transfers
+requiring authorization at the drive's SharePoint host, it requests a
+separate token using that host's existing delegated grants. You may need
+consent for equivalent **SharePoint Online** permissions. The Graph token
+is never sent to the SharePoint host.
+
+## Try a single folder without saving a profile
+
+Create `FuseTest` in OneDrive first. This Bash example uses a fresh profile
+name, an empty local directory and a foreground read-only mount:
+
+```sh
+read -rp 'Application (client) ID: ' ONEDRIVE_CLIENT_ID
+export ONEDRIVE_CLIENT_ID
+mkdir -p "$HOME/OneDriveTest"
+onedrive-fuse --profile personal-test mount "$HOME/OneDriveTest" \
+    --tenant common --folder /FuseTest
+```
+
+Choose your personal account in the browser. You can pass `--client-id ID`
+instead of setting `ONEDRIVE_CLIENT_ID`. The cache persists after unmounting.
+Repeat one-off options on subsequent runs or use `setup` to save them.
+Omit `--folder` on a fresh profile to mount the entire drive.
+
+[Back to the README](../README.md)

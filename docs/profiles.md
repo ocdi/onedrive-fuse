@@ -1,0 +1,133 @@
+# Profiles and login services
+
+`onedrive-fuse setup` saves the client ID, tenant, remote folder, local
+mountpoint and access mode. The CLI, [desktop app](../gui/README.md) and
+systemd user service use the same profile. If you need an application ID,
+start with [Microsoft setup](setup.md).
+
+## Find your profile
+
+| | Default | Named example: `work` |
+| --- | --- | --- |
+| Command | `onedrive-fuse status` | `onedrive-fuse --profile work status` |
+| Configuration under `~/.config/onedrive-fuse/` | `config.toml` | `profiles/work.toml` |
+| State under `~/.local/state/onedrive-fuse/` | The base directory | `profiles/work/` |
+| User service | `onedrive-fuse.service` | `onedrive-fuse@work.service` |
+
+**Omit `--profile` for the default profile.** `--profile personal` selects
+a separate profile, even if the default account is personal. To adapt any
+example here, put `--profile work` immediately after `onedrive-fuse`.
+Use a different profile and empty mount directory per account or library.
+Names accept 1–64 ASCII letters, digits, hyphens or underscores.
+
+An absolute `XDG_CONFIG_HOME` replaces `~/.config`, including for the
+`systemd/user` unit directory. `state` sets the base for cached files and
+the upload journal. Named profiles append `profiles/<name>/` to that base.
+Keep the state private and outside other sync trees. It includes
+[unencrypted data](cache.md#disk-space-and-eviction).
+
+## Profile settings
+
+Setup writes a private TOML file (mode `0600`). Here is a OneDrive
+example with remembered sign-in:
+
+```toml
+client_id = "YOUR-APPLICATION-CLIENT-ID"
+tenant = "common"
+folder = "/"
+mountpoint = "~/OneDriveMount"
+remember = true
+mode = "read-only"
+cache_mib = 1024
+ttl = 15
+delta_interval = 30
+verbose = false
+# log_file = "~/onedrive-fuse.log"
+```
+
+Use absolute local paths or `~/...`. Keep passwords, client secrets and
+tokens out of this file. Changes apply on the next mount or
+`onedrive-fuse service restart`. Stop the mount before running `setup`
+again; it rewrites the file after confirmation.
+
+- `folder` selects the remote root. [Change it online](cache.md#changing-the-mounted-folder)
+  only after resolving pending edits. SharePoint profiles also save `drive_id`.
+- `mode` accepts `read-only`, `write` and `write-back`. For a single mount,
+  override it with `mount --read-only`, `mount --write` or
+  `mount --write --write-back`. See [save behavior](filesystem.md).
+- `cache_mib`, `ttl` and `delta_interval` control [storage and refresh](cache.md).
+  `local_only` and `ignore_file` apply [directory rules](cache.md#local-only-directories).
+- `verbose` and `log_file` enable [diagnostics](diagnostics.md#collect-a-private-log)
+  for mounts and `sync`.
+
+For foreground commands, explicit flags take precedence over
+`ONEDRIVE_CLIENT_ID`, `ONEDRIVE_TENANT` and `ONEDRIVE_FUSE_STATE`, which
+override saved settings. An explicit `--local` test mount ignores profile
+TOML. The systemd unit clears those three environment overrides and runs
+`mount --non-interactive` using the saved profile.
+
+## Remembered sign-in
+
+`remember = true` or `--remember` stores the refresh token with its
+application ID and authority in Linux Secret Service, such as GNOME
+Keyring. Access tokens stay in memory. Read-only and writable sign-ins
+use separate entries. Keep the same tenant on later mounts and syncs.
+`--no-remember` skips the keyring for a single command.
+
+A locked or unavailable keyring can cause an error. There is no plaintext
+fallback. Applications with access to your unlocked keyring may access
+saved credentials. To remove both sign-ins and saved upload session URLs,
+unmount first, then run `onedrive-fuse logout`. The cache, pending edits,
+configuration and Microsoft consent remain. Log out before moving a state
+directory because its absolute path identifies the keyring entries.
+
+## Start at login
+
+Choose remembered sign-in and login startup during setup, or stop the
+foreground mount and run the following as your regular desktop user:
+
+```sh
+onedrive-fuse service install
+onedrive-fuse service status
+onedrive-fuse status --details
+```
+
+The installer checks the sign-in in your terminal, enables startup and
+starts the mount immediately. It needs a systemd user session and an
+unlocked Secret Service keyring. It does not require `sudo`.
+
+| Command | Effect |
+| --- | --- |
+| `onedrive-fuse service stop` | Unmount until you start it or log in again. |
+| `onedrive-fuse service start` | Start the installed service. |
+| `onedrive-fuse service restart` | Remount with updated settings. |
+| `onedrive-fuse service uninstall` | Stop and disable startup. Remove only the generated unit and executable, keeping settings, credentials, cache and pending edits. |
+
+## Upgrade an installed service
+
+Package upgrades preserve your profile and keyring. Each service runs its
+own executable under `~/.local/lib/onedrive-fuse/`, so updating the system
+package or rebuilding from source leaves that copy in place.
+
+Close files and tabs on the mount and leave its directories in all shells.
+To refresh the **default** service after a package upgrade:
+
+```sh
+/usr/bin/onedrive-fuse service stop
+/usr/bin/onedrive-fuse service install
+```
+
+For a named service, add `--profile NAME` before `service` on both lines.
+For a source build, use the new binary's path on both lines. Installing
+the new copy reuses your settings. No need to repeat setup.
+
+## Refresh a sign-in
+
+The service retries startup failures every 30 seconds and never prompts
+for interactive sign-in. If the saved sign-in expires or you change access
+mode, stop the service and run `onedrive-fuse service install` in a
+terminal to complete any sign-in prompt. If you need to forget the old
+credentials, run `onedrive-fuse logout` while stopped before reinstalling.
+See [startup diagnostics](diagnostics.md#check-login-startup) for the journal.
+
+[Back to the README](../README.md)

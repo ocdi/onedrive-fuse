@@ -1,0 +1,118 @@
+# Saving files and Linux filesystem behavior
+
+Mounts default to read-only. Try writes with disposable files first. Avoid
+editing the same file on another device during a save. The client checks
+remote versions, but it cannot lock the remote item throughout a transfer.
+
+## Choose a write mode
+
+Set `mode` in your [profile](profiles.md#profile-settings) or override it
+for one foreground mount:
+
+| Mode | Command | When a save succeeds |
+| --- | --- | --- |
+| `read-only` | `onedrive-fuse mount --read-only` | Changes are disabled. |
+| `write` | `onedrive-fuse mount --write` | `fsync` and close wait for synchronous uploads. |
+| `write-back` | `onedrive-fuse mount --write --write-back` | `fsync` and close confirm a local save. Uploads run in the background. |
+
+Both writable modes allow one writer per file. Opening an existing file
+for editing generally needs a [full download](cache.md#how-reads-use-the-cache).
+Nonempty uploads use a Graph session with sequential 3.125 MiB fragments.
+Empty files use a single PUT. The client checks the remote version before
+uploading and sends conditional headers.
+
+## Background uploads
+
+In write-back mode the client syncs the file and journal to local disk.
+The new bytes are immediately visible through the mount. **Other devices
+see them only after OneDrive accepts the upload.** Leave enough local space
+for unsynced files and a working copy when editing an already queued file.
+
+- `mkdir` records a new folder locally. You can browse it and copy a whole
+  directory tree while OneDrive is still responding to the first request.
+  Linux may need a listing of an **existing** destination directory first
+  if its metadata is missing or stale. A visible duplicate gives “File exists”.
+- Up to three workers per mount upload independent items in parallel.
+  Parents sync before children. Workers normally wait two seconds before
+  creating a folder or uploading a file, so rapid saves can share an upload.
+- If an editor renames a new temporary file over a document before upload
+  starts, the journal switches to the final name and keeps the document's
+  original ID and eTag. Only the final contents need uploading. Removing
+  a new file before upload cancels it.
+- `rmdir` cancels an empty queued folder locally. It returns “Device or
+  resource busy” while the request is in flight. Wait for the folder and
+  its contents to sync before renaming it.
+- Access to a file may wait for an upload already in progress on that file.
+  Metadata refreshes, downloads and moves of existing remote files can
+  still wait on the network.
+
+Run `onedrive-fuse status --watch` in another terminal. Look for
+`0 unsynced file(s)` with no outstanding folders. A normal online shutdown
+skips the delay and waits for queued uploads. Wait for the client to exit,
+then check `onedrive-fuse status`. See [recovery after a failed upload or crash](recovery.md)
+and [offline edits](cache.md#work-offline-and-reconnect).
+
+## Rename and replace files
+
+**Move into a newly created folder.** The client prioritizes creation of
+the destination and its pending parents. An existing remote item's move
+waits up to 30 seconds for that job. If the folder still hasn't synced,
+the move returns “Device or resource busy”. If an existing folder merges
+and reveals a file at the destination during the wait, the move returns
+“File exists”. [Check both locations before retrying](diagnostics.md#moving-into-a-new-folder).
+
+**Move to an unused name.** For `notes.txt` → `ideas.txt`, Graph updates
+the item by ID with an eTag check. A clean file can move without a download.
+Open handles follow the move. Pending writes on the source must upload
+successfully first. Close files inside a folder before moving it.
+
+**Replace an existing file.** Some editors write `.notes.tmp`, then
+rename it over `notes.txt`. If the temporary file has already reached
+OneDrive, the client uploads its full contents to the existing `notes.txt`,
+verifies the result and recycles `.notes.tmp`. This preserves the destination
+ID. **Replacement is not atomic.** An error can leave both names present
+with the new contents already saved. Check both before retrying.
+
+Close writable handles on the destination first. An application requesting
+`RENAME_NOREPLACE` gets an error on collision. The client cannot tell which
+version an editor originally read when saving through a temporary file.
+Directory replacement and rename exchange are unsupported.
+
+## Remove files and folders
+
+- `rm` sends a OneDrive file to its recycle bin. On `--local` it removes the
+  test file directly. An open reader retains access to the previous bytes
+  after removal or replacement, which may require a full download.
+- `rmdir` on a synced folder checks outstanding edits, remote identity,
+  child count and raw children before a conditional recycle. It needs the
+  folder's content tag (`cTag`) because adding a child can leave its eTag
+  unchanged. OneDrive for Business and SharePoint omit folder content tags,
+  so `rmdir` returns “Operation not supported” there. Graph provides no
+  atomic empty-only delete. Avoid concurrent changes from other devices.
+- Unsynced edits block removal, replacement and moves of containing folders.
+  See [pending folder recovery](recovery.md#resolve-a-folder-collision) if
+  a directory has yet to sync.
+
+## Linux metadata and interoperability
+
+- **Space and quota:** `df` reports drive quota when available. Available
+  bytes are capped by local staging space. Offline mounts report the local
+  filesystem. Inode mappings last for the lifetime of the mount.
+- **Links:** Graph's [driveItem](https://learn.microsoft.com/graph/api/resources/driveitem)
+  has no portable POSIX symlink or hard-link type. The mount rejects link
+  creation, skips shared-drive shortcuts and never treats remote contents
+  as a link target. This prevents a remote path from directing an application
+  outside the mount. The same limits apply to local-only trees.
+- **Timestamps:** the mount displays `lastModifiedDateTime` and keeps it
+  on full downloads. Access and change times mirror that value. Local-only
+  files support setting modification times. Explicit remote times are
+  unsupported: Graph's writable [fileSystemInfo](https://learn.microsoft.com/graph/api/resources/filesysteminfo)
+  uses separate client times that would need tracking across queued saves
+  and eTag changes.
+- **Permissions:** Graph controls sharing. The mount presents files as
+  `0400` and directories as `0500`, adding owner write access on writable
+  mounts. Changing owner, group or permissions is unsupported. `noexec`,
+  `nodev` and `nosuid` remain enabled even for local-only trees. Use a
+  native working directory for tools that need links or executable outputs.
+
+[Roadmap](../ROADMAP.md) · [Back to the README](../README.md)
