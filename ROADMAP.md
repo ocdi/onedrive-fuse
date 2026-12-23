@@ -20,6 +20,21 @@ maintenance.
   folder listing, thumbnail previews, sequential reads and editor saves.
   Include idle traffic with multiple libraries mounted.
 
+## Sharing and shared folders
+
+- [ ] Follow **Add shortcut to My files** folders in OneDrive. Track the
+  owning drive and item ID separately from the shortcut. Removing a
+  shortcut must leave the owner's folder and its contents intact.
+- [ ] Offer an optional **Shared with me** view and let users mount a
+  shared folder from a Microsoft sharing link. Detect duplicate shortcuts
+  and loops, and keep each account's cache and permissions separate.
+- [ ] Add **Copy sharing link** in Nautilus and the CLI. Show who will
+  have access and let the user choose view or edit. Require confirmation
+  before granting new access and respect the organization's sharing policy.
+- [ ] Test view-only shares, concurrent edits, revoked access and offline
+  changes with two accounts. Stop writes when permission is lost and keep
+  unsynced edits available for [recovery](docs/recovery.md).
+
 ## 1. Persistent metadata and remote changes
 
 - [x] Store drive-relative paths and reuse cached files, ranges, pins and

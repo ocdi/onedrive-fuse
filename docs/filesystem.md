@@ -99,6 +99,10 @@ Directory replacement and rename exchange are unsupported.
 
 ## Remove files and folders
 
+- **Move to Trash** in Nautilus can move an item to a hidden `.Trash-<uid>`
+  folder on the mount. OneDrive syncs that folder like any other, so the
+  item still uses cloud storage. Restore it from Nautilus Trash with the
+  same drive mounted. This action bypasses the OneDrive Recycle Bin.
 - `rm` sends a OneDrive file to its recycle bin. On `--local` it removes the
   test file directly. An open reader retains access to the previous bytes
   after removal or replacement, which may require a full download.
