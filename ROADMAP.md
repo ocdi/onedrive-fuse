@@ -21,10 +21,10 @@ and cache maintenance.
   transfers, progress, queue depth, conflicts, retries and cache hit rates.
 - [x] Add `cache stats` and `cache clear`. Show full files and byte ranges
   separately. Only remove clean, unpinned data.
-- [ ] Retry transient network errors and throttling with bounded backoff
+- [x] Retry transient network errors and throttling with bounded backoff
   and `Retry-After`. Reconcile uncertain writes before replaying them;
   keep version conflicts available for manual recovery.
-- [ ] Resume interrupted large uploads with protected upload session state.
+- [x] Resume interrupted large uploads with protected upload session state.
 
 ## 3. Offline access
 

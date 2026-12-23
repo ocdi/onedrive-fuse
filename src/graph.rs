@@ -1,5 +1,5 @@
 use crate::activity;
-use crate::credentials::Credential;
+use crate::credentials::{Credential, Sessions};
 use crate::drive::{Change, DeltaPage};
 use crate::drive::{Drive, Item, Listing, Replacement, Version, check, error, split, valid_name};
 use anyhow::{Context, Result, bail, ensure};
@@ -10,7 +10,8 @@ use reqwest::{Method, StatusCode, redirect::Policy};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::fs::File;
-use std::io::{self, Read};
+use std::io::{self, Read, Seek};
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::time::{Duration, Instant};
 use url::Url;
@@ -309,6 +310,7 @@ pub struct Graph {
     auth: Mutex<Auth>,
     base: String,
     root: String,
+    sessions: Option<Sessions>,
 }
 
 fn item(row: &Value) -> Result<Item> {
@@ -402,16 +404,67 @@ fn graph_error(status: StatusCode, body: &Value) -> anyhow::Error {
 
 // Signed transfer URLs are credentials. Suppress them in errors, and use
 // separate requests without Authorization for the actual file bytes.
-fn send(operation: &'static str, request: RequestBuilder) -> Result<Response> {
+fn retry_delay(attempt: u32, after: Option<&str>) -> Option<Duration> {
+    if attempt >= 3 {
+        return None;
+    }
+    let seconds = match after {
+        Some(s) => s.trim().parse::<u64>().ok().or_else(|| {
+            let deadline = chrono::DateTime::parse_from_rfc2822(s).ok()?.timestamp();
+            let now =
+                chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now()).timestamp();
+            Some((deadline - now).max(0) as u64)
+        })?,
+        None => 1 << attempt,
+    };
+    // Do not shorten a server-requested wait to fit the retry budget.
+    (seconds <= 30).then(|| Duration::from_secs(seconds))
+}
+
+fn send(operation: &'static str, mut request: RequestBuilder) -> Result<Response> {
     event!("graph operation={operation} started");
     let start = Instant::now();
-    let response = request
-        .send()
-        .inspect_err(|_| activity::network(false))
-        .inspect_err(|_| event!("graph operation={operation} transport_error"))
-        .map_err(reqwest::Error::without_url)?;
+    let read = request
+        .try_clone()
+        .and_then(|r| r.build().ok())
+        .is_some_and(|r| r.method() == Method::GET);
+    let mut attempt = 0;
+    let response = loop {
+        let next = request.try_clone();
+        let result = request.send().map_err(reqwest::Error::without_url);
+        activity::network(result.is_ok());
+        let retry = match &result {
+            Err(e) => {
+                event!("graph operation={operation} transport_error");
+                read && (e.is_connect() || e.is_timeout() || e.is_request())
+            }
+            Ok(r) => {
+                r.status() == StatusCode::TOO_MANY_REQUESTS
+                    || (read && matches!(r.status().as_u16(), 408 | 500 | 502 | 503 | 504))
+            }
+        };
+        let after = result
+            .as_ref()
+            .ok()
+            .and_then(|r| r.headers().get("retry-after")?.to_str().ok());
+        if retry
+            && let Some(delay) = retry_delay(attempt, after)
+            && let Some(next) = next
+        {
+            attempt += 1;
+            activity::RETRIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            event!(
+                "graph operation={operation} retry={attempt} delay_s={}",
+                delay.as_secs()
+            );
+            drop(result);
+            std::thread::sleep(delay);
+            request = next;
+        } else {
+            break result?;
+        }
+    };
     let status = response.status();
-    activity::network(true);
     event!(
         "graph operation={operation} http={} elapsed_ms={}",
         status.as_u16(),
@@ -482,6 +535,7 @@ impl Graph {
             auth,
             base: String::new(),
             root: String::new(),
+            sessions: Sessions::open(remember_in.filter(|_| write))?,
         };
         let drive = graph.get("default_drive", &format!("{GRAPH}/me/drive"))
             .context("Signed in, but Microsoft Graph could not open the account's default OneDrive (GET /me/drive)")?;
@@ -531,6 +585,29 @@ impl Graph {
         }
         Ok(current)
     }
+
+    fn resume_offset(&self, url: &str, size: u64) -> Result<u64> {
+        let data = send("upload_status", self.http.get(url))?
+            .json()
+            .map_err(reqwest::Error::without_url)?;
+        resume_offset(&data, size)
+    }
+}
+
+fn resume_offset(data: &Value, size: u64) -> Result<u64> {
+    let ranges = data["nextExpectedRanges"]
+        .as_array()
+        .context("Missing session ranges")?;
+    ensure!(
+        ranges.len() == 1 && ranges[0].as_str().is_some_and(|v| v.ends_with('-')),
+        "Ambiguous upload session ranges"
+    );
+    let offset = text_range(data).context("Invalid session offset")?;
+    ensure!(
+        offset < size && offset % (CHUNK as u64) == 0,
+        "Unexpected session offset"
+    );
+    Ok(offset)
 }
 
 fn parse_delta(page: &Value) -> Result<DeltaPage> {
@@ -725,29 +802,106 @@ impl Drive for Graph {
                 .body(Vec::new());
             return item(&send("upload_empty", put)?.json()?);
         }
-        let session: Value = send(
-            "create_upload_session",
-            conditional(Method::POST, "/createUploadSession")?
-                .json(&json!({"item":{"@microsoft.graph.conflictBehavior":behavior}})),
-        )?
-        .json()?;
-        let url = text(&session, "uploadUrl")?;
-        let mut offset = 0;
+        let meta = file.metadata()?;
+        let key = serde_json::to_string(&(
+            &self.root,
+            path,
+            version,
+            size,
+            meta.dev(),
+            meta.ino(),
+            meta.ctime(),
+            meta.ctime_nsec(),
+        ))?;
+        let sessions = self.sessions.as_ref().filter(|_| size > CHUNK as u64);
+        let mut resume = None;
+        if let Some(store) = sessions
+            && let Some(url) = store.get(&key)?
+        {
+            match self.resume_offset(&url, size) {
+                Ok(offset) => {
+                    event!("upload session resumed offset={offset}");
+                    resume = Some((url, offset));
+                }
+                Err(e)
+                    if matches!(
+                        e.downcast_ref::<io::Error>()
+                            .and_then(io::Error::raw_os_error),
+                        Some(libc::ENOENT | libc::ESTALE)
+                    ) =>
+                {
+                    store.update(&key, None)?;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        let (url, mut offset) = if let Some(saved) = resume {
+            saved
+        } else {
+            let session: Value = send(
+                "create_upload_session",
+                conditional(Method::POST, "/createUploadSession")?
+                    .json(&json!({"item":{"@microsoft.graph.conflictBehavior":behavior}})),
+            )?
+            .json()
+            .map_err(reqwest::Error::without_url)?;
+            let url = text(&session, "uploadUrl")?.to_owned();
+            if let Some(store) = sessions {
+                let expiry =
+                    chrono::DateTime::parse_from_rfc3339(text(&session, "expirationDateTime")?)?
+                        .timestamp();
+                store.update(&key, Some((url.clone(), expiry)))?;
+            }
+            (url, 0)
+        };
+        file.seek(io::SeekFrom::Start(offset))?;
+        progress.advance(offset);
+        let mut failures = 0;
         while offset < size {
             let end = (offset + CHUNK as u64).min(size);
             let mut bytes = vec![0; (end - offset) as usize];
             file.read_exact(&mut bytes)?;
-            let response = send(
+            let result = send(
                 "upload_chunk",
-                self.http.put(url).body(bytes).header(
+                self.http.put(&url).body(bytes).header(
                     "Content-Range",
                     format!("bytes {offset}-{}/{size}", end - 1),
                 ),
-            )?;
+            );
+            let response = match result {
+                Ok(response) => response,
+                Err(e)
+                    if failures < 3
+                        && (e.is::<reqwest::Error>()
+                            || e.downcast_ref::<io::Error>()
+                                .and_then(io::Error::raw_os_error)
+                                == Some(libc::EIO)) =>
+                {
+                    // Never blindly repeat a PUT after losing its response.
+                    std::thread::sleep(Duration::from_secs(1 << failures));
+                    failures += 1;
+                    let confirmed = self.resume_offset(&url, size)?;
+                    ensure!(
+                        confirmed == offset || confirmed == end,
+                        "Unexpected remote upload position"
+                    );
+                    progress.advance(confirmed - offset);
+                    offset = confirmed;
+                    file.seek(io::SeekFrom::Start(offset))?;
+                    activity::RETRIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
             let status = response.status();
             progress.advance(end - offset);
             let data: Value = response.json().map_err(reqwest::Error::without_url)?;
             if end == size && matches!(status, StatusCode::OK | StatusCode::CREATED) {
+                if let Some(store) = sessions
+                    && store.update(&key, None).is_err()
+                {
+                    event!("could not forget completed upload session");
+                }
                 return item(&data);
             }
             ensure!(
@@ -1007,6 +1161,15 @@ mod tests {
 
     #[test]
     fn upload_progress() {
+        assert_eq!(retry_delay(0, Some("12")), Some(Duration::from_secs(12)));
+        assert_eq!(retry_delay(0, Some("180")), None);
+        assert_eq!(retry_delay(3, None), None);
+        assert!(resume_offset(&json!({"nextExpectedRanges":["1-"]}), 500).is_err());
+        assert!(resume_offset(&json!({"nextExpectedRanges":["0-","5-"]}), 500).is_err());
+        assert_eq!(
+            resume_offset(&json!({"nextExpectedRanges":["3276800-"]}), 5000000).unwrap(),
+            3276800
+        );
         assert_eq!(
             text_range(&json!({"nextExpectedRanges":["3276800-"]})),
             Some(3276800)

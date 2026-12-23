@@ -396,11 +396,19 @@ target/debug/onedrive-fuse rescue /notes.txt "$HOME/notes-recovered.txt"
 - `editing`: a file is being edited on the mount.
 - `queued`: saved locally for background upload. `sync` can also upload it.
 - `pending`: upload in progress, failed or its result is uncertain. `sync` checks the
-  remote version again and retries from the beginning. For a local demo, use
+  remote version again. For a local demo, use
   `sync --local "$demo/remote"` with `--state "$demo/state"`.
 - `conflict`: the server version changed or another file took the name.
 - `interrupted`: a write failed or the mount stopped during an edit. The
   local copy may be partial.
+
+Graph reads retry transient request failures up to three times. Throttled
+requests honor `Retry-After` (waits over 30 seconds are left for a later
+attempt). After a lost chunk response the client queries the upload session
+before resending data. With remembered credentials, the Secret Service also
+holds session URLs for uploads larger than one chunk. `sync --remember` can
+resume a valid session for unchanged local bytes and an unchanged remote
+version. Expired sessions restart. `logout` removes these URLs.
 
 For conflicts and interrupted edits, `rescue` copies the bytes to a new local
 file and removes the journal entry after the copy succeeds. The remote file
@@ -413,8 +421,7 @@ See the [roadmap](ROADMAP.md) for planned features and verification work.
 No directory removal, directory replacement, rename exchange, links, POSIX
 permission changes, timestamp preservation, or shared-drive shortcuts.
 Inode mappings live in memory for the mount's lifetime.
-Offline mounts and resuming interrupted upload sessions are
-future work.
+Offline mounts are future work.
 
 ## Development
 

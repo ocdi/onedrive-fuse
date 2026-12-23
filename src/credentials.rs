@@ -16,6 +16,59 @@ struct Saved {
 
 pub(crate) struct Credential(Entry);
 
+/// Upload URLs are bearer capabilities. Keep them in a separate keyring
+/// record and discard expired sessions on the next update.
+pub(crate) struct Sessions(parking_lot::Mutex<Entry>);
+
+impl Sessions {
+    fn new(state: &Path) -> Result<Self> {
+        let account = format!(
+            "uploads:{}",
+            state.to_str().context("Expected a UTF-8 state directory")?
+        );
+        Ok(Self(parking_lot::Mutex::new(
+            Entry::new("onedrive-fuse", &account).map_err(|_| anyhow::anyhow!(UNAVAILABLE))?,
+        )))
+    }
+
+    pub fn open(state: Option<&Path>) -> Result<Option<Self>> {
+        state.map(Self::new).transpose()
+    }
+
+    fn load(entry: &Entry) -> Result<std::collections::HashMap<String, (String, i64)>> {
+        match entry.get_secret() {
+            Ok(data) => {
+                let mut records: std::collections::HashMap<String, (String, i64)> =
+                    serde_json::from_slice(&data)
+                        .map_err(|_| anyhow::anyhow!("Invalid upload session keyring data"))?;
+                let now =
+                    chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now()).timestamp();
+                records.retain(|_, (_, expiry)| *expiry > now);
+                Ok(records)
+            }
+            Err(Error::NoEntry) => Ok(Default::default()),
+            Err(_) => anyhow::bail!(UNAVAILABLE),
+        }
+    }
+
+    pub fn get(&self, key: &str) -> Result<Option<String>> {
+        Ok(Self::load(&self.0.lock())?.remove(key).map(|v| v.0))
+    }
+
+    pub fn update(&self, key: &str, value: Option<(String, i64)>) -> Result<()> {
+        let entry = self.0.lock();
+        let mut records = Self::load(&entry)?;
+        if let Some(value) = value {
+            records.insert(key.into(), value);
+        } else {
+            records.remove(key);
+        }
+        entry
+            .set_secret(&serde_json::to_vec(&records)?)
+            .map_err(|_| anyhow::anyhow!(UNAVAILABLE))
+    }
+}
+
 impl Credential {
     pub fn new(state: &Path, write: bool) -> Result<Self> {
         let state = state
@@ -71,12 +124,29 @@ pub fn forget(state: &Path) -> Result<()> {
     for write in [false, true] {
         Credential::new(state, write)?.remove()?;
     }
+    match Sessions::new(state)?.0.lock().delete_credential() {
+        Ok(()) | Err(Error::NoEntry) => (),
+        Err(_) => anyhow::bail!(UNAVAILABLE),
+    }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resumable_sessions_expire_and_are_removed() -> Result<()> {
+        let entry = Entry::new_with_credential(Box::new(keyring::mock::MockCredential::default()));
+        let store = Sessions(parking_lot::Mutex::new(entry));
+        store.update("old", Some(("expired".into(), 1)))?;
+        store.update("blob", Some(("private".into(), i64::MAX)))?;
+        assert!(store.get("old")?.is_none());
+        assert_eq!(store.get("blob")?.as_deref(), Some("private"));
+        store.update("blob", None)?;
+        assert!(store.get("blob")?.is_none());
+        Ok(())
+    }
 
     #[test]
     fn credential_rotation_and_tenant_isolation() -> Result<()> {
