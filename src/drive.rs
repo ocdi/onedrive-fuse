@@ -88,6 +88,12 @@ pub trait Drive: Send + Sync {
     fn offline(&self) -> bool {
         false
     }
+    fn quota(&self) -> Result<Option<(u64, u64)>> {
+        Ok(None)
+    }
+    fn remove_dir(&self, _path: &str, _version: &Version) -> Result<()> {
+        bail!(error(libc::ENETDOWN))
+    }
     fn delta_root(&self) -> Result<Option<String>> {
         Ok(None)
     }
@@ -164,6 +170,17 @@ impl Local {
 }
 
 impl Drive for Local {
+    fn quota(&self) -> Result<Option<(u64, u64)>> {
+        Ok(Some(space(&self.0)?))
+    }
+    fn remove_dir(&self, path: &str, version: &Version) -> Result<()> {
+        let p = self.path(path)?;
+        let current = Self::item(&p)?;
+        if !current.folder || current.version.as_ref().map(|v| &v.id) != Some(&version.id) {
+            bail!(error(libc::ESTALE));
+        }
+        Ok(fs::remove_dir(p)?)
+    }
     fn identity(&self) -> String {
         format!("local:{}", self.0.display())
     }

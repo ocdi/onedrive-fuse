@@ -37,9 +37,9 @@ and cache maintenance.
 
 ## 4. Filesystem and developer workflows
 
-- [ ] Support safe removal of empty folders. Check remote contents and
+- [x] Support safe removal of empty folders. Check remote contents and
   outstanding local changes before recycling anything.
-- [ ] Report OneDrive quota and available space in Nautilus and `df`;
+- [x] Report OneDrive quota and available space in Nautilus and `df`;
   distinguish local space needed for staging writes.
 - [ ] Offer opt-in local-only directories such as `node_modules`, `.venv`,
   `__pycache__` and `target`. Keep their contents outside the evictable cache.

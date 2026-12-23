@@ -311,6 +311,7 @@ pub struct Graph {
     base: String,
     root: String,
     sessions: Option<Sessions>,
+    quota: Mutex<Option<(Instant, u64, u64)>>,
 }
 
 fn item(row: &Value) -> Result<Item> {
@@ -536,10 +537,12 @@ impl Graph {
             base: String::new(),
             root: String::new(),
             sessions: Sessions::open(remember_in.filter(|_| write))?,
+            quota: Mutex::new(None),
         };
         let drive = graph.get("default_drive", &format!("{GRAPH}/me/drive"))
             .context("Signed in, but Microsoft Graph could not open the account's default OneDrive (GET /me/drive)")?;
         graph.base = format!("{GRAPH}/drives/{}", encode(text(&drive, "id")?));
+        *graph.quota.lock() = quota(&drive);
         graph.root = format!("{}/root", graph.base);
         if folder != "/" {
             let root = graph
@@ -651,7 +654,56 @@ fn parse_delta(page: &Value) -> Result<DeltaPage> {
     })
 }
 
+fn quota(drive: &Value) -> Option<(Instant, u64, u64)> {
+    let q = &drive["quota"];
+    Some((
+        Instant::now(),
+        q["total"].as_u64()?,
+        q["remaining"].as_u64()?,
+    ))
+}
+
+fn empty_folder(row: &Value, children: &Value, expected: &Version) -> Result<Version> {
+    let item = item(row)?;
+    let current = item.version.context("Missing directory version")?;
+    if !item.folder || !row["remoteItem"].is_null() || current.id != expected.id {
+        bail!(error(libc::ESTALE));
+    }
+    if row["folder"]["childCount"].as_u64() != Some(0)
+        || !children["value"].as_array().is_some_and(Vec::is_empty)
+        || !children["@odata.nextLink"].is_null()
+    {
+        bail!(error(libc::ENOTEMPTY));
+    }
+    Ok(current)
+}
+
 impl Drive for Graph {
+    fn quota(&self) -> Result<Option<(u64, u64)>> {
+        let mut snapshot = self.quota.lock();
+        if snapshot.is_none_or(|(at, _, _)| at.elapsed() >= Duration::from_secs(300)) {
+            let row = self.get("quota", &format!("{}?$select=quota", self.base))?;
+            *snapshot = quota(&row);
+        }
+        Ok(snapshot.map(|(_, total, remaining)| (total, remaining)))
+    }
+
+    fn remove_dir(&self, path: &str, version: &Version) -> Result<()> {
+        // Check raw children including types hidden by the mount. Graph can
+        // otherwise recycle an entire tree with a single DELETE.
+        let row = self.get("check_folder", &endpoint(&self.root, path, ""))?;
+        let url = self.by_id(&version.id);
+        let children = self.get("check_empty", &format!("{url}/children?$top=1&$select=id"))?;
+        let current = empty_folder(&row, &children, version)?;
+        let delete = self
+            .request(Method::DELETE, &url)?
+            .header("If-Match", &current.etag);
+        ensure!(
+            send("recycle_folder", delete)?.status() == StatusCode::NO_CONTENT,
+            "Unexpected folder recycle response"
+        );
+        Ok(())
+    }
     fn delta_root(&self) -> Result<Option<String>> {
         let request = self
             .request(Method::GET, &format!("{}?$select=id", self.root))?
@@ -1013,6 +1065,31 @@ fn text_range(data: &Value) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn folder_deletion_requires_consistent_empty_results() {
+        let row = json!({"id":"id","eTag":"new","folder":{"childCount":0},"size":0,"lastModifiedDateTime":"2026-01-01T00:00:00Z"});
+        let mut version = Version {
+            id: "id".into(),
+            etag: "old".into(),
+        };
+        assert_eq!(
+            empty_folder(&row, &json!({"value":[]}), &version)
+                .unwrap()
+                .etag,
+            "new"
+        );
+        assert!(empty_folder(&row, &json!({"value":[{"id":"hidden"}]}), &version).is_err());
+        assert!(
+            empty_folder(
+                &row,
+                &json!({"value":[],"@odata.nextLink":"more"}),
+                &version
+            )
+            .is_err()
+        );
+        version.id = "other".into();
+        assert!(empty_folder(&row, &json!({"value":[]}), &version).is_err());
+    }
     #[test]
     fn delta_tombstones_and_untrusted_continuations() {
         let page = parse_delta(&json!({"value":[{"id":"gone","deleted":{}}],

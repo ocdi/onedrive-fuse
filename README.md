@@ -385,6 +385,11 @@ files and a working copy when editing an already queued file.
   On `--local` it removes the test file directly. An open reader keeps
   access to the previous bytes after removal or replacement; this may
   require a full download. Close writable handles on the destination first.
+- **Remove an empty folder:** `rmdir` checks local edits, remote identity,
+  child count and raw children before a conditional recycle. Graph offers
+  no atomic empty-only delete. Avoid concurrent changes from other devices.
+- `df` reports drive quota where available. Available bytes are capped by
+  local staging space. Offline mounts report the local filesystem instead.
 - Unsynced edits block removal, replacement and moves of their containing
   folders. The client checks versions during each operation. It cannot
   tell which version an editor originally read when saving via a temporary
@@ -445,7 +450,7 @@ is untouched. Remount and compare the two copies before merging.
 
 See the [roadmap](ROADMAP.md) for planned features and verification work.
 
-No directory removal, directory replacement, rename exchange, links, POSIX
+No directory replacement, rename exchange, links, POSIX
 permission changes, timestamp preservation, or shared-drive shortcuts.
 Inode mappings live in memory for the mount's lifetime.
 Switching between online and offline access requires a remount.

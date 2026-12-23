@@ -620,6 +620,14 @@ fn rename_and_move_preserve_open_handles_and_inodes() -> Result<()> {
     fs::write(r.join("dir/existing"), "original")?;
     let _session = start_with_ttl(root, true, "60")?;
     let reader = File::open(m.join("notes"))?;
+    assert!(rustix::fs::statvfs(&m)?.f_blocks > 0);
+    assert_eq!(
+        fs::remove_dir(m.join("dir")).unwrap_err().raw_os_error(),
+        Some(libc::ENOTEMPTY)
+    );
+    fs::create_dir(m.join("empty"))?;
+    fs::remove_dir(m.join("empty"))?;
+    assert!(!r.join("empty").exists());
     let ino = reader.metadata()?.ino();
     let mut buf = [0];
     reader.read_exact_at(&mut buf, 0)?;

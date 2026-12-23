@@ -818,6 +818,56 @@ fn empty(reply: ReplyEmpty, result: Result<()>) {
 }
 
 impl Filesystem for Mount {
+    fn statfs(&self, _: &Request, _: INodeNo, reply: ReplyStatfs) {
+        let result = (|| -> Result<_> {
+            let local = crate::drive::space(&self.cache.blobs)?;
+            let (total, remaining) = self.drive.quota()?.unwrap_or(local);
+            Ok((total, remaining.min(total), local.1))
+        })();
+        match result {
+            Ok((total, free, local)) => reply.statfs(
+                total / 4096,
+                free / 4096,
+                free.min(local) / 4096,
+                0,
+                0,
+                4096,
+                255,
+                4096,
+            ),
+            Err(e) => reply.error(errno(e)),
+        }
+    }
+
+    fn rmdir(&self, _: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
+        let _guard = self.namespace.write();
+        let result = (|| -> Result<()> {
+            self.writable()?;
+            if self.drive.offline() {
+                bail!(error(libc::ENETDOWN));
+            }
+            let n = self.child(parent, name)?;
+            if self.index.lock().open_descendant(&n.path).is_some() {
+                bail!(error(libc::EBUSY));
+            }
+            self.cache.require_clean(&n.path)?;
+            let item = self.lookup_item(&n)?.ok_or_else(|| error(libc::ENOENT))?;
+            if !item.folder {
+                bail!(error(libc::ENOTDIR));
+            }
+            let version = item.version.context("Missing directory version")?;
+            self.cache.invalidate(&n.path)?;
+            let removed = self.drive.remove_dir(&n.path, &version);
+            *self.parent(&n).listing.lock() = None;
+            *n.listing.lock() = None;
+            removed?;
+            self.index.lock().relocate(&n.path, None);
+            event!("empty directory removed");
+            Ok(())
+        })();
+        empty(reply, result);
+    }
+
     fn destroy(&self) {
         if let Some(tx) = &self.shutdown {
             let _ = tx.send(crate::shutdown::Event::Disconnected);
