@@ -51,13 +51,27 @@ affect that directory. Keep it separate from the mount and state directories.
    `Files.ReadWrite`. The client requests `offline_access` to refresh tokens
    during a mount. It keeps tokens in memory and prompts again on restart.
    No client secret is needed. Some organizations block device sign-in.
-3. Create a separate folder called `FuseTest` in your OneDrive. Run:
+3. In **App registrations → your app → Overview**, copy the **Application
+   (client) ID**. For a single-tenant registration, also copy the **Directory
+   (tenant) ID**. These are separate GUIDs. Create a folder called `FuseTest`
+   in your OneDrive, then run:
 
 ```sh
-export ONEDRIVE_CLIENT_ID='your-application-client-id'
+read -rp 'Application (client) ID: ' ONEDRIVE_CLIENT_ID
+export ONEDRIVE_CLIENT_ID
+# Single-tenant apps only:
+read -rp 'Directory (tenant) ID [common]: ' ONEDRIVE_TENANT
+export ONEDRIVE_TENANT="${ONEDRIVE_TENANT:-common}"
 mkdir -p "$HOME/OneDriveMount"
 target/debug/onedrive-fuse mount "$HOME/OneDriveMount" --folder /FuseTest
 ```
+
+`--tenant` overrides `ONEDRIVE_TENANT` for both `mount` and `sync`. The
+default is `common`. If sign-in returns **AADSTS50059** or **AADSTS50194**,
+use your app's Directory (tenant) ID. For **AADSTS700016**, check that the
+Application (client) ID belongs to that directory. If token exchange returns
+**AADSTS7000218**, check **Allow public client flows** in the app's
+authentication settings.
 
 Follow the sign-in prompt. The process stays in the foreground. From a second
 terminal, inspect `$HOME/OneDriveMount` and unmount when done:

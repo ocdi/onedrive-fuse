@@ -53,8 +53,16 @@ enum Command {
 #[derive(Args)]
 struct Source {
     /// Microsoft public client application ID.
-    #[arg(long, env = "ONEDRIVE_CLIENT_ID", required_unless_present = "local")]
+    #[arg(
+        long,
+        env = "ONEDRIVE_CLIENT_ID",
+        hide_env_values = true,
+        required_unless_present = "local"
+    )]
     client_id: Option<String>,
+    /// Microsoft sign-in tenant: common, consumers, organizations, or your directory ID/domain.
+    #[arg(long, env = "ONEDRIVE_TENANT", default_value = "common")]
+    tenant: String,
     /// Mount an existing folder in your OneDrive.
     #[arg(long, default_value = "/")]
     folder: String,
@@ -90,6 +98,7 @@ impl Source {
         } else {
             Ok(Box::new(Graph::login(
                 self.client_id.context("Missing client ID")?,
+                &self.tenant,
                 &self.folder,
                 write,
             )?))

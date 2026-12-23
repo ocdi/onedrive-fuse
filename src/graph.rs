@@ -11,7 +11,6 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 use url::Url;
 
-const AUTH: &str = "https://login.microsoftonline.com/common/oauth2/v2.0";
 const GRAPH: &str = "https://graph.microsoft.com/v1.0";
 const CHUNK: usize = 10 * 320 * 1024;
 
@@ -32,8 +31,106 @@ struct Tokens {
 
 struct Auth {
     client_id: String,
+    authority: String,
     tokens: Tokens,
     issued: Instant,
+}
+
+fn application_id(input: &str) -> Result<String> {
+    let id = input.trim();
+    ensure!(
+        id.len() == 36
+            && id.bytes().enumerate().all(|(i, b)| match i {
+                8 | 13 | 18 | 23 => b == b'-',
+                _ => b.is_ascii_hexdigit(),
+            }),
+        "Set ONEDRIVE_CLIENT_ID or --client-id to the Application (client) ID from \
+         Entra > App registrations > your app > Overview (a GUID, e.g. xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx). \
+         Do not use a client secret."
+    );
+    Ok(id.to_owned())
+}
+
+fn authority(tenant: &str) -> Result<String> {
+    let tenant = tenant.trim();
+    ensure!(
+        tenant
+            .split('.')
+            .all(|part| !part.is_empty()
+                && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')),
+        "Use --tenant common, consumers, organizations, a directory ID or an Entra domain"
+    );
+    Ok(format!(
+        "https://login.microsoftonline.com/{tenant}/oauth2/v2.0"
+    ))
+}
+
+// Errors at the token endpoint can contain credentials. Only surface the OAuth
+// error name and numeric Entra code. Never dump the body or form parameters.
+fn auth_error(stage: &str, status: StatusCode, body: &Value) -> anyhow::Error {
+    let reason = body["error"]
+        .as_str()
+        .filter(|name| {
+            !name.is_empty()
+                && name.len() <= 64
+                && name.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+        })
+        .unwrap_or("unexpected_response");
+    let code = body["error_codes"][0].as_u64().or_else(|| {
+        body["error_description"]
+            .as_str()?
+            .strip_prefix("AADSTS")?
+            .split_once(':')?
+            .0
+            .parse()
+            .ok()
+    });
+    let detail = code.map(|c| format!(", AADSTS{c}")).unwrap_or_default();
+    let hint = match code {
+        Some(700038 | 700016) => {
+            "Verify the Application (client) ID in Entra > App registrations > Overview and check --tenant."
+        }
+        Some(50059 | 50194 | 90002 | 900023) => {
+            "Set ONEDRIVE_TENANT or --tenant to the Directory (tenant) ID from Entra > App registrations > your app > Overview."
+        }
+        Some(7000218) => {
+            "Enable Allow public client flows under the app's Authentication settings in Entra."
+        }
+        Some(70011) => {
+            "Check the app's Microsoft Graph delegated Files.Read or Files.ReadWrite permission."
+        }
+        Some(9002332) => {
+            "Use --tenant organizations or your Directory (tenant) ID for this work or school app."
+        }
+        _ if reason == "authorization_declined" => "The sign-in request was declined.",
+        _ if reason == "expired_token" => "Restart the command to obtain a new sign-in code.",
+        _ if code.is_some() => {
+            "Look up the numeric error code at https://login.microsoftonline.com/error."
+        }
+        _ => "Check the app's supported account types, public client flows and --tenant.",
+    };
+    anyhow::anyhow!("Microsoft {stage} failed (HTTP {status}, {reason}{detail}). {hint}")
+}
+
+fn auth_response(response: Response, stage: &str, polling: bool) -> Result<Value> {
+    let status = response.status();
+    let body: Value = response
+        .json()
+        .with_context(|| format!("Microsoft {stage} returned invalid JSON (HTTP {status})"))?;
+    // Microsoft uses HTTP 400 for the ordinary wait between polling attempts.
+    if polling
+        && status == StatusCode::BAD_REQUEST
+        && matches!(
+            body["error"].as_str(),
+            Some("authorization_pending" | "slow_down")
+        )
+    {
+        return Ok(body);
+    }
+    if !status.is_success() || body.get("error").is_some() {
+        return Err(auth_error(stage, status, &body));
+    }
+    Ok(body)
 }
 
 fn text<'a>(value: &'a Value, key: &str) -> Result<&'a str> {
@@ -43,39 +140,41 @@ fn text<'a>(value: &'a Value, key: &str) -> Result<&'a str> {
 }
 
 impl Auth {
-    fn login(http: &Client, client_id: String, write: bool) -> Result<Self> {
+    fn login(http: &Client, client_id: String, tenant: &str, write: bool) -> Result<Self> {
+        let client_id = application_id(&client_id)?;
+        let authority = authority(tenant)?;
         let scope = if write {
             "Files.ReadWrite offline_access"
         } else {
             "Files.Read offline_access"
         };
-        let code: DeviceCode = http
-            .post(format!("{AUTH}/devicecode"))
+        let response = http
+            .post(format!("{authority}/devicecode"))
             .form(&[("client_id", client_id.as_str()), ("scope", scope)])
-            .send()?
-            .error_for_status()?
-            .json()?;
+            .send()?;
+        let code: DeviceCode =
+            serde_json::from_value(auth_response(response, "device code request", false)?)?;
         eprintln!("{}", code.message);
         let start = Instant::now();
         let mut interval = code.interval.max(1);
         while start.elapsed().as_secs() < code.expires_in {
             std::thread::sleep(Duration::from_secs(interval));
-            let response: Value = http
-                .post(format!("{AUTH}/token"))
+            let response = http
+                .post(format!("{authority}/token"))
                 .form(&[
                     ("client_id", client_id.as_str()),
                     ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
                     ("device_code", &code.device_code),
                 ])
-                .send()?
-                .json()?;
+                .send()?;
+            let response = auth_response(response, "device sign-in", true)?;
             match response["error"].as_str() {
                 Some("authorization_pending") => continue,
                 Some("slow_down") => interval += 5,
-                Some(reason) => bail!("Microsoft sign-in failed: {reason}"),
-                None => {
+                _ => {
                     return Ok(Self {
                         client_id,
+                        authority,
                         tokens: serde_json::from_value(response)?,
                         issued: Instant::now(),
                     });
@@ -92,16 +191,16 @@ impl Auth {
                 .refresh_token
                 .as_deref()
                 .context("Remount to sign in again")?;
-            let mut tokens: Tokens = http
-                .post(format!("{AUTH}/token"))
+            let response = http
+                .post(format!("{}/token", self.authority))
                 .form(&[
                     ("client_id", self.client_id.as_str()),
                     ("grant_type", "refresh_token"),
                     ("refresh_token", refresh),
                 ])
-                .send()?
-                .error_for_status()?
-                .json()?;
+                .send()?;
+            let mut tokens: Tokens =
+                serde_json::from_value(auth_response(response, "token refresh", false)?)?;
             if tokens.refresh_token.is_none() {
                 tokens.refresh_token = self.tokens.refresh_token.take();
             }
@@ -169,7 +268,7 @@ fn send(request: RequestBuilder) -> Result<Response> {
 }
 
 impl Graph {
-    pub fn login(client_id: String, folder: &str, write: bool) -> Result<Self> {
+    pub fn login(client_id: String, tenant: &str, folder: &str, write: bool) -> Result<Self> {
         ensure!(
             folder == "/" || (folder.starts_with('/') && folder[1..].split('/').all(valid_name)),
             "Use an absolute OneDrive folder path"
@@ -180,7 +279,7 @@ impl Graph {
             .connect_timeout(Duration::from_secs(15))
             .timeout(Duration::from_secs(600))
             .build()?;
-        let auth = Mutex::new(Auth::login(&http, client_id, write)?);
+        let auth = Mutex::new(Auth::login(&http, client_id, tenant, write)?);
         let mut graph = Self {
             http,
             auth,
@@ -350,6 +449,52 @@ fn text_range(data: &Value) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn validate_sign_in_parameters() {
+        let guid = "00001111-aaaa-2222-bbbb-3333cccc4444";
+        assert_eq!(application_id(&format!(" {guid}\n")).unwrap(), guid);
+        assert!(application_id("your-application-client-id").is_err());
+        for tenant in [
+            guid,
+            "common",
+            "consumers",
+            "organizations",
+            "example.onmicrosoft.com",
+        ] {
+            assert_eq!(
+                authority(tenant).unwrap(),
+                format!("https://login.microsoftonline.com/{tenant}/oauth2/v2.0")
+            );
+        }
+        for tenant in ["", "..", "a/b", "a?b", "https://example.org"] {
+            assert!(authority(tenant).is_err());
+        }
+    }
+
+    #[test]
+    fn missing_tenant_has_actionable_error_without_raw_response() {
+        let body = json!({
+            "error": "invalid_request",
+            "error_codes": [50059],
+            "error_description": "AADSTS50059: sensitive information",
+            "device_code": "sensitive device code"
+        });
+        let message = auth_error("device code request", StatusCode::BAD_REQUEST, &body).to_string();
+        assert!(message.contains("AADSTS50059"));
+        assert!(message.contains("--tenant"));
+        assert!(!message.contains("sensitive"));
+    }
+
+    #[test]
+    fn extract_code_when_only_description_is_present() {
+        let body = json!({"error_description": "AADSTS7000218: private details"});
+        let message = auth_error("device sign-in", StatusCode::BAD_REQUEST, &body).to_string();
+        assert!(message.contains("AADSTS7000218"));
+        assert!(message.contains("Allow public client flows"));
+        assert!(!message.contains("private details"));
+    }
+
     #[test]
     fn paths_keep_graph_delimiters() {
         assert_eq!(endpoint("root", "/", "/children"), "root/children");
