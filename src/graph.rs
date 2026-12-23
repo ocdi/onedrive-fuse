@@ -1073,8 +1073,8 @@ impl Drive for Graph {
         version: &Version,
         replace: Option<Replacement<'_>>,
     ) -> Result<Item> {
-        let current = self.verify_path(from, version)?;
         if let Some(replace) = replace {
+            let current = self.verify_path(from, version)?;
             // PATCH can only condition the source. Update the destination by
             // ID first, then recycle the original only if it is still ours.
             check(Some(&current), Some(version))?;
@@ -1104,7 +1104,17 @@ impl Drive for Graph {
             })?;
             return Ok(saved);
         }
+        self.move_file(from, to, version, None)
+    }
 
+    fn move_file(
+        &self,
+        from: &str,
+        to: &str,
+        version: &Version,
+        parent_id: Option<&str>,
+    ) -> Result<Item> {
+        self.verify_path(from, version)?;
         let (parent, name) = split(to);
         let folder = if parent == split(from).0 {
             None
@@ -1114,7 +1124,11 @@ impl Drive for Graph {
             if !row["folder"].is_object() || !row["remoteItem"].is_null() {
                 bail!(error(libc::ENOTDIR));
             }
-            Some(text(&row, "id")?.to_owned())
+            let id = text(&row, "id")?;
+            if parent_id.is_some_and(|expected| expected != id) {
+                bail!(error(libc::ESTALE));
+            }
+            Some(id.to_owned())
         };
         let patch = self
             .request(Method::PATCH, &self.by_id(&version.id))?

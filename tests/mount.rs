@@ -194,7 +194,7 @@ fn write_back_fixture() -> Result<tempfile::TempDir> {
 
 #[test]
 #[ignore = "requires /dev/fuse and fusermount3"]
-fn move_into_new_folder_waits_for_creation_and_preserves_unseen_files() -> Result<()> {
+fn move_into_new_folder_queues_and_preserves_unseen_files() -> Result<()> {
     let tmp = write_back_fixture()?;
     let root = tmp.path();
     let remote = root.join("remote");
@@ -206,6 +206,19 @@ fn move_into_new_folder_waits_for_creation_and_preserves_unseen_files() -> Resul
     fs::rename(&notes, m.join("new/inner/notes"))?;
     assert!(!notes.exists());
     assert_eq!(m.join("new/inner/notes").metadata()?.ino(), ino);
+    let wait = |text: &str| -> Result<()> {
+        let start = Instant::now();
+        while !status(root)?.contains(text) {
+            ensure!(
+                start.elapsed().as_secs() < 5,
+                "Missing {text}: {}",
+                status(root)?
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Ok(())
+    };
+    wait("0 unsynced file(s)")?;
     assert_eq!(fs::read(remote.join("new/inner/notes"))?, b"before");
     let entries = fs::read_dir(&m)?.collect::<std::io::Result<Vec<_>>>()?;
     assert_eq!(entries.len(), 1);
@@ -216,15 +229,13 @@ fn move_into_new_folder_waits_for_creation_and_preserves_unseen_files() -> Resul
     fs::create_dir(remote.join("merge"))?;
     fs::write(remote.join("merge/notes"), b"theirs")?;
     fs::create_dir(m.join("merge"))?;
-    assert_eq!(
-        fs::rename(m.join("new/inner/notes"), m.join("merge/notes"))
-            .unwrap_err()
-            .raw_os_error(),
-        Some(libc::EEXIST)
-    );
+    fs::rename(m.join("new/inner/notes"), m.join("merge/notes"))?;
+    wait("move-conflict")?;
+    assert_eq!(fs::read(m.join("merge/notes"))?, b"before");
     assert_eq!(fs::read(remote.join("merge/notes"))?, b"theirs");
     assert_eq!(fs::read(remote.join("new/inner/notes"))?, b"before");
-    assert_eq!(status(root)?, "0 unsynced file(s)\n");
+    assert!(!m.join("new/inner/notes").exists());
+    assert_eq!(fs::read_dir(root.join("state/files"))?.count(), 1);
     Ok(())
 }
 

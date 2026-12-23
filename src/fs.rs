@@ -248,6 +248,42 @@ impl Mount {
                     Ok(())
                 });
             }
+            if cache.move_source(path)?.is_some() {
+                // Both names remain reserved by the journal. No FUSE or
+                // listing lock is held across the conditional remote move.
+                drop(names);
+                let (source, moved, confirmed) = cache.transfer_move(&*drive, path, false)?;
+                let guard = namespace.write();
+                let (src_dir, src_name) = split(&source);
+                let (src, dst, node) = {
+                    let mut index = index.lock();
+                    (
+                        index.register(src_dir.into()),
+                        index.register(dir.into()),
+                        index.register(path.into()),
+                    )
+                };
+                let mut live = node.live.lock();
+                cache
+                    .commit_move(path, &moved, confirmed)
+                    .inspect_err(|err| cache.move_failed(path, err))?;
+                if let Some((_, listing)) = src.listing.lock().as_mut() {
+                    crate::moves::remove_source(listing, src_name, &moved);
+                }
+                if let Some((_, listing)) = dst.listing.lock().as_mut() {
+                    listing.insert(name.into(), moved.clone());
+                }
+                if let Some(Live {
+                    contents: Contents::Ranged(item, _),
+                    ..
+                }) = live.as_mut()
+                {
+                    *item = moved;
+                }
+                drop(live);
+                drop(guard);
+                return cache.evict();
+            }
             let (node, parent) = {
                 let mut index = index.lock();
                 (index.register(path.into()), index.register(dir.into()))
@@ -380,6 +416,11 @@ impl Mount {
         if let Some(path) = self.local.path(&n.path)? {
             return path.try_exists()?.then(|| Local::item(&path)).transpose();
         }
+        match self.cache.move_view(&n.path)? {
+            Some(crate::moves::View::Hidden) => return Ok(None),
+            Some(crate::moves::View::Destination(item)) => return Ok(Some(item)),
+            None => {}
+        }
         let (_, name) = split(&n.path);
         if let Some(item) = self.cache.unsynced(&n.path)? {
             return Ok(Some(item));
@@ -433,6 +474,9 @@ impl Mount {
         }
         let mut guard = n.live.lock();
         let native = self.local.path(&n.path)?;
+        if write && native.is_none() && self.cache.move_view(&n.path)?.is_some() {
+            bail!(error(libc::EBUSY));
+        }
         if write && native.is_none() && self.uploads.is_none() {
             self.cache.require_parent(&n.path)?;
         }
@@ -815,7 +859,43 @@ impl Mount {
             _ => bail!(error(libc::EXDEV)),
         }
         if let Some(uploads) = &self.uploads {
-            return self.move_new_save(src, dst, flags, uploads);
+            if self.move_new_save(src, dst, flags, uploads)? {
+                return Ok(true);
+            }
+            // A plain cross-directory move can return as soon as SQLite
+            // owns it. Keep open writers, replacements and directory moves
+            // on the synchronous path. Respect a known NOREPLACE collision.
+            if !self.drive.offline()
+                && split(from).0 != split(to).0
+                && !src.live.lock().as_ref().is_some_and(|l| l.writer)
+                && dst.live.lock().is_none()
+                && self.cache.unsynced(from)?.is_none()
+                && let Some(item) = self.mutation_item(src, false)?
+                && !item.folder
+            {
+                if self.lookup_item(dst)?.is_some() {
+                    if flags.contains(RenameFlags::RENAME_NOREPLACE) {
+                        bail!(error(libc::EEXIST));
+                    }
+                    return Ok(false);
+                }
+                self.cache.require_clean(to)?;
+                let parent = self
+                    .lookup_item(&self.parent(dst))?
+                    .filter(|item| item.folder)
+                    .ok_or_else(|| error(libc::ENOTDIR))?;
+                self.cache.queue_move(
+                    from,
+                    to,
+                    &item,
+                    parent.version.as_ref().map(|v| v.id.as_str()),
+                )?;
+                let mut index = self.index.lock();
+                index.relocate(to, None);
+                index.relocate(from, Some(to));
+                uploads.schedule_move(to);
+                return Ok(true);
+            }
         }
         Ok(false)
     }
@@ -1053,6 +1133,11 @@ impl Filesystem for Mount {
                     uploads.schedule(&path);
                 }
             }
+            for job in self.cache.pending_moves().map_err(io::Error::other)? {
+                if job.state == "queued" {
+                    uploads.schedule_move(&job.path);
+                }
+            }
             for entry in self.cache.pending().map_err(io::Error::other)? {
                 if entry.state == "queued" {
                     uploads.schedule(&entry.path);
@@ -1245,6 +1330,9 @@ impl Filesystem for Mount {
             // Serialize creation of this name with file opens. A slow read
             // elsewhere in the drive must not hold up an entire tree copy.
             let live = n.live.lock();
+            if self.cache.move_view(&n.path)?.is_some() {
+                bail!(error(libc::EBUSY));
+            }
             if live.is_some() {
                 bail!(error(libc::EEXIST));
             }

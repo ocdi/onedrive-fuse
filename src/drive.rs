@@ -148,6 +148,23 @@ pub trait Drive: Send + Sync {
         version: &Version,
         replace: Option<Replacement<'_>>,
     ) -> Result<Item>;
+    /// A deferred move must never follow a destination directory that
+    /// has been replaced since the request was queued.
+    fn move_file(
+        &self,
+        from: &str,
+        to: &str,
+        version: &Version,
+        parent_id: Option<&str>,
+    ) -> Result<Item> {
+        if let Some(id) = parent_id {
+            let folder = self.existing_folder(split(to).0)?;
+            if !folder.version.is_some_and(|v| v.id == id) {
+                bail!(error(libc::ESTALE));
+            }
+        }
+        self.rename(from, to, version, None)
+    }
     fn remove_file(&self, path: &str, version: &Version) -> Result<()>;
 }
 

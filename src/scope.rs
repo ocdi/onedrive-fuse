@@ -221,7 +221,8 @@ impl Cache {
         if previous.is_some_and(|old| old != &identity) || last.is_some_and(|(_, old)| old != path)
         {
             let dirty: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM files WHERE state!='clean' UNION ALL SELECT 1 FROM pending_dirs)",
+                "SELECT EXISTS(SELECT 1 FROM files WHERE state!='clean'
+                   UNION ALL SELECT 1 FROM pending_dirs UNION ALL SELECT 1 FROM pending_moves)",
                 [],
                 |r| r.get(0),
             )?;

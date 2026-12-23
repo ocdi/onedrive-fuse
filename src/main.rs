@@ -92,8 +92,13 @@ enum Command {
     /// Inspect or clear the profile's cached contents.
     #[command(subcommand)]
     Cache(CacheCommand),
-    /// Reconcile queued folders and retry saved files (unmount first).
+    /// Reconcile queued folders and moves, and retry saved files (unmount first).
     Sync(Source),
+    /// Drop a pending move and refresh both locations on next mount. Does not undo a server move.
+    CancelMove {
+        /// Absolute destination path inside the mount (unmount first).
+        path: String,
+    },
     /// Remove this profile's saved read and write credentials (unmount first).
     Logout,
     /// Save an unsynced file outside the cache and remove it from the queue.
@@ -314,17 +319,21 @@ fn main() -> Result<()> {
                 );
                 print!("{}", Cache::stats(&state)?);
             }
+            let files = report.files.len() + report.moves.len();
             if report.folders.is_empty() {
-                println!("{} unsynced file(s)", report.files.len());
+                println!("{files} unsynced file(s)");
             } else {
                 println!(
                     "{} unsynced file(s), {} unsynced folder(s)",
-                    report.files.len(),
+                    files,
                     report.folders.len()
                 );
             }
             for (path, state) in report.folders {
                 println!("folder-{state}\t{path:?}");
+            }
+            for job in report.moves {
+                println!("move-{}\t{:?} -> {:?}", job.state, job.source, job.path);
             }
             for entry in report.files {
                 println!("{}\t{:?}", entry.state, entry.path);
@@ -361,6 +370,7 @@ fn main() -> Result<()> {
         | Command::Status { .. }
         | Command::Service(_)
         | Command::Cache(CacheCommand::Stats) => unreachable!(),
+        Command::CancelMove { path } => cache.cancel_move(&path)?,
         Command::Rescue { path, destination } => {
             cache.rescue(&path, &destination)?;
             println!("Saved {path:?} to {destination:?}");
@@ -374,6 +384,13 @@ fn main() -> Result<()> {
                     eprintln!("{:?}: {e:#}", cache.relative(&path)?);
                 }
             }
+            for job in cache.pending_moves()? {
+                if job.state != "conflict"
+                    && let Err(e) = cache.sync_move(&*drive, &job.path)
+                {
+                    eprintln!("{:?}: {e:#}", cache.relative(&job.path)?);
+                }
+            }
             for entry in cache.pending()? {
                 if matches!(entry.state.as_str(), "pending" | "queued")
                     && let Err(e) = cache.upload(&*drive, &entry.path)
@@ -383,7 +400,9 @@ fn main() -> Result<()> {
             }
             cache.evict()?;
             ensure!(
-                cache.pending()?.is_empty() && cache.pending_folders()?.is_empty(),
+                cache.pending()?.is_empty()
+                    && cache.pending_folders()?.is_empty()
+                    && cache.pending_moves()?.is_empty(),
                 "Unsynced edits remain; see status"
             );
         }

@@ -131,7 +131,7 @@ impl WriteBack {
                     let path = &job.1;
                     if let Err(e) = upload(path) {
                         event!("write-back failed; check status");
-                        eprintln!("Background upload failed for {path:?}: {e:#}. Check status before continuing.");
+                        eprintln!("Background sync failed for {path:?}: {e:#}. Check status before continuing.");
                     }
                 }
             })?;
@@ -150,6 +150,13 @@ impl WriteBack {
             .lock()
             .schedule(path.into(), Instant::now() + DELAY);
         self.queue.changed.notify_one();
+    }
+
+    pub fn schedule_move(&self, path: &str) {
+        let mut state = self.queue.state.lock();
+        state.expedite_folder(crate::drive::split(path).0);
+        state.schedule(path.into(), Instant::now());
+        self.queue.changed.notify_all();
     }
 
     // Called without namespace or inode locks so a worker can publish the

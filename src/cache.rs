@@ -44,6 +44,7 @@ pub struct Entry {
 pub struct Status {
     pub files: Vec<Entry>,
     pub folders: Vec<(String, String)>,
+    pub moves: Vec<crate::moves::PendingMove>,
 }
 
 impl Entry {
@@ -121,6 +122,7 @@ impl Cache {
         crate::metadata::init(&db)?;
         scope::init(&db)?;
         crate::folders::init(&db)?;
+        crate::moves::init(&db)?;
         event!("cache opened limit_bytes={limit}");
         db.execute_batch(
             "
@@ -140,10 +142,12 @@ impl Cache {
             CREATE INDEX IF NOT EXISTS range_age ON ranges(touched);
             CREATE TABLE IF NOT EXISTS pins(path TEXT PRIMARY KEY, complete INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS local_dirs(path TEXT PRIMARY KEY, dir TEXT NOT NULL UNIQUE);
-            CREATE VIEW IF NOT EXISTS evictable AS SELECT * FROM files f
+            CREATE VIEW IF NOT EXISTS disposable_ranges AS SELECT * FROM ranges r
+                WHERE NOT EXISTS(SELECT 1 FROM pending_moves m WHERE m.path=r.path);
+            CREATE VIEW IF NOT EXISTS disposable_files AS SELECT * FROM files f
                 WHERE state='clean' AND pinned=0 AND NOT EXISTS(
                     SELECT 1 FROM pins p WHERE p.path='/' OR f.path=p.path OR instr(f.path,p.path||'/')=1
-                );
+                ) AND NOT EXISTS(SELECT 1 FROM pending_moves m WHERE m.path=f.path);
             UPDATE files SET pinned=0 WHERE pinned=1;
             UPDATE files SET state='interrupted' WHERE state='editing';
         ",
@@ -258,11 +262,14 @@ impl Cache {
         let mut db = self.db.lock();
         let tx = db.transaction()?;
         let blobs = tx
-            .prepare("SELECT blob FROM evictable UNION ALL SELECT blob FROM ranges")?
+            .prepare(
+                "SELECT blob FROM disposable_files UNION ALL SELECT blob FROM disposable_ranges",
+            )?
             .query_map([], |row| row.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         tx.execute_batch(
-            "DELETE FROM ranges; DELETE FROM files WHERE path IN (SELECT path FROM evictable);",
+            "DELETE FROM ranges WHERE blob IN (SELECT blob FROM disposable_ranges);
+             DELETE FROM files WHERE path IN (SELECT path FROM disposable_files);",
         )?;
         tx.commit()?;
         for name in &blobs {
@@ -279,8 +286,8 @@ impl Cache {
         let db = self.lookup.try_lock().context("Lookup busy")?;
         Ok(db.query_row(
             "SELECT count(*), count(*) FILTER (WHERE state='queued'),
-                    count(*) FILTER (WHERE state='pending'), (SELECT count(*) FROM pending_dirs)
-             FROM files WHERE state!='clean'",
+                    count(*) FILTER (WHERE state IN ('pending','moving')), (SELECT count(*) FROM pending_dirs)
+             FROM (SELECT state FROM files WHERE state!='clean' UNION ALL SELECT state FROM pending_moves)",
             [],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )?)
@@ -305,9 +312,15 @@ impl Cache {
         for (path, _) in &mut folders {
             *path = scope::relative(&selected, path)?.into();
         }
+        let mut moves = crate::moves::pending(&tx)?;
+        for job in &mut moves {
+            job.source = scope::relative(&selected, &job.source)?.into();
+            job.path = scope::relative(&selected, &job.path)?.into();
+        }
         Ok(Status {
             files: entries,
             folders,
+            moves,
         })
     }
 
@@ -421,7 +434,9 @@ impl Cache {
         let busy: bool = self.db.lock().query_row(
             "SELECT EXISTS(SELECT 1 FROM files WHERE state!='clean'
                AND (path=?1 OR instr(path, ?1 || '/')=1)
-               UNION ALL SELECT 1 FROM pending_dirs WHERE path=?1 OR instr(path,?1||'/')=1)",
+               UNION ALL SELECT 1 FROM pending_dirs WHERE path=?1 OR instr(path,?1||'/')=1
+               UNION ALL SELECT 1 FROM pending_moves WHERE path=?1 OR source=?1
+                OR instr(path,?1||'/')=1 OR instr(source,?1||'/')=1)",
             [path],
             |r| r.get(0),
         )?;
@@ -463,6 +478,18 @@ impl Cache {
         self.discard(to)?;
         let mut db = self.db.lock();
         let tx = db.transaction()?;
+        Self::rekey(&tx, from, to, old, new)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn rekey(
+        tx: &rusqlite::Transaction<'_>,
+        from: &str,
+        to: &str,
+        old: &Version,
+        new: &Version,
+    ) -> Result<()> {
         tx.execute(
             "UPDATE files SET path=?,parent=?,id=?,etag=?
              WHERE path=? AND state='clean' AND id=? AND etag=?",
@@ -472,7 +499,6 @@ impl Cache {
             "UPDATE ranges SET path=?,id=?,etag=? WHERE path=? AND id=? AND etag=?",
             params![to, new.id, new.etag, from, old.id, old.etag],
         )?;
-        tx.commit()?;
         Ok(())
     }
 
@@ -491,6 +517,7 @@ impl Cache {
     pub fn overlay(&self, parent: &str, entries: &mut Listing) -> Result<()> {
         let db = self.db.lock();
         crate::folders::overlay(&db, parent, entries)?;
+        crate::moves::overlay(&db, parent, entries)?;
         let mut stmt = db.prepare("SELECT * FROM files WHERE parent=? AND state!='clean'")?;
         for row in stmt.query_map([parent], Entry::row)? {
             let e = row?;
@@ -552,8 +579,9 @@ impl Cache {
         event!("cache miss download={}", !editing);
         if !editing {
             activity::MISSES.fetch_add(1, Relaxed);
+            let source = self.move_source(path)?;
             drive.download(
-                self.relative(path)?,
+                self.relative(source.as_deref().unwrap_or(path))?,
                 version.context("Missing version")?,
                 tmp.as_file_mut(),
             )?;
@@ -675,7 +703,13 @@ impl Cache {
         let mut bytes = vec![0; size as usize];
         event!("range miss offset={start} bytes={size}");
         activity::MISSES.fetch_add(1, Relaxed);
-        drive.read_range(self.relative(path)?, item, start, &mut bytes)?;
+        let source = self.move_source(path)?;
+        drive.read_range(
+            self.relative(source.as_deref().unwrap_or(path))?,
+            item,
+            start,
+            &mut bytes,
+        )?;
         let mut tmp = NamedTempFile::new_in(&self.blobs)?;
         tmp.write_all(&bytes)?;
         if size > self.limit {
@@ -820,8 +854,27 @@ impl Cache {
         let absolute = scope::absolute(&scope::selected(&db)?, path)?;
         let path = absolute.as_str();
         let e = Self::get(&db, path)?.context("Unknown file")?;
+        let move_source = if e.state == "clean" {
+            let (source, bytes): (String, Vec<u8>) = db
+                .query_row(
+                    "SELECT source,item FROM pending_moves WHERE path=? AND state='conflict'",
+                    [path],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?
+                .context("Expected an unsynced file")?;
+            let item: Item = serde_json::from_slice(&bytes)?;
+            ensure!(
+                item.version == e.version
+                    && self.blobs.join(&e.blob).metadata()?.len() == item.size,
+                "No complete copy of this move is cached"
+            );
+            Some(source)
+        } else {
+            None
+        };
         ensure!(
-            e.state != "clean" && destination.file_name().is_some(),
+            destination.file_name().is_some(),
             "Expected an unsynced file and a destination"
         );
         let blob = self.blobs.join(e.blob);
@@ -837,6 +890,13 @@ impl Cache {
         // Removing the journal overlay exposes the underlying remote name.
         // It may have changed since the last listing, especially on conflict.
         let tx = db.transaction()?;
+        if let Some(source) = move_source {
+            tx.execute("DELETE FROM pending_moves WHERE path=?", [path])?;
+            tx.execute(
+                "UPDATE directories SET checked=-2 WHERE path IN (?,?)",
+                params![split(&source).0, split(path).0],
+            )?;
+        }
         tx.execute(
             "UPDATE directories SET checked=-1 WHERE path=? AND checked>=0",
             [split(path).0],
@@ -861,8 +921,8 @@ impl Cache {
     pub fn evict(&self) -> Result<()> {
         let db = self.db.lock();
         let mut total: i64 = db.query_row(
-            "SELECT (SELECT coalesce(sum(size),0) FROM evictable)
-                  + (SELECT coalesce(sum(size),0) FROM ranges)",
+            "SELECT (SELECT coalesce(sum(size),0) FROM disposable_files)
+                  + (SELECT coalesce(sum(size),0) FROM disposable_ranges)",
             [],
             |r| r.get(0),
         )?;
@@ -870,8 +930,8 @@ impl Cache {
             let victim: Option<(String, i64, bool)> = db
                 .query_row(
                     "SELECT blob,size,partial FROM (
-                   SELECT blob,size,touched,0 AS partial FROM evictable
-                   UNION ALL SELECT blob,size,touched,1 FROM ranges
+                   SELECT blob,size,touched,0 AS partial FROM disposable_files
+                   UNION ALL SELECT blob,size,touched,1 FROM disposable_ranges
                  ) ORDER BY touched LIMIT 1",
                     [],
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),

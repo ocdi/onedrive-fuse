@@ -320,7 +320,7 @@ fn empty_pending_folder_blocks_scope_changes_and_resumes_on_remount() -> Result<
 
 #[test]
 #[ignore = "requires /dev/fuse and fusermount3"]
-fn move_waits_for_in_flight_folder_without_blocking_other_reads() -> Result<()> {
+fn moves_finish_locally_while_folder_creation_is_blocked() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let m = tmp.path().join("mnt");
     let mut drive = View::new(&tmp.path().join("remote"), VIEW);
@@ -329,6 +329,9 @@ fn move_waits_for_in_flight_folder_without_blocking_other_reads() -> Result<()> 
     fs::create_dir_all(&dir)?;
     fs::write(dir.join("notes"), "move me")?;
     fs::write(dir.join("other"), "read me")?;
+    for i in 0..19 {
+        fs::write(dir.join(format!("file{i}")), "another")?;
+    }
     let cache = Cache::open(&tmp.path().join("state"), LIMIT)?;
     cache.pin(&drive, "/")?;
     let (started, request) = mpsc::channel();
@@ -350,16 +353,31 @@ fn move_waits_for_in_flight_folder_without_blocking_other_reads() -> Result<()> 
     let src = m.join("notes");
     let dst = m.join("parent/notes");
     let mover = std::thread::spawn(move || tx.send(fs::rename(src, dst)));
-    assert!(matches!(
-        result.recv_timeout(Duration::from_millis(250)),
-        Err(mpsc::RecvTimeoutError::Timeout)
-    ));
+    result.recv_timeout(Duration::from_secs(3))??;
+    mover.join().unwrap()?;
+    for i in 0..19 {
+        fs::rename(
+            m.join(format!("file{i}")),
+            m.join(format!("parent/file{i}")),
+        )?;
+    }
+    assert_eq!(fs::read_dir(m.join("parent"))?.count(), 21);
+    assert_eq!(fs::read(m.join("parent/notes"))?, b"move me");
+    assert!(!m.join("notes").exists());
+    assert!(fs::write(m.join("notes"), "reused").is_err());
+    assert!(fs::write(m.join("parent/notes"), "edit").is_err());
+    assert!(fs::remove_file(m.join("parent/notes")).is_err());
+    let jobs = Cache::live_report(&tmp.path().join("state"))?.moves;
+    assert_eq!(jobs.len(), 20);
+    assert!(
+        jobs.iter()
+            .any(|j| j.source == "/notes" && j.path == "/parent/notes")
+    );
     assert_eq!(std::io::read_to_string(other)?, "read me");
     assert!(!dir.join("parent").exists());
     release.send(())?;
-    result.recv_timeout(Duration::from_secs(5))??;
-    mover.join().unwrap()?;
     session.umount_and_join()?;
+    assert_eq!(fs::read_dir(dir.join("parent"))?.count(), 21);
     assert_eq!(fs::read(dir.join("parent/notes"))?, b"move me");
     assert_eq!(fs::read(dir.join("parent/draft"))?, b"local");
     assert!(!dir.join("notes").exists());

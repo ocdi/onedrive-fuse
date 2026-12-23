@@ -135,6 +135,7 @@ impl Cache {
         let busy: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM files WHERE state!='clean' AND instr(path,?1||'/')=1
              UNION ALL SELECT 1 FROM pending_dirs WHERE parent=?1
+             UNION ALL SELECT 1 FROM pending_moves WHERE parent=?1 OR source_parent=?1
              UNION ALL SELECT 1 FROM local_dirs WHERE instr(path,?1||'/')=1)",
             [path],
             |r| r.get(0),
@@ -215,6 +216,10 @@ impl Cache {
         let tx = db.transaction()?;
         Self::store_member(&tx, path, item)?;
         Self::store_listing(&tx, path, children)?;
+        tx.execute(
+            "UPDATE pending_moves SET parent_id=? WHERE parent=? AND parent_id IS NULL",
+            rusqlite::params![item.version.as_ref().map(|v| &v.id), path],
+        )?;
         let removed = tx.execute(
             "DELETE FROM pending_dirs WHERE path=? AND state='creating'",
             [path],

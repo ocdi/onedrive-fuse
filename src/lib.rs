@@ -10,6 +10,7 @@ pub mod fs;
 pub mod graph;
 pub mod local_only;
 mod metadata;
+pub mod moves;
 pub mod offline;
 mod scope;
 pub mod shutdown;

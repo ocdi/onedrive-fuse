@@ -22,6 +22,13 @@ impl Cache {
         self.bind(drive)?;
         let absolute = scope::absolute(self.root(), path)?;
         ensure!(
+            self.pending_moves()?.iter().all(|job| {
+                !Path::new(&job.source).starts_with(&absolute)
+                    && !Path::new(&job.path).starts_with(&absolute)
+            }),
+            "Sync pending moves before pinning this path"
+        );
+        ensure!(
             self.pending_folders()?.iter().all(|(folder, _)| {
                 !Path::new(folder).starts_with(&absolute)
                     && !Path::new(&absolute).starts_with(folder)
