@@ -488,10 +488,30 @@ is untouched. Remount and compare the two copies before merging.
 
 See the [roadmap](ROADMAP.md) for planned features and verification work.
 
-No directory replacement, rename exchange, links, POSIX
-permission changes, timestamp preservation, or shared-drive shortcuts.
+No directory replacement, rename exchange or shared-drive shortcuts.
 Inode mappings live in memory for the mount's lifetime.
 Switching between online and offline access requires a remount.
+
+### Linux metadata and interoperability
+
+- **Links:** Graph's [driveItem](https://learn.microsoft.com/graph/api/resources/driveitem)
+  has no portable POSIX symlink or hard-link type. The mount rejects link
+  creation, skips shared-drive shortcuts and never interprets remote file
+  contents as a link target. This keeps a remote path from directing a local
+  application outside the mount. The same limits apply to local-only trees.
+- **Timestamps:** The mount displays the service's `lastModifiedDateTime`.
+  A full download keeps that time on the cached copy. Local-only files support
+  setting modification times. Explicit remote times are unsupported: Graph's
+  writable [fileSystemInfo](https://learn.microsoft.com/graph/api/resources/filesysteminfo)
+  contains separate client times. Preserving those would require tracking them
+  through queued saves and reconciling metadata updates with eTags. Access
+  and change times currently mirror the displayed modification time.
+- **Permissions:** Graph permissions govern sharing, with no mapping to Linux
+  user IDs, groups or mode bits. The mount presents files as `0400` and
+  directories as `0500`, adding owner write access on writable mounts.
+  Changing owner or permissions is unsupported. `noexec`, `nodev` and
+  `nosuid` remain enabled even for local-only trees. Tools that need links
+  or executable build outputs should use a separate native working directory.
 
 ## Development
 

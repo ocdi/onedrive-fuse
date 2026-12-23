@@ -1006,8 +1006,42 @@ impl Filesystem for Mount {
                     bail!(error(libc::EOPNOTSUPP));
                 }
             }
+            // Graph's service timestamp is read-only. Never acknowledge an
+            // explicit timestamp change that will disappear on the next lookup.
+            let modified = match changes.mtime {
+                Some(TimeOrNow::SpecificTime(t)) => Some(t),
+                Some(TimeOrNow::Now) if changes.size.is_none() => Some(SystemTime::now()),
+                _ => None,
+            };
+            if matches!(changes.atime, Some(TimeOrNow::SpecificTime(_)))
+                || (changes.atime.is_some() && changes.size.is_none() && modified.is_none())
+            {
+                bail!(error(libc::EOPNOTSUPP));
+            }
+            let target = if let Some(t) = modified {
+                let path = self
+                    .local
+                    .path(&n.path)?
+                    .ok_or_else(|| error(libc::EOPNOTSUPP))?;
+                if n.unlinked {
+                    bail!(error(libc::ESTALE));
+                }
+                use std::os::unix::fs::OpenOptionsExt;
+                Some((
+                    File::options()
+                        .read(true)
+                        .custom_flags(libc::O_NOFOLLOW)
+                        .open(path)?,
+                    t,
+                ))
+            } else {
+                None
+            };
             if let Some(size) = changes.size {
                 self.resize(&n, fh, size)?;
+            }
+            if let Some((file, t)) = target {
+                file.set_modified(t)?;
             }
             self.attr(&n)
         });

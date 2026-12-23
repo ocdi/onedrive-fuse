@@ -523,6 +523,11 @@ impl Cache {
                 Some(tmp.as_file().metadata()?.len()) == remote.map(|r| r.size),
                 "Incomplete download"
             );
+            // getattr on an open full copy reads the staging file's metadata.
+            // Keep it consistent with the remote listing and range reads.
+            if let Some(item) = remote {
+                tmp.as_file().set_modified(item.modified)?;
+            }
         }
         tmp.as_file().sync_all()?;
         File::open(&self.blobs)?.sync_all()?;

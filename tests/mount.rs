@@ -228,6 +228,9 @@ fn local_only_trees_survive_policy_changes_and_cache_clear() -> Result<()> {
         fs::create_dir_all(tree.join("debug"))?;
         fs::write(tree.join("debug/output"), "test")?;
         fs::rename(tree.join("debug/output"), tree.join("saved"))?;
+        let timestamp = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        File::open(tree.join("saved"))?.set_modified(timestamp)?;
+        assert_eq!(tree.join("saved").metadata()?.modified()?, timestamp);
         fs::remove_dir(tree.join("debug"))?;
         assert_eq!(fs::read(tree.join("saved"))?, b"test");
         assert!(
@@ -257,6 +260,34 @@ fn local_only_trees_survive_policy_changes_and_cache_clear() -> Result<()> {
         fs::remove_file(tree.join("saved"))?;
         fs::remove_dir(tree)?;
     }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires /dev/fuse and fusermount3"]
+fn remote_metadata_and_links_stay_within_the_mount_policy() -> Result<()> {
+    let tmp = write_back_fixture()?;
+    let root = tmp.path();
+    let target = root.join("remote/notes");
+    let stamp = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    File::open(&target)?.set_modified(stamp)?;
+    std::os::unix::fs::symlink(root.join("state"), root.join("remote/link"))?;
+    let _session = start_with_ttl(root, true, "60")?;
+    let m = root.join("mnt");
+    assert!(m.join("link").symlink_metadata().is_err());
+    assert!(std::os::unix::fs::symlink(&target, m.join("new")).is_err());
+    assert!(fs::hard_link(m.join("notes"), m.join("hard")).is_err());
+    let notes = m.join("notes");
+    assert_eq!(notes.metadata()?.modified()?, stamp);
+    let open = OpenOptions::new().read(true).write(true).open(&notes)?;
+    assert_eq!(open.metadata()?.modified()?, stamp);
+    assert_eq!(open.metadata()?.mode() & 0o777, 0o600);
+    assert!(
+        open.set_permissions(fs::Permissions::from_mode(0o755))
+            .is_err()
+    );
+    assert!(open.set_modified(stamp + Duration::from_secs(1)).is_err());
+    assert_eq!(target.metadata()?.modified()?, stamp);
     Ok(())
 }
 

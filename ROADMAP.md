@@ -45,5 +45,7 @@ and cache maintenance.
   `__pycache__` and `target`. Keep their contents outside the evictable cache.
 - [x] Explore opt-in `.gitignore` rules with a preview of excluded files.
   `preview` evaluates new paths using explicit, directory-only rules.
-- [ ] Evaluate symlinks, timestamp preservation and Linux permissions,
+- [x] Evaluate symlinks, timestamp preservation and Linux permissions,
   including interoperability and safe handling of links from remote devices.
+  See [Linux metadata and interoperability](README.md#linux-metadata-and-interoperability)
+  for the supported subset and rationale.
