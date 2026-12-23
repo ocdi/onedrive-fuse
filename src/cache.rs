@@ -744,6 +744,12 @@ impl Cache {
     }
 
     pub fn upload(&self, drive: &dyn Drive, path: &str) -> Result<Item> {
+        let item = self.transfer(drive, path)?;
+        self.commit_upload(path, &item)?;
+        Ok(item)
+    }
+
+    pub(crate) fn transfer(&self, drive: &dyn Drive, path: &str) -> Result<Item> {
         let relative = self.relative(path)?;
         let entry = Self::get(&self.db.lock(), path)?.context("Missing upload")?;
         ensure!(
@@ -769,6 +775,10 @@ impl Cache {
                 }
             })?;
         ensure!(item.size == file.metadata()?.len(), "Upload size mismatch");
+        Ok(item)
+    }
+
+    pub(crate) fn commit_upload(&self, path: &str, item: &Item) -> Result<()> {
         let v = item.version.as_ref().context("Missing new version")?;
         let mut db = self.db.lock();
         let tx = db.transaction()?;
@@ -796,7 +806,7 @@ impl Cache {
         }
         tx.commit()?;
         event!("upload committed");
-        Ok(item)
+        Ok(())
     }
 
     pub fn rescue(&self, path: &str, destination: &Path) -> Result<()> {

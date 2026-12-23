@@ -463,7 +463,8 @@ through the mount. Other devices see the change after OneDrive accepts it.
 Keep the state directory on reliable local storage with room for unsynced
 files and a working copy when editing an already queued file.
 
-- One worker per mount waits for two seconds of inactivity per file.
+- Each mount uploads up to three independent files in parallel. Each file
+  waits for two seconds of inactivity before its upload starts.
   Rapid saves can share one upload. If an editor renames a new temporary
   file over a document before upload starts, the journal switches to the
   final name and keeps the document's original ID and eTag. Only the final

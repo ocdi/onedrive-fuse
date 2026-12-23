@@ -232,15 +232,22 @@ impl Mount {
             // Keep this inode stable during the upload. Do not block unrelated
             // names or hold the SQLite or directory lock over the network.
             drop(names);
-            let item = cache.upload(&*drive, path).inspect_err(|_| {
+            let publish = || -> Result<()> {
+                let item = cache.transfer(&*drive, path)?;
+                // Serialize publication with list refreshes and sibling
+                // uploads. Apply only this member to the persistent snapshot.
+                let mut cached = parent.listing.lock();
+                cache.commit_upload(path, &item)?;
+                if let Some((_, listing)) = cached.as_mut() {
+                    listing.insert(name.into(), item);
+                }
+                Ok(())
+            };
+            publish().inspect_err(|_| {
                 if let Some(live) = live.as_mut() {
                     live.failed = true;
                 }
             })?;
-            if let Some((_, listing)) = parent.listing.lock().as_mut() {
-                listing.insert(name.into(), item);
-                cache.store_directory(dir, listing)?;
-            }
             drop(live);
             cache.evict()
         })?);
@@ -536,7 +543,7 @@ impl Mount {
                 let file = file.clone();
                 let working = live.working.take();
                 MutexGuard::unlocked(guard, || self.cache.enqueue(&n.path, &file, working))
-                    .and_then(|_| uploads.schedule(&n.path))
+                    .map(|_| uploads.schedule(&n.path))
             } else {
                 self.cache.upload(&*self.drive, &n.path).map(|_| {
                     *self.parent(n).listing.lock() = None;
@@ -703,7 +710,7 @@ impl Mount {
         let mut index = self.index.lock();
         index.relocate(to, None);
         index.relocate(from, Some(to));
-        uploads.schedule(to)?;
+        uploads.schedule(to);
         Ok(true)
     }
 
@@ -969,7 +976,7 @@ impl Filesystem for Mount {
         if let Some(uploads) = &self.uploads {
             for entry in self.cache.pending().map_err(io::Error::other)? {
                 if entry.state == "queued" {
-                    uploads.schedule(&entry.path).map_err(io::Error::other)?;
+                    uploads.schedule(&entry.path);
                 }
             }
         }
