@@ -69,6 +69,16 @@ fn authority(tenant: &str) -> Result<String> {
     ))
 }
 
+pub fn validate_settings(client_id: &str, tenant: &str, folder: &str) -> Result<()> {
+    application_id(client_id)?;
+    authority(tenant)?;
+    ensure!(
+        folder == "/" || (folder.starts_with('/') && folder[1..].split('/').all(valid_name)),
+        "Use an absolute OneDrive folder path"
+    );
+    Ok(())
+}
+
 // Errors at the token endpoint can contain credentials. Only surface the OAuth
 // error name and numeric Entra code. Never dump the body or form parameters.
 fn auth_error(stage: &str, status: StatusCode, body: &Value) -> anyhow::Error {
@@ -441,10 +451,7 @@ impl Graph {
         write: bool,
         remember_in: Option<&Path>,
     ) -> Result<Self> {
-        ensure!(
-            folder == "/" || (folder.starts_with('/') && folder[1..].split('/').all(valid_name)),
-            "Use an absolute OneDrive folder path"
-        );
+        validate_settings(&client_id, tenant, folder)?;
         let http = Client::builder()
             .https_only(true)
             .redirect(Policy::none())

@@ -1,0 +1,249 @@
+//! Profile defaults for the CLI and the user service. Never store OAuth tokens here.
+use anyhow::{Context, Result, bail, ensure};
+use onedrive_fuse::graph::validate_settings;
+use serde::{Deserialize, Serialize};
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use tempfile::NamedTempFile;
+
+#[derive(Clone, Copy, Default, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Mode {
+    #[default]
+    ReadOnly,
+    Write,
+    WriteBack,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Settings {
+    pub mountpoint: Option<PathBuf>,
+    pub client_id: Option<String>,
+    pub tenant: String,
+    pub folder: String,
+    pub remember: bool,
+    pub mode: Mode,
+    pub cache_mib: u32,
+    pub ttl: u64,
+    pub verbose: bool,
+    pub log_file: Option<PathBuf>,
+    pub state: Option<PathBuf>,
+    pub local: Option<PathBuf>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            mountpoint: None,
+            client_id: None,
+            tenant: "common".into(),
+            folder: "/".into(),
+            remember: false,
+            mode: Mode::ReadOnly,
+            cache_mib: 1024,
+            ttl: 15,
+            verbose: false,
+            log_file: None,
+            state: None,
+            local: None,
+        }
+    }
+}
+
+pub fn home() -> Result<PathBuf> {
+    std::env::home_dir().context("Cannot locate home directory")
+}
+
+pub fn config_home() -> Result<PathBuf> {
+    match std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from) {
+        Some(p) if p.is_absolute() => Ok(p),
+        _ => Ok(home()?.join(".config")),
+    }
+}
+
+pub fn path(profile: Option<&str>) -> Result<PathBuf> {
+    let root = config_home()?.join("onedrive-fuse");
+    Ok(match profile {
+        Some(name) => root.join("profiles").join(format!("{name}.toml")),
+        None => root.join("config.toml"),
+    })
+}
+
+fn expand(p: &Path) -> Result<PathBuf> {
+    if let Ok(rest) = p.strip_prefix("~") {
+        return Ok(home()?.join(rest));
+    }
+    ensure!(
+        p.is_absolute(),
+        "Use an absolute path or ~/ in the config: {}",
+        p.display()
+    );
+    Ok(p.to_owned())
+}
+
+impl Settings {
+    pub fn load(path: &Path) -> Result<Self> {
+        let file = match File::options()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+        {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => return Err(e).with_context(|| format!("Cannot open {}", path.display())),
+        };
+        let meta = file.metadata()?;
+        ensure!(
+            meta.is_file() && meta.uid() == unsafe { libc::getuid() } && meta.mode() & 0o022 == 0,
+            "Use a regular config file owned by you, chmod 600 {}",
+            path.display()
+        );
+        let mut config: Self = toml::from_str(&io::read_to_string(file)?)
+            .with_context(|| format!("Invalid configuration in {}", path.display()))?;
+        for p in [
+            &mut config.mountpoint,
+            &mut config.log_file,
+            &mut config.state,
+            &mut config.local,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            *p = expand(p)?;
+        }
+        ensure!(
+            config.local.is_none()
+                || (config.client_id.is_none() && !config.remember && config.folder == "/"),
+            "A local test profile cannot use OneDrive credentials or a remote folder"
+        );
+        Ok(config)
+    }
+
+    fn save(&self, path: &Path) -> Result<()> {
+        let parent = path.parent().context("Missing configuration directory")?;
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)?;
+        let mut tmp = NamedTempFile::new_in(parent)?;
+        tmp.write_all(toml::to_string_pretty(self)?.as_bytes())?;
+        tmp.as_file().sync_all()?;
+        tmp.persist(path)?;
+        File::open(parent)?.sync_all()?;
+        Ok(())
+    }
+
+    pub fn setup(&mut self, path: &Path) -> Result<()> {
+        ensure!(
+            self.local.is_none(),
+            "Edit a local test profile directly: {}",
+            path.display()
+        );
+        println!(
+            "OneDrive setup: {}\nPress Enter to keep each default.",
+            path.display()
+        );
+        if path.try_exists()? {
+            ensure!(
+                confirm("Update this profile (rewrites the TOML file)", false)?,
+                "Setup cancelled"
+            );
+        }
+        let id = self
+            .client_id
+            .clone()
+            .or_else(|| std::env::var("ONEDRIVE_CLIENT_ID").ok());
+        self.client_id = Some(ask("Application (client) ID", id.as_deref().unwrap_or(""))?);
+        self.tenant = ask(
+            "Tenant (common supports both personal and work accounts)",
+            &self.tenant,
+        )?;
+        self.folder = ask("OneDrive folder", &self.folder)?;
+        validate_settings(
+            self.client_id.as_deref().unwrap(),
+            &self.tenant,
+            &self.folder,
+        )?;
+        let default = self
+            .mountpoint
+            .as_deref()
+            .unwrap_or(Path::new("~/OneDriveMount"));
+        let mount = expand(Path::new(&ask(
+            "Local mount directory",
+            &default.to_string_lossy(),
+        )?))?;
+        self.mode = match ask(
+            "Access: read-only, write, or write-back (background uploads)",
+            match self.mode {
+                Mode::ReadOnly => "read-only",
+                Mode::Write => "write",
+                Mode::WriteBack => "write-back",
+            },
+        )?
+        .as_str()
+        {
+            "read-only" => Mode::ReadOnly,
+            "write" => Mode::Write,
+            "write-back" => Mode::WriteBack,
+            _ => bail!("Choose read-only, write or write-back"),
+        };
+        self.remember = confirm(
+            "Remember sign-in in the desktop keyring",
+            !path.exists() || self.remember,
+        )?;
+        self.cache_mib = ask("Clean cache limit in MiB", &self.cache_mib.to_string())?
+            .parse()
+            .context("Expected a nonnegative cache size")?;
+        let log = ask(
+            "Log file (or - to disable)",
+            &self
+                .log_file
+                .as_deref()
+                .unwrap_or(Path::new("-"))
+                .to_string_lossy(),
+        )?;
+        self.log_file = if log == "-" {
+            None
+        } else {
+            Some(expand(Path::new(&log))?)
+        };
+        if !mount.try_exists()? {
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&mount)?;
+        }
+        ensure!(mount.is_dir(), "The mountpoint must be a directory");
+        self.mountpoint = Some(mount);
+        self.save(path)?;
+        println!("Saved {}", path.display());
+        Ok(())
+    }
+}
+
+fn ask(label: &str, default: &str) -> Result<String> {
+    print!("{label} [{default}]: ");
+    io::stdout().flush()?;
+    let mut answer = String::new();
+    ensure!(io::stdin().read_line(&mut answer)? > 0, "Setup cancelled");
+    Ok(match answer.trim() {
+        "" => default,
+        value => value,
+    }
+    .to_owned())
+}
+
+fn confirm(label: &str, default: bool) -> Result<bool> {
+    match ask(label, if default { "Y/n" } else { "y/N" })?
+        .to_lowercase()
+        .as_str()
+    {
+        "y" | "yes" => Ok(true),
+        "n" | "no" => Ok(false),
+        "y/n" => Ok(default),
+        _ => bail!("Please answer yes or no"),
+    }
+}

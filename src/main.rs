@@ -1,4 +1,5 @@
 mod mountpoint;
+mod settings;
 
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Parser, Subcommand};
@@ -9,6 +10,7 @@ use onedrive_fuse::{
     fs::Mount,
     graph::Graph,
 };
+use settings::{Mode, Settings};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -28,28 +30,33 @@ struct Cli {
     #[arg(long, global = true, env = "ONEDRIVE_FUSE_STATE")]
     state: Option<PathBuf>,
     /// Soft limit on clean cached content, in MiB.
-    #[arg(long, global = true, default_value_t = 1024)]
-    cache_mib: u32,
+    #[arg(long, global = true)]
+    cache_mib: Option<u32>,
     #[command(subcommand)]
     command: Command,
 }
 
 #[derive(Subcommand)]
 enum Command {
+    /// Configure this profile interactively.
+    Setup,
     /// Mount in the foreground. Unmount with fusermount3 -u MOUNTPOINT.
     Mount {
-        mountpoint: PathBuf,
+        mountpoint: Option<PathBuf>,
         #[command(flatten)]
         source: Source,
         /// Allow uploads, folder creation, renames, moves and file removal.
         #[arg(long)]
         write: bool,
+        /// Force a read-only mount, overriding a writable profile.
+        #[arg(long, conflicts_with = "write")]
+        read_only: bool,
         /// Save locally on fsync/close and upload in the background after 2 seconds.
         #[arg(long, requires = "write")]
         write_back: bool,
         /// Refresh directory listings on access after this many seconds.
-        #[arg(long, default_value_t = 15)]
-        ttl: u64,
+        #[arg(long)]
+        ttl: Option<u64>,
     },
     /// Show unsynced files without signing in, including while mounted.
     Status,
@@ -71,20 +78,18 @@ struct Source {
     /// Reuse this profile's sign-in via the desktop Secret Service keyring.
     #[arg(long, conflicts_with = "local")]
     remember: bool,
+    /// Ignore saved credentials and use memory-only sign-in.
+    #[arg(long, conflicts_with = "remember")]
+    no_remember: bool,
     /// Microsoft public client application ID.
-    #[arg(
-        long,
-        env = "ONEDRIVE_CLIENT_ID",
-        hide_env_values = true,
-        required_unless_present = "local"
-    )]
+    #[arg(long, env = "ONEDRIVE_CLIENT_ID", hide_env_values = true)]
     client_id: Option<String>,
     /// Microsoft sign-in tenant: common, consumers, organizations, or your directory ID/domain.
-    #[arg(long, env = "ONEDRIVE_TENANT", default_value = "common")]
-    tenant: String,
+    #[arg(long, env = "ONEDRIVE_TENANT")]
+    tenant: Option<String>,
     /// Mount an existing folder in your OneDrive.
-    #[arg(long, default_value = "/")]
-    folder: String,
+    #[arg(long)]
+    folder: Option<String>,
     /// Use a private test directory instead of OneDrive.
     #[arg(long)]
     local: Option<PathBuf>,
@@ -113,9 +118,19 @@ fn separate(a: &Path, b: &Path) -> Result<()> {
 }
 
 impl Source {
-    fn connect(self, state: &Path, mount: Option<&Path>, write: bool) -> Result<Box<dyn Drive>> {
-        if let Some(local) = self.local {
-            ensure!(self.folder == "/", "--folder only applies to OneDrive");
+    fn connect(
+        self,
+        settings: &Settings,
+        state: &Path,
+        mount: Option<&Path>,
+        write: bool,
+    ) -> Result<Box<dyn Drive>> {
+        let folder = self.folder.as_deref().unwrap_or(&settings.folder);
+        if let Some(local) = self.local.as_ref().or(settings.local.as_ref()) {
+            ensure!(
+                folder == "/" && !self.remember,
+                "Folder selection and sign-in only apply to OneDrive"
+            );
             let root = local.canonicalize()?;
             ensure!(
                 root.is_dir() && root.to_str().is_some(),
@@ -128,11 +143,13 @@ impl Source {
             Ok(Box::new(Local(root)))
         } else {
             Ok(Box::new(Graph::login(
-                self.client_id.context("Missing client ID")?,
-                &self.tenant,
-                &self.folder,
+                self.client_id
+                    .or_else(|| settings.client_id.clone())
+                    .context("Run setup or set ONEDRIVE_CLIENT_ID or --client-id")?,
+                self.tenant.as_deref().unwrap_or(&settings.tenant),
+                folder,
                 write,
-                self.remember.then_some(state),
+                ((self.remember || settings.remember) && !self.no_remember).then_some(state),
             )?))
         }
     }
@@ -140,8 +157,25 @@ impl Source {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    onedrive_fuse::logging::init(cli.verbose, cli.log_file.as_deref())?;
-    let mut state = match cli.state {
+    let path = settings::path(cli.profile.as_deref())?;
+    // Explicit local test mounts must never inherit a real profile's write access.
+    let mut settings = match &cli.command {
+        Command::Mount { source, .. } | Command::Sync(source) if source.local.is_some() => {
+            Settings::default()
+        }
+        _ => Settings::load(&path)?,
+    };
+    if matches!(cli.command, Command::Setup) {
+        if let Some(state) = cli.state {
+            settings.state = Some(std::path::absolute(state)?);
+        }
+        return settings.setup(&path);
+    }
+    onedrive_fuse::logging::init(
+        cli.verbose || settings.verbose,
+        cli.log_file.as_deref().or(settings.log_file.as_deref()),
+    )?;
+    let mut state = match cli.state.or_else(|| settings.state.clone()) {
         Some(path) => path,
         None => std::env::home_dir()
             .context("Set --state")?
@@ -150,7 +184,7 @@ fn main() -> Result<()> {
     if let Some(profile) = cli.profile {
         state = state.join("profiles").join(profile);
     }
-    let limit = u64::from(cli.cache_mib) * 1024 * 1024;
+    let limit = u64::from(cli.cache_mib.unwrap_or(settings.cache_mib)) * 1024 * 1024;
     if matches!(cli.command, Command::Status) {
         let edits = match Cache::open(&state, limit) {
             Ok(cache) => cache.pending()?,
@@ -174,13 +208,13 @@ fn main() -> Result<()> {
                 "Removed saved sign-in for this profile. Cached files and unsynced edits are unchanged."
             );
         }
-        Command::Status => unreachable!(),
+        Command::Setup | Command::Status => unreachable!(),
         Command::Rescue { path, destination } => {
             cache.rescue(&path, &destination)?;
             println!("Saved {path:?} to {destination:?}");
         }
         Command::Sync(source) => {
-            let drive = source.connect(&state, None, true)?;
+            let drive = source.connect(&settings, &state, None, true)?;
             cache.bind(&*drive)?;
             for entry in cache.pending()? {
                 if matches!(entry.state.as_str(), "pending" | "queued")
@@ -199,12 +233,21 @@ fn main() -> Result<()> {
             mountpoint,
             source,
             write,
+            read_only,
             write_back,
             ttl,
         } => {
-            let mount = mountpoint::prepare(&mountpoint)?;
+            let write_back =
+                write_back || (!write && !read_only && settings.mode == Mode::WriteBack);
+            let write = write || (!read_only && settings.mode != Mode::ReadOnly);
+            let ttl = ttl.unwrap_or(settings.ttl);
+            let mountpoint = mountpoint
+                .as_deref()
+                .or(settings.mountpoint.as_deref())
+                .context("Specify MOUNTPOINT or run setup first")?;
+            let mount = mountpoint::prepare(mountpoint)?;
             separate(&state, &mount)?;
-            let drive = source.connect(&state, Some(&mount), write)?;
+            let drive = source.connect(&settings, &state, Some(&mount), write)?;
             let fs = Mount::new(drive, cache, write, Duration::from_secs(ttl))?;
             let fs = if write_back {
                 fs.with_write_back()?
