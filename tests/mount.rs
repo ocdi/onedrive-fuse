@@ -188,7 +188,39 @@ fn write_back_fixture() -> Result<tempfile::TempDir> {
 
 #[test]
 #[ignore = "requires /dev/fuse and fusermount3"]
+fn monitor_can_inspect_an_editor_file_during_write_back_fsync() -> Result<()> {
+    let tmp = write_back_fixture()?;
+    let root = tmp.path();
+    let _session = start_cached(root)?;
+    let path = root.join("mnt/.goutputstream-ABC123");
+    let mut file = File::create(&path)?;
+    file.write_all(b"edited")?;
+
+    // Hold the journal writer so the save cannot complete until the monitor
+    // has probed an unrelated path and inspected the editor's temporary file.
+    let mut db = rusqlite::Connection::open(root.join("state/index.sqlite"))?;
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    std::thread::scope(|s| -> Result<()> {
+        let save = s.spawn(|| file.sync_all());
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(!root.join("mnt/.Trash").try_exists()?);
+        assert_eq!(path.metadata()?.len(), 6);
+        assert_eq!(fs::read(&path)?, b"edited");
+        assert!(!save.is_finished());
+        tx.rollback()?;
+        save.join().unwrap()?;
+        Ok(())
+    })?;
+    fs::rename(path, root.join("mnt/notes"))?;
+    assert_eq!(fs::read(root.join("mnt/notes"))?, b"edited");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires /dev/fuse and fusermount3"]
 fn write_back_combines_editor_saves_and_drains_on_exit() -> Result<()> {
+    use rustix::fs::inotify::{self, CreateFlags, ReadFlags, WatchFlags};
+    use std::mem::MaybeUninit;
     let tmp = write_back_fixture()?;
     let root = tmp.path();
     let notes = root.join("mnt/notes");
@@ -198,13 +230,35 @@ fn write_back_combines_editor_saves_and_drains_on_exit() -> Result<()> {
         let cancelled = root.join("mnt/.cancel");
         fs::write(&cancelled, "discard")?;
         fs::remove_file(&cancelled)?;
-        for (name, text) in [(".first", "edit one"), (".second", "edit two")] {
+        let fd = inotify::init(CreateFlags::NONBLOCK)?;
+        inotify::add_watch(
+            &fd,
+            root.join("mnt"),
+            WatchFlags::MOVED_FROM | WatchFlags::MOVED_TO,
+        )?;
+        let mut buffer = [MaybeUninit::uninit(); 1024];
+        let mut events = inotify::Reader::new(fd, &mut buffer);
+        for (name, text) in [
+            (".goutputstream-ABC123", "edit one"),
+            (".goutputstream-DEF456", "edit two"),
+        ] {
             let path = root.join("mnt").join(name);
             let mut file = File::create(&path)?;
             file.write_all(text.as_bytes())?;
             file.sync_all()?;
             fs::rename(&path, &notes)?;
+            // Nautilus's directory monitor relies on the kernel move pair.
+            // Verify it arrives before the background upload.
+            let from = events.next()?;
+            assert!(from.events().contains(ReadFlags::MOVED_FROM));
+            assert_eq!(from.file_name().unwrap().to_bytes(), name.as_bytes());
+            let cookie = from.cookie();
+            let to = events.next()?;
+            assert!(to.events().contains(ReadFlags::MOVED_TO));
+            assert_eq!(to.file_name().unwrap().to_bytes(), b"notes");
+            assert_eq!(to.cookie(), cookie);
             assert!(!path.try_exists()?);
+            assert_eq!(fs::read_dir(root.join("mnt"))?.count(), 1);
             assert_eq!(fs::read_to_string(&notes)?, text);
             assert_eq!(fs::read(&remote)?, b"before");
             assert_eq!(status(root)?, "1 unsynced file(s)\nqueued\t\"/notes\"\n");

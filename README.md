@@ -334,6 +334,12 @@ files and a working copy when editing an already queued file.
 
 ### Nautilus and previews
 
+With hidden files visible, a GNOME editor may briefly show a
+`.goutputstream-*` file while saving. Linux sends the rename notification
+when the editor puts the document in place. An X badge means Nautilus
+couldn't read that name. If the row persists, refresh with **F5** and
+check `status` for unsynced edits before deleting anything.
+
 Nautilus may ask a thumbnailer to read portions of a PDF while you browse.
 For example, reading only the header and trailer of a 32 MiB document
 fetches two blocks (512 KiB). A thumbnailer or indexer can still read the

@@ -61,6 +61,7 @@ impl Entry {
 pub struct Cache {
     _lock: File,
     db: Mutex<Connection>,
+    lookup: Mutex<Connection>,
     blobs: PathBuf,
     limit: u64,
 }
@@ -102,7 +103,12 @@ impl Cache {
                 fs::remove_file(entry.path())?;
             }
         }
-        let db = Connection::open(root.join("index.sqlite"))?;
+        let path = root.join("index.sqlite");
+        let db = Connection::open(&path)?;
+        // Directory monitors probe unrelated names while an editor fsyncs.
+        // Let those lookups read the last committed state during a save.
+        db.pragma_update(None, "journal_mode", "WAL")?;
+        db.pragma_update(None, "synchronous", "FULL")?;
         event!("cache opened limit_bytes={limit}");
         db.execute_batch(
             "
@@ -127,6 +133,10 @@ impl Cache {
         Ok(Self {
             _lock: lock,
             db: Mutex::new(db),
+            lookup: Mutex::new(Connection::open_with_flags(
+                path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )?),
             blobs,
             limit,
         })
@@ -335,7 +345,7 @@ impl Cache {
     }
 
     pub fn unsynced(&self, path: &str) -> Result<Option<Item>> {
-        let db = self.db.lock();
+        let db = self.lookup.lock();
         let Some(entry) = Self::get(&db, path)?.filter(|e| e.state != "clean") else {
             return Ok(None);
         };

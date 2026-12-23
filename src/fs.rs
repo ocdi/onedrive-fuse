@@ -3,7 +3,7 @@ use crate::drive::{Drive, Item, Listing, Replacement, error, split, valid_name};
 use crate::writeback::WriteBack;
 use anyhow::{Context, Result, bail, ensure};
 use fuser::*;
-use parking_lot::{Condvar, Mutex, RwLock};
+use parking_lot::{Condvar, Mutex, MutexGuard, RwLock};
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fs::File;
@@ -18,7 +18,7 @@ const WRITER: FileHandle = FileHandle(1);
 
 enum Contents {
     Ranged(Item, Window),
-    Complete(File),
+    Complete(Arc<File>),
 }
 
 // We share one cached file among all readers and allow one writer per inode.
@@ -36,6 +36,9 @@ struct Node {
     ino: INodeNo,
     path: String,
     unlinked: bool,
+    // Acquire before live for mutations through the shared writer handle.
+    // A write-back fsync can then drop live while readers inspect the file.
+    writer: Mutex<()>,
     live: Mutex<Option<Live>>,
     released: Condvar,
     listing: Mutex<Option<(Instant, Listing)>>,
@@ -56,6 +59,7 @@ impl Index {
                     ino: INodeNo(self.nodes.len() as u64 + 1),
                     path,
                     unlinked: false,
+                    writer: Mutex::new(()),
                     live: Mutex::new(None),
                     released: Condvar::new(),
                     listing: Mutex::new(None),
@@ -94,6 +98,7 @@ impl Index {
                     |dest| format!("{dest}{}", &path[from.len()..]),
                 ),
                 unlinked: to.is_none(),
+                writer: Mutex::new(()),
                 live: Mutex::new(old.live.lock().take()),
                 released: Condvar::new(),
                 listing: Mutex::new(None),
@@ -304,7 +309,7 @@ impl Mount {
                 let file = self
                     .cache
                     .acquire(&*self.drive, &n.path, Some(item), truncate, true)?;
-                l.contents = Contents::Complete(file);
+                l.contents = Contents::Complete(file.into());
             }
         } else {
             let item = self.lookup_item(n)?;
@@ -318,15 +323,15 @@ impl Mount {
                 bail!(error(libc::EISDIR));
             }
             let contents = if write {
-                Contents::Complete(self.cache.acquire(
+                Contents::Complete(Arc::new(self.cache.acquire(
                     &*self.drive,
                     &n.path,
                     item.as_ref(),
                     truncate,
                     true,
-                )?)
+                )?))
             } else if let Some(file) = self.cache.cached(&n.path, item.as_ref(), false)? {
-                Contents::Complete(file)
+                Contents::Complete(file.into())
             } else {
                 Contents::Ranged(item.ok_or_else(|| error(libc::ENOENT))?, Window::default())
             };
@@ -370,7 +375,7 @@ impl Mount {
             if self.uploads.is_some()
                 && let Some((copy, tmp)) = self.cache.working_copy(&n.path, truncate)?
             {
-                *file = copy;
+                *file = copy.into();
                 live.working = Some(tmp);
             } else {
                 self.cache.start_edit(&n.path)?;
@@ -387,7 +392,11 @@ impl Mount {
         Ok(())
     }
 
-    fn commit(&self, n: &Node, live: &mut Live) -> Result<()> {
+    // Caller holds either the inode's writer lock or the exclusive namespace.
+    fn commit(&self, n: &Node, guard: &mut MutexGuard<'_, Option<Live>>) -> Result<()> {
+        let Some(live) = guard.as_mut() else {
+            return Ok(());
+        };
         if live.failed {
             bail!(error(libc::EIO));
         }
@@ -396,14 +405,19 @@ impl Mount {
                 let Contents::Complete(file) = &live.contents else {
                     bail!(error(libc::EBADF));
                 };
-                self.cache
-                    .enqueue(&n.path, file, live.working.take())
+                // The writer's reference keeps the file open. Leave dirty set
+                // so an earlier upload timer cannot race this commit. Reacquire
+                // live before scheduling the new timer and clearing dirty.
+                let file = file.clone();
+                let working = live.working.take();
+                MutexGuard::unlocked(guard, || self.cache.enqueue(&n.path, &file, working))
                     .and_then(|_| uploads.schedule(&n.path))
             } else {
                 self.cache.upload(&*self.drive, &n.path).map(|_| {
                     *self.parent(n).listing.lock() = None;
                 })
             };
+            let live = guard.as_mut().unwrap();
             result.inspect_err(|e| {
                 live.failed = true;
                 eprintln!("Saved unsynced edit for {:?}: {e:#}", n.path);
@@ -414,14 +428,18 @@ impl Mount {
     }
 
     fn finish(&self, n: &Node, fh: FileHandle, release: bool) -> Result<()> {
+        let _writer = (fh == WRITER).then(|| n.writer.lock());
         let mut guard = n.live.lock();
-        let live = guard.as_mut().ok_or_else(|| error(libc::EBADF))?;
+        if guard.is_none() {
+            bail!(error(libc::EBADF));
+        }
         let result = if fh == WRITER {
-            self.commit(n, live)
+            self.commit(n, &mut guard)
         } else {
             Ok(())
         };
         if release {
+            let live = guard.as_mut().unwrap();
             live.refs -= 1;
             n.released.notify_all();
             if fh == WRITER {
@@ -488,7 +506,7 @@ impl Mount {
                 bail!(error(libc::EBUSY));
             }
             if live.dirty {
-                self.commit(n, live)?;
+                self.commit(n, &mut guard)?;
             }
         }
         // Moving an existing remote item or deleting it must follow its
@@ -508,7 +526,7 @@ impl Mount {
             let file = self
                 .cache
                 .acquire(&*self.drive, &n.path, Some(item), false, false)?;
-            live.contents = Contents::Complete(file);
+            live.contents = Contents::Complete(file.into());
         }
         let Contents::Complete(file) = &live.contents else {
             unreachable!()
@@ -526,9 +544,7 @@ impl Mount {
         uploads: &WriteBack,
     ) -> Result<bool> {
         // Editors may rename before closing their writable handle.
-        if let Some(live) = src.live.lock().as_mut() {
-            self.commit(src, live)?;
-        }
+        self.commit(src, &mut src.live.lock())?;
         let (from, to) = (src.path.as_str(), dst.path.as_str());
         if !self
             .cache
@@ -604,7 +620,7 @@ impl Mount {
                 .cache
                 .acquire(&*self.drive, from, Some(&source), false, true)?;
             if let Some(live) = src.live.lock().as_mut() {
-                live.contents = Contents::Complete(file);
+                live.contents = Contents::Complete(file.into());
             }
             let (pinned, contents) = self.cache.pinned(from)?;
             ensure!(&pinned == old, "Source cache version mismatch");
@@ -679,6 +695,7 @@ impl Mount {
             bail!(error(libc::EBADF));
         }
         let result = {
+            let _writer = n.writer.lock();
             let mut guard = n.live.lock();
             let live = guard.as_mut().ok_or_else(|| error(libc::EBADF))?;
             self.modify(n, live, size == 0, |f| f.set_len(size))
@@ -943,6 +960,7 @@ impl Filesystem for Mount {
             if fh != WRITER {
                 bail!(error(libc::EBADF));
             }
+            let _writer = n.writer.lock();
             let mut guard = n.live.lock();
             let live = guard.as_mut().ok_or_else(|| error(libc::EBADF))?;
             self.modify(&n, live, false, |f| f.write_all_at(data, offset))
