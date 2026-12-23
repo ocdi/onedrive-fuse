@@ -355,6 +355,52 @@ fn pin_offline_edit_reconnect_and_unpin() -> Result<()> {
 
 #[test]
 #[ignore = "requires /dev/fuse and fusermount3"]
+fn offline_conflict_preserves_both_versions_after_clear_and_rescue() -> Result<()> {
+    let tmp = write_back_fixture()?;
+    let root = tmp.path();
+    let state = root.join("state");
+    let remote = root.join("remote");
+    let mount = root.join("mnt");
+    let cmd = |args: &[&str]| {
+        let mut c = Command::new(BIN);
+        c.arg("--state").arg(&state).args(args);
+        c
+    };
+    assert!(
+        cmd(&["cache", "pin", "/notes", "--local"])
+            .arg(&remote)
+            .status()?
+            .success()
+    );
+    {
+        let mut c = cmd(&["mount", "--offline", "--write", "--write-back"]);
+        c.arg(&mount);
+        let _session = start_command(c, mount.clone())?;
+        fs::write(mount.join("notes"), "offline version")?;
+        fs::write(remote.join("notes"), "other device version")?;
+    }
+    assert!(status(root)?.contains("queued"));
+    assert!(
+        !cmd(&["sync", "--local"])
+            .arg(&remote)
+            .output()?
+            .status
+            .success()
+    );
+    assert!(status(root)?.contains("conflict"));
+    assert!(cmd(&["cache", "clear"]).status()?.success());
+    let rescued = root.join("rescued");
+    assert!(cmd(&["rescue", "/notes"]).arg(&rescued).status()?.success());
+    assert_eq!(fs::read(&rescued)?, b"offline version");
+    assert_eq!(fs::read(remote.join("notes"))?, b"other device version");
+    assert!(String::from_utf8(cmd(&["cache", "stats"]).output()?.stdout)?.contains("incomplete"));
+    let _session = start_with_ttl(root, false, "3600")?;
+    assert_eq!(fs::read(mount.join("notes"))?, b"other device version");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires /dev/fuse and fusermount3"]
 fn monitor_can_inspect_an_editor_file_during_write_back_fsync() -> Result<()> {
     let tmp = write_back_fixture()?;
     let root = tmp.path();

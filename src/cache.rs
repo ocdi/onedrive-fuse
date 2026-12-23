@@ -782,7 +782,7 @@ impl Cache {
     }
 
     pub fn rescue(&self, path: &str, destination: &Path) -> Result<()> {
-        let db = self.db.lock();
+        let mut db = self.db.lock();
         let e = Self::get(&db, path)?.context("Unknown file")?;
         ensure!(
             e.state != "clean" && destination.file_name().is_some(),
@@ -798,7 +798,19 @@ impl Cache {
         out.as_file().sync_all()?;
         out.persist_noclobber(destination)?;
         File::open(parent)?.sync_all()?;
-        db.execute("DELETE FROM files WHERE path=?", [path])?;
+        // Removing the journal overlay exposes the underlying remote name.
+        // It may have changed since the last listing, especially on conflict.
+        let tx = db.transaction()?;
+        tx.execute(
+            "UPDATE directories SET checked=-1 WHERE path=? AND checked>=0",
+            [split(path).0],
+        )?;
+        tx.execute(
+            "UPDATE pins SET complete=0 WHERE path='/' OR path=?1 OR instr(?1,path||'/')=1",
+            [path],
+        )?;
+        tx.execute("DELETE FROM files WHERE path=?", [path])?;
+        tx.commit()?;
         fs::remove_file(blob)?;
         Ok(())
     }
