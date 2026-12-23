@@ -228,6 +228,16 @@ fn write_back_combines_editor_saves_and_drains_on_exit() -> Result<()> {
     {
         let _session = start_cached(root)?;
         let cancelled = root.join("mnt/.cancel");
+        let details = Command::new(BIN)
+            .arg("--state")
+            .arg(root.join("state"))
+            .args(["status", "--details"])
+            .output()?;
+        let report = String::from_utf8(details.stdout)?;
+        assert!(
+            report.contains("Mounted for") && report.contains("Cached ranges:"),
+            "{report}"
+        );
         fs::write(&cancelled, "discard")?;
         fs::remove_file(&cancelled)?;
         let fd = inotify::init(CreateFlags::NONBLOCK)?;

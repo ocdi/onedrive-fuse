@@ -17,9 +17,9 @@ and cache maintenance.
 
 ## 2. Visibility and recovery
 
-- [ ] Add `status --watch`: connectivity, last successful poll, active
+- [x] Add `status --watch`: connectivity, last successful poll, active
   transfers, progress, queue depth, conflicts, retries and cache hit rates.
-- [ ] Add `cache stats` and `cache clear`. Show full files and byte ranges
+- [x] Add `cache stats` and `cache clear`. Show full files and byte ranges
   separately. Only remove clean, unpinned data.
 - [ ] Retry transient network errors and throttling with bounded backoff
   and `Retry-After`. Reconcile uncertain writes before replaying them;

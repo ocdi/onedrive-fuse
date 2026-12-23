@@ -69,6 +69,9 @@ startup later, stop the foreground mount and run `service install`.
 target/debug/onedrive-fuse --profile personal service install
 target/debug/onedrive-fuse --profile personal service status
 target/debug/onedrive-fuse --profile personal status          # unsynced files
+target/debug/onedrive-fuse --profile personal status --details
+target/debug/onedrive-fuse --profile personal status --watch  # every two seconds
+target/debug/onedrive-fuse --profile personal cache stats
 target/debug/onedrive-fuse --profile personal service restart
 target/debug/onedrive-fuse --profile personal service stop
 target/debug/onedrive-fuse --profile personal service start
@@ -259,6 +262,13 @@ interactive device code and may print file paths and Graph messages. Avoid
 redirecting all stderr to a shared log. Log files do not rotate automatically.
 
 ## Cache and sync behavior
+
+`status --details` and `status --watch` report the last Graph connection
+outcome, per-mount transfer counters, cache hits, last successful delta poll
+and unsynced edits. A private Unix socket supplies live counters. `cache stats`
+works without the mount. To reclaim disk space after unmounting, use
+`cache clear` with the same profile. It retains directory metadata and
+unsynced edits.
 
 - Complete directory listings are stored in the profile's private SQLite
   database. Graph mounts check for changes at startup and then every

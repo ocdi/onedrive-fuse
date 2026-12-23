@@ -66,7 +66,17 @@ enum Command {
         delta_interval: Option<u64>,
     },
     /// Show unsynced files without signing in, including while mounted.
-    Status,
+    Status {
+        /// Include live transfers and cache statistics.
+        #[arg(long)]
+        details: bool,
+        /// Refresh every two seconds until interrupted.
+        #[arg(long)]
+        watch: bool,
+    },
+    /// Inspect or clear the profile's cached contents.
+    #[command(subcommand)]
+    Cache(CacheCommand),
     /// Retry completed edits whose upload failed (unmount first).
     Sync(Source),
     /// Remove this profile's saved read and write credentials (unmount first).
@@ -78,6 +88,14 @@ enum Command {
         /// New local filename. Must not exist.
         destination: PathBuf,
     },
+}
+
+#[derive(Subcommand)]
+enum CacheCommand {
+    /// Show file and range usage, including while mounted.
+    Stats,
+    /// Remove only clean, unpinned contents (unmount first).
+    Clear,
 }
 
 #[derive(Args, Default)]
@@ -216,18 +234,40 @@ fn main() -> Result<()> {
     )?;
     let state = state_path(cli.state.or_else(|| settings.state.clone()), profile)?;
     let limit = u64::from(cli.cache_mib.unwrap_or(settings.cache_mib)) * 1024 * 1024;
-    if matches!(cli.command, Command::Status) {
-        let edits = match Cache::open(&state, limit) {
-            Ok(cache) => cache.pending()?,
-            Err(err) if err.downcast_ref::<std::fs::TryLockError>().is_some() => {
-                Cache::live_status(&state)?
-            }
-            Err(err) => return Err(err),
-        };
-        println!("{} unsynced file(s)", edits.len());
-        for entry in edits {
-            println!("{}\t{:?}", entry.state, entry.path);
+    if matches!(
+        cli.command,
+        Command::Status { .. } | Command::Cache(CacheCommand::Stats)
+    ) {
+        // Migrate old databases and recover interrupted edits if unmounted.
+        if let Err(e) = Cache::open(&state, limit)
+            && e.downcast_ref::<std::fs::TryLockError>().is_none()
+        {
+            return Err(e);
         }
+    }
+    if let Command::Status { details, watch } = cli.command {
+        loop {
+            let edits = Cache::live_status(&state)?;
+            if details || watch {
+                println!(
+                    "{}",
+                    onedrive_fuse::activity::read(&state)
+                        .unwrap_or_else(|_| "No live activity report".into())
+                );
+                print!("{}", Cache::stats(&state)?);
+            }
+            println!("{} unsynced file(s)", edits.len());
+            for entry in edits {
+                println!("{}\t{:?}", entry.state, entry.path);
+            }
+            if !watch {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_secs(2));
+        }
+    }
+    if matches!(cli.command, Command::Cache(CacheCommand::Stats)) {
+        print!("{}", Cache::stats(&state)?);
         return Ok(());
     }
     let cache = Cache::open(&state, limit)?;
@@ -239,7 +279,13 @@ fn main() -> Result<()> {
                 "Removed saved sign-in for this profile. Cached files and unsynced edits are unchanged."
             );
         }
-        Command::Setup | Command::Status | Command::Service(_) => unreachable!(),
+        Command::Cache(CacheCommand::Clear) => {
+            println!("Removed {} cached blobs", cache.clear_clean()?)
+        }
+        Command::Setup
+        | Command::Status { .. }
+        | Command::Service(_)
+        | Command::Cache(CacheCommand::Stats) => unreachable!(),
         Command::Rescue { path, destination } => {
             cache.rescue(&path, &destination)?;
             println!("Saved {path:?} to {destination:?}");
@@ -309,6 +355,7 @@ fn main() -> Result<()> {
                 mount.display(),
                 if write { "read/write" } else { "read-only" }
             );
+            let _activity = onedrive_fuse::activity::Server::start(&state)?;
             onedrive_fuse::shutdown::run(fs, &mount, &config)?;
         }
     }

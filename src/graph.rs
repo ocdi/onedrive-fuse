@@ -1,3 +1,4 @@
+use crate::activity;
 use crate::credentials::Credential;
 use crate::drive::{Change, DeltaPage};
 use crate::drive::{Drive, Item, Listing, Replacement, Version, check, error, split, valid_name};
@@ -406,9 +407,11 @@ fn send(operation: &'static str, request: RequestBuilder) -> Result<Response> {
     let start = Instant::now();
     let response = request
         .send()
+        .inspect_err(|_| activity::network(false))
         .inspect_err(|_| event!("graph operation={operation} transport_error"))
         .map_err(reqwest::Error::without_url)?;
     let status = response.status();
+    activity::network(true);
     event!(
         "graph operation={operation} http={} elapsed_ms={}",
         status.as_u16(),
@@ -634,7 +637,16 @@ impl Drive for Graph {
             "download",
             self.http.get(text(&row, "@microsoft.graph.downloadUrl")?),
         )?;
-        io::copy(&mut response, dest).context("Download interrupted")?;
+        let mut progress = activity::DOWNLOAD.start(item(&row)?.size);
+        let mut buf = vec![0; 256 * 1024];
+        loop {
+            let n = response.read(&mut buf).context("Download interrupted")?;
+            if n == 0 {
+                break;
+            }
+            std::io::Write::write_all(dest, &buf[..n])?;
+            progress.advance(n as u64);
+        }
         let after = self.get("verify_download", &endpoint(&self.root, path, ""))?;
         check(Some(&item(&after)?), Some(version))
     }
@@ -646,6 +658,7 @@ impl Drive for Graph {
             "Invalid range"
         );
         let end = offset + dest.len() as u64 - 1;
+        let mut progress = activity::DOWNLOAD.start(dest.len() as u64);
         let row = self.get("range_metadata", &self.by_id(&version.id))?;
         check(Some(&item(&row)?), Some(version))?;
         // Graph only supports Range on the preauthenticated download URL.
@@ -671,6 +684,7 @@ impl Drive for Graph {
             .read_exact(dest)
             .context("Incomplete OneDrive range")?;
         ensure!(response.read(&mut [0])? == 0, "Oversized OneDrive range");
+        progress.advance(dest.len() as u64);
         let after = self.get("verify_range", &endpoint(&self.root, path, ""))?;
         check(Some(&item(&after)?), Some(version))
     }
@@ -702,6 +716,7 @@ impl Drive for Graph {
         };
         let mut file = File::open(source)?;
         let size = file.metadata()?.len();
+        let mut progress = activity::UPLOAD.start(size);
         if size == 0 {
             // Upload sessions require nonempty byte ranges.
             let put = conditional(Method::PUT, "/content")?
@@ -730,6 +745,7 @@ impl Drive for Graph {
                 ),
             )?;
             let status = response.status();
+            progress.advance(end - offset);
             let data: Value = response.json().map_err(reqwest::Error::without_url)?;
             if end == size && matches!(status, StatusCode::OK | StatusCode::CREATED) {
                 return item(&data);

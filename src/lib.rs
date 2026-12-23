@@ -1,5 +1,6 @@
 #[macro_use]
 pub mod logging;
+pub mod activity;
 pub mod cache;
 pub mod credentials;
 mod delta;

@@ -1,3 +1,4 @@
+use crate::activity;
 use crate::drive::{Drive, Item, Listing, Version, error, split};
 use anyhow::{Context, Result, bail, ensure};
 use parking_lot::Mutex;
@@ -6,6 +7,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering::Relaxed;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tempfile::{NamedTempFile, TempPath};
 
@@ -170,6 +172,58 @@ impl Cache {
 
     pub fn pending(&self) -> Result<Vec<Entry>> {
         Self::list_pending(&self.db.lock())
+    }
+
+    pub fn stats(root: &Path) -> Result<String> {
+        let db = Connection::open_with_flags(
+            root.join("index.sqlite"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        let mut text = String::new();
+        for (label, table) in [
+            ("Clean full files", "files WHERE state='clean'"),
+            ("Cached ranges", "ranges"),
+        ] {
+            let (count, bytes): (i64, i64) = db.query_row(
+                &format!("SELECT count(*),coalesce(sum(size),0) FROM {table}"),
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            text.push_str(&format!("{label}: {count} ({bytes} bytes)\n"));
+        }
+        let poll: Option<String> = db
+            .query_row("SELECT datetime(checked,'unixepoch') FROM delta", [], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        let dirs: i64 = db.query_row(
+            "SELECT count(*) FROM directories WHERE checked>=0",
+            [],
+            |r| r.get(0),
+        )?;
+        text.push_str(&format!(
+            "Cached directories: {dirs}\nLast delta (UTC): {}\n",
+            poll.as_deref().unwrap_or("never")
+        ));
+        Ok(text)
+    }
+
+    pub fn clear_clean(&self) -> Result<usize> {
+        let mut db = self.db.lock();
+        let tx = db.transaction()?;
+        let blobs = tx.prepare("SELECT blob FROM files WHERE state='clean' AND pinned=0 UNION ALL SELECT blob FROM ranges")?
+            .query_map([],|row| row.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        tx.execute_batch(
+            "DELETE FROM ranges; DELETE FROM files WHERE state='clean' AND pinned=0;",
+        )?;
+        tx.commit()?;
+        for name in &blobs {
+            let path = self.blobs.join(name);
+            if path.try_exists()? {
+                fs::remove_file(path)?;
+            }
+        }
+        Ok(blobs.len())
     }
 
     /// Read a shutdown snapshot without waiting for the journal writer.
@@ -396,6 +450,7 @@ impl Cache {
             {
                 let file = OpenOptions::new().read(true).write(true).open(blob)?;
                 event!("cache hit unsynced={dirty}");
+                activity::HITS.fetch_add(1, Relaxed);
                 db.execute(
                     "UPDATE files SET touched=?, pinned=1 WHERE path=?",
                     params![now(), path],
@@ -424,6 +479,7 @@ impl Cache {
         let editing = remote.is_none() || truncate;
         event!("cache miss download={}", !editing);
         if !editing {
+            activity::MISSES.fetch_add(1, Relaxed);
             drive.download(path, version.context("Missing version")?, tmp.as_file_mut())?;
             ensure!(
                 Some(tmp.as_file().metadata()?.len()) == remote.map(|r| r.size),
@@ -512,6 +568,7 @@ impl Cache {
                             params![now(), blob],
                         )?;
                         event!("range hit offset={base} bytes={len}");
+                        activity::HITS.fetch_add(1, Relaxed);
                         return Ok(Extent {
                             start: base,
                             size: len,
@@ -536,6 +593,7 @@ impl Cache {
         let size = end - start;
         let mut bytes = vec![0; size as usize];
         event!("range miss offset={start} bytes={size}");
+        activity::MISSES.fetch_add(1, Relaxed);
         drive.read_range(path, item, start, &mut bytes)?;
         let mut tmp = NamedTempFile::new_in(&self.blobs)?;
         tmp.write_all(&bytes)?;
