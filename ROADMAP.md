@@ -6,7 +6,7 @@ and cache maintenance.
 
 ## 1. Persistent metadata and remote changes
 
-- [ ] Store complete directory listings in the profile's SQLite database.
+- [x] Store complete directory listings in the profile's SQLite database.
   Reuse them after remounting, including empty directories. Keep a time-based
   refresh path when change tracking is unavailable.
 - [ ] Poll [Graph delta](https://learn.microsoft.com/graph/api/driveitem-delta)

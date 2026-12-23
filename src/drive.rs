@@ -11,18 +11,35 @@ pub fn error(code: i32) -> anyhow::Error {
     io::Error::from_raw_os_error(code).into()
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Version {
     pub id: String,
     pub etag: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Item {
     pub version: Option<Version>,
     pub folder: bool,
     pub size: u64,
+    #[serde(with = "timestamp")]
     pub modified: SystemTime,
+}
+
+mod timestamp {
+    use chrono::{DateTime, Utc};
+    use serde::{Deserialize, Deserializer, Serializer};
+    use std::time::SystemTime;
+
+    pub fn serialize<S: Serializer>(time: &SystemTime, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&DateTime::<Utc>::from(*time).to_rfc3339())
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<SystemTime, D::Error> {
+        DateTime::parse_from_rfc3339(&String::deserialize(d)?)
+            .map(Into::into)
+            .map_err(serde::de::Error::custom)
+    }
 }
 
 impl Item {

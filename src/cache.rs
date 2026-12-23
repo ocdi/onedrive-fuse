@@ -60,8 +60,8 @@ impl Entry {
 /// serializes pinning against eviction, and never spans a network request.
 pub struct Cache {
     _lock: File,
-    db: Mutex<Connection>,
-    lookup: Mutex<Connection>,
+    pub(crate) db: Mutex<Connection>,
+    pub(crate) lookup: Mutex<Connection>,
     blobs: PathBuf,
     limit: u64,
 }
@@ -109,6 +109,7 @@ impl Cache {
         // Let those lookups read the last committed state during a save.
         db.pragma_update(None, "journal_mode", "WAL")?;
         db.pragma_update(None, "synchronous", "FULL")?;
+        crate::metadata::init(&db)?;
         event!("cache opened limit_bytes={limit}");
         db.execute_batch(
             "
@@ -650,10 +651,17 @@ impl Cache {
             })?;
         ensure!(item.size == file.metadata()?.len(), "Upload size mismatch");
         let v = item.version.as_ref().context("Missing new version")?;
-        self.db.lock().execute(
+        let mut db = self.db.lock();
+        let tx = db.transaction()?;
+        tx.execute(
             "UPDATE files SET state='clean',id=?,etag=?,size=?,touched=? WHERE path=?",
             params![v.id, v.etag, i64::try_from(item.size)?, now(), path],
         )?;
+        tx.execute(
+            "UPDATE directories SET checked=-1 WHERE path=?",
+            [split(path).0],
+        )?;
+        tx.commit()?;
         event!("upload committed");
         Ok(item)
     }

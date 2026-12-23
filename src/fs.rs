@@ -175,6 +175,7 @@ impl Mount {
             })?;
             if let Some((_, listing)) = parent.listing.lock().as_mut() {
                 listing.insert(name.into(), item);
+                cache.store_directory(dir, listing)?;
             }
             drop(live);
             cache.evict()
@@ -225,9 +226,23 @@ impl Mount {
             .as_ref()
             .is_none_or(|(when, _)| when.elapsed() >= self.ttl)
         {
-            let items = self.drive.list(&dir.path)?;
-            event!("directory refreshed entries={}", items.len());
-            *cached = Some((Instant::now(), items));
+            if cached.is_none()
+                && !self.ttl.is_zero()
+                && let Some((age, items)) = self.cache.directory(&dir.path, self.ttl)?
+            {
+                event!("directory disk hit entries={}", items.len());
+                *cached = Some((
+                    Instant::now().checked_sub(age).unwrap_or_else(Instant::now),
+                    items,
+                ));
+            } else {
+                let items = self.drive.list(&dir.path)?;
+                if !self.ttl.is_zero() {
+                    self.cache.store_directory(&dir.path, &items)?;
+                }
+                event!("directory refreshed entries={}", items.len());
+                *cached = Some((Instant::now(), items));
+            }
         }
         Ok(f(&cached.as_ref().unwrap().1))
     }
@@ -630,6 +645,8 @@ impl Mount {
         } else {
             None
         };
+        self.cache.invalidate(from)?;
+        self.cache.invalidate(to)?;
         let moved = self.drive.rename(
             from,
             to,
@@ -680,6 +697,7 @@ impl Mount {
             bail!(error(libc::EISDIR));
         }
         let version = item.version.as_ref().context("Missing file version")?;
+        self.cache.invalidate(&n.path)?;
         let removed = self.drive.remove_file(&n.path, version);
         *self.parent(n).listing.lock() = None;
         removed?;
@@ -890,6 +908,7 @@ impl Filesystem for Mount {
             if self.lookup_item(&n)?.is_some() {
                 bail!(error(libc::EEXIST));
             }
+            self.cache.invalidate(&n.path)?;
             self.drive.mkdir(&n.path)?;
             *self.parent(&n).listing.lock() = None;
             self.attr(&n)
