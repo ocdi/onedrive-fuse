@@ -1,3 +1,5 @@
+mod mountpoint;
+
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Parser, Subcommand};
 use fuser::{Config, MountOption};
@@ -187,20 +189,14 @@ fn main() -> Result<()> {
             write,
             ttl,
         } => {
-            let mount = mountpoint
-                .canonicalize()
-                .context("Create the empty mount directory first")?;
+            let mount = mountpoint::prepare(&mountpoint)?;
             separate(&state, &mount)?;
-            ensure!(
-                mount.read_dir()?.next().is_none(),
-                "Mount directory must be empty"
-            );
             let drive = source.connect(&state, Some(&mount), write)?;
             let fs = Mount::new(drive, cache, write, Duration::from_secs(ttl))?;
             let mut config = Config::default();
             config.n_threads = Some(8);
             config.mount_options = vec![
-                MountOption::FSName("onedrive-fuse".into()),
+                MountOption::FSName(mountpoint::NAME.into()),
                 MountOption::NoDev,
                 MountOption::NoSuid,
                 MountOption::NoExec,
@@ -211,12 +207,22 @@ fn main() -> Result<()> {
                     MountOption::RO
                 },
             ];
+            // Authentication can take minutes. Check again before covering the directory.
+            mountpoint::check_empty(&mount)?;
             eprintln!(
                 "Mounting {} ({})",
                 mount.display(),
                 if write { "read/write" } else { "read-only" }
             );
-            fuser::mount(fs, mount, &config)?;
+            let mut session = fuser::Session::new(fs, mount, &config)?;
+            let mut unmount = session.unmount_callable();
+            // ctrlc runs this callback on a dedicated thread, outside the signal handler.
+            ctrlc::set_handler(move || {
+                if let Err(e) = unmount.unmount() {
+                    eprintln!("Could not unmount OneDrive: {e}");
+                }
+            })?;
+            session.run()?;
         }
     }
     Ok(())

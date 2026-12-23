@@ -77,7 +77,13 @@ fn start(root: &Path, write: bool) -> Result<Session> {
         mount,
     };
     let start = Instant::now();
-    while !session.mount.join("notes").try_exists()? {
+    loop {
+        match session.mount.join("notes").try_exists() {
+            Ok(true) => break,
+            Ok(false) => {}
+            Err(e) if e.raw_os_error() == Some(libc::ENOTCONN) => {}
+            Err(e) => return Err(e.into()),
+        }
         ensure!(
             session.child.try_wait()?.is_none(),
             "Mount exited at startup"
@@ -86,6 +92,73 @@ fn start(root: &Path, write: bool) -> Result<Session> {
         std::thread::sleep(Duration::from_millis(20));
     }
     Ok(session)
+}
+
+#[test]
+#[ignore = "requires /dev/fuse and fusermount3"]
+fn restart_disconnected_mount() -> Result<()> {
+    let tmp = tempfile::Builder::new().prefix("restart test ").tempdir()?;
+    let root = tmp.path();
+    let mount = root.join("mnt");
+    fs::create_dir(&mount)?;
+    fs::create_dir(root.join("remote"))?;
+    fs::write(root.join("remote/notes"), "test")?;
+    let mut first = start(root, false)?;
+    first.child.kill()?;
+    first.child.wait()?;
+    assert_eq!(
+        mount
+            .read_dir()
+            .and_then(|mut entries| entries.next().transpose())
+            .unwrap_err()
+            .raw_os_error(),
+        Some(libc::ENOTCONN)
+    );
+    let _session = start(root, false).inspect_err(|_| {
+        let _ = Command::new("fusermount3").arg("-uz").arg(&mount).status();
+    })?;
+    assert_eq!(fs::read_to_string(mount.join("notes"))?, "test");
+
+    // A second client with a different state directory must not detach it.
+    let second = Command::new(BIN)
+        .arg("--state")
+        .arg(root.join("second"))
+        .arg("mount")
+        .arg(&mount)
+        .arg("--local")
+        .arg(root.join("remote"))
+        .output()?;
+    assert!(!second.status.success());
+    assert!(String::from_utf8_lossy(&second.stderr).contains("Already mounted"));
+    assert_eq!(fs::read_to_string(mount.join("notes"))?, "test");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires /dev/fuse and fusermount3"]
+fn interrupt_unmounts_before_exiting() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    fs::create_dir(root.join("mnt"))?;
+    fs::create_dir(root.join("remote"))?;
+    fs::write(root.join("remote/notes"), "test")?;
+    let mut session = start(root, false)?;
+    let result = Command::new("kill")
+        .arg("-INT")
+        .arg(session.child.id().to_string())
+        .status()?;
+    assert!(result.success());
+    let start = Instant::now();
+    while session.child.try_wait()?.is_none() {
+        ensure!(
+            start.elapsed() < Duration::from_secs(5),
+            "Signal did not shut down client"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(session.child.wait()?.success());
+    assert!(!session.mount.join("notes").try_exists()?);
+    Ok(())
 }
 
 #[test]

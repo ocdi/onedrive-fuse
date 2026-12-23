@@ -72,6 +72,16 @@ terminal, inspect `$HOME/OneDriveMount` and unmount when done:
 fusermount3 -u "$HOME/OneDriveMount"
 ```
 
+Close open files before unmounting. The foreground client also handles
+Ctrl+C, SIGTERM and SIGHUP by asking FUSE to unmount. A crash or `SIGKILL`
+can leave a disconnected mount (`Transport endpoint is not connected`,
+error 107). Run the mount command again with the same directory. The
+client checks `/proc/self/mountinfo` and detaches a disconnected
+`onedrive-fuse` mount only if it belongs to your user and matches the
+directory exactly. It refuses to mount over an active mount or another
+filesystem. Reopen any file manager tabs or terminals still referring
+to the disconnected directory.
+
 Omit `--folder` to mount the whole default drive. Add `--write` to enable
 uploads. The folder option limits what appears in the mount; the delegated
 Graph permission covers the user's files. This client uses the global Microsoft

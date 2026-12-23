@@ -9,6 +9,7 @@ description = "On-demand Linux filesystem for Microsoft OneDrive"
 anyhow = "1"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 clap = { version = "4", features = ["derive", "env"] }
+ctrlc = { version = "3.5", features = ["termination"] }
 fuser = "0.23"
 keyring = { version = "3.6", features = ["sync-secret-service", "crypto-rust", "vendored"] }
 libc = "0.2"
