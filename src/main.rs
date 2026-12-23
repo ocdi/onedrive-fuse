@@ -107,6 +107,21 @@ enum Command {
         /// Absolute destination path inside the mount (unmount first).
         path: String,
     },
+    /// Resolve one file conflict on a running online write-back mount.
+    Resolve {
+        /// Mount-relative path shown by status (the destination for a move).
+        path: String,
+        /// Create a numbered sibling, leaving the other version untouched.
+        #[arg(
+            long,
+            required_unless_present = "overwrite",
+            conflicts_with = "overwrite"
+        )]
+        keep_both: bool,
+        /// Replace only the version currently at this path.
+        #[arg(long)]
+        overwrite: bool,
+    },
     /// Remove this profile's saved read and write credentials (unmount first).
     Logout,
     /// Save an unsynced file outside the cache and remove it from the queue.
@@ -307,6 +322,44 @@ fn main() -> Result<()> {
             .or(settings.log_file.as_deref().filter(|_| use_log)),
     )?;
     let state = state_path(cli.state.or_else(|| settings.state.clone()), profile)?;
+    if let Command::Resolve {
+        path, overwrite, ..
+    } = cli.command
+    {
+        use onedrive_fuse::conflict_protocol::{Choice, Reply, Request, send};
+        let Reply::Review { files, .. } = send(&state, &Request::Review)? else {
+            anyhow::bail!("Could not check the current OneDrive versions");
+        };
+        let file = files
+            .into_iter()
+            .find(|file| file.path == path)
+            .context("No resolvable conflict at this path. Check status and the recovery guide.")?;
+        let (choice, dest) = if overwrite {
+            ensure!(file.overwrite_size.is_some(), "No safe overwrite target");
+            (Choice::Overwrite, path)
+        } else {
+            (Choice::KeepBoth, file.alternative)
+        };
+        let reply = send(
+            &state,
+            &Request::Apply {
+                tickets: vec![file.ticket],
+                choice,
+            },
+        )?;
+        ensure!(
+            matches!(
+                reply,
+                Reply::Applied {
+                    queued: 1,
+                    skipped: 0
+                }
+            ),
+            "Conflict changed or file still open; check status"
+        );
+        println!("Queued {dest:?}. Check status to confirm sync.");
+        return Ok(());
+    }
     let limit = u64::from(cli.cache_mib.unwrap_or(settings.cache_mib)) * 1024 * 1024;
     if matches!(
         cli.command,
@@ -382,6 +435,7 @@ fn main() -> Result<()> {
         | Command::Status { .. }
         | Command::Service(_)
         | Command::Cache(CacheCommand::Stats) => unreachable!(),
+        Command::Resolve { .. } => unreachable!(),
         Command::CancelMove { path } => cache.cancel_move(&path)?,
         Command::Rescue { path, destination } => {
             cache.rescue(&path, &destination)?;

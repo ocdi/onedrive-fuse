@@ -14,6 +14,8 @@ use std::os::unix::fs::FileExt;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
+mod conflicts;
+
 const TTL: Duration = Duration::from_secs(1);
 const DIRECT: FopenFlags = FopenFlags::FOPEN_DIRECT_IO;
 const WRITER: FileHandle = FileHandle(1);
@@ -118,6 +120,8 @@ pub struct Mount {
     local: Overlay,
     delta: Option<crate::delta::Worker>,
     pub(crate) notifier: Arc<std::sync::OnceLock<Notifier>>,
+    // Stop accepting decisions before the write-back workers drain.
+    conflicts: Option<conflicts::Server>,
     uploads: Option<WriteBack>,
     drive: Arc<dyn Drive>,
     pub(crate) cache: Arc<Cache>,
@@ -145,6 +149,7 @@ impl Mount {
             local: Overlay::load(&cache, Rules::new(Vec::new(), None)?)?,
             delta: None,
             notifier: Arc::default(),
+            conflicts: None,
             uploads: None,
             shutdown: None,
             drive: drive.into(),
@@ -252,7 +257,7 @@ impl Mount {
                 // Both names remain reserved by the journal. No FUSE or
                 // listing lock is held across the conditional remote move.
                 drop(names);
-                let (source, moved, confirmed) = cache.transfer_move(&*drive, path, false)?;
+                let (source, old, moved, confirmed) = cache.transfer_move(&*drive, path, false)?;
                 let guard = namespace.write();
                 let (src_dir, src_name) = split(&source);
                 let (src, dst, node) = {
@@ -268,7 +273,7 @@ impl Mount {
                     .commit_move(path, &moved, confirmed)
                     .inspect_err(|err| cache.move_failed(path, err))?;
                 if let Some((_, listing)) = src.listing.lock().as_mut() {
-                    crate::moves::remove_source(listing, src_name, &moved);
+                    crate::moves::remove_source(listing, src_name, &old);
                 }
                 if let Some((_, listing)) = dst.listing.lock().as_mut() {
                     listing.insert(name.into(), moved.clone());
@@ -316,6 +321,7 @@ impl Mount {
             drop(live);
             cache.evict()
         })?);
+        self.conflicts = Some(conflicts::Server::start(&self)?);
         event!("write-back enabled");
         Ok(self)
     }

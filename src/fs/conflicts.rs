@@ -1,0 +1,384 @@
+//! Only the mounted client may retarget journal rows and inodes. Review
+//! refreshes each affected remote directory once, outside FUSE locks. The
+//! caller gets one-use tickets, never a way to submit a path or an eTag.
+use super::{Index, Mount};
+use crate::{
+    cache::Cache,
+    conflict_protocol::{Choice, Conflict, Reply, Request, socket},
+    drive::{Drive, Item, Listing, Version, split},
+};
+use anyhow::{Context, Result, ensure};
+use parking_lot::{Mutex, RwLock};
+use rusqlite::params;
+use std::{
+    collections::{HashMap, HashSet},
+    fs::{self, File},
+    io::{Read, Write},
+    os::unix::{fs::FileTypeExt, net::UnixListener},
+    path::Path,
+    sync::{Arc, mpsc},
+    thread,
+    time::Duration,
+};
+
+pub(super) struct Server {
+    dir: File,
+    stop: Option<mpsc::Sender<()>>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+
+impl Server {
+    pub(super) fn start(mount: &Mount) -> Result<Self> {
+        let dir = File::open(
+            mount
+                .cache
+                .blobs
+                .parent()
+                .context("Missing state directory")?,
+        )?;
+        let path = socket(&dir);
+        if let Ok(meta) = path.symlink_metadata() {
+            ensure!(
+                meta.file_type().is_socket(),
+                "Unexpected conflict socket path"
+            );
+            fs::remove_file(&path)?;
+        }
+        // Cache::open already checked that the directory is private (0700).
+        let listener = UnixListener::bind(path)?;
+        listener.set_nonblocking(true)?;
+        let (tx, rx) = mpsc::channel();
+        let schedule = mount.uploads.as_ref().unwrap().rescheduler();
+        let mut review = Review {
+            cache: mount.cache.clone(),
+            drive: mount.drive.clone(),
+            index: mount.index.clone(),
+            namespace: mount.namespace.clone(),
+            notifier: mount.notifier.clone(),
+            tickets: HashMap::new(),
+        };
+        let worker = thread::Builder::new()
+            .name("onedrive-conflicts".into())
+            .spawn(move || {
+                while matches!(
+                    rx.recv_timeout(Duration::from_millis(100)),
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                ) {
+                    let Ok((mut stream, _)) = listener.accept() else {
+                        continue;
+                    };
+                    if !rustix::net::sockopt::socket_peercred(&stream)
+                        .is_ok_and(|owner| owner.uid == rustix::process::getuid())
+                    {
+                        continue;
+                    }
+                    let mut handle = || -> Result<Reply> {
+                        stream.set_read_timeout(Some(Duration::from_secs(3)))?;
+                        stream.set_write_timeout(Some(Duration::from_secs(3)))?;
+                        let mut bytes = Vec::new();
+                        (&stream).take(1024 * 1024).read_to_end(&mut bytes)?;
+                        match serde_json::from_slice(&bytes)? {
+                            Request::Review => review.load(),
+                            Request::Apply { tickets, choice } => {
+                                let mut queued = 0;
+                                for ticket in &tickets {
+                                    if let Some(job) = review.tickets.remove(ticket)
+                                        && let Ok(path) = review.apply(job, choice)
+                                    {
+                                        schedule(&path);
+                                        queued += 1;
+                                    }
+                                }
+                                Ok(Reply::Applied {
+                                    queued,
+                                    skipped: tickets.len() - queued,
+                                })
+                            }
+                        }
+                    };
+                    let reply = handle().unwrap_or_else(|_| {
+                        event!("conflict review failed");
+                        Reply::Failed
+                    });
+                    if let Ok(bytes) = serde_json::to_vec(&reply) {
+                        let _ = stream.write_all(&bytes);
+                    }
+                }
+            })?;
+        Ok(Self {
+            dir,
+            stop: Some(tx),
+            worker: Some(worker),
+        })
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.stop.take();
+        let _ = self.worker.take().unwrap().join();
+        let _ = fs::remove_file(socket(&self.dir));
+    }
+}
+
+struct Review {
+    cache: Arc<Cache>,
+    drive: Arc<dyn Drive>,
+    index: Arc<Mutex<Index>>,
+    namespace: Arc<RwLock<()>>,
+    notifier: Arc<std::sync::OnceLock<fuser::Notifier>>,
+    tickets: HashMap<String, Job>,
+}
+
+struct Job {
+    path: String,
+    alternative: String,
+    target: Option<Version>,
+    moving: Option<Version>,
+}
+
+fn sibling(name: &str, used: &mut HashSet<String>) -> String {
+    let stem = Path::new(name).file_stem().unwrap().to_str().unwrap();
+    let ext = &name[stem.len()..];
+    for n in 2.. {
+        let mut base = stem.to_owned();
+        let suffix = format!(" ({n}){ext}");
+        if suffix.len() >= 255 {
+            return sibling("file", used);
+        }
+        while base.len() + suffix.len() > 255 {
+            base.pop();
+        }
+        let candidate = format!("{base}{suffix}");
+        if used.insert(candidate.to_lowercase()) {
+            return candidate;
+        }
+    }
+    unreachable!()
+}
+
+impl Review {
+    fn load(&mut self) -> Result<Reply> {
+        self.tickets.clear();
+        let cache = &self.cache;
+        let mut manual = cache
+            .pending_folders()?
+            .iter()
+            .filter(|(_, s)| s == "conflict")
+            .count();
+        let mut entries = Vec::new();
+        for file in cache.pending()? {
+            if file.state == "conflict" {
+                let size = cache.blobs.join(file.blob).metadata()?.len();
+                entries.push((file.path, size, None));
+            } else if file.state == "interrupted" {
+                manual += 1;
+            }
+        }
+        for job in cache
+            .pending_moves()?
+            .into_iter()
+            .filter(|m| m.state == "conflict")
+        {
+            let (bytes, parent): (Vec<u8>, Option<String>) = cache.lookup.lock().query_row(
+                "SELECT item,parent_id FROM pending_moves WHERE path=?",
+                [&job.path],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            let item: Item = serde_json::from_slice(&bytes)?;
+            let version = item.version.context("Missing move version")?;
+            entries.push((job.path, item.size, Some((job.source, version, parent))));
+        }
+        let nonce: String =
+            cache
+                .lookup
+                .lock()
+                .query_row("SELECT hex(randomblob(16))", [], |r| r.get(0))?;
+        let mut files = Vec::new();
+        let mut directories = HashMap::<String, Listing>::new();
+        let mut reserved = HashMap::<String, HashSet<String>>::new();
+        for (path, size, origin) in entries {
+            let (parent, name) = split(&path);
+            let mut source = None;
+            let mut moving = None;
+            let mut complete = true;
+            if let Some((from, version, parent_id)) = origin {
+                // Never offer a destructive choice for a stale move source
+                // or a parent that was replaced by another device.
+                if let Some(id) = parent_id {
+                    let (dir, child) = split(parent);
+                    if !self
+                        .list(&mut directories, dir)?
+                        .get(child)
+                        .filter(|item| item.folder)
+                        .and_then(|item| item.version.as_ref())
+                        .is_some_and(|v| v.id == id)
+                    {
+                        manual += 1;
+                        continue;
+                    }
+                }
+                let (dir, child) = split(&from);
+                if self
+                    .list(&mut directories, dir)?
+                    .get(child)
+                    .and_then(|item| item.version.as_ref())
+                    != Some(&version)
+                {
+                    manual += 1;
+                    continue;
+                }
+                complete = cache.lookup.lock().query_row(
+                    "SELECT EXISTS(SELECT 1 FROM files WHERE path=? AND id=? AND etag=? AND size=? AND state='clean')",
+                    params![path, version.id, version.etag, i64::try_from(size)?], |r| r.get(0))?;
+                source = Some(cache.relative(&from)?.to_owned());
+                moving = Some(version);
+            }
+            let listing = self.list(&mut directories, parent)?;
+            let target = listing
+                .get(name)
+                .filter(|item| !item.folder && complete)
+                .filter(|item| {
+                    item.version
+                        .as_ref()
+                        .is_some_and(|v| moving.as_ref().is_none_or(|m| v.id != m.id))
+                });
+            if !reserved.contains_key(parent) {
+                let mut local = listing.clone();
+                cache.overlay(parent, &mut local)?;
+                reserved.insert(
+                    parent.into(),
+                    listing
+                        .keys()
+                        .chain(local.keys())
+                        .map(|s| s.to_lowercase())
+                        .collect(),
+                );
+            }
+            let other = sibling(name, reserved.get_mut(parent).unwrap());
+            let alternative = format!("{}/{other}", parent.trim_end_matches('/'));
+            let ticket = format!("{nonce}:{}", files.len());
+            files.push(Conflict {
+                ticket: ticket.clone(),
+                path: cache.relative(&path)?.into(),
+                size,
+                source,
+                alternative: cache.relative(&alternative)?.into(),
+                overwrite_size: target.map(|i| i.size),
+            });
+            self.tickets.insert(
+                ticket,
+                Job {
+                    path,
+                    alternative,
+                    moving,
+                    target: target.and_then(|i| i.version.clone()),
+                },
+            );
+        }
+        Ok(Reply::Review { files, manual })
+    }
+
+    fn list<'a>(&self, dirs: &'a mut HashMap<String, Listing>, dir: &str) -> Result<&'a Listing> {
+        if !dirs.contains_key(dir) {
+            dirs.insert(dir.into(), self.drive.list(self.cache.relative(dir)?)?);
+        }
+        Ok(&dirs[dir])
+    }
+
+    fn apply(&self, job: Job, choice: Choice) -> Result<String> {
+        let names = self.namespace.write();
+        let cache = &self.cache;
+        let path = &job.path;
+        let (dir, _) = split(path);
+        let (dest, target) = match choice {
+            Choice::Overwrite => (path, Some(job.target.context("No safe target")?)),
+            Choice::KeepBoth => (&job.alternative, None),
+        };
+        let mut index = self.index.lock();
+        for key in [path, dest] {
+            ensure!(
+                !index
+                    .paths
+                    .get(key)
+                    .is_some_and(|node| node.live.lock().is_some()),
+                "File still open"
+            );
+        }
+        if dest != path {
+            cache.require_clean(dest)?;
+            ensure!(index.open_descendant(dest).is_none(), "Destination in use");
+            ensure!(
+                !index.paths.get(dir).is_some_and(|node| {
+                    node.listing
+                        .lock()
+                        .as_ref()
+                        .is_some_and(|(_, listing)| listing.contains_key(split(dest).1))
+                }),
+                "New occupant at the destination"
+            );
+            ensure!(
+                !cache.lookup.lock().query_row(
+                    "SELECT EXISTS(SELECT 1 FROM local_dirs WHERE path=?)",
+                    [dest],
+                    |r| r.get::<_, bool>(0)
+                )?,
+                "Local directory exists"
+            );
+            cache.discard(dest)?;
+        }
+        let mut db = cache.db.lock();
+        let tx = db.transaction()?;
+        let n = if let Some(version) = job.moving {
+            let n = tx.execute(
+                "UPDATE pending_moves SET path=?,replacement=?,state='queued'
+                 WHERE path=? AND state='conflict'",
+                params![
+                    dest,
+                    target.as_ref().map(serde_json::to_vec).transpose()?,
+                    path
+                ],
+            )?;
+            Cache::rekey(&tx, path, dest, &version, &version)?;
+            n
+        } else {
+            tx.execute(
+                "UPDATE files SET path=?,id=?,etag=?,state='queued'
+                 WHERE path=? AND state='conflict'",
+                params![
+                    dest,
+                    target.as_ref().map(|v| &v.id),
+                    target.as_ref().map(|v| &v.etag),
+                    path
+                ],
+            )?
+        };
+        ensure!(n == 1, "Conflict changed during review");
+        if dest != path {
+            tx.execute("UPDATE directories SET checked=-2 WHERE path=?", [dir])?;
+        }
+        tx.commit()?;
+        drop(db);
+        if dest != path {
+            let parent = index.register(dir.into());
+            let old = index.register(path.clone());
+            index.relocate(dest, None);
+            index.relocate(path, Some(dest));
+            *parent.listing.lock() = None;
+            drop(index);
+            drop(names);
+            // This rename came from the tray, outside a kernel rename
+            // request. Drop both dentries before returning the decision,
+            // otherwise opening the original name can read the sibling.
+            if let Some(notify) = self.notifier.get() {
+                for key in [path, dest] {
+                    let _ = notify.inval_entry(parent.ino, std::ffi::OsStr::new(split(key).1));
+                }
+                let _ = notify.inval_inode(old.ino, -1, 0);
+                let _ = notify.inval_inode(parent.ino, -1, 0);
+            }
+        }
+        event!("conflict decision queued choice={choice:?}");
+        Ok(dest.clone())
+    }
+}

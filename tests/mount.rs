@@ -184,6 +184,19 @@ fn status(root: &Path) -> Result<String> {
     Ok(String::from_utf8(out.stdout)?)
 }
 
+fn wait_status(root: &Path, text: &str, count: usize) -> Result<()> {
+    let start = Instant::now();
+    while status(root)?.matches(text).count() != count {
+        ensure!(
+            start.elapsed().as_secs() < 8,
+            "Expected {count} × {text}: {}",
+            status(root)?
+        );
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    Ok(())
+}
+
 fn write_back_fixture() -> Result<tempfile::TempDir> {
     let tmp = tempfile::tempdir()?;
     fs::create_dir(tmp.path().join("mnt"))?;
@@ -206,19 +219,7 @@ fn move_into_new_folder_queues_and_preserves_unseen_files() -> Result<()> {
     fs::rename(&notes, m.join("new/inner/notes"))?;
     assert!(!notes.exists());
     assert_eq!(m.join("new/inner/notes").metadata()?.ino(), ino);
-    let wait = |text: &str| -> Result<()> {
-        let start = Instant::now();
-        while !status(root)?.contains(text) {
-            ensure!(
-                start.elapsed().as_secs() < 5,
-                "Missing {text}: {}",
-                status(root)?
-            );
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        Ok(())
-    };
-    wait("0 unsynced file(s)")?;
+    wait_status(root, "0 unsynced file(s)", 1)?;
     assert_eq!(fs::read(remote.join("new/inner/notes"))?, b"before");
     let entries = fs::read_dir(&m)?.collect::<std::io::Result<Vec<_>>>()?;
     assert_eq!(entries.len(), 1);
@@ -230,12 +231,138 @@ fn move_into_new_folder_queues_and_preserves_unseen_files() -> Result<()> {
     fs::write(remote.join("merge/notes"), b"theirs")?;
     fs::create_dir(m.join("merge"))?;
     fs::rename(m.join("new/inner/notes"), m.join("merge/notes"))?;
-    wait("move-conflict")?;
+    wait_status(root, "move-conflict", 1)?;
     assert_eq!(fs::read(m.join("merge/notes"))?, b"before");
     assert_eq!(fs::read(remote.join("merge/notes"))?, b"theirs");
     assert_eq!(fs::read(remote.join("new/inner/notes"))?, b"before");
     assert!(!m.join("new/inner/notes").exists());
     assert_eq!(fs::read_dir(root.join("state/files"))?.count(), 1);
+    let result = client(root)
+        .arg("--state")
+        .arg(root.join("state"))
+        .args(["resolve", "/merge/notes", "--keep-both"])
+        .output()?;
+    ensure!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    wait_status(root, "0 unsynced file(s)", 1)?;
+    assert_eq!(fs::read(m.join("merge/notes"))?, b"theirs");
+    assert_eq!(fs::read(m.join("merge/notes (2)"))?, b"before");
+    assert!(!remote.join("new/inner/notes").exists());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires /dev/fuse and fusermount3"]
+fn review_is_scoped_to_current_conflicts_and_overwrite_checks_the_reviewed_version() -> Result<()> {
+    use onedrive_fuse::conflict_protocol::{Choice, Reply, Request, send};
+    let tmp = write_back_fixture()?;
+    let root = tmp.path();
+    let remote = root.join("remote");
+    let m = root.join("mnt");
+    let state = root.join("state");
+    fs::create_dir(remote.join("to"))?;
+    for name in ["a.txt", "b.txt", "c.txt"] {
+        fs::write(remote.join(name), "ours")?;
+    }
+    let _session = start_cached(root)?;
+    assert_eq!(fs::read_dir(m.join("to"))?.count(), 0);
+    let collide = |name: &str| -> Result<()> {
+        fs::write(remote.join("to").join(name), "theirs")?;
+        fs::rename(m.join(name), m.join("to").join(name))?;
+        Ok(())
+    };
+    collide("a.txt")?;
+    collide("b.txt")?;
+    wait_status(root, "move-conflict", 2)?;
+    let review = || -> Result<_> {
+        let Reply::Review { files, manual: 0 } = send(&state, &Request::Review)? else {
+            anyhow::bail!("Missing review")
+        };
+        Ok(files)
+    };
+    let files = review()?;
+    assert_eq!(files.len(), 2);
+    assert!(files.iter().all(|file| file.overwrite_size == Some(6)));
+    fs::write(remote.join("to/b.txt"), "newer")?;
+    collide("c.txt")?;
+    wait_status(root, "move-conflict", 3)?;
+    let request = Request::Apply {
+        tickets: files.into_iter().map(|file| file.ticket).collect(),
+        choice: Choice::Overwrite,
+    };
+    assert!(matches!(
+        send(&state, &request)?,
+        Reply::Applied {
+            queued: 2,
+            skipped: 0
+        }
+    ));
+    assert!(matches!(
+        send(&state, &request)?,
+        Reply::Applied {
+            queued: 0,
+            skipped: 2
+        }
+    ));
+    wait_status(root, "move-conflict", 2)?;
+    assert_eq!(fs::read(remote.join("to/a.txt"))?, b"ours");
+    assert!(!remote.join("a.txt").exists());
+    assert_eq!(fs::read(remote.join("to/b.txt"))?, b"newer");
+    assert_eq!(fs::read(remote.join("to/c.txt"))?, b"theirs");
+    fs::write(remote.join("to/b (2).txt"), "third")?;
+    let files = review()?;
+    assert_eq!(files.len(), 2);
+    assert!(files.iter().any(|f| f.alternative == "/to/b (3).txt"));
+    let request = Request::Apply {
+        tickets: files.into_iter().map(|file| file.ticket).collect(),
+        choice: Choice::KeepBoth,
+    };
+    assert!(matches!(
+        send(&state, &request)?,
+        Reply::Applied {
+            queued: 2,
+            skipped: 0
+        }
+    ));
+    wait_status(root, "0 unsynced file(s)", 1)?;
+    assert_eq!(fs::read(remote.join("to/b (3).txt"))?, b"ours");
+    assert_eq!(fs::read(remote.join("to/c (2).txt"))?, b"ours");
+    assert_eq!(fs::read(remote.join("to/b (2).txt"))?, b"third");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires /dev/fuse and fusermount3"]
+fn resolving_edit_conflicts_keeps_both_or_overwrites_only_the_selected_file() -> Result<()> {
+    let tmp = write_back_fixture()?;
+    let root = tmp.path();
+    let remote = root.join("remote");
+    let m = root.join("mnt");
+    let _session = start_cached(root)?;
+    for name in ["one.txt", "two.txt"] {
+        fs::write(m.join(name), "local")?;
+        fs::write(remote.join(name), "theirs")?;
+    }
+    wait_status(root, "conflict", 2)?;
+    for (name, action) in [("/one.txt", "--keep-both"), ("/two.txt", "--overwrite")] {
+        let result = client(root)
+            .arg("--state")
+            .arg(root.join("state"))
+            .args(["resolve", name, action])
+            .output()?;
+        ensure!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+    wait_status(root, "0 unsynced file(s)", 1)?;
+    assert_eq!(fs::read(remote.join("one.txt"))?, b"theirs");
+    assert_eq!(fs::read(remote.join("one (2).txt"))?, b"local");
+    assert_eq!(fs::read(remote.join("two.txt"))?, b"local");
     Ok(())
 }
 

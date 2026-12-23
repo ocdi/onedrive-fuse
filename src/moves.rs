@@ -2,7 +2,7 @@
 //! until a conditional, non-replacing rename is confirmed. No file upload.
 use crate::{
     cache::Cache,
-    drive::{Drive, Item, Listing, error, split},
+    drive::{Drive, Item, Listing, Replacement, Version, error, split},
     scope,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -14,12 +14,15 @@ pub(crate) fn init(db: &Connection) -> Result<()> {
         "CREATE TABLE IF NOT EXISTS pending_moves (
             path TEXT PRIMARY KEY, source TEXT NOT NULL UNIQUE,
             parent TEXT NOT NULL, source_parent TEXT NOT NULL,
-            item BLOB NOT NULL, parent_id TEXT, state TEXT NOT NULL
+            item BLOB NOT NULL, parent_id TEXT, state TEXT NOT NULL, replacement BLOB
         );
         CREATE INDEX IF NOT EXISTS move_destination ON pending_moves(parent);
         CREATE INDEX IF NOT EXISTS move_origin ON pending_moves(source_parent);
         UPDATE pending_moves SET state='pending' WHERE state='moving';",
     )?;
+    if !db.column_exists(None, "pending_moves", "replacement")? {
+        db.execute("ALTER TABLE pending_moves ADD COLUMN replacement BLOB", [])?;
+    }
     Ok(())
 }
 
@@ -121,7 +124,7 @@ impl Cache {
         let mut db = self.db.lock();
         let tx = db.transaction()?;
         tx.execute(
-            "INSERT INTO pending_moves VALUES(?,?,?,?,?,?,'queued')",
+            "INSERT INTO pending_moves VALUES(?,?,?,?,?,?,'queued',NULL)",
             params![to, from, dst, src, serde_json::to_vec(item)?, parent_id],
         )?;
         Self::rekey(&tx, from, to, version, version)?;
@@ -137,14 +140,22 @@ impl Cache {
         drive: &dyn Drive,
         path: &str,
         manual: bool,
-    ) -> Result<(String, Item, bool)> {
+    ) -> Result<(String, Version, Item, bool)> {
         self.require_parent(path)?;
-        let (from, bytes, parent_id, state): (String, Vec<u8>, Option<String>, String) = {
+        let (from, bytes, parent_id, state, replacement) = {
             let db = self.db.lock();
             let row = db.query_row(
-                "SELECT source,item,parent_id,state FROM pending_moves WHERE path=?",
+                "SELECT source,item,parent_id,state,replacement FROM pending_moves WHERE path=?",
                 [path],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_, String>(3)?)),
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, Vec<u8>>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, Option<Vec<u8>>>(4)?,
+                    ))
+                },
             )?;
             ensure!(row.3 == "queued" || manual, "Review pending move with sync");
             db.execute(
@@ -165,19 +176,55 @@ impl Cache {
                     }
                     // The server may have edited the item again since the
                     // lost response. Don't give cached bytes its new eTag.
-                    return Ok((from, found, false));
+                    return Ok((from, v, found, false));
                 }
             }
             ensure!(
                 split(to).0 == "/" || parent_id.is_some(),
                 "Missing move parent"
             );
-            let moved = drive.move_file(self.relative(&from)?, to, &v, parent_id.as_deref())?;
+            let src = self.relative(&from)?;
+            if let Some(bytes) = replacement {
+                // A PATCH cannot check both eTags. Reuse the conditional
+                // replace-and-recycle path, only for the approved target.
+                let target: Version = serde_json::from_slice(&bytes)?;
+                if let Some(id) = parent_id {
+                    let folder = drive.existing_folder(split(to).0)?;
+                    if !folder.version.is_some_and(|version| version.id == id) {
+                        bail!(error(libc::ESTALE));
+                    }
+                }
+                let blob: String = self.lookup.lock().query_row(
+                    "SELECT blob FROM files WHERE path=? AND id=? AND etag=? AND state='clean'",
+                    params![path, v.id, v.etag],
+                    |r| r.get(0),
+                )?;
+                let contents = self.blobs.join(blob);
+                ensure!(
+                    contents.metadata()?.len() == original.size,
+                    "Incomplete replacement copy"
+                );
+                let moved = drive.rename(
+                    src,
+                    to,
+                    &v,
+                    Some(Replacement {
+                        target: &target,
+                        contents: &contents,
+                    }),
+                )?;
+                ensure!(
+                    !moved.folder && moved.size == original.size,
+                    "Unexpected replacement"
+                );
+                return Ok((from, v, moved, true));
+            }
+            let moved = drive.move_file(src, to, &v, parent_id.as_deref())?;
             ensure!(
                 !moved.folder && moved.version.as_ref().is_some_and(|new| new.id == v.id),
                 "Unexpected file move result"
             );
-            Ok((from, moved, true))
+            Ok((from, v, moved, true))
         })();
         result.inspect_err(|err| {
             // An ordinary move never needs the contents. On collision try
@@ -235,7 +282,7 @@ impl Cache {
             .optional()?
         {
             let mut listing: Listing = serde_json::from_slice(&bytes)?;
-            remove_source(&mut listing, name, moved);
+            remove_source(&mut listing, name, &old);
             tx.execute(
                 "UPDATE directories SET listing=? WHERE path=?",
                 params![serde_json::to_vec(&listing)?, dir],
@@ -252,7 +299,7 @@ impl Cache {
     }
 
     pub fn sync_move(&self, drive: &dyn Drive, path: &str) -> Result<()> {
-        let (_, moved, confirmed) = self.transfer_move(drive, path, true)?;
+        let (_, _, moved, confirmed) = self.transfer_move(drive, path, true)?;
         self.commit_move(path, &moved, confirmed)
             .inspect_err(|err| self.move_failed(path, err))
     }
@@ -288,13 +335,13 @@ fn is_conflict(err: &anyhow::Error) -> bool {
     )
 }
 
-pub(crate) fn remove_source(listing: &mut Listing, name: &str, moved: &Item) {
+pub(crate) fn remove_source(listing: &mut Listing, name: &str, old: &Version) {
     // A concurrent refresh may have found a new occupant of the old name.
     if listing
         .get(name)
         .and_then(|i| i.version.as_ref())
         .map(|v| &v.id)
-        == moved.version.as_ref().map(|v| &v.id)
+        == Some(&old.id)
     {
         listing.remove(name);
     }

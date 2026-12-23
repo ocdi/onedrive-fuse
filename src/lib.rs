@@ -2,6 +2,7 @@
 pub mod logging;
 pub mod activity;
 pub mod cache;
+pub mod conflict_protocol;
 pub mod credentials;
 mod delta;
 pub mod drive;

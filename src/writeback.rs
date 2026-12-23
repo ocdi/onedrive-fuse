@@ -159,6 +159,14 @@ impl WriteBack {
         self.queue.changed.notify_all();
     }
 
+    pub fn rescheduler(&self) -> impl Fn(&str) + Send + 'static + use<> {
+        let queue = self.queue.clone();
+        move |path| {
+            queue.state.lock().schedule(path.into(), Instant::now());
+            queue.changed.notify_one();
+        }
+    }
+
     // Called without namespace or inode locks so a worker can publish the
     // folder. The caller rechecks the journal on completion or timeout.
     pub fn wait_for_folder(&self, path: &str) {
