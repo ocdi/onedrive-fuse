@@ -132,10 +132,8 @@ impl Mount {
                 modified: self.started,
             }));
         }
-        let (parent, name) = split(&n.path);
-        let mut dirty = Listing::new();
-        self.cache.overlay(parent, &mut dirty)?;
-        if let Some(item) = dirty.remove(name) {
+        let (_, name) = split(&n.path);
+        if let Some(item) = self.cache.unsynced(&n.path)? {
             return Ok(Some(item));
         }
         self.with_listing(&self.parent(n), |items| items.get(name).cloned())
@@ -182,7 +180,7 @@ impl Mount {
             if create {
                 bail!(error(libc::EEXIST));
             }
-            if write && (l.writer || l.failed) {
+            if write && (l.writer || l.failed || self.cache.unsynced(&n.path)?.is_some()) {
                 bail!(error(libc::EBUSY));
             }
         } else {
@@ -231,12 +229,12 @@ impl Mount {
             bail!(error(libc::EIO));
         }
         if !live.dirty {
-            self.cache.mark(&n.path, "editing")?;
+            self.cache.start_edit(&n.path)?;
             live.dirty = true;
         }
         if let Err(err) = op(&live.file) {
             live.failed = true;
-            self.cache.mark(&n.path, "interrupted")?;
+            self.cache.interrupt(&n.path)?;
             return Err(err.into());
         }
         Ok(())

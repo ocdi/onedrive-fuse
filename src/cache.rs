@@ -78,6 +78,7 @@ impl Cache {
                 state TEXT NOT NULL, pinned INTEGER NOT NULL
             );
             CREATE INDEX IF NOT EXISTS by_parent ON files(parent,state);
+            CREATE INDEX IF NOT EXISTS by_age ON files(touched) WHERE state='clean' AND pinned=0;
             UPDATE files SET pinned=0 WHERE pinned=1;
             UPDATE files SET state='interrupted' WHERE state='editing';
         ",
@@ -120,6 +121,15 @@ impl Cache {
         Ok(stmt
             .query_map([], Entry::row)?
             .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn unsynced(&self, path: &str) -> Result<Option<Item>> {
+        let db = self.db.lock();
+        let Some(entry) = Self::get(&db, path)?.filter(|e| e.state != "clean") else {
+            return Ok(None);
+        };
+        let file = File::open(self.blobs.join(entry.blob)).context("Missing unsynced file")?;
+        Ok(Some(Item::local(&file)?))
     }
 
     pub fn overlay(&self, parent: &str, entries: &mut Listing) -> Result<()> {
@@ -202,7 +212,22 @@ impl Cache {
         Ok(file)
     }
 
-    pub fn mark(&self, path: &str, state: &str) -> Result<()> {
+    pub fn start_edit(&self, path: &str) -> Result<()> {
+        let n = self.db.lock().execute(
+            "UPDATE files SET state='editing' WHERE path=? AND pinned=1 AND state IN ('clean','editing')",
+            [path],
+        )?;
+        if n != 1 {
+            bail!(error(libc::EBUSY));
+        }
+        Ok(())
+    }
+
+    pub fn interrupt(&self, path: &str) -> Result<()> {
+        self.mark(path, "interrupted")
+    }
+
+    fn mark(&self, path: &str, state: &str) -> Result<()> {
         let n = self
             .db
             .lock()

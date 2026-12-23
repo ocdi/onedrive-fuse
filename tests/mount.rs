@@ -1,0 +1,114 @@
+//! Real kernel integration test. Run with `cargo test --test mount -- --ignored`.
+use anyhow::{Result, ensure};
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command};
+use std::time::{Duration, Instant};
+
+const BIN: &str = env!("CARGO_BIN_EXE_onedrive-fuse");
+
+struct Session {
+    child: Child,
+    mount: PathBuf,
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        if self.child.try_wait().ok().flatten().is_none() {
+            let unmounted = Command::new("fusermount3")
+                .arg("-u")
+                .arg(&self.mount)
+                .status()
+                .is_ok_and(|s| s.success());
+            if !unmounted {
+                let _ = self.child.kill();
+            }
+            let _ = self.child.wait();
+        }
+    }
+}
+
+fn start(root: &Path, write: bool) -> Result<Session> {
+    let mount = root.join("mnt");
+    let mut cmd = Command::new(BIN);
+    cmd.arg("--state")
+        .arg(root.join("state"))
+        .arg("mount")
+        .arg(&mount)
+        .arg("--local")
+        .arg(root.join("remote"))
+        .args(["--ttl", "0"]);
+    if write {
+        cmd.arg("--write");
+    }
+    let mut session = Session {
+        child: cmd.spawn()?,
+        mount,
+    };
+    let start = Instant::now();
+    while !session.mount.join("notes").try_exists()? {
+        ensure!(
+            session.child.try_wait()?.is_none(),
+            "Mount exited at startup"
+        );
+        ensure!(start.elapsed().as_secs() < 5, "Mount timed out");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    Ok(session)
+}
+
+#[test]
+#[ignore = "requires /dev/fuse and fusermount3"]
+fn kernel_mount() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let m = root.join("mnt");
+    let r = root.join("remote");
+    let state = root.join("state");
+    fs::create_dir(&m)?;
+    fs::create_dir(&r)?;
+    fs::write(r.join("notes"), "initial")?;
+    {
+        let _session = start(root, false)?;
+        assert_eq!(fs::read_dir(&m)?.count(), 1);
+        assert_eq!(fs::read_dir(state.join("files"))?.count(), 0);
+        assert_eq!(fs::read_to_string(m.join("notes"))?, "initial");
+        assert_eq!(fs::read_dir(state.join("files"))?.count(), 1);
+        assert!(fs::write(m.join("notes"), "denied").is_err());
+    }
+    fs::write(r.join("notes"), "online change")?;
+    {
+        let _session = start(root, true)?;
+        assert_eq!(fs::read_to_string(m.join("notes"))?, "online change");
+        fs::create_dir(m.join("dir"))?;
+        let mut f = File::create(m.join("dir/new"))?;
+        f.write_all(b"hello")?;
+        f.sync_all()?;
+        assert_eq!(fs::read_to_string(r.join("dir/new"))?, "hello");
+        drop(f);
+        fs::write(m.join("notes"), "local")?;
+        assert_eq!(fs::read_to_string(r.join("notes"))?, "local");
+        let mut writer = OpenOptions::new().append(true).open(m.join("notes"))?;
+        writer.write_all(b" edit")?;
+        fs::write(r.join("notes"), "concurrent")?;
+        assert!(writer.sync_all().is_err());
+    }
+    assert_eq!(fs::read_to_string(r.join("notes"))?, "concurrent");
+    {
+        let _session = start(root, true)?;
+        let _reader = File::open(m.join("notes"))?;
+        assert!(File::create(m.join("notes")).is_err());
+        assert_eq!(fs::read_to_string(m.join("notes"))?, "local edit");
+    }
+    let saved = root.join("saved");
+    let status = Command::new(BIN)
+        .arg("--state")
+        .arg(state)
+        .args(["rescue", "/notes"])
+        .arg(&saved)
+        .status()?;
+    assert!(status.success());
+    assert_eq!(fs::read_to_string(saved)?, "local edit");
+    Ok(())
+}
