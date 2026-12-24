@@ -22,6 +22,7 @@ upload can block further writes. Some applications ignore errors on close.
 | --- | --- |
 | `editing` | A writable handle is open. Close the application and recheck. |
 | `queued` | Saved locally. Let write-back finish or [retry online](#retry-online). |
+| `locked` | OneDrive refused the upload because the file was locked. Close the document in Office or on other devices. Online write-back retries automatically. Otherwise [retry online](#retry-online). |
 | `pending` | An upload is in progress, failed or has an uncertain outcome. Once stopped, check the remote file and use `sync` to recheck its version. |
 | `conflict` | The remote version changed or the name is taken. [Review the versions](#review-file-conflicts) or [rescue the local copy](#rescue-a-file). |
 | `move-queued` / `move-moving` | The file is visible at its destination. OneDrive is still processing the move. |
@@ -90,15 +91,20 @@ onedrive-fuse status
 ```
 
 `sync` requests write access. It checks pending folders parent first, then
-reconciles moves and retries `queued` and `pending` files. A clean result shows `0 unsynced file(s)`
+reconciles moves and retries `queued`, `locked` and `pending` files. A clean result shows `0 unsynced file(s)`
 and no outstanding folders. If you mounted with one-off options, repeat
 the original tenant, drive ID and folder as applicable, for example
 `onedrive-fuse sync --folder /FuseTest`. For the [local demo](development.md#try-a-local-mount),
 use `onedrive-fuse --state "$demo/state" sync --local "$demo/remote"`.
 
 After a crash, an online `--write --write-back` remount also resumes
-queued saves and moves and reconciles interrupted folder creations. Review any
+queued saves, locked files and queued moves and reconciles interrupted folder creations. Review any
 file upload that was already in progress when the mount stopped.
+
+Older clients left locked uploads as `pending`. After closing the document
+online, run `sync` once while unmounted. This checks the original version
+and records `locked` if the server still refuses the upload. The next
+online write-back mount will [retry the lock](filesystem.md#background-uploads).
 
 Graph reads retry transient failures up to three times. Throttled requests
 honor `Retry-After`; waits over 30 seconds are left for a later attempt.

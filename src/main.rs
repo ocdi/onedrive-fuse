@@ -458,7 +458,7 @@ fn main() -> Result<()> {
                 }
             }
             for entry in cache.pending()? {
-                if matches!(entry.state.as_str(), "pending" | "queued")
+                if (entry.state == "pending" || entry.queued())
                     && let Err(e) = cache.upload(&*drive, &entry.path)
                 {
                     eprintln!("{:?}: {e:#}", cache.relative(&entry.path)?);

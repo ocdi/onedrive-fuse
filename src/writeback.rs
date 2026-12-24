@@ -17,6 +17,9 @@ struct State {
     // shared with foreground fsync, especially during a large tree copy.
     deadlines: HashMap<String, Instant>,
     timers: BTreeSet<(Instant, String)>,
+    // Backoff for explicitly refused uploads only. The journal owns the
+    // saved bytes and the locked state across unmounts.
+    locks: HashMap<String, Duration>,
     waiting: HashMap<String, Vec<String>>,
     running: HashSet<String>,
     stopping: bool,
@@ -24,6 +27,10 @@ struct State {
 
 impl State {
     fn schedule(&mut self, path: String, when: Instant) {
+        // Saving another revision must not shorten an online lock delay.
+        if self.locks.contains_key(&path) && self.deadlines.get(&path).is_some_and(|t| *t >= when) {
+            return;
+        }
         if let Some(old) = self.deadlines.insert(path.clone(), when)
             && !self.timers.remove(&(old, path.clone()))
         {
@@ -85,13 +92,39 @@ struct Queue {
     finished: Condvar,
 }
 
-struct Reservation<'a>(&'a Queue, String);
+pub(crate) struct Reservation<'a> {
+    queue: &'a Queue,
+    pub path: String,
+    backoff: Option<Duration>,
+}
+
+impl Reservation<'_> {
+    /// Schedule while the caller still owns the inode, then release the
+    /// worker and inode for other work throughout the wait.
+    pub fn retry_locked(&self, after: Duration) {
+        let mut state = self.queue.state.lock();
+        if state.stopping {
+            return;
+        }
+        let backoff = self.backoff.map_or(Duration::from_secs(10), |old| {
+            (old * 2).min(Duration::from_secs(120))
+        });
+        let delay = backoff.max(after);
+        let Some(when) = Instant::now().checked_add(delay) else {
+            event!("upload lock retry delay out of range; edit retained");
+            return;
+        };
+        state.locks.insert(self.path.clone(), backoff);
+        state.schedule(self.path.clone(), when);
+        event!("write-back locked retry_delay_s={}", delay.as_secs());
+    }
+}
 
 impl Drop for Reservation<'_> {
     fn drop(&mut self) {
-        self.0.state.lock().finish(&self.1);
-        self.0.changed.notify_all();
-        self.0.finished.notify_all();
+        self.queue.state.lock().finish(&self.path);
+        self.queue.changed.notify_all();
+        self.queue.finished.notify_all();
     }
 }
 
@@ -100,7 +133,21 @@ impl Queue {
         let mut state = self.state.lock();
         loop {
             if let Some(path) = state.take_due() {
-                return Some(Reservation(self, path));
+                let backoff = state.locks.remove(&path);
+                if backoff.is_some() {
+                    // Don't force a retry during shutdown or wait for a lock
+                    // held by another client. The next mount resumes it.
+                    if state.stopping {
+                        state.finish(&path);
+                        continue;
+                    }
+                    crate::activity::RETRIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                return Some(Reservation {
+                    queue: self,
+                    path,
+                    backoff,
+                });
             }
             match state.timers.first() {
                 Some(&(until, _)) => {
@@ -120,7 +167,9 @@ pub(crate) struct WriteBack {
 }
 
 impl WriteBack {
-    pub fn start(upload: impl Fn(&str) -> Result<()> + Send + Sync + 'static) -> Result<Self> {
+    pub fn start(
+        upload: impl Fn(&Reservation<'_>) -> Result<()> + Send + Sync + 'static,
+    ) -> Result<Self> {
         let mut pool = Self::default();
         let upload = Arc::new(upload);
         for i in 0..WORKERS {
@@ -128,8 +177,8 @@ impl WriteBack {
             let upload = upload.clone();
             let worker = thread::Builder::new().name(format!("onedrive-up-{i}")).spawn(move || {
                 while let Some(job) = queue.next() {
-                    let path = &job.1;
-                    if let Err(e) = upload(path) {
+                    if let Err(e) = upload(&job) {
+                        let path = &job.path;
                         event!("write-back failed; check status");
                         eprintln!("Background sync failed for {path:?}: {e:#}. Check status before continuing.");
                     }
@@ -157,6 +206,12 @@ impl WriteBack {
         state.expedite_folder(crate::drive::split(path).0);
         state.schedule(path.into(), Instant::now());
         self.queue.changed.notify_all();
+    }
+
+    /// A locked creation was cancelled or renamed. A new item at its old
+    /// name can use the normal debounce and shutdown drain again.
+    pub fn forget_lock(&self, path: &str) {
+        self.queue.state.lock().locks.remove(path);
     }
 
     pub fn rescheduler(&self) -> impl Fn(&str) + Send + 'static + use<> {
@@ -217,6 +272,42 @@ mod tests {
     use std::sync::mpsc;
 
     #[test]
+    fn lock_waits_back_off_without_blocking_siblings_or_shutdown() {
+        let queue = Queue::default();
+        let path = "/sheet";
+        queue.state.lock().schedule(path.into(), Instant::now());
+        let mut job = queue.next().unwrap();
+        for seconds in [10, 20, 40, 80, 120, 120] {
+            let start = Instant::now();
+            job.retry_locked(Duration::ZERO);
+            drop(job);
+            let mut state = queue.state.lock();
+            let when = state.deadlines[path];
+            assert!(when >= start + Duration::from_secs(seconds));
+            assert_eq!(state.locks[path], Duration::from_secs(seconds));
+            state.schedule(path.into(), Instant::now() + DELAY);
+            assert_eq!(state.deadlines[path], when);
+            state.schedule("/other".into(), Instant::now());
+            assert_eq!(state.take_due().as_deref(), Some("/other"));
+            state.finish("/other");
+            assert!(state.take_due().is_none());
+            // Advance the timer without a real wait.
+            state.timers.remove(&(when, path.into()));
+            let now = Instant::now();
+            state.deadlines.insert(path.into(), now);
+            state.timers.insert((now, path.into()));
+            drop(state);
+            job = queue.next().unwrap();
+        }
+        let start = Instant::now();
+        job.retry_locked(Duration::from_secs(300));
+        drop(job);
+        assert!(queue.state.lock().deadlines[path] >= start + Duration::from_secs(300));
+        queue.state.lock().stopping = true;
+        assert!(queue.next().is_none());
+    }
+
+    #[test]
     fn a_move_expedites_only_scheduled_destination_ancestors() {
         let mut state = State::default();
         let later = Instant::now() + Duration::from_secs(60);
@@ -264,8 +355,8 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let (release, wait) = mpsc::channel();
         let wait = Mutex::new(wait);
-        let pool = WriteBack::start(move |path| {
-            tx.send(path.to_owned())?;
+        let pool = WriteBack::start(move |job| {
+            tx.send(job.path.clone())?;
             wait.lock().recv_timeout(Duration::from_secs(5))?;
             Ok(())
         })?;

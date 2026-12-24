@@ -11,8 +11,12 @@ use rusqlite::Connection;
 use std::{
     fs::{self, File},
     path::Path,
-    sync::{Mutex, mpsc},
-    time::Duration,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    time::{Duration, Instant},
 };
 
 const VIEW: &str = "/Projects/α%_";
@@ -24,6 +28,7 @@ struct View {
     path: &'static str,
     gate: Option<(mpsc::Sender<()>, Mutex<mpsc::Receiver<()>>)>,
     rename_gate: Option<RenameGate>,
+    locked: Option<Arc<AtomicBool>>,
 }
 
 struct RenameGate {
@@ -39,6 +44,7 @@ impl View {
             path,
             gate: None,
             rename_gate: None,
+            locked: None,
         }
     }
 }
@@ -120,6 +126,15 @@ impl Drive for View {
         result
     }
     fn upload(&self, path: &str, v: Option<&Version>, file: &Path) -> Result<Item> {
+        if let Some(locked) = &self.locked {
+            let busy = onedrive_fuse::drive::error(libc::EBUSY);
+            if path == "/busy" {
+                return Err(busy);
+            }
+            if path.ends_with(".xlsx") && locked.load(Ordering::Acquire) {
+                return Err(busy.context(onedrive_fuse::drive::UploadLocked(Duration::ZERO)));
+            }
+        }
         self.local.upload(path, v, file)
     }
     fn mkdir(&self, path: &str) -> Result<()> {
@@ -333,6 +348,106 @@ fn sibling_mounts_keep_same_named_files_and_pins_separate() -> Result<()> {
     cache.bind(&second)?;
     let mut file = cache.cached(&other, Some(item), false)?.unwrap();
     assert_eq!(std::io::read_to_string(&mut file)?, SIBLING);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires /dev/fuse and fusermount3"]
+fn locked_uploads_retry_latest_saves_and_detect_online_changes() -> Result<()> {
+    use std::io::Write;
+    let tmp = tempfile::tempdir()?;
+    let state = tmp.path().join("state");
+    let mut drive = View::new(&tmp.path().join("remote"), VIEW);
+    let locked = Arc::new(AtomicBool::new(true));
+    drive.locked = Some(locked.clone());
+    let dir = drive.local.0.clone();
+    let m = tmp.path().join("mnt");
+    fs::create_dir(&m)?;
+    fs::create_dir_all(&dir)?;
+    for name in ["a.xlsx", "b.xlsx"] {
+        fs::write(dir.join(name), "original")?;
+    }
+    let cache = Cache::open(&state, LIMIT)?;
+    let mount =
+        Mount::new(Box::new(drive), cache, true, Duration::from_secs(60))?.with_write_back()?;
+    let session = fuser::Session::new(mount, &m, &fuser::Config::default())?.spawn()?;
+    let mut writer = File::create(m.join("a.xlsx"))?;
+    writer.write_all(b"local")?;
+    writer.sync_all()?;
+    fs::write(m.join("b.xlsx"), "mine")?;
+    fs::write(m.join("busy"), "uncertain")?;
+    let wait = |states: &[(&str, &str)]| -> Result<()> {
+        let until = Instant::now() + Duration::from_secs(20);
+        loop {
+            let files = Cache::live_status(&state)?;
+            let found: Vec<_> = files
+                .iter()
+                .map(|e| (e.path.as_str(), e.state.as_str()))
+                .collect();
+            if found == states {
+                return Ok(());
+            }
+            ensure!(Instant::now() < until, "Unexpected status: {found:?}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    wait(&[
+        ("/a.xlsx", "locked"),
+        ("/b.xlsx", "locked"),
+        ("/busy", "pending"),
+    ])?;
+    writer.write_all(b" update")?;
+    writer.sync_all()?;
+    drop(writer);
+    fs::write(m.join("b.xlsx"), "my newer edit")?;
+    fs::write(m.join("save.tmp"), "saved by rename")?;
+    fs::rename(m.join("save.tmp"), m.join("b.xlsx"))?;
+    assert_eq!(Cache::live_status(&state)?[1].state, "locked");
+    assert_eq!(fs::read(m.join("a.xlsx"))?, b"local update");
+    assert_eq!(fs::read(dir.join("a.xlsx"))?, b"original");
+    fs::write(dir.join("b.xlsx"), "theirs")?;
+    locked.store(false, Ordering::Release);
+    wait(&[("/b.xlsx", "conflict"), ("/busy", "pending")])?;
+    assert_eq!(fs::read(dir.join("a.xlsx"))?, b"local update");
+    assert_eq!(fs::read(dir.join("b.xlsx"))?, b"theirs");
+    assert_eq!(fs::read(m.join("b.xlsx"))?, b"saved by rename");
+    session.umount_and_join()?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires /dev/fuse and fusermount3"]
+fn locked_edits_resume_after_remount_without_retrying_ambiguous_failures() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let state = tmp.path().join("state");
+    let remote = tmp.path().join("remote");
+    let mut drive = View::new(&remote, VIEW);
+    drive.locked = Some(Arc::new(AtomicBool::new(true)));
+    let dir = drive.local.0.clone();
+    let m = tmp.path().join("mnt");
+    fs::create_dir(&m)?;
+    fs::create_dir_all(&dir)?;
+    fs::write(dir.join("a.xlsx"), "original")?;
+    let start = |drive| -> Result<_> {
+        let cache = Cache::open(&state, LIMIT)?;
+        let mount =
+            Mount::new(Box::new(drive), cache, true, Duration::from_secs(60))?.with_write_back()?;
+        Ok(fuser::Session::new(mount, &m, &fuser::Config::default())?.spawn()?)
+    };
+    let session = start(drive)?;
+    fs::write(m.join("a.xlsx"), "mine")?;
+    fs::write(m.join("busy"), "uncertain")?;
+    session.umount_and_join()?;
+    let entries = Cache::live_status(&state)?;
+    assert_eq!(entries[0].state, "locked");
+    assert_eq!(entries[1].state, "pending");
+    assert_eq!(fs::read(dir.join("a.xlsx"))?, b"original");
+    let session = start(View::new(&remote, VIEW))?;
+    assert_eq!(fs::read(m.join("a.xlsx"))?, b"mine");
+    session.umount_and_join()?;
+    assert_eq!(fs::read(dir.join("a.xlsx"))?, b"mine");
+    assert!(!dir.join("busy").exists());
+    assert_eq!(Cache::live_status(&state)?[0].state, "pending");
     Ok(())
 }
 

@@ -482,17 +482,20 @@ fn graph_error(status: StatusCode, body: &Value) -> anyhow::Error {
     error(code).context(detail)
 }
 
+fn retry_after(s: &str) -> Option<u64> {
+    s.trim().parse::<u64>().ok().or_else(|| {
+        let deadline = chrono::DateTime::parse_from_rfc2822(s).ok()?.timestamp();
+        let now = chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now()).timestamp();
+        Some((deadline - now).max(0) as u64)
+    })
+}
+
 fn retry_delay(attempt: u32, after: Option<&str>) -> Option<Duration> {
     if attempt >= 3 {
         return None;
     }
     let seconds = match after {
-        Some(s) => s.trim().parse::<u64>().ok().or_else(|| {
-            let deadline = chrono::DateTime::parse_from_rfc2822(s).ok()?.timestamp();
-            let now =
-                chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now()).timestamp();
-            Some((deadline - now).max(0) as u64)
-        })?,
+        Some(s) => retry_after(s)?,
         None => 1 << attempt,
     };
     // Do not shorten a server-requested wait to fit the retry budget.
@@ -570,7 +573,28 @@ fn send(operation: &'static str, mut request: RequestBuilder) -> Result<Response
     if status.is_success() || unmodified {
         return Ok(response);
     }
-    Err(graph_error(status, &body))
+    let err = graph_error(status, &body);
+    // A status probe after a lost PUT response cannot establish that the
+    // write failed. Only classify explicit refusals of the upload itself.
+    if status == StatusCode::LOCKED
+        && matches!(
+            operation,
+            CHECK_NEW_UPLOAD
+                | "check_upload"
+                | "create_upload_session"
+                | "upload_empty"
+                | "upload_chunk"
+        )
+    {
+        let after = response
+            .headers()
+            .get("retry-after")
+            .and_then(|s| s.to_str().ok())
+            .and_then(retry_after)
+            .unwrap_or_default();
+        return Err(err.context(crate::drive::UploadLocked(Duration::from_secs(after))));
+    }
+    Err(err)
 }
 
 fn verify_range(
@@ -1568,6 +1592,44 @@ mod tests {
             status,
             &json!({"error":{"code":"other"}})
         ));
+    }
+
+    #[test]
+    fn only_explicit_upload_refusals_are_retryable_locks() -> Result<()> {
+        use std::{io::Write, net::TcpListener};
+        let server = TcpListener::bind("127.0.0.1:0")?;
+        let url = format!("http://{}/", server.local_addr()?);
+        let client = Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()?;
+        for (op, locked) in [
+            ("upload_chunk", true),
+            ("create_upload_session", true),
+            ("upload_status", false),
+            ("move_file", false),
+        ] {
+            let err = std::thread::scope(|scope| -> Result<_> {
+                let request = client.put(&url);
+                let response = scope.spawn(move || send(op, request));
+                let (mut stream, _) = server.accept()?;
+                stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+                let mut buf = [0; 1024];
+                assert!(stream.read(&mut buf)? > 0);
+                stream.write_all(b"HTTP/1.1 423 Locked\r\nRetry-After: 180\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")?;
+                Ok(response.join().unwrap().unwrap_err())
+            })?;
+            assert_eq!(
+                err.downcast_ref::<io::Error>().unwrap().raw_os_error(),
+                Some(libc::EBUSY)
+            );
+            assert_eq!(
+                err.downcast_ref::<crate::drive::UploadLocked>()
+                    .map(|l| l.0),
+                locked.then_some(Duration::from_secs(180))
+            );
+        }
+        Ok(())
     }
 
     #[test]

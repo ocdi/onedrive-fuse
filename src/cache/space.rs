@@ -170,7 +170,14 @@ mod tests {
         cache.release("/a")?;
         assert!(free(&larger).is_err());
         assert!(free(&other).is_err());
-        for state in ["editing", "queued", "pending", "conflict", "interrupted"] {
+        for state in [
+            "editing",
+            "queued",
+            "locked",
+            "pending",
+            "conflict",
+            "interrupted",
+        ] {
             cache
                 .db
                 .lock()

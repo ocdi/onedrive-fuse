@@ -12,6 +12,7 @@ An accepted design can still have unfinished work.
 | [0004](0004-free-space-previews.md) | Keep desktop thumbnails separate when freeing OneDrive space | Accepted |
 | [0005](0005-adaptive-reads.md) | Size range requests for previews and sequential reads | Accepted |
 | [0006](0006-nautilus-actions.md) | Verify live cache actions and limit conflict review to the selection | Accepted |
+| [0007](0007-locked-uploads.md) | Retry uploads explicitly refused by an online lock | Accepted |
 
 ## Adding a decision
 

@@ -83,6 +83,10 @@ pub struct Status {
 }
 
 impl Entry {
+    pub fn queued(&self) -> bool {
+        matches!(self.state.as_str(), "queued" | "locked")
+    }
+
     fn row(row: &Row) -> rusqlite::Result<Self> {
         let version = match row.get("id")? {
             Some(id) => Some(Version {
@@ -326,7 +330,7 @@ impl Cache {
     pub(crate) fn shutdown_counts(&self) -> Result<(i64, i64, i64, i64)> {
         let db = self.lookup.try_lock().context("Lookup busy")?;
         Ok(db.query_row(
-            "SELECT count(*), count(*) FILTER (WHERE state='queued'),
+            "SELECT count(*), count(*) FILTER (WHERE state IN ('queued','locked')),
                     count(*) FILTER (WHERE state IN ('pending','moving')), (SELECT count(*) FROM pending_dirs)
              FROM (SELECT state FROM files WHERE state!='clean' UNION ALL SELECT state FROM pending_moves)",
             [],
@@ -373,7 +377,7 @@ impl Cache {
     }
 
     pub(crate) fn queued(&self, path: &str) -> Result<Option<Entry>> {
-        Ok(Self::get(&self.db.lock(), path)?.filter(|e| e.state == "queued"))
+        Ok(Self::get(&self.db.lock(), path)?.filter(Entry::queued))
     }
 
     /// An explicit unlink of an unsubmitted creation cancels it locally.
@@ -383,7 +387,7 @@ impl Cache {
             .db
             .lock()
             .query_row(
-                "DELETE FROM files WHERE path=? AND state='queued' AND id IS NULL RETURNING blob",
+                "DELETE FROM files WHERE path=? AND state IN ('queued','locked') AND id IS NULL RETURNING blob",
                 [path],
                 |row| row.get(0),
             )
@@ -442,21 +446,29 @@ impl Cache {
         let old = Self::get(&tx, to)?;
         if old
             .as_ref()
-            .is_some_and(|e| e.state != "clean" && e.state != "queued")
+            .is_some_and(|e| e.state != "clean" && !e.queued())
         {
             bail!(error(libc::EBUSY));
         }
         self.clear_ranges(&tx, to)?;
         tx.execute("DELETE FROM files WHERE path=?", [to])?;
+        // An editor's temporary name can change on every save. The lock
+        // applies to the destination, just like the original ID and eTag.
+        let state = if old.as_ref().is_some_and(|e| e.state == "locked") {
+            "locked"
+        } else {
+            "queued"
+        };
         let count = tx.execute(
-            "UPDATE files SET path=?,parent=?,id=?,etag=?,touched=?
-             WHERE path=? AND state='queued' AND id IS NULL",
+            "UPDATE files SET path=?,parent=?,id=?,etag=?,touched=?,state=?
+             WHERE path=? AND state IN ('queued','locked') AND id IS NULL",
             params![
                 to,
                 split(to).0,
                 target.map(|v| &v.id),
                 target.map(|v| &v.etag),
                 now(),
+                state,
                 from
             ],
         )?;
@@ -578,7 +590,7 @@ impl Cache {
         if let Some(e) = Self::get(&db, path)? {
             let blob = self.blobs.join(&e.blob);
             let dirty = e.state != "clean";
-            if dirty && write && e.state != "queued" {
+            if dirty && write && !e.queued() {
                 bail!(error(libc::EBUSY));
             }
             if dirty
@@ -880,7 +892,7 @@ impl Cache {
         self.require_parent(path)?;
         let entry = Self::get(&self.db.lock(), path)?.context("Missing upload")?;
         ensure!(
-            matches!(entry.state.as_str(), "editing" | "pending" | "queued"),
+            entry.queued() || matches!(entry.state.as_str(), "editing" | "pending"),
             "Not eligible for upload"
         );
         let blob = self.blobs.join(entry.blob);
@@ -888,19 +900,26 @@ impl Cache {
         file.sync_all()?;
         self.mark(path, "pending")?;
         event!("upload pending");
-        let item = drive
-            .upload(relative, entry.version.as_ref(), &blob)
-            .inspect_err(|err| {
+        let item = match drive.upload(relative, entry.version.as_ref(), &blob) {
+            Ok(item) => item,
+            Err(err) => {
                 let code = err
                     .downcast_ref::<io::Error>()
                     .and_then(io::Error::raw_os_error);
-                if matches!(code, Some(libc::ESTALE | libc::EEXIST)) {
-                    let _ = self.mark(path, "conflict");
+                if err.is::<crate::drive::UploadLocked>() {
+                    // Preserve the original version and the last acknowledged
+                    // blob. A new save can still use a private working copy.
+                    self.mark(path, "locked")?;
+                    event!("upload locked; edit retained");
+                } else if matches!(code, Some(libc::ESTALE | libc::EEXIST)) {
+                    self.mark(path, "conflict")?;
                     event!("upload conflict; edit retained");
                 } else {
                     event!("upload failed; edit retained");
                 }
-            })?;
+                return Err(err);
+            }
+        };
         ensure!(item.size == file.metadata()?.len(), "Upload size mismatch");
         Ok(item)
     }

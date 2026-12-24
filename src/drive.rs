@@ -4,11 +4,22 @@ use std::fs::{self, File};
 use std::io;
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 use tempfile::NamedTempFile;
 
 pub fn error(code: i32) -> anyhow::Error {
     io::Error::from_raw_os_error(code).into()
+}
+
+/// The server explicitly refused an upload because the file was locked.
+/// An ordinary EBUSY or an ambiguous transport failure is not sufficient.
+#[derive(Debug)]
+pub struct UploadLocked(pub Duration);
+
+impl std::fmt::Display for UploadLocked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("File locked online")
+    }
 }
 
 pub fn space(path: &Path) -> Result<(u64, u64)> {

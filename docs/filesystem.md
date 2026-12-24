@@ -35,6 +35,11 @@ for unsynced files and a working copy when editing an already queued file.
 - Up to three workers per mount upload independent items in parallel.
   Parents sync before children. Workers normally wait two seconds before
   creating a folder or uploading a file, so rapid saves can share an upload.
+- If OneDrive refuses a file upload with **423 Locked**, close the online
+  document. You can keep saving locally. Write-back retries after 10, 20,
+  40 and 80 seconds, then every two minutes, allowing longer waits requested
+  by the server. If the original online version changes, the client stops
+  and reports a [conflict](recovery.md#review-file-conflicts).
 - If an editor renames a new temporary file over a document before upload
   starts, the journal switches to the final name and keeps the document's
   original ID and eTag. Only the final contents need uploading. Removing
@@ -48,7 +53,8 @@ for unsynced files and a working copy when editing an already queued file.
 
 Run `onedrive-fuse status --watch` in another terminal. Look for
 `0 unsynced file(s)` with no outstanding folders. A normal online shutdown
-skips the delay and waits for queued uploads. Wait for the client to exit,
+skips the save delay and waits for queued uploads. Files waiting on online
+locks resume on the next online write-back mount. Wait for the client to exit,
 then check `onedrive-fuse status`. See [recovery after a failed upload or crash](recovery.md)
 and [offline edits](cache.md#work-offline-and-reconnect).
 

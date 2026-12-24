@@ -233,7 +233,8 @@ impl Mount {
         }
         let (drive, cache) = (self.drive.clone(), self.cache.clone());
         let (namespace, index) = (self.namespace.clone(), self.index.clone());
-        self.uploads = Some(WriteBack::start(move |path| {
+        self.uploads = Some(WriteBack::start(move |job| {
+            let path = job.path.as_str();
             let names = namespace.read();
             let (dir, name) = split(path);
             if cache.pending_folder(dir)? {
@@ -332,11 +333,16 @@ impl Mount {
                 }
                 Ok(())
             };
-            publish().inspect_err(|_| {
+            if let Err(err) = publish() {
+                if let Some(lock) = err.downcast_ref::<crate::drive::UploadLocked>() {
+                    job.retry_locked(lock.0);
+                    return Ok(());
+                }
                 if let Some(live) = live.as_mut() {
                     live.failed = true;
                 }
-            })?;
+                return Err(err);
+            }
             drop(live);
             cache.evict()
         })?);
@@ -805,9 +811,14 @@ impl Mount {
         }
         // Moving an existing remote item or deleting it must follow its
         // queued edits. A new temporary file takes the local fast path below.
-        if self.uploads.is_some() && self.cache.queued(&n.path)?.is_some() {
+        if self.uploads.is_some()
+            && let Some(entry) = self.cache.queued(&n.path)?
+        {
             if self.drive.offline() {
                 bail!(error(libc::ENETDOWN));
+            }
+            if entry.state == "locked" {
+                bail!(error(libc::EBUSY));
             }
             self.cache.upload(&*self.drive, &n.path)?;
             *self.parent(n).listing.lock() = None;
@@ -868,6 +879,7 @@ impl Mount {
             None
         };
         self.cache.retarget(from, to, target.as_ref())?;
+        uploads.forget_lock(from);
         let mut index = self.index.lock();
         index.relocate(to, None);
         index.relocate(from, Some(to));
@@ -1034,7 +1046,10 @@ impl Mount {
             self.index.lock().relocate(&n.path, None);
             return Ok(());
         }
-        if self.uploads.is_some() && self.cache.cancel_creation(&n.path)? {
+        if let Some(uploads) = &self.uploads
+            && self.cache.cancel_creation(&n.path)?
+        {
+            uploads.forget_lock(&n.path);
             self.index.lock().relocate(&n.path, None);
             return Ok(());
         }
@@ -1232,7 +1247,7 @@ impl Filesystem for Mount {
                 }
             }
             for entry in self.cache.pending().map_err(io::Error::other)? {
-                if entry.state == "queued" {
+                if entry.queued() {
                     uploads.schedule(&entry.path);
                 }
             }
