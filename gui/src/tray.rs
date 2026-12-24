@@ -39,6 +39,13 @@ pub fn profile_actions(
     p: &Profile,
     snapshot: &Snapshot,
 ) -> Vec<(&'static str, &'static str, Action)> {
+    if p.stopping {
+        return vec![(
+            "Show processes…",
+            "utilities-system-monitor",
+            Action::ShowProcesses(p.name.clone()),
+        )];
+    }
     let mut items = Vec::new();
     if p.conflicts > 0 {
         items.push((
@@ -341,6 +348,12 @@ mod tests {
         let managed = actions(&profile);
         assert!(matches!(managed[0].2, Action::Service(_, "restart")));
         assert!(matches!(managed[1].2, Action::Service(_, "stop")));
+        profile.stopping = true;
+        assert!(matches!(
+            actions(&profile).as_slice(),
+            [(_, _, Action::ShowProcesses(Some(name)))] if name == "work_team"
+        ));
+        profile.stopping = false;
         assert!(
             !managed
                 .iter()

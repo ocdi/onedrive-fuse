@@ -263,13 +263,13 @@ fn only_offer_our_own_fuse_roots() {
     let line = r"42 33 0:99 / /home/user/My\040Drive\134040 rw,nosuid - fuse onedrive-fuse rw,user_id=1000,group_id=1000";
     let uid = "user_id=1000";
     assert_eq!(
-        mount_path(line, uid),
-        Some(PathBuf::from(r"/home/user/My Drive\040"))
+        mount_entry(line, uid),
+        Some((42, PathBuf::from(r"/home/user/My Drive\040")))
     );
-    assert_eq!(mount_path(line, "user_id=100"), None);
-    assert_eq!(mount_path(&line.replace(" / ", " /subdir "), uid), None);
+    assert_eq!(mount_entry(line, "user_id=100"), None);
+    assert_eq!(mount_entry(&line.replace(" / ", " /subdir "), uid), None);
     assert_eq!(
-        mount_path(&line.replace("onedrive-fuse", "other"), uid),
+        mount_entry(&line.replace("onedrive-fuse", "other"), uid),
         None
     );
 }

@@ -321,12 +321,16 @@ pub fn run(app: &gtk::Application, show: bool) {
     let app = app.clone();
     glib::spawn_future_local(async move {
         let mut current = Snapshot::default();
+        let mut stopping = std::collections::HashMap::<Option<String>, gtk::Dialog>::new();
         let review = glib::WeakRef::<gtk::Dialog>::new();
         let mut initialized = false;
         let setup = glib::WeakRef::<gtk::Window>::new();
         while let Ok(event) = rx.recv().await {
             match event {
-                Event::Update(state) => {
+                Event::Update(mut state) => {
+                    for profile in &mut state.profiles {
+                        profile.stopping = stopping.contains_key(&profile.name);
+                    }
                     if initialized && state == current {
                         continue;
                     }
@@ -381,6 +385,31 @@ pub fn run(app: &gtk::Application, show: bool) {
                     dialog.present();
                 }
                 Event::Action(Action::Refresh) => {
+                    let _ = wake.try_send(());
+                }
+                Event::ServiceFinished(name) => {
+                    if let Some(dialog) = stopping.remove(&name) {
+                        dialog.destroy();
+                    }
+                    let _ = wake.try_send(());
+                }
+                Event::Action(Action::ShowProcesses(name)) => {
+                    if let Some(dialog) = stopping.get(&name) {
+                        dialog.present();
+                    }
+                }
+                Event::Action(Action::Service(name, _)) if stopping.contains_key(&name) => {
+                    stopping[&name].present();
+                }
+                Event::Action(Action::Service(name, verb @ ("stop" | "restart"))) => {
+                    let mount = current
+                        .profiles
+                        .iter()
+                        .find(|p| p.name == name)
+                        .and_then(|p| p.mount.clone());
+                    let dialog =
+                        crate::stopping::start(&window, name.clone(), mount, verb, events.clone());
+                    stopping.insert(name, dialog);
                     let _ = wake.try_send(());
                 }
                 Event::Action(Action::Show) => window.present(),

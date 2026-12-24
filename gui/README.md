@@ -105,6 +105,11 @@ stop its service or unmount it, then choose **Configure profile**.
   login service** offers to start it now and at login. Choose **Stop service**
   followed by **Disable startup** to remove the service and keep the profile,
   saved sign-in and cache.
+- If **Stop service** or **Restart service** takes a moment, a window lists
+  [processes holding the mount open](../docs/diagnostics.md#slow-or-disconnected-unmounts).
+  Close the indicated files or tabs, or run `cd ~` in the listed terminal.
+  **Hide** leaves the request running. Select **Show processes** to reopen
+  the list.
 - Profiles without a service have **Mount** and **Unmount** controls. Close
   files before unmounting. The tray never stops a mount when it exits.
 - When new conflicts appear, click the desktop notification or choose

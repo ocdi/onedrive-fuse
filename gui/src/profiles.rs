@@ -68,6 +68,9 @@ impl Snapshot {
             Status::Stopped => "No active mounts".into(),
             Status::Idle if active == 1 => "1 active mount".into(),
             Status::Idle => format!("{active} active mounts"),
+            Status::Busy if self.profiles.iter().any(|p| p.stopping) => {
+                "Waiting for service".into()
+            }
             Status::Busy => "Syncing files".into(),
             Status::Waiting => "Offline or waiting to sync".into(),
             Status::Error => "Needs attention".into(),
@@ -80,6 +83,7 @@ pub struct Profile {
     pub name: Option<String>,
     pub configured: bool,
     pub managed: bool,
+    pub stopping: bool,
     pub can_install: bool,
     pub kind: &'static str,
     pub mount: Option<PathBuf>,
@@ -106,6 +110,9 @@ impl Profile {
         if self.problem.is_some() || self.conflicts > 0 {
             return Status::Error;
         }
+        if self.stopping {
+            return Status::Busy;
+        }
         match &self.live {
             Some(a) if a.disconnected || a.offline => Status::Waiting,
             Some(a) if a.uploads > 0 || a.downloads > 0 => Status::Busy,
@@ -116,6 +123,9 @@ impl Profile {
     }
 
     pub fn description(&self) -> String {
+        if self.stopping {
+            return "Waiting for service…".into();
+        }
         if let Some(problem) = &self.problem {
             return problem.clone();
         }
@@ -580,23 +590,29 @@ impl Paths {
 
 // Include ad-hoc command-line mounts even when there is no saved TOML file.
 pub fn mounted_folders() -> Vec<PathBuf> {
+    mounts().into_iter().map(|(_, path)| path).collect()
+}
+
+pub fn mounts() -> Vec<(u64, PathBuf)> {
     let owner = format!("user_id={}", getuid().as_raw());
     let info = fs::read("/proc/self/mountinfo").unwrap_or_default();
     info.split(|b| *b == b'\n')
-        .filter_map(|line| mount_path(std::str::from_utf8(line).ok()?, &owner))
+        .filter_map(|line| mount_entry(std::str::from_utf8(line).ok()?, &owner))
         .collect()
 }
 
-fn mount_path(line: &str, owner: &str) -> Option<PathBuf> {
+fn mount_entry(line: &str, owner: &str) -> Option<(u64, PathBuf)> {
     let (fields, options) = line.split_once(" - fuse onedrive-fuse ")?;
     if !options.split(',').any(|opt| opt == owner) {
         return None;
     }
     let mut fields = fields.split_whitespace();
-    if fields.nth(3)? != "/" {
+    let id = fields.next()?.parse().ok()?;
+    if fields.nth(2)? != "/" {
         return None;
     }
-    Some(
+    Some((
+        id,
         fields
             .next()?
             .replace("\\040", " ")
@@ -604,7 +620,7 @@ fn mount_path(line: &str, owner: &str) -> Option<PathBuf> {
             .replace("\\012", "\n")
             .replace("\\134", "\\")
             .into(),
-    )
+    ))
 }
 
 #[cfg(test)]

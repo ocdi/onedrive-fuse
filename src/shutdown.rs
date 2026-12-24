@@ -3,14 +3,11 @@
 use crate::{cache::Cache, fs::Mount};
 use anyhow::{Result, anyhow};
 use fuser::{Config, Session, SessionUnmounter};
-use rustix::fs::{Mode, OFlags};
-use std::fs::{self, File};
-use std::io::Read;
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
+
+mod holders;
 
 pub(crate) enum Event {
     Stop,
@@ -38,7 +35,7 @@ pub fn run_with_ready(
     let mut session = Session::new(fs, path, config)?;
     let _ = notifier.set(session.notifier());
     drop(notifier);
-    let id = mount_id(path);
+    let id = holders::mount_id(path);
     // Desktop integration is optional, including in a private network namespace.
     let device = id.and_then(|id| crate::desktop::device(id).ok());
     if let (Some(review), Some(device)) = (review, device.as_deref()) {
@@ -159,66 +156,21 @@ fn monitor(rx: Receiver<Event>, mut unmount: SessionUnmounter, id: Option<u64>, 
     }
 }
 
-// /proc paths can change after lazy unmount. Match the mount ID, not a path
-// prefix. O_PATH follows a process's cwd without reading from the filesystem.
-fn mount_id(path: &Path) -> Option<u64> {
-    let fd = rustix::fs::open(path, OFlags::PATH | OFlags::CLOEXEC, Mode::empty()).ok()?;
-    fd_mount(Path::new(&format!("/proc/self/fdinfo/{}", fd.as_raw_fd())))
-}
-
-fn fd_mount(path: &Path) -> Option<u64> {
-    let mut buf = [0; 128];
-    let n = File::open(path).ok()?.read(&mut buf).ok()?;
-    std::str::from_utf8(&buf[..n])
-        .ok()?
-        .lines()
-        .find_map(|s| s.strip_prefix("mnt_id:")?.trim().parse().ok())
-}
-
 fn report_holders(id: u64) {
-    let Ok(processes) = fs::read_dir("/proc") else {
-        return;
-    };
-    for entry in processes.flatten() {
-        let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
-            continue;
-        };
-        if pid == std::process::id()
-            || !entry
-                .metadata()
-                .is_ok_and(|m| m.uid() == unsafe { libc::getuid() })
-        {
-            continue;
-        }
-        let dir = entry.path();
-        let cwd = mount_id(&dir.join("cwd")) == Some(id);
-        let open = dir
-            .join("fdinfo")
-            .read_dir()
-            .is_ok_and(|fds| fds.flatten().any(|fd| fd_mount(&fd.path()) == Some(id)));
-        if !cwd && !open {
-            continue;
-        }
-        let name = fs::read_to_string(dir.join("comm")).unwrap_or_default();
-        let terminal = fs::read_link(dir.join("fd/0"))
-            .ok()
-            .and_then(|p| {
-                p.strip_prefix("/dev/pts")
-                    .ok()?
-                    .to_str()?
-                    .parse::<u32>()
-                    .ok()
-            })
+    for h in holders::scan(id).unwrap_or_default() {
+        let terminal = h
+            .terminal
             .map(|n| format!(" on pts/{n}"))
             .unwrap_or_default();
-        let reason = match (cwd, open) {
+        let reason = match (h.cwd, h.open) {
             (true, true) => "working directory and open handles; run `cd ~` and close files",
             (true, false) => "working directory; run `cd ~` in that shell or leave the folder",
             _ => "open file or directory; close it in that application",
         };
         progress!(
-            "Mount held by {:?} (PID {pid}){terminal}: {reason}.",
-            name.trim()
+            "Mount held by {:?} (PID {}){terminal}: {reason}.",
+            h.name,
+            h.pid
         );
     }
 }

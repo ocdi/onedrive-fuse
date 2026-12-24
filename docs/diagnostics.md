@@ -144,6 +144,15 @@ Close files and file manager tabs and run `cd ~` in shells inside the mount.
 Use `onedrive-fuse service stop` for a service, or Ctrl+C in a foreground
 mount. SIGTERM and SIGHUP also request graceful shutdown.
 
+In OneDrive Activity or the tray, **Stop service** and **Restart service**
+show a progress window if the command is still running after a short delay.
+It checks every two seconds for processes with an open file, directory or
+working directory on that mount. Each entry shows the process name, PID
+and terminal when available. No filenames or command lines are shown.
+The check covers only your own processes visible through `/proc`.
+An empty list can also mean the service is finishing saves or uploads.
+The window closes when the service command finishes.
+
 - **Waiting for FUSE to disconnect:** Linux can detach a mount while a
   process still holds a directory or file open. After two seconds and then
   every ten seconds the client reports progress. When possible it uses

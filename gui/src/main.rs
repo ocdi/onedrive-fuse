@@ -9,6 +9,7 @@ mod preferences;
 mod profiles;
 #[path = "../../src/setup_protocol.rs"]
 mod setup_protocol;
+mod stopping;
 mod tray;
 mod window;
 mod wizard;
@@ -29,6 +30,7 @@ enum Action {
     Mount(Option<String>),
     Unmount(PathBuf),
     Service(Option<String>, &'static str),
+    ShowProcesses(Option<String>),
     Quit,
 }
 
@@ -37,6 +39,7 @@ enum Event {
     Update(profiles::Snapshot),
     WindowShown,
     TrayAvailable(bool),
+    ServiceFinished(Option<String>),
     Error(String),
 }
 
