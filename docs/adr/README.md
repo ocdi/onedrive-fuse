@@ -1,0 +1,22 @@
+# Architecture decision records
+
+An ADR explains a choice that affects several parts of the client, user
+data, or a public interface. The [roadmap](../../ROADMAP.md) tracks delivery.
+An accepted design can still have unfinished work.
+
+| ADR | Decision | Status |
+| --- | --- | --- |
+| [0001](0001-nautilus-status.md) | Serve local status to an optional Nautilus extension | Accepted |
+| [0002](0002-shared-shortcuts.md) | Represent OneDrive shortcuts as generated links into `.shared-dest` | Proposed |
+
+## Adding a decision
+
+Use the next four-digit number and a short descriptive filename. Include
+the date, status, context, decision, alternatives, consequences and checks
+that would change the decision. Link the record here and from related work.
+
+Start with **Proposed** when a safety or feasibility question remains.
+Mark it **Accepted** when the design is agreed, or **Rejected** with a
+reason. If an accepted decision changes, add another record and link both
+ways using **Superseded by** and **Supersedes**. Preserve the original
+rationale.

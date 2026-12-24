@@ -60,4 +60,4 @@ name on every command, for example `onedrive-fuse --profile work status`.
 | Choose a write mode or understand moves and deletes | [Saving files and Linux behavior](docs/filesystem.md) |
 | Investigate a failed mount, slow transfer or Nautilus error | [Diagnostics and logs](docs/diagnostics.md) |
 | Retry an upload or rescue a conflicting edit | [Recover unsynced changes](docs/recovery.md) |
-| Build, test or contribute | [Development](docs/development.md) · [Packaging](packaging/README.md) · [Roadmap](ROADMAP.md) |
+| Build, test or contribute | [Development](docs/development.md) · [Packaging](packaging/README.md) · [Roadmap](ROADMAP.md) · [Decisions](docs/adr/README.md) |

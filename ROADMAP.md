@@ -4,7 +4,20 @@ Keep personal, work and SharePoint libraries separate. Fetch file contents
 on demand and preserve unsynced changes through crashes, conflicts and cache
 maintenance.
 
-## Next: everyday Linux desktop use
+## v0.2.0 priorities
+
+1. [ ] Show live status emblems and an optional OneDrive column in
+   Nautilus ([ADR 0001](docs/adr/0001-nautilus-status.md)).
+2. [ ] Add **Always keep on this device**, **Free up space** and **View
+   online** to the context menu. Support pinning and unpinning while mounted.
+3. [ ] Prototype read-only shared shortcuts with protected `.shared-dest`
+   targets ([ADR 0002](docs/adr/0002-shared-shortcuts.md)). Show the
+   destination and access in Properties.
+4. [ ] Decide how to safely support writable shares after deletion and
+   permission tests with two accounts.
+5. [ ] Create and manage sharing links from Nautilus and the CLI.
+
+## Everyday Linux desktop use
 
 - [x] Select a SharePoint Online document library by site URL or drive ID.
   Reuse the selected ID across logins and isolate cached data by user.
@@ -14,8 +27,6 @@ maintenance.
 - [ ] Keep the same mount alive across suspend and network loss. Allow
   cached reads and queued saves, then check remote versions before uploading
   on reconnect. Distinguish lost connectivity from access being denied.
-- [ ] Let users pin and unpin from the running mount. Show offline
-  availability, queued changes and conflicts in the file manager.
 - [ ] Measure requests, transferred bytes and latency for a cold and warm
   folder listing, thumbnail previews, sequential reads and editor saves.
   Include idle traffic with multiple libraries mounted.
@@ -25,9 +36,9 @@ maintenance.
 - [ ] Follow **Add shortcut to My files** folders in OneDrive. Track the
   owning drive and item ID separately from the shortcut. Removing a
   shortcut must leave the owner's folder and its contents intact.
-- [ ] Offer an optional **Shared with me** view and let users mount a
-  shared folder from a Microsoft sharing link. Detect duplicate shortcuts
-  and loops, and keep each account's cache and permissions separate.
+- [ ] Mount a shared folder from a Microsoft sharing link. Investigate
+  discovery for **Shared with me** without the [retired Graph endpoint](https://learn.microsoft.com/graph/api/drive-sharedwithme).
+  Detect duplicate shortcuts and loops, and isolate accounts.
 - [ ] Add **Copy sharing link** in Nautilus and the CLI. Show who will
   have access and let the user choose view or edit. Require confirmation
   before granting new access and respect the organization's sharing policy.

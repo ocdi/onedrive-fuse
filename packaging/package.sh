@@ -45,7 +45,7 @@ install -Dm755 "${CARGO_TARGET_DIR:-target}/release/onedrive-fuse" "$stage/bin/o
 install -Dm755 "${CARGO_TARGET_DIR:-gui/target}/release/onedrive-fuse-tray" "$stage/bin/onedrive-fuse-tray"
 strip --strip-unneeded "$stage"/bin/*
 install -Dm644 "gui/$desktop" "$stage/share/applications/$desktop"
-for doc in README.md ROADMAP.md docs/*.md gui/README.md packaging/README.md; do
+for doc in README.md ROADMAP.md docs/*.md docs/adr/*.md gui/README.md packaging/README.md; do
     install -Dm644 "$doc" "$stage/share/doc/onedrive-fuse/$doc"
 done
 
