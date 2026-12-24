@@ -157,9 +157,20 @@ for another second.
 
 ## How reads use the cache
 
-A first read or seek into uncached data fetches a 256 KiB aligned block,
-clipped at end of file. Sequential requests grow up to 4 MiB. Graph ranges
-are checked for the requested offsets, total size and version. If the
+The first read determines how much data the mount requests:
+
+- For files **under 512 KiB**, a read at byte zero normally fetches the
+  whole file. This saves another round trip when a preview needs the end
+  of a document. A positive cache limit smaller than the file disables
+  this shortcut.
+- For larger files, a request for up to **16 KiB** at byte zero fetches
+  just the first 16 KiB. This limits traffic from file-type checks.
+- Other reads start with a 256 KiB aligned block and can cover a request
+  crossing a block boundary. Sequential reads grow to 4 MiB and include
+  a final tail of up to 256 KiB when it fits within that maximum.
+
+The mount [skips bytes already cached](adr/0005-adaptive-reads.md).
+Graph ranges are checked for the requested offsets, total size and version. If the
 server ignores a partial request, the read fails to avoid an unexpected
 full download. [Range logs](diagnostics.md#read-the-log) show which reads
 used the network.

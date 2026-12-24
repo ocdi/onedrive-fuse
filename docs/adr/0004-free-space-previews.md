@@ -25,7 +25,9 @@ All five thumbnails remained visible on the second visit. With thumbnails
 disabled and the private thumbnail cache removed, the PNG still fetched
 256 KiB. A `.bin` control also fetched 256 KiB on every pass; plain text
 fetched nothing. Separately, querying `standard::content-type` with GIO
-read 16 KiB from this PNG. The mount's initial read window is 256 KiB.
+read 16 KiB from this PNG. The initial window was 256 KiB for these tests.
+[ADR 0005](0005-adaptive-reads.md) records the follow-up measurements
+and the new read policy.
 
 ## Proposed decision
 

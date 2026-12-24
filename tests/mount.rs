@@ -1233,6 +1233,7 @@ fn remote_changes_and_unsynced_children_block_mutations() -> Result<()> {
 #[test]
 #[ignore = "requires /dev/fuse and fusermount3"]
 fn preview_then_edit() -> Result<()> {
+    const HEADER: u64 = 16 * 1024;
     const BLOCK: u64 = 256 * 1024;
     const SIZE: u64 = 32 * 1024 * 1024;
     let tmp = tempfile::tempdir()?;
@@ -1266,10 +1267,10 @@ fn preview_then_edit() -> Result<()> {
         assert_eq!(cached_bytes()?, 0);
         reader.read_exact_at(&mut buf, 0)?;
         assert_eq!(&buf, b"%PDF");
-        assert_eq!(cached_bytes()?, BLOCK);
+        assert_eq!(cached_bytes()?, HEADER);
         reader.read_exact_at(&mut buf, SIZE - 4)?;
         assert_eq!(&buf, b"%EOF");
-        assert_eq!(cached_bytes()?, 2 * BLOCK);
+        assert_eq!(cached_bytes()?, HEADER + BLOCK);
         assert_eq!(reader.read_at(&mut buf, SIZE)?, 0);
     }
     {

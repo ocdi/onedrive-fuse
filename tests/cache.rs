@@ -5,6 +5,140 @@ use onedrive_fuse::{
 };
 use std::{fs, os::unix::fs::FileExt};
 
+fn ranges(state: &std::path::Path) -> Result<Vec<(u64, u64)>> {
+    let db = rusqlite::Connection::open(state.join("index.sqlite"))?;
+    Ok(db
+        .prepare("SELECT start,size FROM ranges ORDER BY start")?
+        .query_map([], |r| {
+            Ok((
+                u64::from(r.get::<_, u32>(0)?),
+                u64::from(r.get::<_, u32>(1)?),
+            ))
+        })?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+#[test]
+fn small_preview_fetches_header_and_trailer_together_unless_cache_is_too_small() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let state = tmp.path().join("state");
+    let drive = Local(tmp.path().join("remote"));
+    fs::create_dir(&drive.0)?;
+    let size = 512 * 1024 - 1;
+    let file = fs::File::create(drive.0.join("a"))?;
+    file.set_len(size)?;
+    file.write_all_at(b"end", size - 3)?;
+    let item = &drive.list("/")?["a"];
+    let mut header = [0; 16 * 1024];
+    let mut window = Window::default();
+    {
+        let cache = Cache::open(&state, 256 * 1024)?;
+        cache.bind(&drive)?;
+        cache.read_range(&drive, "/a", item, &mut window, 0, &mut header)?;
+        assert_eq!(ranges(&state)?, [(0, 16 * 1024)]);
+        cache.clear_clean()?;
+    }
+    let cache = Cache::open(&state, size)?;
+    cache.bind(&drive)?;
+    let mut trailer = [0; 3];
+    cache.read_range(
+        &drive,
+        "/a",
+        item,
+        &mut Window::default(),
+        size - 3,
+        &mut trailer,
+    )?;
+    assert_eq!(ranges(&state)?, [(256 * 1024, size - 256 * 1024)]);
+    cache.clear_clean()?;
+    cache.read_range(&drive, "/a", item, &mut Window::default(), 0, &mut header)?;
+    assert_eq!(ranges(&state)?, [(0, size)]);
+    fs::remove_file(drive.0.join("a"))?;
+    trailer.fill(0);
+    cache.read_range(
+        &drive,
+        "/a",
+        item,
+        &mut Window::default(),
+        size - 3,
+        &mut trailer,
+    )?;
+    assert_eq!(&trailer, b"end");
+    Ok(())
+}
+
+#[test]
+fn header_seek_and_reopen_fill_only_the_gap_between_cached_ranges() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let state = tmp.path().join("state");
+    let drive = Local(tmp.path().join("remote"));
+    fs::create_dir(&drive.0)?;
+    let block = 256 * 1024;
+    let header = 16 * 1024;
+    let data: Vec<_> = (0..block * 2).map(|i| (i % 251) as u8).collect();
+    fs::write(drive.0.join("a"), &data)?;
+    let item = &drive.list("/")?["a"];
+    {
+        let cache = Cache::open(&state, block * 2)?;
+        cache.bind(&drive)?;
+        let mut window = Window::default();
+        cache.read_range(&drive, "/a", item, &mut window, 0, &mut [0; 16 * 1024])?;
+        assert_eq!(ranges(&state)?, [(0, header)]);
+        cache.read_range(&drive, "/a", item, &mut window, item.size - 1, &mut [0])?;
+        assert_eq!(ranges(&state)?, [(0, header), (block, block)]);
+    }
+    let cache = Cache::open(&state, block * 2)?;
+    cache.bind(&drive)?;
+    let mut buf = vec![0; data.len()];
+    let mut window = Window::default();
+    // Even a non-sequential miss in the first block must skip the header.
+    cache.read_range(&drive, "/a", item, &mut window, header + 1, &mut [0])?;
+    assert_eq!(
+        ranges(&state)?,
+        [(0, header), (header, block - header), (block, block)]
+    );
+    fs::remove_file(drive.0.join("a"))?;
+    cache.read_range(&drive, "/a", item, &mut window, 0, &mut buf)?;
+    assert_eq!(buf, data);
+    Ok(())
+}
+
+#[test]
+fn sequential_reads_finish_short_tails_without_unbounded_read_ahead() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let drive = Local(tmp.path().join("remote"));
+    fs::create_dir(&drive.0)?;
+    let mib = 1024 * 1024;
+    let file = fs::File::create(drive.0.join("a"))?;
+    for (index, first, size, expected) in [
+        (0, 16 * 1024, mib, 2),
+        (1, 128 * 1024, mib, 2),
+        (2, 128 * 1024, 4 * mib, 4),
+        (3, 16 * 1024, 8 * mib, 5),
+        (4, 128 * 1024, 8 * mib, 6),
+    ] {
+        file.set_len(size)?;
+        let item = &drive.list("/")?["a"];
+        let state = tmp.path().join(format!("state-{index}"));
+        let cache = Cache::open(&state, size)?;
+        cache.bind(&drive)?;
+        let mut window = Window::default();
+        let mut buf = vec![0; 128 * 1024];
+        let mut offset = 0;
+        while offset < size {
+            let len = if offset == 0 { first } else { buf.len() };
+            let n = cache.read_range(&drive, "/a", item, &mut window, offset, &mut buf[..len])?;
+            assert!(n > 0);
+            offset += n as u64;
+        }
+        let spans = ranges(&state)?;
+        assert_eq!(spans.len(), expected, "{spans:?}");
+        assert_eq!(spans.iter().map(|s| s.1).sum::<u64>(), size);
+        assert!(spans.iter().all(|s| s.1 <= 4 * mib));
+    }
+    Ok(())
+}
+
 #[test]
 fn ranges_span_boundaries_handle_eof_and_reject_changed_files() -> Result<()> {
     let tmp = tempfile::tempdir()?;

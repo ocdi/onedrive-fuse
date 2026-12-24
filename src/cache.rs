@@ -13,6 +13,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tempfile::{NamedTempFile, TempPath};
 
 const BLOCK: u64 = 256 * 1024;
+const SMALL_FILE: u64 = 2 * BLOCK;
+const HEADER: u64 = 16 * 1024;
 const MAX_READ_AHEAD: u64 = 4 * 1024 * 1024;
 
 /// The current range stays readable via its open descriptor even after LRU
@@ -20,6 +22,37 @@ const MAX_READ_AHEAD: u64 = 4 * 1024 * 1024;
 #[derive(Default)]
 pub struct Window {
     current: Option<Extent>,
+}
+
+impl Window {
+    /// Plan one miss. The cache will trim both ends to the actual gap.
+    fn plan(&self, offset: u64, requested: u64, size: u64, limit: u64) -> std::ops::Range<u64> {
+        // A PDF preview and a type probe can both start with 16 KiB.
+        // For small files avoid a second round trip to read the trailer.
+        if offset == 0 {
+            if size < SMALL_FILE && (limit == 0 || size <= limit) {
+                return 0..size;
+            }
+            if requested <= HEADER {
+                return 0..HEADER.min(size);
+            }
+        }
+        let (start, span) = match &self.current {
+            // Catch up to the normal second window (256 + 512 KiB) if
+            // the reader continues past a short header.
+            Some(e) if e.end() == offset && offset == HEADER => (offset, 3 * BLOCK - HEADER),
+            Some(e) if e.end() == offset => (offset, 2 * e.size.max(BLOCK)),
+            _ => (offset / BLOCK * BLOCK, BLOCK),
+        };
+        // Cover a request straddling a block boundary in one trip. Once
+        // streaming, include a short final tail instead of another GET.
+        let wanted = span.max(offset - start + requested).min(MAX_READ_AHEAD);
+        let remaining = size - start;
+        if span > BLOCK && remaining <= wanted + BLOCK && remaining <= MAX_READ_AHEAD {
+            return start..size;
+        }
+        start..start + wanted.min(remaining)
+    }
 }
 
 struct Extent {
@@ -635,17 +668,18 @@ impl Cache {
     }
 
     /// Load the extent containing `offset`. Only one version of a path is
-    /// indexed at a time, and new ranges stop before the next cached extent.
+    /// indexed at a time. Clip to the gap containing `offset`: a header,
+    /// an older mount or a seek may have left an unaligned boundary.
     fn extent(
         &self,
         drive: &dyn Drive,
         path: &str,
         item: &Item,
         offset: u64,
-        span: u64,
+        planned: std::ops::Range<u64>,
     ) -> Result<Extent> {
         let version = item.version.as_ref().context("Missing file version")?;
-        let start = offset / BLOCK * BLOCK;
+        let mut start = planned.start;
         let end = {
             let db = self.db.lock();
             let previous: Option<Version> = db
@@ -689,16 +723,18 @@ impl Cache {
                     if file.try_exists()? {
                         fs::remove_file(file)?;
                     }
+                    // There may be a still-valid range just before this one.
+                    start = start.max(base);
+                } else {
+                    start = start.max(base + len);
                 }
             }
             let next: Option<i64> = db.query_row(
                 "SELECT min(start) FROM ranges WHERE path=? AND start>?",
-                params![path, i64::try_from(start)?],
+                params![path, i64::try_from(offset)?],
                 |r| r.get(0),
             )?;
-            (start + span)
-                .min(item.size)
-                .min(next.map(|n| n as u64).unwrap_or(u64::MAX))
+            planned.end.min(next.map(|n| n as u64).unwrap_or(u64::MAX))
         };
         let size = end - start;
         let mut bytes = vec![0; size as usize];
@@ -761,11 +797,8 @@ impl Cache {
                 .as_ref()
                 .is_none_or(|e| pos < e.start || pos >= e.end())
             {
-                let span = match &window.current {
-                    Some(e) if e.end() == pos => (e.size * 2).clamp(BLOCK, MAX_READ_AHEAD),
-                    _ => BLOCK,
-                };
-                window.current = Some(self.extent(drive, path, item, pos, span)?);
+                let planned = window.plan(pos, (count - done) as u64, item.size, self.limit);
+                window.current = Some(self.extent(drive, path, item, pos, planned)?);
             }
             let e = window.current.as_ref().unwrap();
             let len = (count - done).min((e.end() - pos) as usize);

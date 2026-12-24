@@ -10,6 +10,7 @@ An accepted design can still have unfinished work.
 | [0002](0002-shared-shortcuts.md) | Represent OneDrive shortcuts as generated links into `.shared-dest` | Proposed |
 | [0003](0003-folder-availability.md) | Summarize folder availability from bounded local snapshots | Accepted |
 | [0004](0004-free-space-previews.md) | Keep desktop thumbnails separate when freeing OneDrive space | Proposed |
+| [0005](0005-adaptive-reads.md) | Size range requests for previews and sequential reads | Accepted |
 
 ## Adding a decision
 

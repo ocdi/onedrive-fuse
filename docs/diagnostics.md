@@ -127,10 +127,11 @@ while saving. Linux sends a rename notification when the document goes into
 place. An X badge means Nautilus could not read that name. If the row
 persists, press **F5** and check `status` before deleting anything.
 
-Thumbnailers and indexers can read files as you browse. Reading only the
-header and trailer of a 32 MiB PDF can fetch just two 256 KiB blocks, but
-a thumbnailer can also read the entire document. Use the range events
-above to see what was fetched.
+Thumbnailers and indexers can read files as you browse. Reading four bytes
+at each end of a 32 MiB PDF fetches a 16 KiB header and a 256 KiB final
+block on a cold cache. A thumbnailer can also read the entire document.
+See [how reads use the cache](cache.md#how-reads-use-the-cache) and use
+the range events above to see what was fetched.
 
 ## Slow or disconnected unmounts
 
