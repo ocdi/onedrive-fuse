@@ -4,19 +4,26 @@ Keep personal, work and SharePoint libraries separate. Fetch file contents
 on demand and preserve unsynced changes through crashes, conflicts and cache
 maintenance.
 
-## v0.2.0 priorities
+## v0.2.0
 
 1. [x] Show live status emblems and an optional OneDrive column in
    [Nautilus](docs/nautilus.md) ([ADR 0001](docs/adr/0001-nautilus-status.md)).
 2. [x] Add **Always keep on this device**, **Unpin**, **Free up space**,
    **View online** and **Resolve conflicts…** to the [Nautilus menu](docs/nautilus.md#right-click-menu).
    [Verify each version online before freeing space](docs/adr/0006-nautilus-actions.md).
-3. [ ] Prototype read-only shared shortcuts with protected `.shared-dest`
+3. [x] [Review conflicts](docs/recovery.md#review-file-conflicts) in either
+   direction and retry write-back uploads refused by an online lock.
+4. [x] [Adapt Graph polling to filesystem activity](docs/cache.md#directory-refresh),
+   show the check interval in Activity and refresh completed offline pins in batches.
+
+## Next: shared folders
+
+1. [ ] Prototype read-only shared shortcuts with protected `.shared-dest`
    targets ([ADR 0002](docs/adr/0002-shared-shortcuts.md)). Show the
    destination and access in Properties.
-4. [ ] Decide how to safely support writable shares after deletion and
+2. [ ] Decide how to safely support writable shares after deletion and
    permission tests with two accounts.
-5. [ ] Create and manage sharing links from Nautilus and the CLI.
+3. [ ] Create and manage sharing links from Nautilus and the CLI.
 
 ## Everyday Linux desktop use
 

@@ -15,7 +15,9 @@ needs to reach OneDrive.
 Choose a [release](https://github.com/ocdi/onedrive-fuse/releases) or
 [Actions build](https://github.com/ocdi/onedrive-fuse/actions/workflows/build.yml)
 for your architecture (`uname -m`). The `.deb`, `.rpm`, `.pkg.tar.zst` and
-`.tar.gz` packages include the CLI and **OneDrive Activity** desktop app.
+`.tar.gz` packages include the CLI, **OneDrive Activity** and the optional
+[GNOME Files extension](docs/nautilus.md#enable-the-extension) for live
+status emblems and right-click actions.
 On Ubuntu, from a directory containing just the desired build:
 
 ```sh
@@ -24,8 +26,8 @@ sudo apt install ./onedrive-fuse-*-linux-"$(uname -m)".deb
 
 You can also [build from source](docs/development.md) or
 [try a local mount without a Microsoft account](docs/development.md#try-a-local-mount).
-Already using a login service? [Update its separate executable](docs/profiles.md#upgrade-an-installed-service)
-after upgrading the package.
+After upgrading, [update any installed login service](docs/profiles.md#upgrade-an-installed-service)
+and choose **Quit tray** before reopening OneDrive Activity.
 
 ## Quick setup
 

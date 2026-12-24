@@ -27,8 +27,8 @@ kernel mount, keyring daemon or live Microsoft account are excluded.
 
 Only **pushing a version tag** publishes a [GitHub release](https://github.com/ocdi/onedrive-fuse/releases).
 Set the same base version in both Cargo manifests and update both lockfiles
-before tagging. For example, with version `0.1.0`, use `v0.1.0` for a
-release, `v0.1.0-rc.1` for a prerelease or `v0.1.0+ocdi.1` for a rebuild.
+before tagging. For example, with version `0.2.0`, use `v0.2.0` for a
+release, `v0.2.0-rc.1` for a prerelease or `v0.2.0+ocdi.1` for a rebuild.
 Publishing requires successful builds for both architectures. It uses the
 workflow's built-in GitHub token and uploads eight packages and `SHA256SUMS`.
 Verify a downloaded package with `sha256sum -c --ignore-missing SHA256SUMS`

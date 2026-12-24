@@ -1,7 +1,7 @@
 # OneDrive status and actions in Nautilus
 
-**Available in development builds after v0.1.0.** GNOME Files (Nautilus)
-can show emblems beside files in grid and list views. In list view, open
+Starting with v0.2.0, GNOME Files (Nautilus) can show emblems beside
+files in grid and list views. In list view, open
 the column chooser and enable **OneDrive** to see the status in words.
 Right-click a file or folder for the **OneDrive** menu.
 
@@ -42,7 +42,9 @@ install -Dm755 bin/onedrive-fuse-tray "$data/nautilus-python/onedrive-fuse-tray"
 Use a matching mount binary. If you run a login service, [update its
 executable](profiles.md#upgrade-an-installed-service). Wait for file
 operations to finish, run `nautilus -q` to close Files, then reopen it.
-The tray is optional. A user-installed extension takes precedence over
+The tray is optional. If it is running, choose **Quit tray** and reopen
+OneDrive Activity to use the updated conflict dialog there too.
+A user-installed extension takes precedence over
 the packaged version; remove the user copy when switching to a package.
 
 ## Right-click menu
@@ -69,9 +71,9 @@ To free a pinned file, first **Unpin** it at the pin's origin.
 
 Downloads and verification run in the background. A pinned file may briefly
 show a cloud after an online edit, until its new version finishes downloading.
-Pinned data can exceed
-the cache limit. Check **Pinned offline** or `onedrive-fuse cache stats`
-before disconnecting. Offline mounts only offer **Unpin** for explicit pins.
+Pinned data can exceed the cache limit. Check **Pinned offline** before
+disconnecting. `cache stats` records the initial download and can still show
+`downloaded` during a refresh. Offline mounts only offer **Unpin** for explicit pins.
 Use [conflict review](recovery.md#review-file-conflicts) to compare versions.
 If the new name after **Keep both** hasn't appeared, press **F5**.
 
