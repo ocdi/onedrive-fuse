@@ -10,6 +10,7 @@ maintenance.
    [Nautilus](docs/nautilus.md) ([ADR 0001](docs/adr/0001-nautilus-status.md)).
 2. [ ] Add **Always keep on this device**, **Free up space** and **View
    online** to the context menu. Support pinning and unpinning while mounted.
+   See the [proposed preview and eviction policy](docs/adr/0004-free-space-previews.md).
 3. [ ] Prototype read-only shared shortcuts with protected `.shared-dest`
    targets ([ADR 0002](docs/adr/0002-shared-shortcuts.md)). Show the
    destination and access in Properties.

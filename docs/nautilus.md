@@ -70,3 +70,35 @@ they appear and how much the icons are dimmed. Badges use
 list folders for item counts and read files for previews, changing a
 cloud to a partial circle or check. Pinning and clearing space still use the
 [cache commands](cache.md); this extension has no write actions.
+
+## Why badges can appear late
+
+[Nautilus 51 processes folder counts before extension information](https://github.com/GNOME/nautilus/blob/51.0.1/src/nautilus-directory-async.c#L3987-L4017).
+To count items, Files can list each subfolder. On a cold mount each listing
+may need a OneDrive request. This can delay the first badge even though
+the badge lookup itself uses only local metadata.
+
+If counts are slowing down browsing, go to **Preferences → Performance**
+and set **Count Number of Files in Folders** to **Never**. This applies to
+**all folders** in Files.
+The equivalent commands on GNOME 51 are:
+
+```sh
+# Check the current value before changing it.
+gsettings get org.gnome.nautilus.preferences show-directory-item-counts
+gsettings set org.gnome.nautilus.preferences show-directory-item-counts 'never'
+# To restore “On This Device Only”:
+gsettings set org.gnome.nautilus.preferences show-directory-item-counts 'local-only'
+```
+
+## Why an online-only file can still have a preview
+
+GNOME stores thumbnails separately from the OneDrive content cache.
+Clearing unpinned content can leave a visible preview and a blue cloud
+on the same file. The preview does not make the file available offline.
+Changing a file, moving it, or losing its thumbnail can cause another
+download the next time Files needs a preview.
+
+Even with a cached thumbnail or previews disabled, Files can read the
+start of a file to identify its type. This can leave a partial badge.
+See the [preview measurements and proposed cache policy](adr/0004-free-space-previews.md).
