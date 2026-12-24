@@ -1,7 +1,7 @@
 //! Desktop defaults are copied into new profiles. The mount and login service
 //! always use the individual profile, even after the defaults change.
 use crate::profiles::{config_home, private_file, profile_client_id, valid_name};
-use crate::window::{label, padded};
+use crate::window::{dialog_actions, label, padded};
 use anyhow::{Context, Result, ensure};
 use gtk::prelude::*;
 use gtk::{Orientation, ResponseType, gio, glib};
@@ -167,8 +167,8 @@ impl Preferences {
         dialog
             .add_button("Save", ResponseType::Accept)
             .add_css_class("suggested-action");
-        dialog.set_default_response(ResponseType::Accept);
-        let body = padded(Orientation::Vertical, 12, 22);
+        dialog_actions(&dialog, ResponseType::Accept);
+        let body = padded(Orientation::Vertical, 12, 20);
         dialog.content_area().append(&body);
         body.append(&label("Defaults for new profiles", "title-3"));
         body.append(&label(

@@ -25,6 +25,25 @@ pub(crate) fn padded(direction: Orientation, gap: i32, padding: i32) -> Box {
     container
 }
 
+pub(crate) fn dialog_actions(dialog: &impl IsA<gtk::Dialog>, default: gtk::ResponseType) {
+    let dialog = dialog.as_ref();
+    dialog.set_default_response(default);
+    if dialog.is::<gtk::MessageDialog>() {
+        dialog.content_area().set_margin_top(16);
+    }
+    // GTK 4 puts the response row outside content_area() and has no
+    // action_area() getter. Space the row so hidden buttons leave no gaps.
+    if dialog.use_header_bar() != 1
+        && let Some(button) = dialog.widget_for_response(default)
+        && let Some(row) = button.parent().and_downcast::<Box>()
+    {
+        row.set_spacing(8);
+        row.set_margin_start(20);
+        row.set_margin_end(20);
+        row.set_margin_bottom(16);
+    }
+}
+
 pub(crate) fn label(text: &str, class: &str) -> Label {
     let label = Label::new(Some(text));
     label.add_css_class(class);
@@ -325,6 +344,7 @@ pub fn run(app: &gtk::Application, show: bool) {
                         .secondary_text(message)
                         .buttons(gtk::ButtonsType::Close)
                         .build();
+                    dialog_actions(&dialog, gtk::ResponseType::Close);
                     dialog.connect_response(|dialog, _| dialog.close());
                     dialog.present();
                 }
@@ -381,7 +401,7 @@ pub fn run(app: &gtk::Application, show: bool) {
                         .build();
                     dialog.add_button("Cancel", gtk::ResponseType::Cancel);
                     dialog.add_button("Disable startup", gtk::ResponseType::Accept);
-                    dialog.set_default_response(gtk::ResponseType::Cancel);
+                    dialog_actions(&dialog, gtk::ResponseType::Cancel);
                     let events = events.clone();
                     dialog.connect_response(move |dialog, response| {
                         if response == gtk::ResponseType::Accept {

@@ -4,6 +4,7 @@ use crate::{
     Action, Event, Sender,
     conflict_protocol::{Choice, Conflict, Reply, Request, exchange, send},
     profiles::{Profile, Snapshot},
+    window::dialog_actions,
 };
 use anyhow::{Context, Result, bail, ensure};
 use gtk::{Dialog, ResponseType, gio, glib, prelude::*};
@@ -123,14 +124,9 @@ async fn confirm(parent: &Dialog, files: &[Conflict], local: bool) -> bool {
         .modal(true)
         .destroy_with_parent(true)
         .title("Confirm overwrite")
-        .default_width(460)
         .build();
+    layout(&dialog, 460);
     let body = dialog.content_area();
-    body.set_spacing(12);
-    body.set_margin_top(18);
-    body.set_margin_bottom(18);
-    body.set_margin_start(18);
-    body.set_margin_end(18);
     let question = match (local, files.len()) {
         (true, 1) => "Replace your local file?".to_owned(),
         (true, n) => format!("Replace {n} local files?"),
@@ -179,7 +175,7 @@ async fn confirm(parent: &Dialog, files: &[Conflict], local: bool) -> bool {
             ResponseType::Accept,
         )
         .add_css_class("destructive-action");
-    dialog.set_default_response(ResponseType::Cancel);
+    dialog_actions(&dialog, ResponseType::Cancel);
     let accepted = dialog.run_future().await == ResponseType::Accept;
     dialog.close();
     accepted
@@ -195,18 +191,24 @@ async fn review(
         state.context("Start the profile in online write-back mode, then review conflicts.")?;
     let body = dialog.content_area();
     let heading = text(&body, "Checking current OneDrive versions…", "heading");
-    dialog.present();
-    let Reply::Review { files, manual } = request(state.clone(), initial).await? else {
+    // Mapping the loading window and adding the buttons in the same frame
+    // can leave X11 at the loading size. Present fast reviews fully populated.
+    let mut check = std::pin::pin!(request(state.clone(), initial));
+    let reply =
+        match glib::future_with_timeout(std::time::Duration::from_millis(150), &mut check).await {
+            Ok(reply) => reply,
+            Err(_) => {
+                dialog.present();
+                let reply = check.await;
+                if !dialog.is_visible() {
+                    return Ok(());
+                }
+                reply
+            }
+        };
+    let Reply::Review { files, manual } = reply? else {
         bail!("Could not read current OneDrive versions. Check the connection and try again.");
     };
-    if !dialog.is_visible() {
-        return Ok(());
-    }
-    let name = text(&body, "", "title-3");
-    name.set_selectable(true);
-    let incoming = text(&body, "", "body");
-    let remote = text(&body, "", "body");
-    let sibling = text(&body, "", "dim-label");
     if manual > 0 {
         text(
             &body,
@@ -223,9 +225,15 @@ async fn review(
             "No file conflicts remain"
         });
         dialog.add_button("Close", ResponseType::Close);
+        dialog_actions(dialog, ResponseType::Close);
         dialog.run_future().await;
         return Ok(());
     }
+    let name = text(&body, "", "title-3");
+    name.set_selectable(true);
+    let incoming = text(&body, "", "body");
+    let remote = text(&body, "", "body");
+    let sibling = text(&body, "", "dim-label");
     let closing = text(&body, "", "dim-label");
     let all = gtk::CheckButton::new();
     body.append(&all);
@@ -235,17 +243,14 @@ async fn review(
         "Leave this conflict unresolved and review the next file.",
     ));
     let local = dialog.add_button("Overwrite local…", ResponseType::Other(2));
-    local.set_margin_start(6);
-    local.set_margin_end(6);
     local.set_tooltip_text(Some(
         "Discard your local edit and download the OneDrive version.",
     ));
     let overwrite = dialog.add_button("Overwrite online…", ResponseType::Other(1));
-    overwrite.set_margin_end(6);
     dialog
         .add_button("Keep both", ResponseType::Accept)
         .add_css_class("suggested-action");
-    dialog.set_default_response(ResponseType::Accept);
+    dialog_actions(dialog, ResponseType::Accept);
     let mut index = 0;
     while let Some(file) = files.get(index) {
         let remaining = &files[index..];
@@ -331,17 +336,19 @@ async fn review(
         if let Some(events) = events {
             let _ = events.try_send(Event::Action(Action::Refresh));
         }
-        let reply = result?;
         if events.is_none()
             && matches!(
-                &reply,
-                Reply::Applied { queued: 1.., .. } | Reply::Restored { restored: 1.., .. }
+                &result,
+                Ok(Reply::Applied { queued: 1.., .. } | Reply::Restored { restored: 1.., .. })
             )
         {
             // Refresh names and sizes in the original Files tab.
             println!("changed");
         }
-        match reply {
+        if !dialog.is_visible() {
+            break;
+        }
+        match result? {
             Reply::Restored {
                 skipped: 0,
                 restored,
@@ -355,15 +362,12 @@ async fn review(
             ),
             _ => bail!("Could not apply the decision. Check activity before retrying."),
         }
-        if !dialog.is_visible() {
-            break;
-        }
     }
     Ok(())
 }
 
-fn layout(dialog: &Dialog) {
-    dialog.set_default_width(490);
+fn layout(dialog: &Dialog, width: i32) {
+    dialog.set_default_width(width);
     let body = dialog.content_area();
     body.set_spacing(12);
     body.set_margin_top(18);
@@ -391,7 +395,7 @@ pub fn selection() -> Result<()> {
     let dialog = Dialog::builder()
         .title("Resolve OneDrive conflicts")
         .build();
-    layout(&dialog);
+    layout(&dialog, 490);
     glib::MainContext::default().block_on(async {
         let result = review(
             &dialog,
@@ -400,15 +404,14 @@ pub fn selection() -> Result<()> {
             None,
         )
         .await;
-        if dialog.is_visible()
-            && let Err(err) = result
-        {
+        if let Err(err) = result {
             dialog.set_visible(false);
             let error = gtk::MessageDialog::builder()
                 .text("Could not complete conflict review")
                 .secondary_text(err.to_string())
                 .buttons(gtk::ButtonsType::Close)
                 .build();
+            dialog_actions(&error, ResponseType::Close);
             error.run_future().await;
             error.close();
         }
@@ -424,7 +427,7 @@ pub fn open(parent: &gtk::ApplicationWindow, profile: &Profile, events: Sender) 
         .modal(true)
         .destroy_with_parent(true)
         .build();
-    layout(&dialog);
+    layout(&dialog, 490);
     let state = profile.state.clone().map(Target::Profile);
     let window = dialog.clone();
     glib::spawn_future_local(async move {
@@ -459,6 +462,36 @@ mod tests {
             .into_iter()
             .filter_map(|w| w.downcast::<Dialog>().ok())
             .find(|d| d.is_visible() && d.title().as_deref() == Some("Confirm overwrite"))
+    }
+
+    async fn check_spacing(dialog: &Dialog, count: usize) {
+        use ResponseType::*;
+        let buttons: Vec<_> = [Cancel, Reject, Other(2), Other(1), Accept]
+            .into_iter()
+            .filter_map(|id| dialog.widget_for_response(id))
+            .filter(|button| button.is_visible())
+            .collect();
+        assert_eq!(buttons.len(), count);
+        // X11 can allocate the buttons before resizing the loading window.
+        let content = dialog.child().unwrap();
+        until(|| {
+            let mut bounds: Vec<_> = buttons
+                .iter()
+                .filter(|b| b.width() > 0)
+                .filter_map(|b| b.compute_bounds(&content))
+                .collect();
+            bounds.sort_by(|a, b| a.x().total_cmp(&b.x()));
+            bounds.len() == count
+                && bounds[0].x() >= 20.
+                && bounds
+                    .windows(2)
+                    .all(|p| p[1].x() - p[0].x() - p[0].width() >= 8.)
+                && bounds.iter().all(|b| {
+                    b.x() + b.width() + 20. <= content.width() as f32
+                        && b.y() + b.height() + 16. <= content.height() as f32
+                })
+        })
+        .await;
     }
 
     #[gtk::test]
@@ -551,6 +584,7 @@ mod tests {
             (dialog, all)
         };
         let (dialog, all) = controls().await;
+        check_spacing(&dialog, 5).await;
         let overwrite = dialog.widget_for_response(ResponseType::Other(1)).unwrap();
         let local = dialog.widget_for_response(ResponseType::Other(2)).unwrap();
         assert!(!all.is_active());
@@ -570,6 +604,7 @@ mod tests {
         all.set_active(true);
         dialog.response(ResponseType::Other(1));
         until(|| confirmation().is_some()).await;
+        check_spacing(&confirmation().unwrap(), 2).await;
         confirmation().unwrap().response(ResponseType::Cancel);
         until(|| confirmation().is_none() && !all.is_active()).await;
         assert!(rx.is_empty() && dialog.is_visible());
@@ -588,6 +623,7 @@ mod tests {
         dialog.response(ResponseType::Other(2));
         until(|| confirmation().is_some()).await;
         let confirm = confirmation().unwrap();
+        check_spacing(&confirm, 2).await;
         let accept = confirm
             .widget_for_response(ResponseType::Accept)
             .unwrap()
@@ -609,6 +645,7 @@ mod tests {
         assert!(matches!(rx.try_recv(), Ok(Event::Action(Action::Refresh))));
 
         let (dialog, all) = controls().await;
+        check_spacing(&dialog, 3).await;
         assert!(
             !dialog
                 .widget_for_response(ResponseType::Other(2))
