@@ -9,7 +9,8 @@ doesn't start a mount or enable a service. For a new installation, see the
 [refresh any installed user service](../docs/profiles.md#upgrade-an-installed-service).
 Packaged guides are under `/usr/share/doc/onedrive-fuse/docs/`.
 The [Nautilus extension](../docs/nautilus.md) is included under
-`share/nautilus-python/extensions/`. The Python loader is optional.
+`share/nautilus-python/extensions/`, with colored emblems under
+`share/icons/hicolor/scalable/emblems/`. The Python loader is optional.
 
 ## GitHub Actions
 

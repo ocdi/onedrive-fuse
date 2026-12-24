@@ -3,6 +3,8 @@ import json
 import os
 import socket
 import unittest
+import xml.etree.ElementTree as ET
+from pathlib import Path
 from unittest.mock import patch
 
 import onedrive_fuse as status
@@ -78,24 +80,80 @@ class StatusTests(unittest.TestCase):
         provider = status.OneDriveStatus()
         self.assertEqual(provider.get_columns()[0].props.attribute, status.ATTRIBUTE)
         items = [File(f"/Work/{n}") for n in range(100)]
-        with patch.object(provider, "_schedule") as schedule:
+        with patch.object(GLib, "timeout_add", return_value=1) as timer:
             for item in items:
                 provider.update_file_info(item)
-            current = {"/Work": (("1", "0:1"), 1, {"0": "cached", "1": "conflict"})}
-            with patch.object(status, "refresh", side_effect=lambda old, done: done(current)) as refresh:
+            timer.assert_called_once_with(status.BATCH_MS, provider._begin)
+            current = (("1", "0:1"), 1, {"0": "cached", "1": "conflict"})
+            with patch.object(status, "refresh", side_effect=lambda old, done: done("/Work", current)) as refresh:
                 provider._begin()
                 self.assertEqual(refresh.call_args.args[0], {"/Work": None})
-            self.assertEqual(sum(f.invalidations for f in items), 2)
-            provider.update_file_info(items[1])
-            self.assertEqual(items[1].emblems, ["dialog-warning-symbolic"])
-            self.assertEqual(items[1].attributes[status.ATTRIBUTE], "Conflict")
-            provider._finish(current, current)
-            self.assertEqual(sum(f.invalidations for f in items), 2)
-            items[1].path = "/Elsewhere/1"
-            provider._finish(current, {})
+                self.assertEqual(sum(f.invalidations for f in items), 2)
+                provider.update_file_info(items[1])
+                self.assertEqual(items[1].emblems, ["onedrive-fuse-warning"])
+                self.assertEqual(items[1].attributes[status.ATTRIBUTE], "Conflict")
+                timer.assert_called_with(status.REFRESH_MS, provider._poll)
+                provider._poll()
+                self.assertEqual(sum(f.invalidations for f in items), 2)
+                items[1].path = "/Elsewhere/1"
+                current = None
+                provider._poll()
             self.assertEqual(sum(f.invalidations for f in items), 3)
             self.assertFalse(provider.files)
-            schedule.assert_called_with(2000)
+            self.assertFalse(provider._poll())
+
+    def test_new_tab_and_late_file_do_not_wait_for_periodic_poll(self):
+        provider = status.OneDriveStatus()
+        first, late, other = File("/A/one"), File("/A/two"), File("/B/new")
+        with patch.object(GLib, "timeout_add", return_value=1) as timer, \
+                patch.object(status, "refresh") as refresh:
+            provider.update_file_info(first)
+            provider._begin()
+            provider.update_file_info(late)
+            provider.update_file_info(other)
+            provider._begin()
+            self.assertEqual(refresh.call_count, 2)
+            self.assertEqual(refresh.call_args.args[0], {"/B": None})
+            mount = ("1", "0:1")
+            provider._finish("/B", (mount, 1, {"new": "partial"}))
+            self.assertEqual(other.invalidations, 1)
+            self.assertEqual(first.invalidations, 0)
+            old = (mount, 1, {"one": "cached"})
+            provider._finish("/A", old)
+            timer.assert_called_with(status.BATCH_MS, provider._begin)
+            provider._begin()
+            self.assertEqual(refresh.call_args.args[0], {"/A": old})
+            provider._finish("/A", (mount, 2, {"one": "cached", "two": "online"}))
+            self.assertEqual((first.invalidations, late.invalidations), (1, 1))
+            provider.update_file_info(first)
+            self.assertEqual(first.emblems, ["onedrive-fuse-downloaded"])
+            self.assertFalse(provider.waiting)
+            del first, late, other
+            self.assertFalse(provider._poll())
+            self.assertFalse(provider.cache)
+
+    def test_refresh_delivers_fast_directory_before_slow_directory(self):
+        callbacks = {}
+        results = {}
+        table = {"/Work": ("1", "0:1")}
+        def hold(mount, path, previous, done):
+            callbacks[path] = done
+        with patch.object(status, "mount_table", return_value=table), \
+                patch.object(status, "read_status", side_effect=hold):
+            status.refresh({"/Work/slow": None, "/Work/fast": None}, results.__setitem__)
+            while not callbacks:
+                GLib.MainContext.default().iteration(True)
+            self.assertEqual(set(callbacks), {"/slow", "/fast"})
+            callbacks["/fast"]("ready")
+            self.assertEqual(results, {"/Work/fast": "ready"})
+            callbacks["/slow"]("later")
+
+    def test_matching_emblems_are_available_for_installation(self):
+        icons = Path(__file__).parent / "icons"
+        for name, _ in status.STATES.values():
+            if name.startswith("onedrive-fuse-"):
+                svg = ET.parse(icons / f"{name}.svg").getroot()
+                self.assertEqual(svg.get("viewBox"), "0 0 16 16")
 
 
 if __name__ == "__main__":

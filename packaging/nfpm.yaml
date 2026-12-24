@@ -64,6 +64,9 @@ contents:
   - src: share/nautilus-python/extensions/onedrive_fuse.py
     dst: /usr/share/nautilus-python/extensions/onedrive_fuse.py
     file_info: { mode: 0644 }
+  - src: share/icons/hicolor/scalable/emblems/
+    dst: /usr/share/icons/hicolor/scalable/emblems/
+    type: tree
   - src: share/doc/onedrive-fuse/
     dst: /usr/share/doc/onedrive-fuse/
     type: tree

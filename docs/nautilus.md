@@ -13,14 +13,22 @@ Ubuntu:
 sudo apt install python3-nautilus
 ```
 
-The `.deb`, RPM and Arch packages install the extension system-wide.
-For a source checkout, run this from the repository root as your desktop
-user. For a tar archive, use `share/nautilus-python/extensions/onedrive_fuse.py`
-as the source instead.
+The `.deb`, RPM and Arch packages install the extension and its colored
+emblems system-wide. From a source checkout, run this in the repository
+root as your desktop user:
 
 ```sh
-install -Dm644 nautilus/onedrive_fuse.py \
-    "${XDG_DATA_HOME:-$HOME/.local/share}/nautilus-python/extensions/onedrive_fuse.py"
+sh nautilus/install.sh
+```
+
+For a tar archive, run these commands from the extracted directory instead:
+
+```sh
+data=${XDG_DATA_HOME:-"$HOME/.local/share"}
+icons=icons/hicolor/scalable/emblems
+ext=nautilus-python/extensions
+install -Dm644 -t "$data/$icons" share/$icons/onedrive-fuse-*.svg
+install -Dm644 -t "$data/$ext" share/$ext/onedrive_fuse.py
 ```
 
 Use a matching mount binary. If you run a login service, [update its
@@ -33,22 +41,32 @@ the packaged version; remove the user copy when switching to a package.
 
 | Emblem | OneDrive column | Meaning |
 | --- | --- | --- |
-| Cloud | Needs download | Some or all bytes still require connectivity. |
-| Check | Cached / Empty file | All bytes are indexed locally or the file is empty. Unpinned data can be evicted. |
-| Pin | Pinned | A complete copy of this version is protected from eviction. |
-| Pin | Pinned snapshot | This folder was pinned. New or changed children may still need downloading. |
+| Blue cloud | Needs download | No file data for the listed versions is cached. |
+| Half-blue circle | Partially downloaded | Some bytes or files are on this computer and some still need downloading. |
+| Half-blue circle | Some downloaded · rest unknown | Some files are cached, but the rest of the tree cannot be verified. |
+| Green check in a ring | Fully downloaded / Empty file | All bytes are available locally. Unpinned data can be evicted. |
+| White check on solid green | Pinned offline | A completed pin protects the downloaded copies against eviction. |
+| Question mark | Availability unknown / Pinned snapshot · contents unknown | The folder is known, but its full contents cannot be verified. |
 | Pencil | Editing | The mount has recorded a local edit. |
 | Circular arrow | Pending sync | A file, folder or move is waiting for confirmation, possibly offline. |
-| Warning | Conflict / Interrupted edit | Check [recovery options](recovery.md) before editing further. |
+| Red exclamation mark | Conflict / Interrupted edit | Check [recovery options](recovery.md) before editing further. |
 | Disk | Local only | This directory is excluded from OneDrive. |
 
-An ordinary folder has no badge summarizing its children. An unavailable
-or invalidated listing can also leave the column blank. With `--ttl 0`,
-the mount skips persistent listings, so cache badges are unavailable.
+Folder badges summarize the [whole tree visible to the mount](adr/0003-folder-availability.md)
+using its last known listings. A green check includes all nested files.
+Unvisited, invalidated or very large subfolders can leave availability
+unknown. A pending edit or conflict inside a folder takes priority over
+its download status. Offline, the badges describe the saved snapshot.
+
+If the mount cannot supply a directory listing, its entries may have a
+blank column. With `--ttl 0`, the mount skips persistent listings, so
+cache badges are unavailable.
 Use `onedrive-fuse status` to check outstanding work across the mount.
 
-The extension batches visible entries by directory and normally refreshes
-every two seconds. It uses [local status only](adr/0001-nautilus-status.md).
-Nautilus itself may read files for thumbnails and previews. A read can
-turn a cloud into a check. Pinning and clearing space still use the
+The extension batches new entries for 16 ms and checks for changes every
+750 ms. Nautilus can request entries in separate batches and controls when
+they appear and how much the icons are dimmed. Badges use
+[local status only](adr/0001-nautilus-status.md). Nautilus itself can
+list folders for item counts and read files for previews, changing a
+cloud to a partial circle or check. Pinning and clearing space still use the
 [cache commands](cache.md); this extension has no write actions.

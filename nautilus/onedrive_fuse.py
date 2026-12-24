@@ -15,18 +15,21 @@ from gi.repository import Gio, GLib, GObject, Nautilus
 
 
 ATTRIBUTE = "onedrive_fuse_status"
-BATCH_MS = 60
-REFRESH_MS = 2000
+BATCH_MS = 16
+REFRESH_MS = 750
 STATES = {
-    "online": ("weather-overcast-symbolic", "Needs download"),
-    "cached": ("object-select-symbolic", "Cached"),
-    "empty": ("object-select-symbolic", "Empty file"),
-    "pinned": ("view-pin-symbolic", "Pinned"),
-    "snapshot": ("view-pin-symbolic", "Pinned snapshot"),
-    "pending": ("view-refresh-symbolic", "Pending sync"),
+    "online": ("onedrive-fuse-cloud", "Needs download"),
+    "cached": ("onedrive-fuse-downloaded", "Fully downloaded"),
+    "empty": ("onedrive-fuse-downloaded", "Empty file"),
+    "pinned": ("onedrive-fuse-pinned", "Pinned offline"),
+    "partial": ("onedrive-fuse-partial", "Partially downloaded"),
+    "some": ("onedrive-fuse-partial", "Some downloaded · rest unknown"),
+    "unknown": ("onedrive-fuse-unknown", "Availability unknown"),
+    "snapshot": ("onedrive-fuse-unknown", "Pinned snapshot · contents unknown"),
+    "pending": ("onedrive-fuse-pending", "Pending sync"),
     "editing": ("document-edit-symbolic", "Editing"),
-    "conflict": ("dialog-warning-symbolic", "Conflict"),
-    "interrupted": ("dialog-warning-symbolic", "Interrupted edit"),
+    "conflict": ("onedrive-fuse-warning", "Conflict"),
+    "interrupted": ("onedrive-fuse-warning", "Interrupted edit"),
     "local": ("drive-harddisk-symbolic", "Local only"),
 }
 
@@ -121,14 +124,13 @@ def read_status(mount, path, previous, done):
         done(missing)
         return GLib.SOURCE_REMOVE
 
-    watch = GLib.io_add_watch(client.fileno(), GLib.PRIORITY_DEFAULT_IDLE,
+    watch = GLib.io_add_watch(client.fileno(), GLib.PRIORITY_DEFAULT,
                               GLib.IO_IN | GLib.IO_HUP | GLib.IO_ERR, receive)
     timer = GLib.timeout_add(1000, expired)
 
 
 def refresh(previous, done):
-    """Read mountinfo once per batch and query a directory at a time."""
-    result = {}
+    """Read mountinfo once per batch. Deliver each directory independently."""
     pending = iter(previous)
 
     def loaded(file, response):
@@ -136,23 +138,24 @@ def refresh(previous, done):
             _, data, _ = file.load_contents_finish(response)
             mounts = mount_table(data.decode("utf-8", "surrogateescape").split("\n"))
         except GLib.Error:
-            done(result)
-            return
+            mounts = {}
 
         def next_directory():
             for directory in pending:
                 target = locate(mounts, directory)
                 if target:
                     def received(status):
-                        result[directory] = status
-                        GLib.idle_add(next_directory)
+                        done(directory, status)
+                        GLib.idle_add(next_directory, priority=GLib.PRIORITY_DEFAULT)
 
                     read_status(*target, previous[directory], received)
                     return GLib.SOURCE_REMOVE
-            done(result)
+                done(directory, None)
             return GLib.SOURCE_REMOVE
 
-        next_directory()
+        # Bound the number of connections even for a recursive search.
+        for _ in range(min(4, len(previous))):
+            next_directory()
 
     Gio.File.new_for_path("/proc/self/mountinfo").load_contents_async(None, loaded)
 
@@ -162,9 +165,10 @@ class OneDriveStatus(GObject.GObject, Nautilus.InfoProvider, Nautilus.ColumnProv
         super().__init__()
         self.files = {}
         self.cache = {}
-        self.timer = None
-        self.soon = False
-        self.busy = False
+        self.batch = None
+        self.poll = None
+        self.waiting = set()
+        self.inflight = set()
 
     def get_columns(self):
         return [Nautilus.Column(
@@ -181,61 +185,79 @@ class OneDriveStatus(GObject.GObject, Nautilus.InfoProvider, Nautilus.ColumnProv
         directory, name = os.path.split(path)
         if not name:
             return
-        first = name not in self.files.get(directory, {})
-        self.files.setdefault(directory, {})[name] = file.weak_ref()
+        files = self.files.setdefault(directory, {})
+        previous = files.get(name)
+        first = previous is None or previous() != file
+        files[name] = file.weak_ref()
         current = self.cache.get(directory)
         status = current and current[2].get(name)
         if status:
             emblem, label = STATES[status]
             file.add_emblem(emblem)
             file.add_string_attribute(ATTRIBUTE, label)
-        if first and not self.busy and not self.soon:
-            self._schedule(BATCH_MS)
+        if first:
+            self.waiting.add(directory)
+            self._schedule()
 
-    def _schedule(self, delay):
-        if self.timer is not None:
-            GLib.source_remove(self.timer)
-        self.soon = delay == BATCH_MS
-        self.timer = GLib.timeout_add(delay, self._begin)
+    def _schedule(self):
+        if self.batch is None:
+            self.batch = GLib.timeout_add(BATCH_MS, self._begin)
 
     def _begin(self):
-        self.timer = None
-        self.soon = False
+        self.batch = None
+        # A new tab never waits behind a periodic scan of other directories.
+        ready = self.waiting - self.inflight
+        self.waiting.difference_update(ready)
+        self._request(ready)
+        return GLib.SOURCE_REMOVE
+
+    def _request(self, directories):
+        if directories:
+            self.inflight.update(directories)
+            refresh({d: self.cache.get(d) for d in directories}, self._finish)
+
+    def _poll(self):
         # GObject weak references survive Python wrapper collection without
         # keeping a closed tab or its files alive.
-        for directory, files in list(self.files.items()):
-            if directory in self.cache:
-                for name, ref in list(files.items()):
-                    if ref() is None:
-                        del files[name]
+        ready = self.cache.keys() - self.inflight - self.waiting
+        for directory in list(ready):
+            files = self.files[directory]
+            for name, ref in list(files.items()):
+                if ref() is None:
+                    del files[name]
             if not files:
                 del self.files[directory]
-                self.cache.pop(directory, None)
-        if self.files:
-            self.busy = True
-            previous = {d: self.cache.get(d) for d in self.files}
+                del self.cache[directory]
+                ready.remove(directory)
+        if not self.cache:
+            self.poll = None
+            return GLib.SOURCE_REMOVE
+        self._request(ready)
+        return GLib.SOURCE_CONTINUE
 
-            refresh(previous, lambda result: self._finish(previous, result))
-        return GLib.SOURCE_REMOVE
-
-    def _finish(self, previous, result):
-        self.cache = result
-        for directory, old in previous.items():
-            current = result.get(directory)
-            files = self.files[directory]
-            if current is None:
-                del self.files[directory]
-            if current is old:
+    def _finish(self, directory, current):
+        self.inflight.remove(directory)
+        old = self.cache.get(directory)
+        files = self.files[directory]
+        if current is None:
+            self.cache.pop(directory, None)
+            del self.files[directory]
+            self.waiting.discard(directory)
+        else:
+            self.cache[directory] = current
+            if self.poll is None:
+                self.poll = GLib.timeout_add(REFRESH_MS, self._poll)
+            # A file arrived after this request began. Check the revision
+            # again promptly instead of waiting for the next periodic poll.
+            if directory in self.waiting:
+                self._schedule()
+        if current is old:
+            return
+        before = old[2] if old else {}
+        after = current[2] if current else {}
+        for name, ref in list(files.items()):
+            if before.get(name) == after.get(name):
                 continue
-            before = old[2] if old else {}
-            after = current[2] if current else {}
-            for name, ref in list(files.items()):
-                if before.get(name) == after.get(name):
-                    continue
-                file = ref()
-                if file and file.get_location().get_path() == os.path.join(directory, name):
-                    file.invalidate_extension_info()
-        self.busy = False
-        if self.files:
-            self._schedule(BATCH_MS if self.files.keys() - result.keys() else REFRESH_MS)
-        return GLib.SOURCE_REMOVE
+            file = ref()
+            if file and file.get_location().get_path() == os.path.join(directory, name):
+                file.invalidate_extension_info()
