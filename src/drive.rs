@@ -175,6 +175,8 @@ pub trait Drive: Send + Sync {
     fn shared_children(&self, _link: &Shortcut, _path: &str, _folder_id: &str) -> Result<Listing> {
         bail!(error(libc::EOPNOTSUPP))
     }
+    /// Fill a verified range. Check that the caller still wants the data
+    /// between network operations, especially before starting the download.
     fn shared_range(
         &self,
         _link: &Shortcut,
@@ -182,6 +184,7 @@ pub trait Drive: Send + Sync {
         _item: &Item,
         _offset: u64,
         _dest: &mut [u8],
+        _check: &dyn Fn() -> Result<()>,
     ) -> Result<()> {
         bail!(error(libc::EOPNOTSUPP))
     }

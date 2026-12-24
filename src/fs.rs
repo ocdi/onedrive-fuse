@@ -142,6 +142,7 @@ pub struct Mount {
     index: Arc<Mutex<Index>>,
     trash_probe: Option<String>,
     shared: Option<Arc<shared::Shared>>,
+    pub(crate) shared_reads: Option<shared::reads::Pool>,
     write: bool,
     ttl: Duration,
     started: SystemTime,
@@ -183,6 +184,7 @@ impl Mount {
             index: Arc::new(Mutex::new(index)),
             trash_probe: None,
             shared: None,
+            shared_reads: None,
             write,
             ttl,
             started: SystemTime::now(),
@@ -572,8 +574,7 @@ impl Mount {
         if let Some(shared) = &self.shared
             && shared::virtual_ino(ino)
         {
-            shared.open(ino, flags)?;
-            return Ok(FileHandle(0));
+            return shared.open(ino, flags);
         }
         let write = flags.0 & (libc::O_ACCMODE | libc::O_TRUNC) != libc::O_RDONLY;
         let deadline = Instant::now() + Duration::from_millis(50);
@@ -1182,11 +1183,6 @@ impl Mount {
     }
 
     fn read_at(&self, ino: INodeNo, offset: u64, buf: &mut [u8]) -> Result<usize> {
-        if let Some(shared) = &self.shared
-            && shared::virtual_ino(ino)
-        {
-            return shared.read(self, ino, offset, buf);
-        }
         let mut retry = self.uploads.as_ref();
         loop {
             let names = self.namespace.read();
@@ -1252,6 +1248,15 @@ fn empty(reply: ReplyEmpty, result: Result<()>) {
 }
 
 impl Filesystem for Mount {
+    fn interrupt(&self, _: &Request, id: RequestId) -> Result<(), Errno> {
+        if let Some(reads) = &self.shared_reads {
+            reads.interrupt(id);
+            Ok(())
+        } else {
+            Err(Errno::ENOSYS)
+        }
+    }
+
     fn statfs(&self, _: &Request, _: INodeNo, reply: ReplyStatfs) {
         self.request_activity();
         let result = (|| -> Result<_> {
@@ -1699,9 +1704,9 @@ impl Filesystem for Mount {
 
     fn read(
         &self,
-        _: &Request,
+        req: &Request,
         ino: INodeNo,
-        _: FileHandle,
+        fh: FileHandle,
         offset: u64,
         size: u32,
         _: OpenFlags,
@@ -1709,6 +1714,11 @@ impl Filesystem for Mount {
         reply: ReplyData,
     ) {
         self.request_activity();
+        if let Some(reads) = &self.shared_reads
+            && shared::virtual_ino(ino)
+        {
+            return reads.submit(req.request_id(), ino, fh, offset, size, reply);
+        }
         let mut buf = vec![0; size as usize];
         match self.read_at(ino, offset, &mut buf) {
             Ok(count) => reply.data(&buf[..count]),
@@ -1781,6 +1791,9 @@ impl Filesystem for Mount {
     ) {
         self.request_activity();
         if shared::virtual_ino(ino) {
+            if let Some(reads) = &self.shared_reads {
+                reads.release(fh);
+            }
             return reply.ok();
         }
         let _guard = self.namespace.read();

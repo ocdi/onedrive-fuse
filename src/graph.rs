@@ -1083,6 +1083,7 @@ impl Drive for Graph {
         remote: &Item,
         offset: u64,
         dest: &mut [u8],
+        check: &dyn Fn() -> Result<()>,
     ) -> Result<()> {
         let version = remote
             .version
@@ -1092,7 +1093,9 @@ impl Drive for Graph {
         let root = shared::address(&link.drive, &link.folder)?;
         let row = self.get("shared_range_metadata", &url)?;
         shared::check_file(&row, &link.drive, remote)?;
+        check()?;
         self.fetch_range(&row, remote.size, offset, dest)?;
+        check()?;
         let after = self.get("verify_shared_range", &endpoint(&root, path, ""))?;
         shared::check_file(&after, &link.drive, remote)
     }

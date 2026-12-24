@@ -105,6 +105,7 @@ pub struct Server(
 impl Server {
     pub fn start(state: &Path, mount: &crate::fs::Mount) -> Result<Self> {
         let delta = mount.delta.as_ref().map(|w| w.wake.clone());
+        let shared = mount.shared_reads.as_ref().map(|reads| reads.reporter());
         LazyLock::force(&START);
         let dir = File::open(state)?;
         let path = socket(&dir);
@@ -127,7 +128,11 @@ impl Server {
                 ) {
                     if let Ok((mut client, _)) = listener.accept() {
                         let _ = client.set_nonblocking(true);
-                        let _ = client.write_all(snapshot(delta.as_deref()).as_bytes());
+                        let mut report = snapshot(delta.as_deref());
+                        if let Some(shared) = &shared {
+                            report.push_str(&shared());
+                        }
+                        let _ = client.write_all(report.as_bytes());
                     }
                 }
             })?;

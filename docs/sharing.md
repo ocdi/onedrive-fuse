@@ -44,9 +44,12 @@ Disable the setting before switching to writable access.
   sharing. A shared shortcut and its contents also have a blue cloud.
   **Properties → OneDrive** shows the destination folder, owner when
   supplied by Graph and the access provided by this mount.
-- The client reads ranges online, checking the shortcut and file version.
-  It keeps shared directory names in memory for up to 15 seconds. It never
-  puts the owner's file bytes in the local drive cache. Applications can
+- The client checks the shortcut and file version for each range it
+  downloads. It keeps shared directory names in memory for up to 15 seconds.
+  A file can use [verified read-ahead](adr/0011-shared-reads.md) for up to
+  five seconds while the same handle continues reading in order. Set
+  `ttl = 0` to disable this buffering and directory reuse. The owner's
+  file bytes stay out of the persistent drive cache. Applications can
   still save copies or thumbnails. Offline mounts and recursive pins skip
   shortcuts. Availability summaries cover ordinary descendants only.
 - Each shortcut is a generated relative symlink into `.shared-dest`.
@@ -61,6 +64,18 @@ Disable the setting before switching to writable access.
 - Use OneDrive on the web to remove or move a shortcut. Deleting, renaming
   and moving shortcuts to Trash from this mount are blocked. The prototype
   never changes the owner's data or grants permissions.
+
+## Browsing during previews
+
+Thumbnailers may keep reading files after you leave the folder. Shared file
+downloads run separately from directory listings and lookups. Use
+`onedrive-fuse status --watch` to see active and queued shared reads. A
+request interrupted while queued skips the download. Linux can delay the
+final close until a read finishes, and a network request already in progress
+can still complete. A directory that needs a fresh listing still waits for
+Microsoft.
+
+## Compatibility
 
 Personal OneDrive can return the same hexadecimal drive ID in different
 letter cases on the shortcut and the owner's files. The client accepts

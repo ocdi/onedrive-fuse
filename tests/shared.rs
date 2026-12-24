@@ -1,6 +1,7 @@
 //! Two independent drives; only the shared read APIs can touch the owner.
 use anyhow::{Result, bail};
 use onedrive_fuse::{
+    activity,
     cache::Cache,
     drive::{Drive, Item, Listing, Local, Replacement, Shortcut, Shortcuts, Version, error, split},
     fs::Mount,
@@ -10,11 +11,14 @@ use std::{
     fs::{self, File},
     os::unix::fs::{FileExt, symlink},
     path::Path,
+    process::Command,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc,
     },
-    time::Duration,
+    thread,
+    time::{Duration, Instant},
 };
 
 #[derive(Default)]
@@ -22,6 +26,8 @@ struct Access {
     revoked: AtomicBool,
     bytes: AtomicUsize,
     aliases: Mutex<BTreeMap<String, Shortcut>>,
+    block: parking_lot::Mutex<bool>,
+    resume: parking_lot::Condvar,
 }
 
 impl Access {
@@ -82,7 +88,19 @@ impl Drive for Drives {
         item: &Item,
         offset: u64,
         dest: &mut [u8],
+        check: &dyn Fn() -> Result<()>,
     ) -> Result<()> {
+        let mut blocked = self.access.block.lock();
+        if self
+            .access
+            .resume
+            .wait_while_for(&mut blocked, |b| *b, Duration::from_secs(12))
+            .timed_out()
+        {
+            bail!("Timed out waiting for the test to unblock shared reads");
+        }
+        drop(blocked);
+        check()?;
         self.access.bytes.fetch_add(dest.len(), Ordering::Relaxed);
         self.owner
             .read_range(&format!("/{}{path}", link.folder), item, offset, dest)
@@ -147,6 +165,160 @@ fn cannot_enable_on_a_writable_mount() -> Result<()> {
         Duration::ZERO,
     )?;
     assert!(fs.with_shared_folders(true).is_err());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires /dev/fuse and fusermount3"]
+fn sequential_shared_reads_are_buffered_only_on_the_same_open_handle() -> Result<()> {
+    let (tmp, access) = fixture()?;
+    let home = tmp.path();
+    let m = home.join("mnt");
+    let data: Vec<_> = (0..400_000).map(|i| (i % 251) as u8).collect();
+    fs::write(home.join("owner/a/video"), &data)?;
+    let mount = mount(home, &access, Duration::from_secs(15))?;
+    let _stats = activity::Server::start(&home.join("state"), &mount)?;
+    let session = fuser::Session::new(mount, &m, &fuser::Config::default())?.spawn()?;
+    let path = m.join("Projects/video");
+    let first = File::open(&path)?;
+    let second = File::open(&path)?;
+    let fetched = || access.bytes.load(Ordering::Relaxed);
+    assert_eq!(fetched(), 0);
+    let mut buf = [0; 4096];
+    for i in 0..16 {
+        let start = i * buf.len();
+        first.read_exact_at(&mut buf, start as u64)?;
+        assert_eq!(buf, data[start..start + buf.len()]);
+    }
+    assert_eq!(fetched(), 65536);
+    assert!(activity::read(&home.join("state"))?.contains("15 buffered hits"));
+    first.read_exact_at(&mut buf, 65536)?;
+    assert_eq!(buf, data[65536..65536 + buf.len()]);
+    assert_eq!(fetched(), 65536 + 262144);
+    second.read_exact_at(&mut buf, 69632)?;
+    assert_eq!(fetched(), 65536 + 262144 + 65536);
+    assert_eq!(first.read_at(&mut buf, 399_995)?, 5);
+    assert_eq!(&buf[..5], &data[399_995..]);
+    assert_eq!(first.read_at(&mut buf, 400_000)?, 0);
+    assert_eq!(fetched(), 65536 + 262144 + 65536 + 5);
+    let third = File::open(&path)?;
+    third.read_exact_at(&mut buf, 0)?;
+    access.revoked.store(true, Ordering::Release);
+    // A rewind into an already consumed range must check access again.
+    assert_eq!(
+        second.read_at(&mut buf, 69632).unwrap_err().raw_os_error(),
+        Some(libc::EACCES)
+    );
+    // The refusal through one handle also invalidates the others' buffers.
+    assert_eq!(
+        third.read_at(&mut buf, 4096).unwrap_err().raw_os_error(),
+        Some(libc::EACCES)
+    );
+    drop((first, second, third));
+    session.umount_and_join()?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires /dev/fuse, fusermount3 and python3"]
+fn shared_preview_burst_does_not_block_browsing_or_download_cancelled_reads() -> Result<()> {
+    use rustix::process::{Pid, Signal, kill_process};
+    let (tmp, access) = fixture()?;
+    let home = tmp.path();
+    let m = home.join("mnt");
+    let state = home.join("state");
+    let mount = mount(home, &access, Duration::ZERO)?;
+    let _stats = activity::Server::start(&state, &mount)?;
+    let mut config = fuser::Config::default();
+    config.n_threads = Some(2);
+    let session = fuser::Session::new(mount, &m, &config)?.spawn()?;
+    let path = m.join("Projects/nested/notes");
+    *access.block.lock() = true;
+    let readers: Vec<_> = (0..15)
+        .map(|_| {
+            let path = path.clone();
+            thread::spawn(move || File::open(path)?.read_at(&mut [0], 0))
+        })
+        .collect();
+    let wait_for = |expected: &str| -> Result<()> {
+        let until = Instant::now() + Duration::from_secs(3);
+        loop {
+            let stats = activity::read(&state)?;
+            if stats.contains(expected) {
+                return Ok(());
+            }
+            if Instant::now() >= until {
+                bail!("Expected {expected} in {stats}");
+            }
+        }
+    };
+    // Use a caught signal in a separate reader. A fatal signal alone
+    // does not reliably cause Linux to send FUSE_INTERRUPT.
+    let start_preview = || {
+        Command::new("python3")
+            .args([
+                "-I",
+                "-c",
+                r#"
+import os, signal, sys
+signal.signal(signal.SIGUSR1, lambda *_: sys.exit(0))
+signal.pthread_sigmask(signal.SIG_UNBLOCK, [signal.SIGUSR1])
+os.read(os.open(sys.argv[1], os.O_RDONLY), 1)
+sys.exit(1)
+"#,
+            ])
+            .arg(&path)
+            .spawn()
+    };
+    let mut preview = None;
+    let result = (|| -> Result<_> {
+        wait_for("Shared reads: 6 active, 9 queued")?;
+        // Keep every range worker blocked until both directory requests finish.
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let browse = || -> std::io::Result<_> {
+                let shared = fs::read_dir(m.join("Projects/nested"))?.next().unwrap()?;
+                Ok((
+                    shared.metadata()?.len(),
+                    fs::read_dir(m.join("Work"))?.count(),
+                ))
+            };
+            let _ = tx.send(browse());
+        });
+        let listing = rx.recv_timeout(Duration::from_secs(2))??;
+        let child = preview.insert(start_preview()?);
+        wait_for("6 active, 10 queued")?;
+        kill_process(Pid::from_child(child), Signal::USR1)?;
+        wait_for("6 active, 9 queued, 0 buffered hits, 1 cancelled")?;
+        Ok(listing)
+    })();
+    *access.block.lock() = false;
+    access.resume.notify_all();
+    let exit = preview.map(|mut child| child.wait()).transpose()?;
+    for reader in readers {
+        assert_eq!(reader.join().unwrap()?, 1);
+    }
+    assert_eq!(result?, (13, 1));
+    assert!(exit.unwrap().success());
+    assert_eq!(access.bytes.load(Ordering::Relaxed), 15);
+    wait_for("0 active, 0 queued, 0 buffered hits, 1 cancelled")?;
+    // Interrupt during metadata lookup. The worker is still busy but
+    // should skip the actual transfer once that lookup returns.
+    *access.block.lock() = true;
+    let mut active = start_preview()?;
+    let result = (|| -> Result<()> {
+        wait_for("1 active, 0 queued")?;
+        kill_process(Pid::from_child(&active), Signal::USR1)?;
+        wait_for("1 active, 0 queued, 0 buffered hits, 2 cancelled")
+    })();
+    *access.block.lock() = false;
+    access.resume.notify_all();
+    let exit = active.wait()?;
+    result?;
+    assert!(exit.success());
+    wait_for("0 active, 0 queued, 0 buffered hits, 2 cancelled")?;
+    assert_eq!(access.bytes.load(Ordering::Relaxed), 15);
+    session.umount_and_join()?;
     Ok(())
 }
 

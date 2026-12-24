@@ -1,18 +1,20 @@
 //! Read-only shortcut projection. Virtual inodes never enter the ordinary
 //! path index, upload queue, pin traversal or cache of file contents.
 use super::{Mount, Node, error, split, valid_name};
-use crate::drive::{Item, Listing, Shortcut, Shortcuts};
+use crate::drive::{Drive, Item, Listing, Shortcut, Shortcuts};
 use anyhow::{Result, bail, ensure};
-use fuser::{FileAttr, FileType, INodeNo, OpenFlags, ReplyDirectory};
+use fuser::{FileAttr, FileHandle, FileType, INodeNo, OpenFlags, ReplyDirectory};
 use parking_lot::{Mutex, RwLock};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     sync::{
         Arc,
-        atomic::{AtomicI64, Ordering},
+        atomic::{AtomicI64, AtomicU64, Ordering},
     },
     time::{Duration, Instant, SystemTime},
 };
+
+pub(crate) mod reads;
 
 const BASE: &str = "/.shared-dest";
 const FIRST: u64 = 1 << 62;
@@ -120,6 +122,10 @@ impl Registry {
 #[derive(Default)]
 pub(crate) struct Shared {
     registry: RwLock<Registry>,
+    next_handle: AtomicU64,
+    // A failed access check invalidates read-ahead on other open handles,
+    // including those reached through a different alias.
+    read_epoch: AtomicU64,
     pub(crate) revision: AtomicI64,
 }
 
@@ -184,7 +190,7 @@ impl Shared {
 
     // Do not hold the registry across network operations. Multiple shortcuts
     // can authorize the same destination; one may have been removed remotely.
-    fn verified(&self, mount: &Mount, entry: &Entry) -> Result<Shortcut> {
+    fn verified(&self, drive: &dyn Drive, entry: &Entry) -> Result<Shortcut> {
         let candidates: Vec<_> = self
             .registry
             .read()
@@ -195,7 +201,7 @@ impl Shared {
             .collect();
         let mut failure = error(libc::ESTALE);
         for (path, link) in candidates {
-            match mount.drive.verify_shortcut(&path, &link) {
+            match drive.verify_shortcut(&path, &link) {
                 Ok(()) if self.registry.read().current(entry) => return Ok(link),
                 Ok(()) => break,
                 Err(e) => failure = e,
@@ -399,13 +405,21 @@ impl Shared {
             .as_ref()
             .is_none_or(|(t, _)| t.elapsed() >= mount.ttl.min(Duration::from_secs(15)))
         {
-            let link = self.verified(mount, &entry)?;
+            let invalidate = |_: &anyhow::Error| {
+                self.read_epoch.fetch_add(1, Ordering::Release);
+            };
+            let link = self
+                .verified(&*mount.drive, &entry)
+                .inspect_err(invalidate)?;
             let folder_id = entry
                 .item
                 .version
                 .as_ref()
                 .map_or(link.folder.as_str(), |v| v.id.as_str());
-            let listing = mount.drive.shared_children(&link, &entry.path, folder_id)?;
+            let listing = mount
+                .drive
+                .shared_children(&link, &entry.path, folder_id)
+                .inspect_err(invalidate)?;
             *cached = Some((Instant::now(), listing));
         }
         let listing = &cached.as_ref().unwrap().1;
@@ -469,7 +483,7 @@ impl Shared {
         Ok(())
     }
 
-    pub(super) fn open(&self, ino: INodeNo, flags: OpenFlags) -> Result<()> {
+    pub(super) fn open(&self, ino: INodeNo, flags: OpenFlags) -> Result<FileHandle> {
         if flags.0 & (libc::O_ACCMODE | libc::O_TRUNC) != libc::O_RDONLY {
             bail!(error(libc::EROFS));
         }
@@ -477,31 +491,7 @@ impl Shared {
         if entry.kind() != FileType::RegularFile {
             bail!(error(libc::EINVAL));
         }
-        Ok(())
-    }
-
-    pub(super) fn read(
-        &self,
-        mount: &Mount,
-        ino: INodeNo,
-        offset: u64,
-        buf: &mut [u8],
-    ) -> Result<usize> {
-        let entry = self.entry(ino)?;
-        if entry.kind() != FileType::RegularFile {
-            bail!(error(libc::EINVAL));
-        }
-        let count = entry.item.size.saturating_sub(offset).min(buf.len() as u64) as usize;
-        if count != 0 {
-            let link = self.verified(mount, &entry)?;
-            mount
-                .drive
-                .shared_range(&link, &entry.path, &entry.item, offset, &mut buf[..count])?;
-            if !self.registry.read().current(&entry) {
-                bail!(error(libc::ESTALE));
-            }
-        }
-        Ok(count)
+        Ok(FileHandle(self.next_handle.fetch_add(1, Ordering::Relaxed)))
     }
 }
 
@@ -518,7 +508,13 @@ impl Mount {
                 drive TEXT NOT NULL, folder TEXT NOT NULL, key TEXT UNIQUE NOT NULL,
                 PRIMARY KEY(drive,folder))",
             )?;
-            self.shared = Some(Arc::new(Shared::default()));
+            let shared = Arc::new(Shared::default());
+            self.shared_reads = Some(reads::Pool::start(
+                shared.clone(),
+                self.drive.clone(),
+                self.ttl,
+            )?);
+            self.shared = Some(shared);
         }
         Ok(self)
     }

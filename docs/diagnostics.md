@@ -25,6 +25,7 @@ transfer counters. They reset at each mount.
 | `0 active` uploads with unsynced items | A save may be waiting for the two-second delay, a parent folder, or [manual recovery](recovery.md). Check the individual states. |
 | `Graph: reachable` or `connection failed` | This is the last connection outcome. Check that a particular upload finished with `status`. |
 | `Graph: no requests` | No connection result yet. An offline mount makes no Graph requests. |
+| `Shared reads` | On [shared mounts](sharing.md#browsing-during-previews), active counts workers doing checks or transfers, queued counts reads waiting for a worker. Buffered hits and cancellations are totals since mount. A cancelled read can still occupy a worker until its current HTTP request returns. |
 | `No live activity report` | Expected when stopped. If mounted, verify the profile and state path, then check the service. |
 | Old directory contents | Refresh the file manager. Check the [polling interval and listing lifetime](cache.md#directory-refresh). |
 | `Delta: last success` | `status --details` shows the last successful check in UTC, plus the current interval, a check in progress, or the delay after a failure. Activity displays the time in your local time zone. |

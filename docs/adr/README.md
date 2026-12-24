@@ -16,6 +16,7 @@ An accepted design can still have unfinished work.
 | [0008](0008-overwrite-local.md) | Replace a conflicted local edit with the verified OneDrive version | Accepted |
 | [0009](0009-gnome-trash.md) | Let writable mounts opt out of GNOME Trash | Accepted |
 | [0010](0010-browser-sign-in.md) | Offer desktop browser sign-in with PKCE and a temporary loopback callback | Accepted |
+| [0011](0011-shared-reads.md) | Keep shared file downloads off the FUSE dispatch threads | Accepted |
 
 ## Adding a decision
 
