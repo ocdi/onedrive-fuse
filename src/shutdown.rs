@@ -30,12 +30,20 @@ pub fn run_with_ready(
 ) -> Result<()> {
     let (tx, rx) = mpsc::channel();
     fs.shutdown = Some(tx.clone());
+    let badges = fs.badges();
     let cache = fs.cache.clone();
     let notifier = fs.notifier.clone();
     let mut session = Session::new(fs, path, config)?;
     let _ = notifier.set(session.notifier());
     drop(notifier);
     let id = mount_id(path);
+    // Desktop integration is optional, including in a private network namespace.
+    let _badges = id.and_then(|id| {
+        badges
+            .start(id)
+            .inspect_err(|_| event!("desktop status unavailable"))
+            .ok()
+    });
     let unmount = session.unmount_callable();
     let signal = tx.clone();
     ctrlc::set_handler(move || {

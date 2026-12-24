@@ -15,8 +15,9 @@ The Rust mount owns status. A thin `nautilus-python` extension supplies
 emblems in grid and list views and a text column for accessibility. Keep
 the tray, Nautilus and the mount independently usable.
 
-- Discover live mounts by Linux mount ID and owner. Query a versioned
-  per-mount Unix socket. Check the peer UID at both ends before sending
+- Discover live mounts by Linux mount ID and owner. Address the versioned
+  Unix socket by FUSE device number so it also works in a different mount
+  namespace. Check the peer UID at both ends before sending
   names or status. Keep the protocol read-only.
 - Group lookups by directory on a background worker. Consult a read-only
   SQLite snapshot scoped to the selected folder. Never fetch Graph data,

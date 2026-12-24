@@ -136,6 +136,10 @@ pub struct Mount {
 }
 
 impl Mount {
+    pub(crate) fn badges(&self) -> crate::badges::Source {
+        crate::badges::Source::new(&self.cache, self.drive.offline(), !self.ttl.is_zero())
+    }
+
     pub fn new(drive: Box<dyn Drive>, cache: Cache, write: bool, ttl: Duration) -> Result<Self> {
         cache.bind(&*drive)?;
         cache.evict()?;
