@@ -15,6 +15,7 @@ from gi.repository import Gio, GLib, GObject, Nautilus
 
 
 ATTRIBUTE = "onedrive_fuse_status"
+PEOPLE = "onedrive-fuse-shared"
 BATCH_MS = 16
 REFRESH_MS = 750
 STATES = {
@@ -74,6 +75,8 @@ def decode(data, mount, previous):
         raise ValueError("Unexpected status response")
     if extra and (len(extra) != 1 or not isinstance(extra[0], dict)):
         raise ValueError("Unexpected menu state")
+    if extra:
+        extra[0]["shared"] = frozenset(extra[0].get("shared", []))
     return (mount, version, {k: v for k, v in badges.items()
                              if isinstance(v, str) and v in STATES}, *extra)
 
@@ -318,8 +321,16 @@ def activate(_item, action, mount, selection):
     read_mounts(checked)
 
 
+def sharing(current, name):
+    if current and len(current) == 4:
+        hints = current[3]
+        if name in hints.get("shared", ()):
+            return "Shared"
+    return None
+
+
 class OneDriveStatus(GObject.GObject, Nautilus.InfoProvider, Nautilus.ColumnProvider,
-                     Nautilus.MenuProvider):
+                     Nautilus.MenuProvider, Nautilus.PropertiesModelProvider):
     def __init__(self):
         super().__init__()
         self.files = {}
@@ -334,6 +345,17 @@ class OneDriveStatus(GObject.GObject, Nautilus.InfoProvider, Nautilus.ColumnProv
             name="OneDriveFuse::status", attribute=ATTRIBUTE, label="OneDrive",
             description="Local availability and pending OneDrive changes",
         )]
+
+    def get_models(self, files):
+        if len(files) != 1 or files[0].get_uri_scheme() != "file":
+            return []
+        directory, name = os.path.split(files[0].get_location().get_path() or "")
+        shared = sharing(self.cache.get(directory), name)
+        if not shared:
+            return []
+        rows = Gio.ListStore.new(Nautilus.PropertiesItem)
+        rows.append(Nautilus.PropertiesItem.new("Sharing", shared))
+        return [Nautilus.PropertiesModel.new("OneDrive", rows)]
 
     def get_file_items(self, files):
         if not files or len(files) > 256:
@@ -409,10 +431,17 @@ class OneDriveStatus(GObject.GObject, Nautilus.InfoProvider, Nautilus.ColumnProv
         files[name] = file.weak_ref()
         current = self.cache.get(directory)
         status = current and current[2].get(name)
+        shared = sharing(current, name)
+        labels = []
         if status:
             emblem, label = STATES[status]
             file.add_emblem(emblem)
-            file.add_string_attribute(ATTRIBUTE, label)
+            labels.append(label)
+        if shared:
+            file.add_emblem(PEOPLE)
+            labels.append(shared)
+        if labels:
+            file.add_string_attribute(ATTRIBUTE, " · ".join(labels))
         if first:
             self.waiting.add(directory)
             self._schedule()
@@ -476,7 +505,8 @@ class OneDriveStatus(GObject.GObject, Nautilus.InfoProvider, Nautilus.ColumnProv
         if (old and old[3:]) != (current and current[3:]) or before != after:
             self.emit_items_updated_signal()
         for name, ref in list(files.items()):
-            if before.get(name) == after.get(name):
+            if (before.get(name) == after.get(name)
+                    and sharing(old, name) == sharing(current, name)):
                 continue
             file = ref()
             if file and file.get_location().get_path() == os.path.join(directory, name):

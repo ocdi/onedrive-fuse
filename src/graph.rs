@@ -18,6 +18,7 @@ use url::Url;
 
 mod folders;
 mod move_parents;
+mod shared;
 mod target;
 mod transfer;
 pub use target::{Library, Target};
@@ -378,6 +379,7 @@ fn web_url(row: &Value) -> Option<String> {
 
 fn item(row: &Value) -> Result<Item> {
     Ok(Item {
+        shared: row["shared"].is_object(),
         version: Some(Version {
             id: text(row, "id")?.into(),
             etag: text(row, "eTag")?.into(),
@@ -990,29 +992,54 @@ impl Drive for Graph {
     }
 
     fn list(&self, path: &str) -> Result<Listing> {
-        let url = endpoint(
-            &self.root,
-            path,
-            "/children?$select=id,name,size,eTag,lastModifiedDateTime,file,folder,remoteItem,deleted",
-        );
-        let mut next = Some(url);
-        let mut entries = Listing::new();
-        while let Some(url) = next {
-            let page = self.get("list_children", &url)?;
-            for row in page["value"].as_array().context("Missing Graph children")? {
-                let name = text(row, "name")?;
-                if valid_name(name)
-                    && row["remoteItem"].is_null()
-                    && row["deleted"].is_null()
-                    && (row["file"].is_object() || row["folder"].is_object())
-                {
-                    entries.insert(name.into(), item(row)?);
-                }
-            }
-            next = page["@odata.nextLink"].as_str().map(str::to_owned);
-        }
+        Ok(self.list_with_shortcuts(path)?.0)
+    }
+
+    fn list_with_shortcuts(&self, path: &str) -> Result<(Listing, crate::drive::Shortcuts)> {
+        let entries = shared::children(&self.root, path, &self.drive_id, true, |url| {
+            self.get("list_children", url)
+        })?;
         self.move_parents.listed(path);
         Ok(entries)
+    }
+
+    fn verify_shortcut(&self, path: &str, link: &crate::drive::Shortcut) -> Result<()> {
+        let url = endpoint(&self.root, path, "") + "?$select=id,name,remoteItem,deleted";
+        shared::verify(
+            &self.get("verify_shortcut", &url)?,
+            &self.drive_id,
+            path,
+            link,
+        )
+    }
+
+    fn shared_children(&self, link: &crate::drive::Shortcut, path: &str) -> Result<Listing> {
+        let root = shared::address(&link.drive, &link.folder)?;
+        Ok(shared::children(&root, path, &link.drive, false, |url| {
+            self.get("shared_children", url)
+        })?
+        .0)
+    }
+
+    fn shared_range(
+        &self,
+        link: &crate::drive::Shortcut,
+        path: &str,
+        remote: &Item,
+        offset: u64,
+        dest: &mut [u8],
+    ) -> Result<()> {
+        let version = remote
+            .version
+            .as_ref()
+            .context("Missing shared file version")?;
+        let url = shared::address(&link.drive, &version.id)?;
+        let root = shared::address(&link.drive, &link.folder)?;
+        let row = self.get("shared_range_metadata", &url)?;
+        shared::check_file(&row, &link.drive, remote)?;
+        self.fetch_range(&row, remote.size, offset, dest)?;
+        let after = self.get("verify_shared_range", &endpoint(&root, path, ""))?;
+        shared::check_file(&after, &link.drive, remote)
     }
 
     fn download(&self, path: &str, version: &Version, dest: &mut File) -> Result<()> {
@@ -1038,37 +1065,9 @@ impl Drive for Graph {
 
     fn read_range(&self, path: &str, remote: &Item, offset: u64, dest: &mut [u8]) -> Result<()> {
         let version = remote.version.as_ref().context("Missing range version")?;
-        ensure!(
-            !dest.is_empty() && dest.len() as u64 <= remote.size.saturating_sub(offset),
-            "Invalid range"
-        );
-        let end = offset + dest.len() as u64 - 1;
-        let mut progress = activity::DOWNLOAD.start(dest.len() as u64);
         let row = self.get("range_metadata", &self.by_id(&version.id))?;
         check(Some(&item(&row)?), Some(version))?;
-        // Send Range directly to the content URL to avoid any redirects.
-        let response = send(
-            "download_range",
-            self.transfer(Method::GET, text(&row, "@microsoft.graph.downloadUrl")?)?
-                .header(RANGE, format!("bytes={offset}-{end}"))
-                .header(ACCEPT_ENCODING, "identity"),
-        )?;
-        verify_range(
-            response.status(),
-            response
-                .headers()
-                .get(CONTENT_RANGE)
-                .and_then(|h| h.to_str().ok()),
-            offset,
-            end,
-            remote.size,
-        )?;
-        let mut response = response;
-        response
-            .read_exact(dest)
-            .context("Incomplete OneDrive range")?;
-        ensure!(response.read(&mut [0])? == 0, "Oversized OneDrive range");
-        progress.advance(dest.len() as u64);
+        self.fetch_range(&row, remote.size, offset, dest)?;
         let after = self.get("verify_range", &endpoint(&self.root, path, ""))?;
         check(Some(&item(&after)?), Some(version))
     }
@@ -1342,6 +1341,41 @@ impl Drive for Graph {
             send("recycle_file", delete)?.status() == StatusCode::NO_CONTENT,
             "Unexpected OneDrive delete response"
         );
+        Ok(())
+    }
+}
+
+impl Graph {
+    fn fetch_range(&self, row: &Value, size: u64, offset: u64, dest: &mut [u8]) -> Result<()> {
+        ensure!(
+            !dest.is_empty() && dest.len() as u64 <= size.saturating_sub(offset),
+            "Invalid range"
+        );
+        let end = offset + dest.len() as u64 - 1;
+        let mut progress = activity::DOWNLOAD.start(dest.len() as u64);
+        // Send Range directly to the content URL to avoid any redirects.
+        let response = send(
+            "download_range",
+            self.transfer(Method::GET, text(row, "@microsoft.graph.downloadUrl")?)?
+                .header(RANGE, format!("bytes={offset}-{end}"))
+                .header(ACCEPT_ENCODING, "identity"),
+        )?;
+        verify_range(
+            response.status(),
+            response
+                .headers()
+                .get(CONTENT_RANGE)
+                .and_then(|h| h.to_str().ok()),
+            offset,
+            end,
+            size,
+        )?;
+        let mut response = response;
+        response
+            .read_exact(dest)
+            .context("Incomplete OneDrive range")?;
+        ensure!(response.read(&mut [0])? == 0, "Oversized OneDrive range");
+        progress.advance(dest.len() as u64);
         Ok(())
     }
 }

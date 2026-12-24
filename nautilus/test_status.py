@@ -39,6 +39,25 @@ class File(GObject.GObject):
 
 
 class StatusTests(unittest.TestCase):
+    def test_people_emblem_supplements_availability_and_conflicts(self):
+        provider = status.OneDriveStatus()
+        doc = File("/Work/report")
+        current = (("1", "0:1"), 1, {"report": "cached"}, {"shared": ["report"]})
+        provider.cache["/Work"] = current
+        with patch.object(GLib, "timeout_add", return_value=1):
+            provider.update_file_info(doc)
+            self.assertEqual(doc.emblems, ["onedrive-fuse-downloaded", status.PEOPLE])
+            self.assertEqual(doc.attributes[status.ATTRIBUTE], "Fully downloaded · Shared")
+            self.assertEqual(provider.get_models([doc])[0].props.model.get_item(0).props.value, "Shared")
+            current[2]["report"] = "conflict"
+            doc.emblems.clear()
+            provider.update_file_info(doc)
+            self.assertEqual(doc.emblems, ["onedrive-fuse-warning", status.PEOPLE])
+            provider.inflight.add("/Work")
+            provider._finish("/Work", (*current[:3], {}))
+            self.assertEqual(doc.invalidations, 1)
+            self.assertFalse(provider.get_models([doc]))
+
     def test_mount_boundaries_and_owner(self):
         uid = os.getuid()
         driver = f" - fuse onedrive-fuse rw,user_id={uid},default_permissions"
@@ -216,7 +235,7 @@ class StatusTests(unittest.TestCase):
 
     def test_matching_emblems_are_available_for_installation(self):
         icons = Path(__file__).parent / "icons"
-        for name, _ in status.STATES.values():
+        for name, _ in [*status.STATES.values(), (status.PEOPLE, "Shared")]:
             if name.startswith("onedrive-fuse-"):
                 svg = ET.parse(icons / f"{name}.svg").getroot()
                 self.assertEqual(svg.get("viewBox"), "0 0 16 16")

@@ -29,6 +29,8 @@ enum Request {
 #[derive(serde::Deserialize)]
 struct Member {
     folder: bool,
+    #[serde(default)]
+    shared: bool,
     size: u64,
     version: Option<Version>,
 }
@@ -227,7 +229,12 @@ impl Source {
         }
     }
 
+    #[cfg(test)]
     fn directory(&self, db: &Connection, dir: &str) -> Result<Badges> {
+        self.statuses(db, dir, &mut Vec::new())
+    }
+
+    fn statuses(&self, db: &Connection, dir: &str, shared: &mut Vec<String>) -> Result<Badges> {
         let local = db
             .prepare_cached("SELECT path FROM local_dirs")?
             .query_map([], |row| row.get::<_, String>(0))?
@@ -249,6 +256,9 @@ impl Source {
                 .any(|p| pins.contains(p.to_str().unwrap()));
             for (name, item) in listing {
                 let path = format!("{}/{name}", dir.trim_end_matches('/'));
+                if item.shared && !local.contains(&path) {
+                    shared.push(name.clone());
+                }
                 if result.contains_key(&name) || local.contains(&path) {
                     continue;
                 }
@@ -291,7 +301,8 @@ impl Source {
             return Ok(serde_json::to_vec(&(version, None::<Badges>))?);
         }
         let tx = db.transaction()?;
-        let statuses = self.directory(&tx, &dir)?;
+        let mut shared = Vec::new();
+        let statuses = self.statuses(&tx, &dir, &mut shared)?;
         if !menu {
             return Ok(serde_json::to_vec(&(version, statuses))?);
         }
@@ -316,7 +327,7 @@ impl Source {
         }
         let hints = serde_json::json!({
             "directory": path, "local": local, "offline": self.offline,
-            "pins": pins, "inherited": inherited,
+            "pins": pins, "inherited": inherited, "shared": shared,
         });
         Ok(serde_json::to_vec(&(version, statuses, hints))?)
     }
@@ -352,7 +363,8 @@ mod tests {
         }
         let cache = Cache::open(&tmp.path().join("state"), 10000)?;
         cache.bind(&local)?;
-        let items = local.list("/")?;
+        let mut items = local.list("/")?;
+        items.get_mut("pin").unwrap().shared = true;
         cache.store_directory("/", &items)?;
         for name in ["old", "open", "pin"] {
             cache.acquire(
@@ -382,6 +394,9 @@ mod tests {
             )?;
         }
         let source = Source::new(&cache, false, true);
+        let mut shared = Vec::new();
+        source.statuses(&db, "/", &mut shared)?;
+        assert_eq!(shared, ["pin"]);
         let states = source.directory(&db, "/")?;
         assert_eq!(states["old"], "online");
         assert_eq!(states["part"], "partial");

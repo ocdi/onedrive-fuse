@@ -97,6 +97,10 @@ If the new name after **Keep both** hasn't appeared, press **F5**.
 | Orange padlock | Locked online | OneDrive refused an upload. Close the online document to release the lock. [Write-back retries automatically](filesystem.md#background-uploads). |
 | Red exclamation mark | Conflict / Interrupted edit | Check [recovery options](recovery.md) before editing further. |
 | Disk | Local only | This directory is excluded from OneDrive. |
+| Purple people | Shared | Graph reports sharing on this file or folder. The availability or sync emblem stays visible alongside it. |
+
+Sharing also appears in **Properties → OneDrive** for a single item.
+The absence of an emblem does not establish that a file is private.
 
 Folder badges summarize the [whole tree visible to the mount](adr/0003-folder-availability.md)
 using its last known listings. A green check includes all nested files.

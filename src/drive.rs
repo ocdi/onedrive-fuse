@@ -49,6 +49,8 @@ pub struct Version {
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Item {
     pub version: Option<Version>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shared: bool,
     pub folder: bool,
     pub size: u64,
     #[serde(with = "timestamp")]
@@ -76,6 +78,7 @@ impl Item {
         let m = file.metadata()?;
         Ok(Self {
             version: None,
+            shared: false,
             folder: false,
             size: m.len(),
             modified: m.modified()?,
@@ -84,6 +87,19 @@ impl Item {
 }
 
 pub type Listing = BTreeMap<String, Item>;
+
+/// An alias in this drive and a folder in another drive. Never use the
+/// latter's ID in this drive's file, change tracking or write APIs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Shortcut {
+    pub id: String,
+    pub drive: String,
+    pub folder: String,
+    pub destination: String,
+    pub owner: Option<String>,
+}
+
+pub type Shortcuts = BTreeMap<String, Shortcut>;
 
 pub struct Change {
     pub id: String,
@@ -150,6 +166,25 @@ pub trait Drive: Send + Sync {
         Ok(())
     }
     fn list(&self, path: &str) -> Result<Listing>;
+    fn list_with_shortcuts(&self, path: &str) -> Result<(Listing, Shortcuts)> {
+        Ok((self.list(path)?, Shortcuts::new()))
+    }
+    fn verify_shortcut(&self, _path: &str, _link: &Shortcut) -> Result<()> {
+        bail!(error(libc::EOPNOTSUPP))
+    }
+    fn shared_children(&self, _link: &Shortcut, _path: &str) -> Result<Listing> {
+        bail!(error(libc::EOPNOTSUPP))
+    }
+    fn shared_range(
+        &self,
+        _link: &Shortcut,
+        _path: &str,
+        _item: &Item,
+        _offset: u64,
+        _dest: &mut [u8],
+    ) -> Result<()> {
+        bail!(error(libc::EOPNOTSUPP))
+    }
     fn download(&self, path: &str, version: &Version, dest: &mut File) -> Result<()>;
     /// Fill exactly `dest.len()` bytes from the specified version, or fail.
     fn read_range(&self, path: &str, item: &Item, offset: u64, dest: &mut [u8]) -> Result<()>;
@@ -233,6 +268,7 @@ impl Local {
         let m = p.symlink_metadata()?;
         ensure!(m.is_file() || m.is_dir(), "Unsupported file type");
         Ok(Item {
+            shared: false,
             version: Some(Version {
                 id: format!("{}:{}", m.dev(), m.ino()),
                 etag: format!("{}:{}:{}", m.ctime(), m.ctime_nsec(), m.len()),

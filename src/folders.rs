@@ -27,6 +27,7 @@ pub(crate) fn init(db: &Connection) -> Result<()> {
 
 fn folder(created: i64) -> Item {
     Item {
+        shared: false,
         folder: true,
         version: None,
         size: 0,

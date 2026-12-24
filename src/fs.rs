@@ -468,6 +468,7 @@ impl Mount {
         }
         if n.path == self.cache.root() {
             return Ok(Some(Item {
+                shared: false,
                 version: None,
                 folder: true,
                 size: 0,
@@ -511,6 +512,7 @@ impl Mount {
         let mut attr = self.item_attr(
             TRASH_MARKER,
             Item {
+                shared: false,
                 size: 0,
                 modified: self.started,
                 folder: false,
