@@ -73,6 +73,11 @@ uses your default web browser for Microsoft sign-in.
    **Continue in background** during an offline download to close the wizard.
    If you selected **Mount now**, the mount starts when the download finishes.
 
+For writable profiles, **Storage and startup** also offers
+[Skip Trash in GNOME Files](../docs/filesystem.md#skip-gnome-trash).
+An existing Trash folder takes precedence. Deleting local-only files
+or new files awaiting their first upload is permanent when Trash is skipped.
+
 **Mount now** works without a saved login. **Mount automatically when I log
 in** requires a remembered sign-in in the Secret Service keyring and installs
 a systemd user service. Clear **Mount now** to save the profile for later.

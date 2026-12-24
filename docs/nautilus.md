@@ -5,6 +5,11 @@ files in grid and list views. In list view, open
 the column chooser and enable **OneDrive** to see the status in words.
 Right-click a file or folder for the **OneDrive** menu.
 
+To use the OneDrive Recycle Bin when deleting synced files, enable
+[Skip Trash in GNOME Files](filesystem.md#skip-gnome-trash) on the mount.
+This works without the extension. Files that have never synced have no
+cloud copy to restore.
+
 ## Enable the extension
 
 Use Nautilus 43 or later and its Python extension loader. On Debian or

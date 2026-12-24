@@ -167,6 +167,7 @@ fn session(profile: Option<&str>, create: bool, override_state: Option<PathBuf>)
         folder: settings.folder.clone(),
         mountpoint: settings.mountpoint.clone().unwrap_or_default(),
         cache_mib: settings.cache_mib,
+        no_trash: Some(settings.no_trash),
         pin: false,
         login: managed,
         mount: true,
@@ -246,6 +247,7 @@ fn session(profile: Option<&str>, create: bool, override_state: Option<PathBuf>)
     settings.folder = options.folder;
     settings.mountpoint = Some(mount.clone());
     settings.cache_mib = options.cache_mib;
+    settings.no_trash = options.no_trash.unwrap_or(settings.no_trash);
     let write = settings.mode != Mode::ReadOnly;
     let rules = settings.rules()?;
     onedrive_fuse::logging::init(settings.verbose, settings.log_file.as_deref())?;
@@ -299,6 +301,7 @@ fn session(profile: Option<&str>, create: bool, override_state: Option<PathBuf>)
         // browser visit. Losing the tray must never tear down the mount.
         let mut fs = Mount::new(drive, cache, write, Duration::from_secs(settings.ttl))?
             .with_rules(rules)
+            .with_no_trash(settings.no_trash)
             .with_delta(Duration::from_secs(settings.delta_interval))?;
         if settings.mode == Mode::WriteBack {
             fs = fs.with_write_back()?;

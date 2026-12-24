@@ -21,6 +21,8 @@ mod conflicts;
 const TTL: Duration = Duration::from_secs(1);
 const DIRECT: FopenFlags = FopenFlags::FOPEN_DIRECT_IO;
 const WRITER: FileHandle = FileHandle(1);
+// Outside the index so a later real file or directory gets its own inode.
+const TRASH_MARKER: INodeNo = INodeNo(u64::MAX - 1);
 
 enum Contents {
     Ranged(Item, Window),
@@ -137,6 +139,7 @@ pub struct Mount {
     // drive, journal paths and inode index without a concurrent open or flush.
     namespace: Arc<RwLock<()>>,
     index: Arc<Mutex<Index>>,
+    trash_probe: Option<String>,
     write: bool,
     ttl: Duration,
     started: SystemTime,
@@ -173,6 +176,7 @@ impl Mount {
             cache: Arc::new(cache),
             namespace: Arc::new(RwLock::new(())),
             index: Arc::new(Mutex::new(index)),
+            trash_probe: None,
             write,
             ttl,
             started: SystemTime::now(),
@@ -181,6 +185,15 @@ impl Mount {
 
     pub fn with_rules(mut self, rules: Rules) -> Self {
         self.local.rules = rules;
+        self
+    }
+
+    pub fn with_no_trash(mut self, enabled: bool) -> Self {
+        self.trash_probe = (enabled && self.write).then(|| {
+            let root = self.cache.root().trim_end_matches('/');
+            let uid = rustix::process::geteuid().as_raw();
+            format!("{root}/.Trash-{uid}")
+        });
         self
     }
 
@@ -476,20 +489,46 @@ impl Mount {
         self.with_listing(&self.parent(n), |items| items.get(name).cloned())
     }
 
-    fn attr(&self, n: &Node) -> Result<FileAttr> {
+    fn visible_attr(&self, n: &Node) -> Result<Option<FileAttr>> {
         let live = n.live.lock();
         let item = match live.as_ref().map(|l| &l.contents) {
-            Some(Contents::Ranged(item, _)) => item.clone(),
-            Some(Contents::Complete(file)) => Item::local(file)?,
-            None => self.lookup_item(n)?.ok_or_else(|| error(libc::ENOENT))?,
+            Some(Contents::Ranged(item, _)) => Some(item.clone()),
+            Some(Contents::Complete(file)) => Some(Item::local(file)?),
+            None => self.lookup_item(n)?,
         };
-        Ok(self.item_attr(n, item))
+        Ok(item.map(|item| self.item_attr(n.ino, item)))
     }
 
-    fn item_attr(&self, n: &Node, item: Item) -> FileAttr {
+    fn attr(&self, n: &Node) -> Result<FileAttr> {
+        self.visible_attr(n)?.ok_or_else(|| error(libc::ENOENT))
+    }
+
+    // GIO probes .Trash-$uid with lstat. A missing name on a writable
+    // mount means "can create Trash"; a non-directory means "cannot trash".
+    // Only synthesize a stat result after an ordinary lookup proves absence.
+    // Keep it out of readdir, cache snapshots, journals and backend operations.
+    fn trash_attr(&self) -> FileAttr {
+        let mut attr = self.item_attr(
+            TRASH_MARKER,
+            Item {
+                size: 0,
+                modified: self.started,
+                folder: false,
+                version: None,
+            },
+        );
+        attr.perm = 0;
+        attr
+    }
+
+    fn trash_probe(&self, n: &Node) -> bool {
+        self.trash_probe.as_deref() == Some(n.path.as_str())
+    }
+
+    fn item_attr(&self, ino: INodeNo, item: Item) -> FileAttr {
         let t = item.modified;
         FileAttr {
-            ino: n.ino,
+            ino,
             size: item.size,
             blocks: item.size.div_ceil(512),
             atime: t,
@@ -765,6 +804,13 @@ impl Mount {
             let src = source
                 .map(|(p, s, flags)| self.child(p, s).map(|node| (node, flags)))
                 .transpose()?;
+            // Rename and unlink arrive by name, even for the virtual inode.
+            // Check before a write-back move can claim an apparently free name.
+            for n in std::iter::once(&dst).chain(src.as_ref().map(|(n, _)| n)) {
+                if self.trash_probe(n) && self.visible_attr(n)?.is_none() {
+                    bail!(error(libc::EPERM));
+                }
+            }
             let blocker = if dst.live.lock().as_ref().is_some_and(|l| l.writer) {
                 Some(dst.clone())
             } else {
@@ -1277,7 +1323,17 @@ impl Filesystem for Mount {
     fn lookup(&self, _: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
         self.request_activity();
         let _guard = self.namespace.read();
-        match self.child(parent, name).and_then(|n| self.attr(&n)) {
+        let result = self
+            .child(parent, name)
+            .and_then(|n| match self.visible_attr(&n)? {
+                Some(attr) => Ok(attr),
+                None if self.trash_probe(&n) => Ok(self.trash_attr()),
+                None => Err(error(libc::ENOENT)),
+            });
+        match result {
+            Ok(attr) if attr.ino == TRASH_MARKER => {
+                reply.entry(&Duration::ZERO, &attr, Generation(0))
+            }
             Ok(attr) => reply.entry(&TTL, &attr, Generation(0)),
             Err(e) => reply.error(errno(e)),
         }
@@ -1285,6 +1341,9 @@ impl Filesystem for Mount {
 
     fn getattr(&self, _: &Request, ino: INodeNo, _: Option<FileHandle>, reply: ReplyAttr) {
         self.request_activity();
+        if ino == TRASH_MARKER && self.trash_probe.is_some() {
+            return reply.attr(&Duration::ZERO, &self.trash_attr());
+        }
         let _guard = self.namespace.read();
         match self.node(ino).and_then(|n| self.attr(&n)) {
             Ok(attr) => reply.attr(&TTL, &attr),
@@ -1436,6 +1495,9 @@ impl Filesystem for Mount {
         self.request_activity();
         let _guard = self.namespace.read();
         let result = self.child(parent, name).and_then(|n| {
+            if self.trash_probe(&n) {
+                bail!(error(libc::EEXIST));
+            }
             let fh = self.begin(&n, flags, true)?;
             Ok((self.attr(&n)?, fh))
         });
@@ -1460,6 +1522,9 @@ impl Filesystem for Mount {
         let _guard = self.namespace.read();
         let result = self.child(parent, name).and_then(|n| {
             self.writable()?;
+            if self.trash_probe(&n) {
+                bail!(error(libc::EEXIST));
+            }
             // Serialize creation of this name with file opens. A slow read
             // elsewhere in the drive must not hold up an entire tree copy.
             let live = n.live.lock();
@@ -1488,7 +1553,7 @@ impl Filesystem for Mount {
                 let item = self.cache.queue_folder(&n.path)?;
                 *listing = None;
                 uploads.schedule(&n.path);
-                return Ok(self.item_attr(&n, item));
+                return Ok(self.item_attr(n.ino, item));
             }
             if self.lookup_item(&n)?.is_some() {
                 bail!(error(libc::EEXIST));

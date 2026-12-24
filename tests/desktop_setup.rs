@@ -137,6 +137,7 @@ fn retry_invalid_mount_and_pin_without_losing_other_settings() -> Result<()> {
     bad["mountpoint"] = json!("~/remote");
     let mut pin = finish();
     pin["pin"] = json!(true);
+    pin["no_trash"] = json!(true);
     let events = run(&mut client(tmp.path()), &[connect(), bad, pin])?;
     assert_eq!(events[2]["event"], "invalid");
     assert!(events.iter().any(|e| e["event"] == "progress"));
@@ -145,6 +146,13 @@ fn retry_invalid_mount_and_pin_without_losing_other_settings() -> Result<()> {
     assert_eq!(settings["ttl"].as_integer(), Some(45));
     assert_eq!(settings["local_only"][0].as_str(), Some("build"));
     assert_eq!(settings["cache_mib"].as_integer(), Some(256));
+    assert_eq!(settings["no_trash"].as_bool(), Some(true));
+    // A helper predating the setting can still edit this profile safely.
+    let events = run(&mut client(tmp.path()), &[connect(), finish()])?;
+    assert_eq!(events[0]["options"]["no_trash"], true);
+    assert_eq!(events.last().unwrap()["event"], "done");
+    let saved: toml::Value = toml::from_str(&fs::read_to_string(&config)?)?;
+    assert_eq!(saved["no_trash"].as_bool(), Some(true));
     assert_eq!(config.metadata()?.permissions().mode() & 0o777, 0o600);
     let db = rusqlite::Connection::open(
         tmp.path()

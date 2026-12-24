@@ -27,6 +27,8 @@ pub struct Options {
     pub folder: String,
     pub mountpoint: PathBuf,
     pub cache_mib: u32,
+    // Missing from older helpers: preserve the profile's existing choice.
+    pub no_trash: Option<bool>,
     pub pin: bool,
     pub login: bool,
     pub mount: bool,

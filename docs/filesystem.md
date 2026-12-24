@@ -105,11 +105,12 @@ Directory replacement and rename exchange are unsupported.
 
 ## Remove files and folders
 
-- **Move to Trash** in Nautilus can move an item to a hidden `.Trash-<uid>`
+- By default, **Move to Trash** in Nautilus can move an item to a hidden `.Trash-<uid>`
   folder on the mount. OneDrive syncs that folder like any other, so the
   item still uses cloud storage. Restore it from Nautilus Trash with the
   same drive mounted. This action bypasses the OneDrive Recycle Bin.
-- `rm` sends a OneDrive file to its recycle bin. On `--local` it removes the
+- **Delete Permanently** in Nautilus and `rm` send a synced OneDrive file
+  to the OneDrive Recycle Bin. On `--local` they remove the
   test file directly. An open reader retains access to the previous bytes
   after removal or replacement, which may require a full download.
 - `rmdir` on a synced folder checks outstanding edits, remote identity,
@@ -121,6 +122,27 @@ Directory replacement and rename exchange are unsupported.
 - Unsynced edits block removal, replacement and moves of containing folders.
   See [pending folder recovery](recovery.md#resolve-a-folder-collision) if
   a directory has yet to sync.
+
+### Skip GNOME Trash
+
+On a writable mount, select **Skip Trash in GNOME Files** in Activity,
+set `no_trash = true` in the [profile](profiles.md#profile-settings), or
+use `onedrive-fuse mount --no-trash` for one session. Use `mount --trash`
+to override a saved preference. Read-only mounts are unaffected.
+
+Nautilus offers **Delete Permanently…** and asks for confirmation. Its
+warning refers to desktop recovery. Restore synced files from the OneDrive
+or SharePoint recycle bin, subject to the service's retention policy.
+**Deleting local-only files or cancelling new files before their first
+upload is permanent.** A direct `gio trash` request fails without deleting
+the file. Other file managers may use different checks.
+
+If the mount root already contains your `.Trash-<uid>` directory, Nautilus
+can keep using it. Restore anything you need from Trash first. To stop
+using the directory, move it aside under another name and reopen the
+folder in Files. The mount never clears or hides an existing directory.
+When the name is free, an exact lookup sees an inaccessible virtual file
+there. It never appears in listings or uploads. See [ADR 0009](adr/0009-gnome-trash.md).
 
 ## Linux metadata and interoperability
 

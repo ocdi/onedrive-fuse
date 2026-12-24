@@ -24,6 +24,8 @@ pub struct Settings {
     pub cache_mib: u32,
     pub ttl: u64,
     pub delta_interval: u64,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub no_trash: bool,
     pub local_only: Vec<String>,
     pub ignore_file: Option<PathBuf>,
     pub verbose: bool,
@@ -45,6 +47,7 @@ impl Default for Settings {
             cache_mib: 1024,
             ttl: 15,
             delta_interval: 30,
+            no_trash: false,
             local_only: Vec::new(),
             ignore_file: None,
             verbose: false,

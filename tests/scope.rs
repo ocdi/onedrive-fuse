@@ -373,6 +373,38 @@ fn sibling_mounts_keep_same_named_files_and_pins_separate() -> Result<()> {
 
 #[test]
 #[ignore = "requires /dev/fuse and fusermount3"]
+fn no_trash_follows_the_mounted_folder_online_and_offline() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let m = tmp.path().join("mnt");
+    fs::create_dir(&m)?;
+    let drive = View::new(&tmp.path().join("remote"), VIEW);
+    let folder = drive.local.0.clone();
+    fs::create_dir_all(&folder)?;
+    let state = tmp.path().join("state");
+    let marker = format!(".Trash-{}", rustix::process::geteuid().as_raw());
+    let check = |mount: Mount| -> Result<()> {
+        let mount = mount.with_no_trash(true).with_write_back()?;
+        let session = fuser::Session::new(mount, &m, &fuser::Config::default())?.spawn()?;
+        assert!(m.join(&marker).is_file());
+        assert_eq!(fs::read_dir(&m)?.count(), 0);
+        session.umount_and_join()?;
+        Ok(())
+    };
+    let cache = Cache::open(&state, LIMIT)?;
+    check(Mount::new(
+        Box::new(drive),
+        cache,
+        true,
+        Duration::from_secs(60),
+    )?)?;
+    let cache = Cache::open(&state, LIMIT)?;
+    check(Mount::new(cache.offline()?, cache, true, Duration::MAX)?)?;
+    assert!(!folder.join(marker).try_exists()?);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires /dev/fuse and fusermount3"]
 fn first_fuse_request_wakes_an_idle_delta_worker_without_waiting_for_graph() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let m = tmp.path().join("mnt");

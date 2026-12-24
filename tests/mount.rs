@@ -170,6 +170,112 @@ fn saved_profile_mount_and_read_only_override() -> Result<()> {
     Ok(())
 }
 
+#[test]
+#[ignore = "requires /dev/fuse, fusermount3 and gio"]
+fn no_trash_is_opt_in_and_never_uploads_a_marker() -> Result<()> {
+    let tmp = write_back_fixture()?;
+    let root = tmp.path();
+    let m = root.join("mnt");
+    let remote = root.join("remote");
+    let name = format!(".Trash-{}", rustix::process::geteuid().as_raw());
+    let marker = m.join(&name);
+    let config = root.join("config/onedrive-fuse/config.toml");
+    fs::create_dir_all(config.parent().unwrap())?;
+    fs::write(&config, "local = '~/remote'\n")?;
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o600))?;
+    fs::create_dir(remote.join("nested"))?;
+    fs::write(remote.join("nested/notes"), "other")?;
+    let mount = |flags: &[&str]| {
+        let mut cmd = client(root);
+        cmd.arg("--state")
+            .arg(root.join("state"))
+            .arg("mount")
+            .arg(&m)
+            .args(["--ttl", "0"])
+            .args(flags);
+        start_command(cmd, m.clone())
+    };
+    let gio = || {
+        let mut cmd = Command::new("gio");
+        cmd.env("HOME", root)
+            .env("XDG_DATA_HOME", root)
+            .env("GIO_USE_VFS", "local")
+            .env("LC_ALL", "C");
+        cmd
+    };
+    let can_trash = |file: &str| -> Result<bool> {
+        let result = gio()
+            .args(["info", "-a", "access::can-trash,access::can-delete"])
+            .arg(m.join(file))
+            .output()?;
+        let info = String::from_utf8(result.stdout)?;
+        ensure!(
+            result.status.success() && info.contains("access::can-delete: TRUE"),
+            "{info}"
+        );
+        ensure!(info.contains("access::can-trash:"), "{info}");
+        Ok(info.contains("access::can-trash: TRUE"))
+    };
+    {
+        let _session = mount(&["--write"])?;
+        assert!(!marker.try_exists()?);
+        assert!(can_trash("notes")?);
+    }
+    {
+        let _session = mount(&["--write", "--write-back", "--no-trash"])?;
+        assert!(!can_trash("notes")?);
+        assert!(!can_trash("nested/notes")?);
+        assert!(marker.is_file());
+        assert_eq!(fs::read_dir(&m)?.count(), 2);
+        assert!(!m.join("nested").join(&name).try_exists()?);
+        assert!(fs::create_dir(&marker).is_err());
+        assert!(fs::write(&marker, "blocked").is_err());
+        assert!(fs::remove_file(&marker).is_err());
+        assert!(fs::rename(&marker, m.join("copy")).is_err());
+        assert!(fs::rename(m.join("nested/notes"), &marker).is_err());
+        assert!(
+            !gio()
+                .arg("trash")
+                .arg(m.join("notes"))
+                .output()?
+                .status
+                .success()
+        );
+        assert_eq!(fs::read(m.join("notes"))?, b"before");
+        assert_eq!(fs::read(m.join("nested/notes"))?, b"other");
+        fs::write(m.join("normal"), "still writable")?;
+    }
+    assert_eq!(fs::read(remote.join("normal"))?, b"still writable");
+    assert!(!remote.join(&name).try_exists()?);
+    assert!(!remote.join(".Trash").try_exists()?);
+    fs::write(config, "local = '~/remote'\nno_trash = true\n")?;
+    {
+        let _session = mount(&["--write", "--trash"])?;
+        assert!(!marker.try_exists()?);
+        assert!(can_trash("notes")?);
+    }
+    {
+        let _session = mount(&["--read-only"])?;
+        assert!(!marker.try_exists()?);
+    }
+    {
+        let _session = mount(&["--write"])?;
+        assert!(!can_trash("notes")?);
+        // A genuine folder arriving after the probe must remain accessible.
+        fs::create_dir(remote.join(&name))?;
+        fs::write(remote.join(&name).join("saved"), "restore me")?;
+        assert!(can_trash("notes")?);
+        assert_eq!(fs::read(marker.join("saved"))?, b"restore me");
+        fs::rename(&marker, m.join("old trash"))?;
+        assert!(!can_trash("notes")?);
+        fs::write(remote.join(&name), "real file")?;
+        assert_eq!(fs::read(&marker)?, b"real file");
+    }
+    assert_eq!(fs::read(remote.join("old trash/saved"))?, b"restore me");
+    assert_eq!(fs::read(remote.join(name))?, b"real file");
+    Ok(())
+}
+
 fn status(root: &Path) -> Result<String> {
     let out = client(root)
         .arg("--state")

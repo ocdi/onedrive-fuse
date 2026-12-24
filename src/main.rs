@@ -84,6 +84,12 @@ enum Command {
         /// Base seconds for adaptive Graph checks (default 30; 5 active, 300 idle; 0 disables).
         #[arg(long)]
         delta_interval: Option<u64>,
+        /// Skip GNOME Trash on writable mounts unless a Trash folder already exists.
+        #[arg(long)]
+        no_trash: bool,
+        /// Allow desktop Trash even if the profile sets no_trash.
+        #[arg(long, conflicts_with = "no_trash")]
+        trash: bool,
         /// Use only this profile's cached data. Offline edits require --write --write-back.
         #[arg(long,conflicts_with_all=["local","folder","remember","drive_id"])]
         offline: bool,
@@ -507,6 +513,8 @@ fn main() -> Result<()> {
             write_back,
             ttl,
             delta_interval,
+            no_trash,
+            trash,
             offline,
         } => {
             ensure!(
@@ -539,7 +547,8 @@ fn main() -> Result<()> {
                     Duration::from_secs(ttl)
                 },
             )?
-            .with_rules(rules);
+            .with_rules(rules)
+            .with_no_trash(no_trash || (settings.no_trash && !trash));
             let fs = if offline {
                 eprintln!(
                     "Offline: using cached data only. Edits stay queued until an online sync."

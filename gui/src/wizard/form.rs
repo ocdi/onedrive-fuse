@@ -54,6 +54,7 @@ pub struct Form {
     pub mountpoint: Entry,
     cache: SpinButton,
     pin: CheckButton,
+    no_trash: CheckButton,
     pub login: CheckButton,
     mount: CheckButton,
     pub review: Label,
@@ -212,6 +213,11 @@ impl Form {
         let pin = CheckButton::with_label("Download the selected folder for offline use");
         preferences.append(&pin);
         preferences.append(&note("This pins all files and subfolders now. Pinned files can exceed the cache limit. Existing pins are kept."));
+        let no_trash = CheckButton::with_label("Skip Trash in GNOME Files");
+        preferences.append(&no_trash);
+        preferences.append(&note(
+            "Delete Permanently sends synced files to the OneDrive Recycle Bin. Local-only files and new files awaiting upload have no cloud copy to restore. Existing Trash folders take precedence.",
+        ));
         preferences.append(&gtk::Separator::new(Orientation::Horizontal));
         let mount = CheckButton::with_label("Mount now");
         mount.set_active(true);
@@ -244,6 +250,7 @@ impl Form {
             mountpoint,
             cache,
             pin,
+            no_trash,
             login,
             mount,
             review,
@@ -304,6 +311,7 @@ impl Form {
         }
         self.tenant.set_text(&a.tenant);
         self.mode.set_selected(a.mode as u32);
+        self.no_trash.set_active(o.no_trash.unwrap_or(false));
         self.remember.set_sensitive(!managed);
         self.remote.set_text(&o.folder);
         self.mountpoint
@@ -358,6 +366,7 @@ impl Form {
             folder,
             mountpoint,
             cache_mib: self.cache.value() as u32,
+            no_trash: Some(self.no_trash.is_active()),
             pin: self.pin.is_active(),
             login: self.login.is_active(),
             mount: self.mount.is_active(),
@@ -365,6 +374,7 @@ impl Form {
     }
 
     pub fn preferences(&self, managed: bool) {
+        self.no_trash.set_sensitive(self.mode.selected() != 0);
         if !self.remember.is_active() {
             self.login.set_active(false);
         }
@@ -401,6 +411,9 @@ impl Form {
         }
         if self.mode.selected() != 0 {
             warning.push_str("Changes and deletions in this folder also affect the cloud.\n");
+            if o.no_trash == Some(true) {
+                warning.push_str("GNOME Files will skip Trash unless a Trash folder already exists. Deleting a file that has never synced is permanent.\n");
+            }
         }
         if !self.remember.is_active() && !self.name.is_sensitive() {
             warning.push_str("Any previously saved sign-in will remain in the keyring.\n");
@@ -496,7 +509,11 @@ mod tests {
         let options = form.options().unwrap();
         assert!(!options.login && !form.login.is_sensitive());
         assert!(options.mount && !options.pin);
+        assert_eq!(options.no_trash, Some(false));
+        form.no_trash.set_active(true);
+        assert_eq!(form.options().unwrap().no_trash, Some(true));
         form.review(Some("Documents".into())).unwrap();
+        assert!(form.warning.text().contains("skip Trash"));
         assert!(form.review.text().contains("Documents"));
         assert!(form.review.text().contains("/Research"));
         window.destroy();
