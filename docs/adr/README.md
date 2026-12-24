@@ -15,6 +15,7 @@ An accepted design can still have unfinished work.
 | [0007](0007-locked-uploads.md) | Retry uploads explicitly refused by an online lock | Accepted |
 | [0008](0008-overwrite-local.md) | Replace a conflicted local edit with the verified OneDrive version | Accepted |
 | [0009](0009-gnome-trash.md) | Let writable mounts opt out of GNOME Trash | Accepted |
+| [0010](0010-browser-sign-in.md) | Offer desktop browser sign-in with PKCE and a temporary loopback callback | Accepted |
 
 ## Adding a decision
 

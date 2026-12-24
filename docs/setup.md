@@ -39,6 +39,30 @@ can cover other content the signed-in user can access. The client uses the
 global Microsoft Graph endpoint and signs in independently of
 `abraunegg/onedrive`.
 
+## Optional browser sign-in
+
+To skip copying a device code in OneDrive Activity, add a custom redirect
+URI to the same Microsoft app registration:
+
+1. Open **Authentication → Add a platform → Mobile and desktop applications**.
+   If that platform is already present, edit its redirect URIs.
+2. Enter **`http://localhost`** and save. Leave out the port and path.
+   The predefined `nativeclient` and LiveSDK addresses serve other clients.
+   [Microsoft's desktop guidance](https://learn.microsoft.com/en-us/entra/identity-platform/scenario-desktop-app-configuration#add-a-platform-redirect-uri)
+   specifies `http://localhost` for the system browser.
+3. In **Add profile** or **Configure profile**, expand **Sign-in options**,
+   check **Sign in with browser instead of a device code**, then select
+   **Sign in**. Choose the account on this computer and return to Activity
+   to finish. For an existing profile, choose its original account.
+
+This requests a fresh sign-in for this wizard session. **Remember sign-in**
+still controls keyring storage. The helper [uses PKCE](adr/0010-browser-sign-in.md)
+and listens only on the local computer, on a free port. The listener closes
+after the callback, on **Back** or **Cancel**, or after five minutes.
+Avoid sharing either browser address. If your browser runs on another
+machine or the registration lacks the callback, leave the option unchecked
+to use the default device-code flow. CLI and service startup are unchanged.
+
 ## Set up a OneDrive profile
 
 In **OneDrive Activity → Add profile**, enter the application ID under

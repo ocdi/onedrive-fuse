@@ -1345,10 +1345,13 @@ name = "onedrive-fuse"
 version = "0.2.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "chrono",
  "clap",
  "ctrlc",
  "fuser",
+ "getrandom 0.4.4",
+ "httparse",
  "ignore",
  "keyring",
  "libc",
@@ -1358,6 +1361,7 @@ dependencies = [
  "rustix",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "toml",
  "url",

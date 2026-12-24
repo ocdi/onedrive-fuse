@@ -45,6 +45,10 @@ fn choose(libraries: &[Library]) -> Result<usize> {
     Ok(index)
 }
 
+fn open_browser(url: &str) -> Result<()> {
+    reply(Reply::Browser { url: url.into() })
+}
+
 fn sign_in(settings: &mut Settings, state: &Path, account: Account) -> Result<Option<Graph>> {
     settings.mode = account.mode;
     settings.shared_folders = account.shared_folders.unwrap_or(settings.shared_folders);
@@ -97,7 +101,8 @@ fn sign_in(settings: &mut Settings, state: &Path, account: Account) -> Result<Op
                     verification_uri: Some(url.to_owned()),
                 })
             },
-            fresh: account.fresh || existing.is_none(),
+            browser: account.browser.then_some(open_browser),
+            fresh: account.browser || account.fresh || existing.is_none(),
         },
     )?;
     if library {
@@ -196,6 +201,7 @@ fn session(profile: Option<&str>, create: bool, override_state: Option<PathBuf>)
                 shared_folders: Some(settings.shared_folders),
                 remember: if exists { settings.remember } else { true },
                 fresh: false,
+                browser: false,
             },
             options: saved.clone(),
             library: settings.drive_id.is_some(),

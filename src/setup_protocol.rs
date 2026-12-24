@@ -21,6 +21,8 @@ pub struct Account {
     pub shared_folders: Option<bool>,
     pub remember: bool,
     pub fresh: bool,
+    #[serde(default)]
+    pub browser: bool,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -64,6 +66,9 @@ pub enum Reply {
         code: String,
         // Older clients sent only the user code.
         verification_uri: Option<String>,
+    },
+    Browser {
+        url: String,
     },
     Libraries {
         names: Vec<String>,

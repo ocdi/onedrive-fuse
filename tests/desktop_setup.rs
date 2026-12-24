@@ -116,6 +116,56 @@ fn leave_unmanaged_login_units_and_profile_untouched() -> Result<()> {
 }
 
 #[test]
+fn browser_sign_in_is_one_shot_and_denial_leaves_no_profile() -> Result<()> {
+    use std::{io::Read, net::TcpStream, time::Duration};
+    let tmp = tempfile::tempdir()?;
+    let mut account = connect();
+    account["client_id"] = json!("00001111-aaaa-2222-bbbb-3333cccc4444");
+    account["browser"] = json!(true);
+    let mut child = client(tmp.path()).arg("--create").spawn()?;
+    let mut input = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    writeln!(input, "{account}")?;
+    let mut line = String::new();
+    output.read_line(&mut line)?;
+    let event: Value = serde_json::from_str(&line)?;
+    assert_eq!(event["event"], "browser");
+    assert_eq!(event.as_object().unwrap().len(), 2);
+    let url = url::Url::parse(event["url"].as_str().unwrap())?;
+    assert_eq!(
+        url.origin().ascii_serialization(),
+        "https://login.microsoftonline.com"
+    );
+    assert_eq!(url.path(), "/common/oauth2/v2.0/authorize");
+    let query: std::collections::HashMap<_, _> = url.query_pairs().collect();
+    assert_eq!(query["response_type"], "code");
+    assert!(!query.contains_key("code_verifier"));
+    let host = query["redirect_uri"].strip_prefix("http://").unwrap();
+    let port = host.strip_prefix("localhost:").unwrap().parse::<u16>()?;
+    let address = (std::net::Ipv4Addr::LOCALHOST, port);
+    for (state, status) in [("wrong", "400"), (query["state"].as_ref(), "200")] {
+        let mut stream = TcpStream::connect(address)?;
+        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+        write!(
+            stream,
+            "GET /?error=access_denied&error_description=private&state={state} HTTP/1.1\r\nHost: {host}\r\n\r\n"
+        )?;
+        let mut page = String::new();
+        stream.read_to_string(&mut page)?;
+        assert!(page.starts_with(&format!("HTTP/1.1 {status}")));
+        assert!(!page.contains("private"));
+    }
+    line.clear();
+    output.read_line(&mut line)?;
+    assert_eq!(serde_json::from_str::<Value>(&line)?["event"], "error");
+    assert!(!line.contains("private"));
+    assert!(child.wait()?.success());
+    assert!(TcpStream::connect(address).is_err());
+    assert_eq!(fs::read_dir(tmp.path())?.count(), 0);
+    Ok(())
+}
+
+#[test]
 fn invalid_sharepoint_site_fails_before_login_or_saving() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let mut account = connect();

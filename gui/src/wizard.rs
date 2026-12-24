@@ -11,7 +11,7 @@ use crate::{
     setup_protocol::{Reply, Request},
     window::{label, padded},
 };
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use form::{Form, note, page};
 use gtk::prelude::*;
 use gtk::{Align, Box, Button, Label, Orientation, glib};
@@ -20,6 +20,7 @@ enum Input {
     Next,
     Back,
     Cancel,
+    OpenBrowser,
     Browse(String),
     Message(u32, Reply),
 }
@@ -53,6 +54,8 @@ struct Wizard {
     login: gtk::LinkButton,
     personal: gtk::LinkButton,
     challenge: Box,
+    browser: Box,
+    browser_url: Option<String>,
     library: gtk::DropDown,
     error: Label,
     form: Form,
@@ -169,6 +172,12 @@ impl Wizard {
         );
         challenge.append(&personal);
         challenge.append(&note("Only use this code for the sign-in you just started. Return here when you finish in your browser."));
+        let browser = Box::new(Orientation::Vertical, 12);
+        let reopen = control("Open browser again", &tx, || Input::OpenBrowser);
+        reopen.set_halign(Align::Start);
+        browser.append(&reopen);
+        browser.append(&note("Finish signing in on this computer within five minutes. If Microsoft reports a redirect error, check that http://localhost is registered under Mobile and desktop applications, or go back and clear browser sign-in to use a device code."));
+        waiting.append(&browser);
         let choice = page(&stack, "library");
         choice.append(&note("Select a document library from your SharePoint site. The profile will remember your selection."));
         let library = gtk::DropDown::from_strings(&[]);
@@ -211,6 +220,8 @@ impl Wizard {
             login,
             personal,
             challenge,
+            browser,
+            browser_url: None,
             library,
             error,
             form,
@@ -275,6 +286,8 @@ impl Wizard {
         self.spinner.set_visible(self.spinner.is_spinning());
         self.code.set_text("");
         self.challenge.set_visible(false);
+        self.browser.set_visible(false);
+        self.browser_url = None;
         self.status.set_text(match step {
             SigningIn => "Connecting to Microsoft…",
             Saving if self.quick_mount => "Checking the mount folder…",
@@ -368,6 +381,33 @@ impl Wizard {
         Ok(url)
     }
 
+    fn show_browser(&mut self, url: String) -> Result<()> {
+        let account = self.form.account(self.local)?;
+        let prefix = format!(
+            "https://login.microsoftonline.com/{}/oauth2/v2.0/authorize?",
+            account.tenant
+        );
+        ensure!(
+            self.step == Step::SigningIn
+                && account.browser
+                && !self.local
+                && account
+                    .tenant
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'))
+                && url.starts_with(&prefix)
+                && url.len() <= 8192
+                && !url.contains(['\\', '#'])
+                && !url.chars().any(|c| c.is_control() || c.is_whitespace()),
+            "Unexpected browser sign-in request."
+        );
+        self.status
+            .set_text("Waiting for you to finish in your browser…");
+        self.browser_url = Some(url);
+        self.browser.set_visible(true);
+        Ok(())
+    }
+
     fn message(&mut self, event: Reply) -> Result<()> {
         match event {
             Reply::Profile {
@@ -394,8 +434,16 @@ impl Wizard {
                 code,
                 verification_uri,
             } => {
+                ensure!(
+                    !self.form.browser.is_active(),
+                    "Update onedrive-fuse to use browser sign-in, or clear the option to use a device code."
+                );
                 let url = self.show_code(&code, verification_uri.as_deref())?;
                 gtk::show_uri(Some(&self.window), url, 0);
+            }
+            Reply::Browser { url } => {
+                self.show_browser(url)?;
+                self.open_browser();
             }
             Reply::Libraries { names } => {
                 let items: Vec<_> = names.iter().map(String::as_str).collect();
@@ -460,9 +508,16 @@ impl Wizard {
         self.error.set_visible(true);
     }
 
+    fn open_browser(&self) {
+        if let Some(url) = &self.browser_url {
+            gtk::show_uri(Some(&self.window), url, 0);
+        }
+    }
+
     fn handle(&mut self, input: Input) -> Result<bool> {
         match input {
             Input::Cancel => return Ok(self.step != Step::Saving),
+            Input::OpenBrowser => self.open_browser(),
             Input::Back => self.back(),
             Input::Next => match self.step {
                 Step::Account => self.connect()?,
@@ -625,6 +680,27 @@ mod tests {
         );
         assert!(wizard.show_code("TEST-CODE", None).is_err());
         assert!(!wizard.challenge.is_visible());
+        wizard.show(Step::SigningIn);
+        let url = "https://login.microsoftonline.com/consumers/oauth2/v2.0/authorize?client_id=app";
+        assert!(wizard.show_browser(url.into()).is_err());
+        wizard.form.browser.set_active(true);
+        assert!(
+            wizard
+                .show_browser(url.replace("consumers", "organizations"))
+                .is_err()
+        );
+        assert!(
+            wizard
+                .show_browser(url.replace(".com/", ".com.example.org/"))
+                .is_err()
+        );
+        wizard.show_browser(url.into()).unwrap();
+        assert!(wizard.browser.is_visible());
+        assert!(!wizard.challenge.is_visible());
+        assert_eq!(wizard.browser_url.as_deref(), Some(url));
+        wizard.back();
+        assert!(wizard.browser_url.is_none());
+        assert!(!wizard.browser.is_visible());
         wizard.window.destroy();
         parent.destroy();
     }

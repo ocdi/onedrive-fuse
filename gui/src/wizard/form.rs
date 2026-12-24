@@ -50,6 +50,7 @@ pub struct Form {
     shared_folders: CheckButton,
     remember: CheckButton,
     fresh: CheckButton,
+    pub(super) browser: CheckButton,
     pub remote: Entry,
     pub folders: gtk::ScrolledWindow,
     pub mountpoint: Entry,
@@ -130,6 +131,9 @@ impl Form {
         account.append(&remember);
         let fresh = CheckButton::with_label("Sign in again instead of using the saved account");
         fresh.set_visible(!create);
+        let browser = CheckButton::with_label("Sign in with browser instead of a device code");
+        let previous = fresh.clone();
+        browser.connect_toggled(move |b| previous.set_sensitive(!b.is_active()));
         let advanced = gtk::Expander::new(Some("Sign-in options"));
         advanced.set_expanded(!configured && !valid_id(&client.text()));
         let extra = Box::new(Orientation::Vertical, 8);
@@ -137,6 +141,8 @@ impl Form {
         extra.append(&app);
         extra.append(&field("Microsoft tenant", &tenant));
         extra.append(&fresh);
+        extra.append(&browser);
+        extra.append(&note("Starts a new sign-in on this computer. Register http://localhost under Mobile and desktop applications in Microsoft Entra first."));
         advanced.set_child(Some(&extra));
         account.append(&advanced);
         let directory = tenant.clone();
@@ -262,6 +268,7 @@ impl Form {
             shared_folders,
             remember,
             fresh,
+            browser,
             remote,
             folders: items,
             mountpoint,
@@ -374,6 +381,7 @@ impl Form {
             shared_folders: Some(self.shared_folders.is_active()),
             remember: self.remember.is_active(),
             fresh: self.fresh.is_active(),
+            browser: self.browser.is_active(),
         })
     }
 
@@ -519,6 +527,12 @@ mod tests {
         assert!(!form.advanced.is_expanded());
         assert_eq!(form.account(false).unwrap().client_id, id);
         assert!(!form.account(false).unwrap().remember);
+        assert!(!form.account(false).unwrap().browser);
+        form.browser.set_active(true);
+        assert!(form.account(false).unwrap().browser);
+        assert!(!form.fresh.is_sensitive());
+        form.browser.set_active(false);
+        assert!(form.fresh.is_sensitive());
         assert_eq!(form.cache.value(), 384.);
         assert!(form.account(false).unwrap().mode == Mode::ReadOnly);
         assert_eq!(form.account(false).unwrap().shared_folders, Some(false));

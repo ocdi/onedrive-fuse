@@ -16,6 +16,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 use url::Url;
 
+mod browser;
 mod folders;
 mod move_parents;
 mod shared;
@@ -61,14 +62,15 @@ impl DeviceCode {
     }
 }
 
-/// The desktop receives only the short user code and approved verification
-/// page. Device credentials, OAuth responses and tokens stay in this process.
+/// The desktop receives a user code and verification page or a public
+/// authorization URL. Credentials, callback codes and tokens stay here.
 #[derive(Clone, Copy)]
 pub enum SignIn {
     Unattended,
     Terminal,
     Desktop {
         prompt: fn(&str, &str) -> Result<()>,
+        browser: Option<fn(&str) -> Result<()>>,
         fresh: bool,
     },
 }
@@ -253,7 +255,7 @@ impl Auth {
         event!("auth audience={audience} writable={write}");
         let desktop = matches!(sign_in, SignIn::Desktop { .. });
         let credential = state.map(|s| Credential::new(s, write)).transpose()?;
-        if let Some(store) = &credential
+        let tokens = if let Some(store) = &credential
             && let Some(refresh) = store.load(&client_id, &authority).map_err(|e| {
                 if desktop {
                     e.context("Check the desktop keyring or clear Remember sign-in to use this session only.")
@@ -264,27 +266,38 @@ impl Auth {
             && !matches!(sign_in, SignIn::Desktop { fresh: true, .. })
         {
             event!("auth using saved sign-in");
-            let tokens = Self::refresh(http, &client_id, &authority, scope, refresh)
+            Self::refresh(http, &client_id, &authority, scope, refresh)
                 .context(match sign_in {
                     SignIn::Desktop { .. } => "Saved sign-in could not be refreshed. Under Sign-in options, select Sign in again.",
                     _ => "Saved sign-in could not be refreshed. If expired, run logout for this profile and sign in again.",
-                })?;
-            return Ok(Self {
-                client_id,
-                authority,
-                credential,
-                scope,
-                tokens,
-                issued: Instant::now(),
-            });
-        }
-        ensure!(
-            !matches!(sign_in, SignIn::Unattended),
-            "No remembered sign-in for this profile and access mode. Stop the service and run service install in a terminal."
-        );
+                })?
+        } else {
+            match sign_in {
+                SignIn::Unattended => bail!("No remembered sign-in for this profile and access mode. Stop the service and run service install in a terminal."),
+                SignIn::Desktop { browser: Some(open), .. } => browser::login(http, &authority, &client_id, scope, open)?,
+                _ => Self::device_login(http, &authority, &client_id, scope, sign_in)?,
+            }
+        };
+        Ok(Self {
+            client_id,
+            authority,
+            credential,
+            scope,
+            tokens,
+            issued: Instant::now(),
+        })
+    }
+
+    fn device_login(
+        http: &Client,
+        authority: &str,
+        client_id: &str,
+        scope: &str,
+        sign_in: SignIn,
+    ) -> Result<Tokens> {
         let response = http
             .post(format!("{authority}/devicecode"))
-            .form(&[("client_id", client_id.as_str()), ("scope", scope)])
+            .form(&[("client_id", client_id), ("scope", scope)])
             .send()?;
         let code: DeviceCode =
             serde_json::from_value(auth_response(response, "device code request", false)?)?;
@@ -296,7 +309,7 @@ impl Auth {
             let response = http
                 .post(format!("{authority}/token"))
                 .form(&[
-                    ("client_id", client_id.as_str()),
+                    ("client_id", client_id),
                     ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
                     ("device_code", &code.device_code),
                 ])
@@ -305,16 +318,7 @@ impl Auth {
             match response["error"].as_str() {
                 Some("authorization_pending") => continue,
                 Some("slow_down") => interval += 5,
-                _ => {
-                    return Ok(Self {
-                        client_id,
-                        authority,
-                        credential,
-                        scope,
-                        tokens: serde_json::from_value(response)?,
-                        issued: Instant::now(),
-                    });
-                }
+                _ => return Ok(serde_json::from_value(response)?),
             }
         }
         bail!("Device code expired")
@@ -1605,6 +1609,7 @@ mod tests {
             let code: DeviceCode = serde_json::from_value(body.clone())?;
             code.show(SignIn::Desktop {
                 fresh: false,
+                browser: None,
                 prompt,
             })
         };
