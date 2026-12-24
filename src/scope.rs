@@ -113,11 +113,11 @@ fn record_chain(tx: &Transaction<'_>, chain: &[Folder]) -> Result<()> {
 
 fn forget_folder(tx: &Transaction<'_>, path: &str) -> Result<()> {
     tx.execute(
-        "UPDATE directories SET checked=-2 WHERE path=?1 OR instr(path,?1||'/')=1",
+        "UPDATE directories SET checked=-2 WHERE path=?1 OR (path>=?1||'/' AND path<?1||'0')",
         [path],
     )?;
     tx.execute(
-        "DELETE FROM folder_roots WHERE path=?1 OR instr(path,?1||'/')=1",
+        "DELETE FROM folder_roots WHERE path=?1 OR (path>=?1||'/' AND path<?1||'0')",
         [path],
     )?;
     Ok(())
@@ -132,6 +132,21 @@ pub(crate) fn reconcile_listing(
     entries: &Listing,
 ) -> Result<()> {
     let prefix = format!("{}/", parent.trim_end_matches('/'));
+    // Folder availability follows cached children, including directories
+    // that haven't been opened in this session. A different ID at the
+    // same name must never inherit the previous folder's cached subtree.
+    let mut old = tx.prepare("SELECT name,id FROM members WHERE parent=? AND folder=1")?;
+    for row in old.query_map([parent], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    })? {
+        let (name, id) = row?;
+        if !entries
+            .get(&name)
+            .is_some_and(|child| child.folder && child.version.as_ref().is_some_and(|v| v.id == id))
+        {
+            forget_folder(tx, &format!("{prefix}{name}"))?;
+        }
+    }
     let roots = tx
         .prepare("SELECT path,id FROM folder_roots WHERE instr(path,?)=1")?
         .query_map([prefix], |r| {

@@ -2,11 +2,11 @@
 //! opens on the mount, or changes to the LRU when a desktop asks for status.
 use crate::{
     cache::Cache,
-    drive::{Listing, split},
+    drive::{Version, split},
     scope,
 };
 use anyhow::{Result, ensure};
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Statement, params};
 use rustix::event::{PollFd, PollFlags, poll};
 use std::{
     collections::{BTreeMap, HashSet},
@@ -21,6 +21,190 @@ use std::{
 };
 
 type Badges = BTreeMap<String, &'static str>;
+
+// Summaries need no timestamps. Avoid parsing RFC 3339 for every descendant.
+#[derive(serde::Deserialize)]
+struct Member {
+    folder: bool,
+    size: u64,
+    version: Option<Version>,
+}
+
+#[derive(Default)]
+struct Coverage {
+    downloaded: bool,
+    missing: bool,
+    unknown: bool,
+    evictable: bool,
+}
+
+// Bound extra work across sibling folders. Check the byte limit in SQLite
+// before copying or decoding even one very large descendant listing.
+const MAX_DESCENDANTS: usize = 50_000;
+const MAX_TREE_BYTES: usize = 8 * 1024 * 1024;
+
+struct Availability<'a> {
+    listing: Statement<'a>,
+    cached: Statement<'a>,
+    remaining: usize,
+    tree_bytes: usize,
+    offline: bool,
+}
+
+impl<'a> Availability<'a> {
+    fn new(db: &'a Connection, offline: bool) -> Result<Self> {
+        Ok(Self {
+            listing: db.prepare(
+                "SELECT listing FROM directories WHERE path=? AND (checked>=0 OR (checked=-1 AND ?))
+                 AND length(listing)<=?",
+            )?,
+            // Extents never overlap and stop at EOF. A pin only protects a
+            // complete file blob, even if all bytes happen to be in ranges.
+            cached: db.prepare(
+                "SELECT CASE WHEN EXISTS(SELECT 1 FROM files WHERE path=?1 AND id=?2
+                 AND etag=?3 AND size=?4 AND state='clean') THEN -1
+                 ELSE coalesce((SELECT sum(size) FROM ranges
+                    WHERE path=?1 AND id=?2 AND etag=?3),0) END",
+            )?,
+            remaining: MAX_DESCENDANTS,
+            tree_bytes: MAX_TREE_BYTES,
+            offline,
+        })
+    }
+
+    fn children(
+        &mut self,
+        dir: &str,
+        descendant: bool,
+    ) -> Result<Option<BTreeMap<String, Member>>> {
+        let limit = if descendant {
+            self.tree_bytes as i64
+        } else {
+            i64::MAX
+        };
+        let bytes: Option<Vec<u8>> = self
+            .listing
+            .query_row(params![dir, self.offline, limit], |r| r.get(0))
+            .optional()?;
+        let Some(bytes) = bytes else { return Ok(None) };
+        if descendant {
+            self.tree_bytes -= bytes.len();
+        }
+        Ok(Some(serde_json::from_slice(&bytes)?))
+    }
+
+    fn file(&mut self, path: &str, item: Member, pinned: bool) -> Result<&'static str> {
+        let Some(v) = item.version else {
+            return Ok("unknown");
+        };
+        let bytes: i64 = self.cached.query_row(
+            params![path, v.id, v.etag, i64::try_from(item.size)?],
+            |r| r.get(0),
+        )?;
+        Ok(match bytes {
+            -1 if pinned => "pinned",
+            _ if item.size == 0 => "empty",
+            -1 => "cached",
+            n if n as u64 == item.size => "cached",
+            0 => "online",
+            _ => "partial",
+        })
+    }
+
+    fn folder(
+        &mut self,
+        path: String,
+        pinned: bool,
+        local: &HashSet<String>,
+    ) -> Result<&'static str> {
+        if self.remaining == 0 {
+            return Ok(if pinned { "snapshot" } else { "unknown" });
+        }
+        self.remaining -= 1;
+        let mut tree = Coverage::default();
+        let mut stack = vec![path];
+        while let Some(dir) = stack.pop() {
+            let Some(children) = self.children(&dir, true)? else {
+                tree.unknown = true;
+                continue;
+            };
+            if children.len() > self.remaining {
+                tree.unknown = true;
+                continue;
+            }
+            self.remaining -= children.len();
+            for (name, item) in children {
+                let child = format!("{dir}/{name}");
+                if local.contains(&child) {
+                    continue;
+                }
+                if item.folder {
+                    stack.push(child);
+                    continue;
+                }
+                match self.file(&child, item, pinned)? {
+                    "pinned" => tree.downloaded = true,
+                    "cached" => {
+                        tree.downloaded = true;
+                        tree.evictable = true;
+                    }
+                    "online" => tree.missing = true,
+                    "partial" => return Ok("partial"),
+                    "empty" => {}
+                    _ => tree.unknown = true,
+                }
+                // The journal has already been checked for this subtree.
+                if tree.downloaded && tree.missing {
+                    return Ok("partial");
+                }
+            }
+        }
+        Ok(if tree.unknown {
+            if tree.downloaded {
+                "some"
+            } else if pinned {
+                "snapshot"
+            } else {
+                "unknown"
+            }
+        } else if tree.missing {
+            "online"
+        } else if pinned && !tree.evictable {
+            "pinned"
+        } else {
+            "cached"
+        })
+    }
+}
+
+/// Report changes at the first visible component even when the listing
+/// is dirty. A conflict below a folder must override its availability.
+fn changes(db: &Connection, dir: &str) -> Result<Badges> {
+    let mut result = Badges::new();
+    let prefix = format!("{}/", dir.trim_end_matches('/'));
+    let end = format!("{}0", dir.trim_end_matches('/'));
+    let mut journal = db.prepare_cached(
+        "SELECT path,state FROM files WHERE path>=?1 AND path<?2 AND state!='clean'
+         UNION ALL SELECT path,state FROM pending_dirs WHERE path>=?1 AND path<?2
+         UNION ALL SELECT path,state FROM pending_moves WHERE path>=?1 AND path<?2
+         UNION ALL SELECT source,state FROM pending_moves WHERE source>=?1 AND source<?2 AND source_parent!=?3",
+    )?;
+    for row in journal.query_map(params![prefix, end, dir], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    })? {
+        let (path, state) = row?;
+        let name = path[prefix.len()..].split('/').next().unwrap();
+        let old = result.get(name).copied();
+        let label = match (old, state.as_str()) {
+            (Some("conflict"), _) | (_, "conflict") => "conflict",
+            (Some("interrupted"), _) | (_, "interrupted") => "interrupted",
+            (_, "editing") if split(&path).0 == dir => "editing",
+            _ => "pending",
+        };
+        result.insert(name.into(), label);
+    }
+    Ok(result)
+}
 
 pub(crate) struct Source {
     database: PathBuf,
@@ -40,20 +224,18 @@ impl Source {
     }
 
     fn directory(&self, db: &Connection, dir: &str) -> Result<Badges> {
-        let mut result = Badges::new();
         let local = db
             .prepare_cached("SELECT path FROM local_dirs")?
             .query_map([], |row| row.get::<_, String>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+            .collect::<rusqlite::Result<HashSet<_>>>()?;
         if local.iter().any(|p| Path::new(dir).starts_with(p)) {
-            return Ok(result);
+            return Ok(Badges::new());
         }
-        let bytes: Option<Vec<u8>> = db.query_row(
-            "SELECT listing FROM directories WHERE path=? AND ? AND (checked>=0 OR (checked=-1 AND ?))",
-            params![dir,self.snapshots,self.offline], |r| r.get(0),
-        ).optional()?;
-        if let Some(bytes) = bytes {
-            let listing: Listing = serde_json::from_slice(&bytes)?;
+        let mut result = changes(db, dir)?;
+        let mut availability = Availability::new(db, self.offline)?;
+        if self.snapshots
+            && let Some(listing) = availability.children(dir, false)?
+        {
             let pins = db
                 .prepare_cached("SELECT path FROM pins WHERE complete=1")?
                 .query_map([], |row| row.get::<_, String>(0))?
@@ -61,54 +243,19 @@ impl Source {
             let inherited = Path::new(dir)
                 .ancestors()
                 .any(|p| pins.contains(p.to_str().unwrap()));
-            // Extents for one version never overlap and are bounded by EOF.
-            // Only a whole-file blob is protected by a pin; ranges can evict.
-            let mut cached = db.prepare_cached(
-                "SELECT CASE WHEN EXISTS(SELECT 1 FROM files WHERE path=?1 AND id=?2
-                 AND etag=?3 AND size=?4 AND state='clean') THEN 2
-                 WHEN (SELECT sum(size) FROM ranges WHERE path=?1 AND id=?2 AND etag=?3)=?4
-                 THEN 1 ELSE 0 END",
-            )?;
             for (name, item) in listing {
                 let path = format!("{}/{name}", dir.trim_end_matches('/'));
-                if item.folder {
-                    if pins.contains(&path) {
-                        result.insert(name, "snapshot");
-                    }
+                if result.contains_key(&name) || local.contains(&path) {
                     continue;
                 }
-                let Some(v) = item.version else { continue };
-                let availability: i32 = cached.query_row(
-                    params![path, v.id, v.etag, i64::try_from(item.size)?],
-                    |r| r.get(0),
-                )?;
-                let status = match availability {
-                    2 if inherited || pins.contains(&path) => "pinned",
-                    1 | 2 => "cached",
-                    _ if item.size == 0 => "empty",
-                    _ => "online",
+                let pinned = inherited || pins.contains(&path);
+                let status = if item.folder {
+                    availability.folder(path, pinned, &local)?
+                } else {
+                    availability.file(&path, item, pinned)?
                 };
                 result.insert(name, status);
             }
-        }
-        // The journal wins even without a listing (new folders, invalidated
-        // snapshots, or a moved file with a complete copy at the destination).
-        let mut journal = db.prepare_cached(
-            "SELECT path,state FROM files WHERE parent=?1 AND state!='clean'
-             UNION ALL SELECT path,state FROM pending_dirs WHERE parent=?1
-             UNION ALL SELECT path,state FROM pending_moves WHERE parent=?1",
-        )?;
-        for row in journal.query_map([dir], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-        })? {
-            let (path, state) = row?;
-            let label = match state.as_str() {
-                "conflict" => "conflict",
-                "interrupted" => "interrupted",
-                "editing" => "editing",
-                _ => "pending",
-            };
-            result.insert(split(&path).1.into(), label);
         }
         for row in db
             .prepare_cached("SELECT source FROM pending_moves WHERE source_parent=?")?
@@ -278,7 +425,7 @@ mod tests {
         let source = Source::new(&cache, false, true);
         let states = source.directory(&db, "/")?;
         assert_eq!(states["old"], "online");
-        assert_eq!(states["part"], "online");
+        assert_eq!(states["part"], "partial");
         assert_eq!(states["whole"], "cached");
         assert_eq!(states["open"], "cached");
         assert_eq!(states["pin"], "pinned");
@@ -293,6 +440,108 @@ mod tests {
             Source::new(&cache, true, true).directory(&db, "/")?["pin"],
             "pinned"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn folder_badges_require_the_whole_current_tree_and_prioritize_changes() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let local = Local(tmp.path().join("remote"));
+        fs::create_dir_all(local.0.join("A/nested"))?;
+        fs::create_dir_all(local.0.join("AB"))?;
+        fs::write(local.0.join("A/one"), "one")?;
+        fs::write(local.0.join("A/nested/two"), "two")?;
+        let cache = Cache::open(&tmp.path().join("state"), 100_000)?;
+        cache.bind(&local)?;
+        cache.store_directory("/", &local.list("/")?)?;
+        cache.store_directory("/AB", &local.list("/AB")?)?;
+        let source = Source::new(&cache, false, true);
+        let root = || source.directory(&cache.lookup.lock(), "/");
+        assert_eq!(root()?["A"], "unknown");
+        assert_eq!(root()?["AB"], "cached");
+        let listing = local.list("/A")?;
+        cache.store_directory("/A", &listing)?;
+        cache.acquire(&local, "/A/one", Some(&listing["one"]), false, false)?;
+        cache.release("/A/one")?;
+        assert_eq!(root()?["A"], "some");
+        let nested = local.list("/A/nested")?;
+        cache.store_directory("/A/nested", &nested)?;
+        assert_eq!(root()?["A"], "partial");
+        cache.acquire(&local, "/A/nested/two", Some(&nested["two"]), false, false)?;
+        cache.release("/A/nested/two")?;
+        assert_eq!(root()?["A"], "cached");
+        cache.db.lock().execute_batch(
+            "INSERT INTO pending_moves VALUES('/AB/three','/A/nested/two','/AB','/A/nested',X'',NULL,'pending',NULL)",
+        )?;
+        assert_eq!(root()?["A"], "pending");
+        assert_eq!(root()?["AB"], "pending");
+        cache.db.lock().execute_batch("DELETE FROM pending_moves")?;
+        cache
+            .db
+            .lock()
+            .execute_batch("INSERT INTO pins VALUES('/A',1)")?;
+        assert_eq!(root()?["A"], "pinned");
+        cache
+            .db
+            .lock()
+            .execute_batch("UPDATE files SET etag='old' WHERE path='/A/one'")?;
+        assert_eq!(root()?["A"], "partial");
+        cache
+            .db
+            .lock()
+            .execute_batch("UPDATE files SET etag='old'")?;
+        assert_eq!(root()?["A"], "online");
+        let version = nested["two"].version.as_ref().unwrap();
+        cache.db.lock().execute(
+            "INSERT INTO ranges VALUES('/A/nested/two',?,?,0,1,'part',0)",
+            params![version.id, version.etag],
+        )?;
+        assert_eq!(root()?["A"], "partial");
+        cache.db.lock().execute_batch(
+            "INSERT INTO pending_dirs VALUES('/A/nested/new','/A/nested',0,'queued')",
+        )?;
+        assert_eq!(root()?["A"], "pending");
+        cache
+            .db
+            .lock()
+            .execute_batch("UPDATE files SET state='conflict' WHERE path='/A/one'")?;
+        assert_eq!(root()?["A"], "conflict");
+        assert_eq!(root()?["AB"], "cached");
+        Ok(())
+    }
+
+    #[test]
+    fn replaced_and_unverified_directories_never_receive_green_checks() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let local = Local(tmp.path().join("remote"));
+        fs::create_dir_all(local.0.join("A/empty"))?;
+        let cache = Cache::open(&tmp.path().join("state"), 1000)?;
+        cache.bind(&local)?;
+        for path in ["/", "/A", "/A/empty"] {
+            cache.store_directory(path, &local.list(path)?)?;
+        }
+        let source = Source::new(&cache, false, true);
+        {
+            let db = cache.lookup.lock();
+            assert_eq!(source.directory(&db, "/")?["A"], "cached");
+            let mut lookup = Availability::new(&db, false)?;
+            lookup.remaining = 1;
+            assert_eq!(
+                lookup.folder("/A".into(), false, &HashSet::new())?,
+                "unknown"
+            );
+            let mut lookup = Availability::new(&db, false)?;
+            lookup.tree_bytes = 1;
+            assert_eq!(
+                lookup.folder("/A".into(), true, &HashSet::new())?,
+                "snapshot"
+            );
+        }
+        fs::rename(local.0.join("A"), local.0.join("old"))?;
+        fs::create_dir(local.0.join("A"))?;
+        cache.store_directory("/", &local.list("/")?)?;
+        assert_eq!(source.directory(&cache.lookup.lock(), "/")?["A"], "unknown");
+        assert!(cache.directory("/A/empty", Duration::MAX)?.is_none());
         Ok(())
     }
 

@@ -2,6 +2,9 @@
 
 **Accepted · 2026-12-24**
 
+**Superseded in part by [0003](0003-folder-availability.md):** display a
+question mark for a known folder whose contents cannot be verified.
+
 ## Context
 
 A locally successful save or move can still be waiting for OneDrive.

@@ -8,6 +8,7 @@ An accepted design can still have unfinished work.
 | --- | --- | --- |
 | [0001](0001-nautilus-status.md) | Serve local status to an optional Nautilus extension | Accepted |
 | [0002](0002-shared-shortcuts.md) | Represent OneDrive shortcuts as generated links into `.shared-dest` | Proposed |
+| [0003](0003-folder-availability.md) | Summarize folder availability from bounded local snapshots | Accepted |
 
 ## Adding a decision
 

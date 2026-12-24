@@ -133,6 +133,7 @@ impl Cache {
                 state TEXT NOT NULL, pinned INTEGER NOT NULL
             );
             CREATE INDEX IF NOT EXISTS by_parent ON files(parent,state);
+            CREATE INDEX IF NOT EXISTS unsynced_paths ON files(path) WHERE state!='clean';
             CREATE INDEX IF NOT EXISTS by_age ON files(touched) WHERE state='clean' AND pinned=0;
             CREATE TABLE IF NOT EXISTS ranges (
                 path TEXT NOT NULL, id TEXT NOT NULL, etag TEXT NOT NULL,
