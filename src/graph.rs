@@ -34,6 +34,10 @@ fn graph_url(url: &str) -> bool {
         .is_some_and(|path| path.starts_with('/'))
 }
 
+fn personal_drive_id(id: &str) -> bool {
+    id.len() == 16 && id.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 #[derive(Deserialize)]
 struct DeviceCode {
     device_code: String,
@@ -1063,15 +1067,11 @@ impl Drive for Graph {
         if path != "/" {
             let url =
                 endpoint(&root, path, "") + "?$select=id,folder,remoteItem,deleted,parentReference";
-            let row = self.get("verify_shared_folder", &url)?;
-            if row["id"] != folder_id
-                || row["parentReference"]["driveId"] != link.drive
-                || !row["folder"].is_object()
-                || !row["remoteItem"].is_null()
-                || !row["deleted"].is_null()
-            {
-                bail!(error(libc::ESTALE));
-            }
+            shared::check_folder(
+                &self.get("verify_shared_folder", &url)?,
+                &link.drive,
+                folder_id,
+            )?;
         }
         Ok(listing)
     }

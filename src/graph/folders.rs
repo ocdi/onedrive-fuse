@@ -63,8 +63,7 @@ fn personal_drive(identity: &str) -> bool {
     else {
         return false;
     };
-    id.len() == 16
-        && id.bytes().all(|b| b.is_ascii_hexdigit())
+    super::personal_drive_id(id)
         && !path.contains('#')
         && (path == "root" || path.starts_with("items/"))
 }

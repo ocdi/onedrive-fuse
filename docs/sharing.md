@@ -62,7 +62,13 @@ Disable the setting before switching to writable access.
   and moving shortcuts to Trash from this mount are blocked. The prototype
   never changes the owner's data or grants permissions.
 
-The implementation has been tested with simulated drives on Linux FUSE.
+Personal OneDrive can return the same hexadecimal drive ID in different
+letter cases on the shortcut and the owner's files. The client accepts
+that difference for 16-digit hexadecimal owner IDs. Item IDs, file
+versions and opaque drive IDs must still match exactly.
+
+Tests cover simulated drives on Linux FUSE and a live personal shared
+folder listing with file metadata checked by path and ID.
 [Two-account verification](adr/0002-shared-shortcuts.md#acceptance-checks)
 is still needed, including work tenants, cross-tenant access and SharePoint
 transfers requiring a token for a different host. If Graph omits the owner

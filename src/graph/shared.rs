@@ -10,6 +10,19 @@ fn valid_id(id: &str) -> bool {
     valid_name(id) && id.len() <= 512 && !id.contains(['\\', ':']) && !id.contains(char::is_control)
 }
 
+// OneDrive Personal can return a lowercase owner CID on remoteItem and
+// uppercase on the owner drive's children. Other drive IDs are opaque.
+fn same_drive(expected: &str, actual: &str) -> bool {
+    expected == actual
+        || (super::personal_drive_id(expected) && expected.eq_ignore_ascii_case(actual))
+}
+
+fn in_drive(row: &Value, drive: &str) -> bool {
+    row["parentReference"]["driveId"]
+        .as_str()
+        .is_some_and(|id| same_drive(drive, id))
+}
+
 pub(super) fn address(drive: &str, id: &str) -> Result<String> {
     ensure!(valid_id(drive) && valid_id(id), "Invalid shared item ID");
     Ok(format!(
@@ -52,8 +65,22 @@ fn shortcut(row: &Value, source: &str) -> Option<Shortcut> {
 pub(super) fn verify(row: &Value, source: &str, path: &str, link: &Shortcut) -> Result<()> {
     if row["name"] != split(path).1
         || !shortcut(row, source).is_some_and(|current| {
-            current.id == link.id && current.drive == link.drive && current.folder == link.folder
+            current.id == link.id
+                && same_drive(&link.drive, &current.drive)
+                && current.folder == link.folder
         })
+    {
+        bail!(error(libc::ESTALE));
+    }
+    Ok(())
+}
+
+pub(super) fn check_folder(row: &Value, drive: &str, folder_id: &str) -> Result<()> {
+    if row["id"] != folder_id
+        || !in_drive(row, drive)
+        || !row["folder"].is_object()
+        || !row["remoteItem"].is_null()
+        || !row["deleted"].is_null()
     {
         bail!(error(libc::ESTALE));
     }
@@ -62,7 +89,7 @@ pub(super) fn verify(row: &Value, source: &str, path: &str, link: &Shortcut) -> 
 
 pub(super) fn check_file(row: &Value, drive: &str, expected: &Item) -> Result<()> {
     let current = item(row)?;
-    if row["parentReference"]["driveId"] != drive
+    if !in_drive(row, drive)
         || !row["remoteItem"].is_null()
         || !row["deleted"].is_null()
         || !row["file"].is_object()
@@ -105,7 +132,7 @@ pub(super) fn children(
                     links.insert(name.into(), link);
                 }
             } else if row["file"].is_object() || row["folder"].is_object() {
-                if !aliases && row["parentReference"]["driveId"] != drive {
+                if !aliases && !in_drive(row, drive) {
                     bail!(error(libc::ESTALE));
                 }
                 entries.insert(name.into(), item(row)?);
@@ -124,6 +151,64 @@ pub(super) fn children(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn personal_owner_cid_can_change_case_between_shortcut_and_listing() -> Result<()> {
+        let lower = "0123456789abcdef";
+        let upper = "0123456789ABCDEF";
+        let mut alias = json!({"name":"team","id":"alias","remoteItem":{
+            "id":"sharedFolder","folder":{},"parentReference":{"driveId":lower}
+        }});
+        let link = shortcut(&alias, "mine").unwrap();
+        assert_eq!(link.drive, lower);
+        alias["remoteItem"]["parentReference"]["driveId"] = json!(upper);
+        verify(&alias, "mine", "/team", &link)?;
+        assert!(shortcut(&alias, lower).is_none());
+        alias["remoteItem"]["id"] = json!("sharedfolder");
+        assert!(verify(&alias, "mine", "/team", &link).is_err());
+
+        let parent = json!({"driveId":upper, "id":"sharedFolder"});
+        let mut file = json!({"name":"notes","id":"FileID","eTag":"v1","file":{},
+            "size":42,"lastModifiedDateTime":"2026-01-02T03:04:05Z","parentReference":parent});
+        let mut folder = json!({"name":"sub","id":"FolderID","eTag":"v2","folder":{},
+            "size":0,"lastModifiedDateTime":"2026-01-02T03:04:05Z","parentReference":parent});
+        let (items, _) = children("root", "/", &link.drive, false, |_| {
+            Ok(json!({"value":[file,folder]}))
+        })?;
+        assert_eq!(items.len(), 2);
+        check_folder(&folder, &link.drive, "FolderID")?;
+        check_file(&file, &link.drive, &items["notes"])?;
+        assert!(check_folder(&folder, &link.drive, "folderid").is_err());
+        file["id"] = json!("fileid");
+        assert!(check_file(&file, &link.drive, &items["notes"]).is_err());
+        file["id"] = json!("FileID");
+        for other in [json!("0123456789ABCDE0"), Value::Null] {
+            file["parentReference"]["driveId"] = other.clone();
+            folder["parentReference"]["driveId"] = other;
+            assert!(check_file(&file, &link.drive, &items["notes"]).is_err());
+            assert!(check_folder(&folder, &link.drive, "FolderID").is_err());
+            assert!(
+                children("root", "/", &link.drive, false, |_| {
+                    Ok(json!({"value":[file]}))
+                })
+                .is_err()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn opaque_owner_ids_are_case_sensitive() {
+        for drive in [
+            "b!AbCdEf012345678",
+            "0123456789abcdeg",
+            "0123abcd",
+            "0123456789abcdef0",
+        ] {
+            assert!(same_drive(drive, drive));
+            assert!(!same_drive(drive, &drive.to_ascii_uppercase()));
+        }
+    }
 
     #[test]
     fn separate_alias_and_owner_and_reject_retargeting() -> Result<()> {
