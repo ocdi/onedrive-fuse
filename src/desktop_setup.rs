@@ -103,8 +103,12 @@ fn sign_in(settings: &mut Settings, state: &Path, account: Account) -> Result<Op
             },
             browser: account.browser.then_some(open_browser),
             fresh: account.browser || account.fresh || existing.is_none(),
+            personal: !library
+                && account.tenant.eq_ignore_ascii_case("common")
+                && Graph::cached_personal_drive(state)?,
         },
     )?;
+    graph.check_profile(state)?;
     if library {
         settings.drive_id = Some(graph.drive_id().to_owned());
     }

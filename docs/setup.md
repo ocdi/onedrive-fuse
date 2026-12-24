@@ -52,8 +52,9 @@ URI to the same Microsoft app registration:
    specifies `http://localhost` for the system browser.
 3. In **Add profile** or **Configure profile**, expand **Sign-in options**,
    check **Sign in with browser instead of a device code**, then select
-   **Sign in**. Choose the account on this computer and return to Activity
-   to finish. For an existing profile, choose its original account.
+   **Sign in** (**Continue** for an existing profile). Choose the account
+   on this computer and return to Activity to finish. For an existing
+   profile, choose its original account.
 
 This requests a fresh sign-in for this wizard session. **Remember sign-in**
 still controls keyring storage. The helper [uses PKCE](adr/0010-browser-sign-in.md)

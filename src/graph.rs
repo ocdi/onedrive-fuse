@@ -72,6 +72,7 @@ pub enum SignIn {
         prompt: fn(&str, &str) -> Result<()>,
         browser: Option<fn(&str) -> Result<()>>,
         fresh: bool,
+        personal: bool,
     },
 }
 
@@ -247,7 +248,7 @@ impl Auth {
         sign_in: SignIn,
     ) -> Result<Self> {
         let client_id = application_id(&client_id)?;
-        let authority = authority(tenant)?;
+        let saved_authority = authority(tenant)?;
         let audience = match tenant {
             "common" | "consumers" | "organizations" => tenant,
             _ => "directory",
@@ -256,7 +257,7 @@ impl Auth {
         let desktop = matches!(sign_in, SignIn::Desktop { .. });
         let credential = state.map(|s| Credential::new(s, write)).transpose()?;
         let tokens = if let Some(store) = &credential
-            && let Some(refresh) = store.load(&client_id, &authority).map_err(|e| {
+            && let Some(refresh) = store.load(&client_id, &saved_authority).map_err(|e| {
                 if desktop {
                     e.context("Check the desktop keyring or clear Remember sign-in to use this session only.")
                 } else {
@@ -266,12 +267,21 @@ impl Auth {
             && !matches!(sign_in, SignIn::Desktop { fresh: true, .. })
         {
             event!("auth using saved sign-in");
-            Self::refresh(http, &client_id, &authority, scope, refresh)
+            Self::refresh(http, &client_id, &saved_authority, scope, refresh)
                 .context(match sign_in {
                     SignIn::Desktop { .. } => "Saved sign-in could not be refreshed. Under Sign-in options, select Sign in again.",
                     _ => "Saved sign-in could not be refreshed. If expired, run logout for this profile and sign in again.",
                 })?
         } else {
+            // Only narrow interactive account selection. Keep the profile's
+            // original authority for keyring isolation and token refresh.
+            let authority = if tenant.trim().eq_ignore_ascii_case("common")
+                && matches!(sign_in, SignIn::Desktop { personal: true, .. })
+            {
+                authority("consumers")?
+            } else {
+                saved_authority.clone()
+            };
             match sign_in {
                 SignIn::Unattended => bail!("No remembered sign-in for this profile and access mode. Stop the service and run service install in a terminal."),
                 SignIn::Desktop { browser: Some(open), .. } => browser::login(http, &authority, &client_id, scope, open)?,
@@ -280,7 +290,7 @@ impl Auth {
         };
         Ok(Self {
             client_id,
-            authority,
+            authority: saved_authority,
             credential,
             scope,
             tokens,
@@ -1610,6 +1620,7 @@ mod tests {
             code.show(SignIn::Desktop {
                 fresh: false,
                 browser: None,
+                personal: false,
                 prompt,
             })
         };

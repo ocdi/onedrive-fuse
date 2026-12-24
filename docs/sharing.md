@@ -17,8 +17,12 @@ work as ordinary folders.
 2. In **OneDrive Activity → Add profile**, select **Read only** and
    **Browse shared folder shortcuts** before signing in. Pick the drive
    root or an ordinary folder containing the shortcut. For an existing
-   profile, unmount it first and use **Configure profile**. If the saved
-   sign-in lacks consent, select **Sign in again** under **Sign-in options**.
+   profile, unmount it first and use **Configure profile**. Set **File access**
+   to **Read only**, check **Browse shared folder shortcuts**, then select
+   **Continue**. Read-only and writable sign-ins are separate. The first
+   switch from write-back may require signing in and granting `Files.Read.All`.
+   If the saved read-only sign-in lacks consent, select **Sign in again**
+   under **Sign-in options**. Leave the tenant unchanged.
 3. Open the shortcut in your file manager. The **entire mount is read-only**.
    Use a separate [profile](profiles.md#find-your-profile) and an empty
    mount folder to keep another mount writable.

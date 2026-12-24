@@ -63,7 +63,8 @@ uses your default web browser for Microsoft sign-in.
    access and select the experimental option before signing in.
 3. To skip copying a code, [register `http://localhost`](../docs/setup.md#optional-browser-sign-in)
    and choose **Sign-in options → Sign in with browser instead of a device code**.
-   This starts a fresh sign-in for this session. Select **Sign in**.
+   This starts a fresh sign-in for this session. Select **Sign in** when
+   adding a profile or **Continue** when configuring one.
    With the default device-code method, enter the short code on the Microsoft
    page the wizard opens. If the browser shows a [redirect error](../docs/diagnostics.md#microsoft-sign-in-errors)
    for a personal account, check the **www.microsoft.com/link** option.
@@ -92,6 +93,12 @@ Clearing **Remember sign-in** skips the keyring. To delete existing saved
 credentials, unmount and run `onedrive-fuse --profile NAME logout`.
 Cancelling before Finish leaves the profile unchanged. To edit a profile,
 stop its service or unmount it, then choose **Configure profile**.
+**Continue** checks the saved sign-in for the selected access mode.
+Switching from write-back to [shared folders](../docs/sharing.md) may
+require a separate read-only sign-in. The wizard checks the drive before
+showing the folder picker. For an existing personal drive with tenant
+`common`, it directs fresh sign-ins to Microsoft's personal account picker
+and keeps `common` for the saved sign-in.
 
 ## Menu and status
 

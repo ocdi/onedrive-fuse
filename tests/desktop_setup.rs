@@ -116,6 +116,60 @@ fn leave_unmanaged_login_units_and_profile_untouched() -> Result<()> {
 }
 
 #[test]
+fn shared_sign_in_narrows_common_only_for_a_cached_personal_drive() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let config = tmp.path().join("config/onedrive-fuse/profiles/team.toml");
+    fs::create_dir_all(config.parent().unwrap())?;
+    let original = "client_id = '00001111-aaaa-2222-bbbb-3333cccc4444'\ntenant = 'common'\nmode = 'write-back'\n";
+    fs::write(&config, original)?;
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o600))?;
+    let state = tmp.path().join(".local/state/onedrive-fuse/profiles/team");
+    fs::create_dir_all(&state)?;
+    let db = rusqlite::Connection::open(state.join("index.sqlite"))?;
+    db.execute_batch("CREATE TABLE drive(identity TEXT PRIMARY KEY)")?;
+    for (binding, tenant, expected) in [
+        ("0123456789ABCDEF/root", "common", "consumers"),
+        ("0123456789abcdef/items/abc", "common", "consumers"),
+        ("b%21work/root", "common", "common"),
+        ("0123456789abcdef/root#user=original", "common", "common"),
+        ("0123456789abcdef/root", "organizations", "organizations"),
+    ] {
+        let identity = format!("https://graph.microsoft.com/v1.0/drives/{binding}");
+        db.execute("DELETE FROM drive", [])?;
+        db.execute("INSERT INTO drive VALUES(?)", [&identity])?;
+        let mut child = client(tmp.path()).spawn()?;
+        let mut output = BufReader::new(child.stdout.take().unwrap()).lines();
+        let profile: Value = serde_json::from_str(&output.next().unwrap()?)?;
+        assert_eq!(profile["account"]["tenant"], "common", "{profile}");
+        let mut account = connect();
+        account["client_id"] = profile["account"]["client_id"].clone();
+        account["tenant"] = json!(tenant);
+        account["browser"] = json!(true);
+        account["shared_folders"] = json!(true);
+        writeln!(child.stdin.as_mut().unwrap(), "{account}")?;
+        let line = output.next().unwrap()?;
+        child.kill()?;
+        child.wait()?;
+        let event: Value = serde_json::from_str(&line)?;
+        assert_eq!(event["event"], "browser");
+        let url = url::Url::parse(event["url"].as_str().unwrap())?;
+        assert_eq!(url.path(), format!("/{expected}/oauth2/v2.0/authorize"));
+        assert!(
+            url.query_pairs()
+                .any(|(key, value)| key == "scope" && value == "Files.Read.All offline_access")
+        );
+        assert!(!line.contains(binding));
+        assert_eq!(
+            db.query_row("SELECT identity FROM drive", [], |row| row
+                .get::<_, String>(0))?,
+            identity
+        );
+        assert_eq!(fs::read_to_string(&config)?, original);
+    }
+    Ok(())
+}
+
+#[test]
 fn browser_sign_in_is_one_shot_and_denial_leaves_no_profile() -> Result<()> {
     use std::{io::Read, net::TcpStream, time::Duration};
     let tmp = tempfile::tempdir()?;

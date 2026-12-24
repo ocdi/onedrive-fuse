@@ -248,7 +248,8 @@ impl Wizard {
         use Step::*;
         let (id, title, next, index) = match step {
             Loading => ("waiting", "Opening profile", "", 1),
-            Account if self.install => ("account", "Set up login startup", "Sign in", 1),
+            Account if self.install => ("account", "Set up login startup", "Continue", 1),
+            Account if !self.create => ("account", "Check your account", "Continue", 1),
             Account => ("account", "Connect your account", "Sign in", 1),
             SigningIn => ("waiting", "Sign in to Microsoft", "", 2),
             Library => ("library", "Choose a library", "Continue", 2),
@@ -387,6 +388,12 @@ impl Wizard {
             "https://login.microsoftonline.com/{}/oauth2/v2.0/authorize?",
             account.tenant
         );
+        // A profile bound to a personal OneDrive may narrow `common` to
+        // Microsoft's personal-only account picker for interactive login.
+        let personal = self.form.mixed_onedrive()
+            && !self.create
+            && url
+                .starts_with("https://login.microsoftonline.com/consumers/oauth2/v2.0/authorize?");
         ensure!(
             self.step == Step::SigningIn
                 && account.browser
@@ -395,7 +402,7 @@ impl Wizard {
                     .tenant
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'))
-                && url.starts_with(&prefix)
+                && (url.starts_with(&prefix) || personal)
                 && url.len() <= 8192
                 && !url.contains(['\\', '#'])
                 && !url.chars().any(|c| c.is_control() || c.is_whitespace()),
@@ -661,6 +668,7 @@ mod tests {
         ] {
             wizard.show(Step::Loading);
             wizard.message(profile(tenant, library)).unwrap();
+            assert_eq!(wizard.next.label().as_deref(), Some("Continue"));
             assert_eq!(wizard.form.account(false).unwrap().tenant, tenant);
             wizard.show(Step::SigningIn);
             let browser = wizard.show_code("TEST-CODE", Some(url)).unwrap();
@@ -698,9 +706,29 @@ mod tests {
         assert!(wizard.browser.is_visible());
         assert!(!wizard.challenge.is_visible());
         assert_eq!(wizard.browser_url.as_deref(), Some(url));
-        wizard.back();
+        wizard
+            .message(Reply::Error {
+                message: "Different OneDrive ID".into(),
+            })
+            .unwrap();
+        assert!(wizard.step == Step::Account);
+        assert!(wizard.error.is_visible());
+        assert_eq!(wizard.error.text(), "Different OneDrive ID");
+        assert!(wizard.form.browser.is_active());
         assert!(wizard.browser_url.is_none());
         assert!(!wizard.browser.is_visible());
+        for (tenant, library, allowed) in [
+            ("common", false, true),
+            ("common", true, false),
+            ("organizations", false, false),
+        ] {
+            wizard.show(Step::Loading);
+            wizard.message(profile(tenant, library)).unwrap();
+            wizard.show(Step::SigningIn);
+            assert_eq!(wizard.show_browser(url.into()).is_ok(), allowed);
+            wizard.back();
+            assert!(wizard.browser_url.is_none());
+        }
         wizard.window.destroy();
         parent.destroy();
     }

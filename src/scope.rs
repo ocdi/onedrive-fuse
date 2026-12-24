@@ -39,6 +39,12 @@ pub(crate) fn last_scope(db: &Connection) -> Result<Option<(String, String)>> {
         .optional()?)
 }
 
+pub(crate) fn stored_drive(db: &Connection) -> Result<Option<String>> {
+    Ok(db
+        .query_row("SELECT identity FROM drive", [], |r| r.get(0))
+        .optional()?)
+}
+
 /// Commands without a live drive (offline, unpin, status, rescue) refer to
 /// the last successful selection. Older databases still use "/" as prefix.
 pub(crate) fn selected(db: &Connection) -> Result<String> {
@@ -200,10 +206,7 @@ impl Cache {
     pub(crate) fn bind_scope(&self, drive: &dyn Drive) -> Result<()> {
         let (stored, last) = {
             let db = self.db.lock();
-            let stored: Option<String> = db
-                .query_row("SELECT identity FROM drive", [], |r| r.get(0))
-                .optional()?;
-            (stored, last_scope(&db)?)
+            (stored_drive(&db)?, last_scope(&db)?)
         };
         let identity = drive.identity();
         let stable = drive.drive_identity();

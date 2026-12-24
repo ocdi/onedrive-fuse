@@ -114,7 +114,7 @@ impl Form {
         let shared_folders =
             CheckButton::with_label("Browse shared folder shortcuts (experimental)");
         let shared_note = note(
-            "Read-only mounts only. This requests Files.Read.All to read files you can access, including other people’s folders. Shared files require an internet connection.",
+            "Shared folders need an internet connection and Files.Read.All permission to read files you can access in other people’s drives.",
         );
         account.append(&shared_folders);
         account.append(&shared_note);
@@ -129,6 +129,9 @@ impl Form {
         let remember = CheckButton::with_label("Remember sign-in in the desktop keyring");
         remember.set_active(defaults.remember);
         account.append(&remember);
+        if !create {
+            account.append(&note("Continue reuses a remembered sign-in when available. Read-only and writable access use separate sign-ins. Microsoft may ask you to approve new permissions."));
+        }
         let fresh = CheckButton::with_label("Sign in again instead of using the saved account");
         fresh.set_visible(!create);
         let browser = CheckButton::with_label("Sign in with browser instead of a device code");
