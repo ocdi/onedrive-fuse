@@ -1052,6 +1052,29 @@ fn kernel_mount() -> Result<()> {
 
 #[test]
 #[ignore = "requires /dev/fuse and fusermount3"]
+fn immediate_writer_reopens_preserve_the_single_writer_rule() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    fs::create_dir(root.join("mnt"))?;
+    fs::create_dir(root.join("remote"))?;
+    let remote = root.join("remote/notes");
+    fs::write(&remote, "")?;
+    let _session = start_with_ttl(root, true, "60")?;
+    let open = || OpenOptions::new().append(true).open(root.join("mnt/notes"));
+    let mut held = open()?;
+    held.write_all(b"a")?;
+    held.sync_all()?;
+    assert_eq!(open().unwrap_err().raw_os_error(), Some(libc::EBUSY));
+    drop(held);
+    for _ in 0..16 {
+        open()?.write_all(b"b")?;
+    }
+    assert_eq!(fs::read_to_string(remote)?, format!("a{}", "b".repeat(16)));
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires /dev/fuse and fusermount3"]
 fn rename_and_move_preserve_open_handles_and_inodes() -> Result<()> {
     use rustix::fs::{CWD, RenameFlags, renameat_with};
     let tmp = tempfile::tempdir()?;

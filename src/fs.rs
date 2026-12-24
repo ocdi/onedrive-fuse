@@ -481,6 +481,32 @@ impl Mount {
         }
     }
 
+    fn open_existing(&self, ino: INodeNo, flags: OpenFlags) -> Result<FileHandle> {
+        let write = flags.0 & (libc::O_ACCMODE | libc::O_TRUNC) != libc::O_RDONLY;
+        let deadline = Instant::now() + Duration::from_millis(50);
+        loop {
+            let names = self.namespace.read();
+            let node = self.node(ino)?;
+            if write {
+                // close() waits for FLUSH, but RELEASE can still be queued
+                // when the same app immediately reopens for writing. Wait
+                // only for a clean writer, before doing any I/O. A rename
+                // can replace the node while we wait, so resolve it again.
+                let mut live = node.live.lock();
+                if live
+                    .as_ref()
+                    .is_some_and(|l| l.writer && !l.dirty && !l.failed)
+                    && Instant::now() < deadline
+                {
+                    drop(names);
+                    node.released.wait_until(&mut live, deadline);
+                    continue;
+                }
+            }
+            return self.begin(&node, flags, false);
+        }
+    }
+
     fn begin(&self, n: &Node, flags: OpenFlags, create: bool) -> Result<FileHandle> {
         if n.unlinked {
             bail!(error(libc::ESTALE));
@@ -1342,8 +1368,7 @@ impl Filesystem for Mount {
     }
 
     fn open(&self, _: &Request, ino: INodeNo, flags: OpenFlags, _: bool, reply: ReplyOpen) {
-        let _guard = self.namespace.read();
-        match self.node(ino).and_then(|n| self.begin(&n, flags, false)) {
+        match self.open_existing(ino, flags) {
             Ok(fh) => reply.opened(fh, DIRECT),
             Err(e) => reply.error(errno(e)),
         }
