@@ -102,7 +102,9 @@ stop its service or unmount it, then choose **Configure profile**.
   files before unmounting. The tray never stops a mount when it exits.
 - When new conflicts appear, click the desktop notification or choose
   **Review conflicts** on the profile. On a running online write-back mount,
-  choose **Keep both** or **Overwrite**. **Apply to all** covers the remaining
+  choose **Keep both**, **Overwrite online** to upload your version, or
+  **Overwrite local** to discard your local edit and download the OneDrive
+  version. **Apply to all** covers the remaining
   files in that review. **Close review** leaves unresolved edits saved
   locally and unsynced. See [conflict recovery](../docs/recovery.md#review-file-conflicts)
   for manual recovery and terminal commands.

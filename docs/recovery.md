@@ -49,28 +49,40 @@ reopen the review if your choices are reported as skipped.
 
 - **Keep both** uses a free name such as `notes (2).txt`. The original
   destination stays untouched. A new collision stops the operation again.
-- **Overwrite** replaces the displayed OneDrive version. Check the paths
+- **Overwrite local** downloads the displayed OneDrive version and
+  **permanently discards your unsynced local edit**. OneDrive stays
+  unchanged. This option requires a file conflict with an online file
+  at the same path. It is unavailable for moves and missing targets.
+  If the file is open, either version changes, or the download fails,
+  the client keeps the conflict. Choose **Keep both** if you need the edit.
+- **Overwrite online** replaces the displayed OneDrive version. Check the paths
   in the confirmation. If someone changes the target before the version
   check, the client retains the conflict. For a move, Graph may need to
   upload the cached copy and recycle the source in separate steps.
   [Replacement is not atomic](filesystem.md#rename-and-replace-files).
 - **Apply to all** covers the remaining files in this review for this
-  profile. Later conflicts always need a new choice.
+  profile. Both overwrite options ask for confirmation and list the
+  affected paths. Each file is checked separately. Later conflicts always
+  need a new choice.
 - **Skip this file** leaves it unresolved and shows the next conflict.
 - **Close review** leaves unresolved edits saved locally and unsynced.
   It keeps earlier decisions and schedules no reminder. Reopen the review
   from Files or OneDrive Activity when you’re ready.
 
-The terminal equivalent handles one file at a time. Use the **destination**
-path for a move. Choose one of these commands, then check `status`:
+The terminal equivalent handles one file at a time **without a confirmation
+prompt**. Use the **destination** path for a move. Choose one command, then
+check `status`:
 
 ```sh
 onedrive-fuse resolve '/Projects/notes.txt' --keep-both
-# Or, to replace the version currently at the destination:
-onedrive-fuse resolve '/Projects/notes.txt' --overwrite
+# Or, to discard the local edit and use the OneDrive version:
+onedrive-fuse resolve '/Projects/notes.txt' --overwrite-local
+# Or, to replace the OneDrive version (also accepts --overwrite):
+onedrive-fuse resolve '/Projects/notes.txt' --overwrite-online
 ```
 
-The client queues the choice and checks it during sync. On an unexpected
+**Overwrite local** waits for a [verified download](adr/0008-overwrite-local.md).
+The other choices queue an upload or move for background sync. On an unexpected
 move collision, it tries to cache a complete copy of the original version.
 If the source has already changed or cannot be downloaded, the journal
 and any previously cached data stay protected. A complete copy is required

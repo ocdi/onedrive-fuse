@@ -58,7 +58,7 @@ selections can hit a 32 KiB message limit; select the parent folder instead.
 | Unpin | Remove the explicit pins you selected. A parent pin still protects its children. Unpinned data is eligible for normal cache eviction. |
 | Free up space | Verify the saved versions online, then discard eligible local file data and partial ranges. This leaves cloud files, directory listings and GNOME thumbnails in place. |
 | View online | Open the current OneDrive or SharePoint item at this path in the default browser. Select one item. No sharing link is created. |
-| Resolve conflicts… | Review conflicts in the selected files or folders. **Apply to all** covers only the remaining files in that review. Requires an online write-back mount and the matching GTK executable. |
+| Resolve conflicts… | **Keep both**, **Overwrite online** with your version, or **Overwrite local** to discard your edit and use the OneDrive version. **Apply to all** covers only the remaining files in that review. Requires an online write-back mount and the matching GTK executable. |
 
 **Free up space** checks the current online item ID, eTag and size for
 each file. It skips open files, pending edits and moves, conflicts, pins,

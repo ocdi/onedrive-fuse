@@ -226,7 +226,7 @@ def review_selection(device, paths, key, directories):
             if not proc.get_successful():
                 notify(key, error)
             elif "changed" in output.splitlines() and not reload_reviewed(directories):
-                notify(key, "Conflict decision queued. Press F5 to refresh the folder.")
+                notify(key, "Conflict review updated. Press F5 to refresh the folder.")
         except GLib.Error:
             notify(key, error)
 

@@ -105,7 +105,7 @@ fn path(name: &str) -> String {
 fn descriptions(file: &Conflict) -> (String, String) {
     let local = match &file.source {
         Some(from) => format!("Moving from {}", path(from)),
-        None => "Your cached edit".to_owned(),
+        None => "Your local edit".to_owned(),
     };
     let remote = match file.overwrite_size {
         Some(size) => format!("OneDrive version · {}", glib::format_size(size)),
@@ -117,7 +117,7 @@ fn descriptions(file: &Conflict) -> (String, String) {
     )
 }
 
-async fn confirm(parent: &Dialog, files: &[Conflict]) -> bool {
+async fn confirm(parent: &Dialog, files: &[Conflict], local: bool) -> bool {
     let dialog = Dialog::builder()
         .transient_for(parent)
         .modal(true)
@@ -131,15 +131,24 @@ async fn confirm(parent: &Dialog, files: &[Conflict]) -> bool {
     body.set_margin_bottom(18);
     body.set_margin_start(18);
     body.set_margin_end(18);
-    let question = if files.len() == 1 {
-        "Replace this OneDrive file?".to_owned()
-    } else {
-        format!("Replace these {} OneDrive files?", files.len())
+    let question = match (local, files.len()) {
+        (true, 1) => "Replace your local file?".to_owned(),
+        (true, n) => format!("Replace {n} local files?"),
+        (false, 1) => "Replace this OneDrive file?".to_owned(),
+        (false, n) => format!("Replace these {n} OneDrive files?"),
     };
     text(&body, &question, "title-3");
     text(
         &body,
-        "This replaces the listed versions with your incoming files. A newer change will cause another conflict.",
+        if local && files.len() == 1 {
+            "This downloads the OneDrive version and permanently discards your unsynced local edit. The online file stays unchanged."
+        } else if local {
+            "This downloads the reviewed OneDrive versions and permanently discards your unsynced local edits. OneDrive stays unchanged."
+        } else if files.len() == 1 {
+            "This replaces the OneDrive version with your file. If the online version has changed again, the conflict stays unresolved."
+        } else {
+            "This replaces the listed OneDrive versions with your incoming files. A newer change will cause another conflict."
+        },
         "body",
     );
     let names = files
@@ -161,7 +170,14 @@ async fn confirm(parent: &Dialog, files: &[Conflict]) -> bool {
     );
     dialog.add_button("Cancel", ResponseType::Cancel);
     dialog
-        .add_button("Overwrite", ResponseType::Accept)
+        .add_button(
+            if local {
+                "Overwrite local"
+            } else {
+                "Overwrite online"
+            },
+            ResponseType::Accept,
+        )
         .add_css_class("destructive-action");
     dialog.set_default_response(ResponseType::Cancel);
     let accepted = dialog.run_future().await == ResponseType::Accept;
@@ -218,8 +234,14 @@ async fn review(
     skip.set_tooltip_text(Some(
         "Leave this conflict unresolved and review the next file.",
     ));
-    let overwrite = dialog.add_button("Overwrite…", ResponseType::Other(1));
-    overwrite.add_css_class("destructive-action");
+    let local = dialog.add_button("Overwrite local…", ResponseType::Other(2));
+    local.set_margin_start(6);
+    local.set_margin_end(6);
+    local.set_tooltip_text(Some(
+        "Discard your local edit and download the OneDrive version.",
+    ));
+    let overwrite = dialog.add_button("Overwrite online…", ResponseType::Other(1));
+    overwrite.set_margin_end(6);
     dialog
         .add_button("Keep both", ResponseType::Accept)
         .add_css_class("suggested-action");
@@ -250,9 +272,14 @@ async fn review(
         )));
         let one_allowed = file.overwrite_size.is_some();
         let all_allowed = remaining.iter().all(|f| f.overwrite_size.is_some());
+        let all_local = remaining.iter().all(|f| f.can_overwrite_local);
+        local.set_visible(file.can_overwrite_local);
+        local.set_sensitive(true);
         overwrite.set_sensitive(one_allowed);
         let button = overwrite.clone();
+        let download = local.clone();
         let handler = all.connect_toggled(move |all| {
+            download.set_sensitive(!all.is_active() || all_local);
             button.set_sensitive(if all.is_active() {
                 all_allowed
             } else {
@@ -272,6 +299,7 @@ async fn review(
             }
             ResponseType::Accept => Choice::KeepBoth,
             ResponseType::Other(1) => Choice::Overwrite,
+            ResponseType::Other(2) => Choice::OverwriteLocal,
             _ => break,
         };
         let selected = if all.is_active() {
@@ -279,17 +307,24 @@ async fn review(
         } else {
             &remaining[..1]
         };
-        if choice == Choice::Overwrite {
-            if selected.iter().any(|f| f.overwrite_size.is_none()) {
+        let restore = choice == Choice::OverwriteLocal;
+        if choice != Choice::KeepBoth {
+            if selected
+                .iter()
+                .any(|f| f.overwrite_size.is_none() || (restore && !f.can_overwrite_local))
+            {
                 bail!(
                     "Some files cannot be overwritten. Review them individually or choose Keep both."
                 );
             }
-            if !confirm(dialog, selected).await {
+            if !confirm(dialog, selected, restore).await {
                 continue;
             }
         }
         let tickets = selected.iter().map(|f| f.ticket.clone()).collect();
+        if restore {
+            heading.set_text("Downloading and verifying OneDrive files…");
+        }
         dialog.set_sensitive(false);
         let result = request(state.clone(), Request::Apply { tickets, choice }).await;
         dialog.set_sensitive(true);
@@ -297,11 +332,23 @@ async fn review(
             let _ = events.try_send(Event::Action(Action::Refresh));
         }
         let reply = result?;
-        if events.is_none() && matches!(&reply, Reply::Applied { queued, .. } if *queued > 0) {
-            // The extension can refresh the original tab after a Keep both.
+        if events.is_none()
+            && matches!(
+                &reply,
+                Reply::Applied { queued: 1.., .. } | Reply::Restored { restored: 1.., .. }
+            )
+        {
+            // Refresh names and sizes in the original Files tab.
             println!("changed");
         }
         match reply {
+            Reply::Restored {
+                skipped: 0,
+                restored,
+            } if restore && restored == selected.len() => index += restored,
+            Reply::Restored { restored, skipped } => bail!(
+                "Replaced {restored} local file(s). Kept {skipped} unresolved. Close open files, check connectivity and disk space, then review the current versions again."
+            ),
             Reply::Applied { skipped: 0, queued } if queued == selected.len() => index += queued,
             Reply::Applied { queued, skipped } => bail!(
                 "Queued {queued}. {skipped} file(s) were busy or changed. Close open files and review again."
@@ -433,7 +480,7 @@ mod tests {
         let dir = File::open(tmp.path()).unwrap();
         let listener = UnixListener::bind(crate::conflict_protocol::socket(&dir)).unwrap();
         let server = std::thread::spawn(move || {
-            for n in 0..5 {
+            for n in 0..7 {
                 let (mut stream, _) = listener.accept().unwrap();
                 let mut bytes = Vec::new();
                 stream.read_to_end(&mut bytes).unwrap();
@@ -444,7 +491,7 @@ mod tests {
                         .into_iter()
                         .take(match n {
                             0 => 2,
-                            4 => 1,
+                            6 => 1,
                             _ => 3,
                         })
                         .map(|id| Conflict {
@@ -454,9 +501,18 @@ mod tests {
                             source: None,
                             alternative: format!("/{id} (2)"),
                             overwrite_size: (n != 0 || id != "b").then_some(51),
+                            can_overwrite_local: n != 6 && (n != 0 || id != "b"),
                         })
                         .collect();
                     Reply::Review { files, manual: 0 }
+                } else if n == 5 {
+                    assert!(
+                        matches!(request, Request::Apply {tickets, choice: Choice::OverwriteLocal} if tickets == ["b", "c"])
+                    );
+                    Reply::Restored {
+                        restored: 2,
+                        skipped: 0,
+                    }
                 } else {
                     if n == 1 {
                         assert!(
@@ -496,10 +552,13 @@ mod tests {
         };
         let (dialog, all) = controls().await;
         let overwrite = dialog.widget_for_response(ResponseType::Other(1)).unwrap();
+        let local = dialog.widget_for_response(ResponseType::Other(2)).unwrap();
         assert!(!all.is_active());
         assert!(overwrite.is_sensitive());
+        assert!(local.is_visible() && local.is_sensitive());
         all.set_active(true);
         assert!(!overwrite.is_sensitive());
+        assert!(!local.is_sensitive());
         dialog.response(ResponseType::Accept);
         until(|| !dialog.is_visible()).await;
         assert!(matches!(rx.try_recv(), Ok(Event::Action(Action::Refresh))));
@@ -522,6 +581,40 @@ mod tests {
         assert!(matches!(rx.try_recv(), Ok(Event::Action(Action::Refresh))));
 
         let (dialog, all) = controls().await;
+        let initial = all.label();
+        dialog.response(ResponseType::Reject);
+        until(|| all.label() != initial).await;
+        all.set_active(true);
+        dialog.response(ResponseType::Other(2));
+        until(|| confirmation().is_some()).await;
+        let confirm = confirmation().unwrap();
+        let accept = confirm
+            .widget_for_response(ResponseType::Accept)
+            .unwrap()
+            .downcast::<gtk::Button>()
+            .unwrap();
+        assert_eq!(accept.label().as_deref(), Some("Overwrite local"));
+        assert_eq!(
+            confirm.default_widget(),
+            confirm.widget_for_response(ResponseType::Cancel)
+        );
+        confirm.response(ResponseType::Cancel);
+        until(|| confirmation().is_none() && !all.is_active()).await;
+        assert!(rx.is_empty() && dialog.is_visible());
+        all.set_active(true);
+        dialog.response(ResponseType::Other(2));
+        until(|| confirmation().is_some()).await;
+        confirmation().unwrap().response(ResponseType::Accept);
+        until(|| !dialog.is_visible()).await;
+        assert!(matches!(rx.try_recv(), Ok(Event::Action(Action::Refresh))));
+
+        let (dialog, all) = controls().await;
+        assert!(
+            !dialog
+                .widget_for_response(ResponseType::Other(2))
+                .unwrap()
+                .is_visible()
+        );
         assert!(!all.is_visible());
         assert!(
             !dialog
