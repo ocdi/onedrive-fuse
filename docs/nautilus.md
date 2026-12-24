@@ -54,7 +54,7 @@ selections can hit a 32 KiB message limit; select the parent folder instead.
 
 | Action | What happens |
 | --- | --- |
-| Always keep on this device | Download and pin the current snapshot, including nested files. Repeat on a folder to pick up cloud changes or finish an interrupted pin. |
+| Always keep on this device | Download and pin files, including nested files. Completed pins [refresh automatically](cache.md#pin-files-for-offline-use) in one-minute batches when delta polling is enabled. Repeat to finish an interrupted pin. |
 | Unpin | Remove the explicit pins you selected. A parent pin still protects its children. Unpinned data is eligible for normal cache eviction. |
 | Free up space | Verify the saved versions online, then discard eligible local file data and partial ranges. This leaves cloud files, directory listings and GNOME thumbnails in place. |
 | View online | Open the current OneDrive or SharePoint item at this path in the default browser. Select one item. No sharing link is created. |
@@ -67,7 +67,9 @@ both eligible and protected files. Notifications report the amount freed
 and skipped items. Close open files, wait for sync and retry if necessary.
 To free a pinned file, first **Unpin** it at the pin's origin.
 
-Downloads and verification run in the background. Pinned data can exceed
+Downloads and verification run in the background. A pinned file may briefly
+show a cloud after an online edit, until its new version finishes downloading.
+Pinned data can exceed
 the cache limit. Check **Pinned offline** or `onedrive-fuse cache stats`
 before disconnecting. Offline mounts only offer **Unpin** for explicit pins.
 Use [conflict review](recovery.md#review-file-conflicts) to compare versions.

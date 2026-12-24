@@ -158,6 +158,45 @@ pub struct Activity {
     offline: bool,
     pub sent: u64,
     pub received: u64,
+    pub delta: Option<String>,
+}
+
+// The optional line is absent on older clients and mounts without polling.
+// A failed check keeps the timestamp of the last successful one.
+fn delta_caption(line: &str) -> Option<String> {
+    use gtk::glib::DateTime;
+    let (last, phase) = line
+        .strip_prefix("Delta: last success ")?
+        .split_once(" | ")?;
+    let last = if last == "never" {
+        "No successful delta check yet".to_owned()
+    } else {
+        let local = DateTime::from_iso8601(last, None).ok()?.to_local().ok()?;
+        let today = DateTime::now_local().ok()?.ymd() == local.ymd();
+        let time = local
+            .format(if today { "%H:%M:%S" } else { "%x %H:%M:%S" })
+            .ok()?;
+        format!("Last delta check {time}")
+    };
+    let duration = |s: &str| {
+        let seconds = s.strip_suffix('s')?.parse::<f64>().ok()?;
+        if !seconds.is_finite() || seconds <= 0. {
+            return None;
+        }
+        Some(if seconds % 60. == 0. {
+            format!("{} min", seconds / 60.)
+        } else {
+            format!("{seconds} s")
+        })
+    };
+    let detail = if phase == "checking" {
+        "Checking…".into()
+    } else if let Some(delay) = phase.strip_prefix("retry delay ") {
+        format!("Check failed · Retry delay {}", duration(delay)?)
+    } else {
+        format!("Interval {}", duration(phase.strip_prefix("interval ")?)?)
+    };
+    Some(format!("{last}    ·    {detail}"))
 }
 
 impl Activity {
@@ -185,6 +224,7 @@ impl Activity {
             downloads,
             sent,
             received,
+            delta: lines.find_map(delta_caption),
             disconnected: header.contains("Graph: connection failed"),
             offline: false,
         })

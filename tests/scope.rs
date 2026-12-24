@@ -3,7 +3,7 @@
 use anyhow::{Result, ensure};
 use onedrive_fuse::{
     cache::{Cache, Window},
-    drive::{Drive, Folder, Item, Listing, Local, Replacement, Version},
+    drive::{DeltaPage, Drive, Folder, Item, Listing, Local, Replacement, Version},
     fs::Mount,
     local_only::Rules,
 };
@@ -28,6 +28,7 @@ struct View {
     path: &'static str,
     gate: Option<(mpsc::Sender<()>, Mutex<mpsc::Receiver<()>>)>,
     rename_gate: Option<RenameGate>,
+    delta_gate: Option<(mpsc::Sender<()>, Mutex<mpsc::Receiver<()>>)>,
     locked: Option<Arc<AtomicBool>>,
 }
 
@@ -44,6 +45,7 @@ impl View {
             path,
             gate: None,
             rename_gate: None,
+            delta_gate: None,
             locked: None,
         }
     }
@@ -61,6 +63,24 @@ impl Drive for View {
     }
     fn drive_identity(&self) -> String {
         "test/root".into()
+    }
+    fn delta_root(&self) -> Result<Option<String>> {
+        Ok(self.delta_gate.as_ref().map(|_| "root".into()))
+    }
+    fn delta_page(&self, link: Option<&str>) -> Result<DeltaPage> {
+        let (started, resume) = self.delta_gate.as_ref().unwrap();
+        started.send(())?;
+        if link.is_some() {
+            resume
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))?;
+        }
+        Ok(DeltaPage {
+            changes: vec![],
+            link: "cursor".into(),
+            more: false,
+        })
     }
     fn web_url(&self) -> Option<&str> {
         match self.path {
@@ -348,6 +368,38 @@ fn sibling_mounts_keep_same_named_files_and_pins_separate() -> Result<()> {
     cache.bind(&second)?;
     let mut file = cache.cached(&other, Some(item), false)?.unwrap();
     assert_eq!(std::io::read_to_string(&mut file)?, SIBLING);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires /dev/fuse and fusermount3"]
+fn first_fuse_request_wakes_an_idle_delta_worker_without_waiting_for_graph() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let m = tmp.path().join("mnt");
+    fs::create_dir(&m)?;
+    let mut drive = View::new(&tmp.path().join("remote"), "/");
+    fs::create_dir_all(&drive.local.0)?;
+    let (started, polls) = mpsc::channel();
+    let (resume, blocked) = mpsc::channel();
+    drive.delta_gate = Some((started, Mutex::new(blocked)));
+    let cache = Cache::open(&tmp.path().join("state"), LIMIT)?;
+    let mount = Mount::new(Box::new(drive), cache, false, Duration::from_secs(60))?
+        .with_delta(Duration::from_secs(6))?;
+    polls.recv_timeout(Duration::from_secs(2))?; // Startup baseline.
+    // With no activity the next check is 60s away. Let the 1s active wait expire.
+    assert!(matches!(
+        polls.recv_timeout(Duration::from_millis(1250)),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    ));
+    let session = fuser::Session::new(mount, &m, &fuser::Config::default())?.spawn()?;
+    let start = Instant::now();
+    assert_eq!(fs::read_dir(&m)?.count(), 0);
+    polls.recv_timeout(Duration::from_millis(750))?;
+    // More requests can finish even while the delta response is withheld.
+    assert_eq!(fs::read_dir(&m)?.count(), 0);
+    assert!(start.elapsed() < Duration::from_secs(1));
+    resume.send(())?;
+    session.umount_and_join()?;
     Ok(())
 }
 

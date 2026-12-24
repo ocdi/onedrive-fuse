@@ -118,6 +118,12 @@ session. The monitor checks every three seconds with a live profile and
 every ten seconds otherwise; opening the menu or selecting **Refresh**
 requests a fresh check.
 
+For mounts with [adaptive polling](../docs/cache.md#directory-refresh), Activity
+shows the last successful delta check in local time and the current interval.
+While a check is running or waiting to retry, the same line shows that status.
+A successful check can find zero changes. Viewing Activity does not trigger a
+delta check or keep the mount on its faster schedule.
+
 An ad hoc mount with a custom `--state` directory is still listed under
 **Open folder**. For its activity counters, launch the tray with the same
 `ONEDRIVE_FUSE_STATE` base directory or save `state` in the profile.

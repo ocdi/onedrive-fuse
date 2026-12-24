@@ -1,0 +1,416 @@
+//! Coalesce delta invalidations before refreshing completed offline pins.
+//! One downloader per mount, independent of both FUSE and the delta worker.
+use super::{Actions, Cache, Item, Listing, Mount};
+use crate::drive::RetryAfter;
+use anyhow::{Result, ensure};
+use parking_lot::{Condvar, Mutex};
+use rusqlite::{OptionalExtension, params};
+use std::{
+    collections::{BTreeSet, HashSet},
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+
+const BATCH: Duration = Duration::from_secs(60);
+const RETRY: Duration = Duration::from_secs(300);
+
+#[derive(Default)]
+struct Work {
+    initial: bool,
+    dirs: BTreeSet<String>,
+}
+
+#[derive(Default)]
+struct Queue {
+    pending: Mutex<(Option<Instant>, Work)>,
+    changed: Condvar,
+    stop: AtomicBool,
+}
+
+impl Queue {
+    fn add(&self, initial: bool, dirs: impl Iterator<Item = String>, due: Instant) {
+        let mut pending = self.pending.lock();
+        pending.1.initial |= initial;
+        pending.1.dirs.extend(dirs);
+        // A continuous stream of autosaves must not postpone the batch forever.
+        if pending.0.is_none_or(|old| due < old) {
+            pending.0 = Some(due);
+            self.changed.notify_one();
+        }
+    }
+
+    fn next(&self, earliest: Instant) -> Option<Work> {
+        let mut pending = self.pending.lock();
+        while !self.stop.load(Ordering::Acquire) {
+            match pending.0.map(|due| due.max(earliest)) {
+                None => self.changed.wait(&mut pending),
+                Some(due) if due <= Instant::now() => return Some(std::mem::take(&mut *pending).1),
+                Some(due) => {
+                    self.changed.wait_until(&mut pending, due);
+                }
+            }
+        }
+        None
+    }
+}
+
+pub(in crate::fs) struct Refresh {
+    queue: Arc<Queue>,
+    worker: Option<JoinHandle<()>>,
+    initial: bool,
+}
+
+impl Refresh {
+    pub(in crate::fs) fn start(mount: &Mount) -> Result<Self> {
+        let actions = Actions::new(mount);
+        let queue = Arc::new(Queue::default());
+        let jobs = queue.clone();
+        let worker = thread::Builder::new()
+            .name("onedrive-pins".into())
+            .spawn(move || {
+                let mut earliest = Instant::now();
+                while let Some(work) = jobs.next(earliest) {
+                    let retry = match actions.refresh(&work, &jobs.stop) {
+                        Ok(retry) => retry,
+                        Err(_) if jobs.stop.load(Ordering::Acquire) => break,
+                        Err(err) => {
+                            // Don't let a new delta wake a throttled downloader early.
+                            let delay = err
+                                .downcast_ref::<RetryAfter>()
+                                .map_or(RETRY, |r| RETRY.max(r.0));
+                            earliest = Instant::now()
+                                .checked_add(delay)
+                                .unwrap_or_else(|| Instant::now() + RETRY);
+                            event!("pin refresh paused retry_s={}", delay.as_secs());
+                            Work {
+                                initial: true,
+                                ..work
+                            }
+                        }
+                    };
+                    if retry.initial || !retry.dirs.is_empty() {
+                        event!("pin refresh deferred directories={}", retry.dirs.len());
+                        jobs.add(
+                            retry.initial,
+                            retry.dirs.into_iter(),
+                            Instant::now() + RETRY,
+                        );
+                    }
+                }
+            })?;
+        Ok(Self {
+            queue,
+            worker: Some(worker),
+            initial: true,
+        })
+    }
+
+    pub(in crate::fs) fn schedule(&mut self, dirty: &HashSet<String>) {
+        if self.initial || !dirty.is_empty() {
+            self.queue
+                .add(self.initial, dirty.iter().cloned(), Instant::now() + BATCH);
+            self.initial = false;
+        }
+    }
+}
+
+impl Drop for Refresh {
+    fn drop(&mut self) {
+        {
+            let _guard = self.queue.pending.lock();
+            self.queue.stop.store(true, Ordering::Release);
+            self.queue.changed.notify_one();
+        }
+        if self.worker.take().unwrap().join().is_err() {
+            event!("pin refresh worker stopped unexpectedly");
+        }
+    }
+}
+
+impl Cache {
+    pub(super) fn covered_by_pin(&self, path: &str) -> Result<bool> {
+        Ok(self.lookup.lock().prepare_cached(
+            "SELECT 1 FROM pins WHERE complete=1 AND (path='/' OR path=?1 OR instr(?1,path||'/')=1)"
+        )?.exists([path])?)
+    }
+
+    pub(super) fn refresh_listing(&self, dir: &str) -> Result<Option<Listing>> {
+        // An intervening lookup may have already fetched the invalidated
+        // listing. Never consult an expired offline snapshot here.
+        let Some((checked, bytes)) = self.snapshot(dir)? else {
+            return Ok(None);
+        };
+        if checked < 0 {
+            return Ok(None);
+        }
+        Ok(Some(serde_json::from_slice(&bytes)?))
+    }
+
+    // Avoid opening, touching the LRU, or taking a live handle on unchanged files.
+    fn current_copy(&self, path: &str, item: &Item) -> Result<bool> {
+        let Some(version) = item.version.as_ref() else {
+            return Ok(false);
+        };
+        let size = i64::try_from(item.size)?;
+        let blob: Option<String> = self.lookup.lock().prepare_cached(
+            "SELECT blob FROM files WHERE path=? AND id=? AND etag=? AND size=? AND state='clean'",
+        )?.query_row(params![path, version.id, version.etag, size], |r| r.get(0)).optional()?;
+        Ok(blob.is_some_and(|blob| {
+            self.blobs
+                .join(blob)
+                .metadata()
+                .is_ok_and(|m| m.len() == item.size)
+        }))
+    }
+
+    fn listed(&self, path: &str) -> Result<bool> {
+        Ok(self
+            .lookup
+            .lock()
+            .prepare_cached("SELECT 1 FROM directories WHERE path=? AND checked>=0")?
+            .exists([path])?)
+    }
+}
+
+impl Actions {
+    fn refresh(&self, work: &Work, stop: &AtomicBool) -> Result<Work> {
+        let pins = self
+            .cache
+            .lookup
+            .lock()
+            .prepare("SELECT path FROM pins WHERE complete=1")?
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<HashSet<_>>>()?;
+        let mut retry = Work::default();
+        if pins.is_empty() {
+            return Ok(retry);
+        }
+        let covers = |path: &str| {
+            Path::new(path)
+                .ancestors()
+                .any(|p| p.to_str().is_some_and(|s| pins.contains(s)))
+        };
+        let parents: HashSet<_> = pins
+            .iter()
+            .flat_map(|p| Path::new(p).ancestors().skip(1))
+            .collect();
+        let mut dirs = work.dirs.clone();
+        // Recover missed downloads across restarts even if the delta cursor
+        // advanced before shutdown. A valid local listing costs no Graph call.
+        if work.initial {
+            dirs.insert(self.cache.root().to_owned());
+        }
+        let start = Instant::now();
+        let mut updated = 0;
+        while let Some(dir) = dirs.pop_first() {
+            ensure!(!stop.load(Ordering::Acquire), "Stopping");
+            let inherited = covers(&dir);
+            if (!inherited && !parents.contains(Path::new(&dir)))
+                || self.cache.relative(&dir).is_err()
+                || self.cache.local_only(&dir)?
+            {
+                continue;
+            }
+            let listing = match self.cache.refresh_listing(&dir)? {
+                Some(listing) => listing,
+                None => match self.list(&dir, start, stop) {
+                    Ok(listing) => listing,
+                    Err(e) => {
+                        if e.is::<RetryAfter>() || e.is::<reqwest::Error>() {
+                            return Err(e);
+                        }
+                        if e.downcast_ref::<std::io::Error>()
+                            .and_then(|e| e.raw_os_error())
+                            != Some(libc::ENOENT)
+                        {
+                            retry.dirs.insert(dir);
+                        }
+                        continue;
+                    }
+                },
+            };
+            for (name, item) in listing {
+                ensure!(!stop.load(Ordering::Acquire), "Stopping");
+                let path = format!("{}/{name}", dir.trim_end_matches('/'));
+                let pinned = inherited || pins.contains(&path);
+                if item.folder {
+                    // New subtrees have no listing yet. Other existing children
+                    // get their own invalidations, so skip an unrelated walk.
+                    if (pinned || parents.contains(Path::new(&path)))
+                        && (work.initial || !self.cache.listed(&path)?)
+                    {
+                        dirs.insert(path);
+                    }
+                } else if pinned
+                    && !self.cache.current_copy(&path, &item)?
+                    && !self.cache.local_only(&path)?
+                {
+                    match self.pin_file(&path, &item, stop, true) {
+                        Ok(()) => updated += 1,
+                        Err(e) if e.is::<RetryAfter>() || e.is::<reqwest::Error>() => {
+                            return Err(e);
+                        }
+                        Err(_) => {
+                            retry.dirs.insert(dir.clone());
+                        }
+                    }
+                }
+            }
+        }
+        event!(
+            "pin refresh complete updated={updated} deferred={}",
+            retry.dirs.len()
+        );
+        Ok(retry)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::drive::{Drive, Local};
+    use std::fs;
+
+    fn changed(dir: &str) -> Work {
+        Work {
+            initial: false,
+            dirs: BTreeSet::from([dir.to_owned()]),
+        }
+    }
+
+    #[test]
+    fn repeated_changes_share_one_deadline_and_one_directory() {
+        let queue = Queue::default();
+        let due = Instant::now();
+        queue.add(false, ["/a".into()].into_iter(), due);
+        queue.add(false, ["/a".into(), "/b".into()].into_iter(), due + BATCH);
+        assert_eq!(queue.pending.lock().0, Some(due));
+        let batch = queue.next(due).unwrap();
+        assert_eq!(batch.dirs, BTreeSet::from(["/a".into(), "/b".into()]));
+        assert!(queue.pending.lock().0.is_none());
+    }
+
+    #[test]
+    fn folder_refresh_installs_only_the_latest_version_and_new_descendants() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let drive = Local(tmp.path().join("remote"));
+        fs::create_dir_all(drive.0.join("A"))?;
+        for name in ["A/a", "A/b", "ordinary"] {
+            fs::write(drive.0.join(name), "original")?;
+        }
+        let cache = Cache::open(&tmp.path().join("state"), 0)?;
+        cache.pin(&drive, "/A")?;
+        let mount = Mount::new(Box::new(Local(drive.0.clone())), cache, false, BATCH)?;
+        let actions = Actions::new(&mount);
+        let cache = &mount.cache;
+        let blob = |path: &str| -> Result<String> {
+            Ok(cache.lookup.lock().query_row(
+                "SELECT blob FROM files WHERE path=?",
+                [path],
+                |r| r.get(0),
+            )?)
+        };
+        let untouched = blob("/A/b")?;
+        fs::write(drive.0.join("A/a"), "autosave")?;
+        fs::write(drive.0.join("A/a"), "last save")?;
+        fs::create_dir(drive.0.join("A/new"))?;
+        fs::write(drive.0.join("A/new/note"), "new child")?;
+        cache
+            .db
+            .lock()
+            .execute("UPDATE directories SET checked=-1", [])?;
+        let stop = AtomicBool::new(false);
+        let mut work = changed("/A");
+        work.dirs.insert("/".into());
+        assert!(actions.refresh(&work, &stop)?.dirs.is_empty());
+        let latest = blob("/A/a")?;
+        assert_eq!(fs::read(cache.blobs.join(&latest))?, b"last save");
+        assert_eq!(
+            fs::read(cache.blobs.join(blob("/A/new/note")?))?,
+            b"new child"
+        );
+        assert_eq!(untouched, blob("/A/b")?);
+        assert!(blob("/ordinary").is_err());
+        // The second batch can run entirely from local metadata.
+        fs::rename(&drive.0, tmp.path().join("offline"))?;
+        assert!(actions.refresh(&work, &stop)?.dirs.is_empty());
+        assert_eq!(latest, blob("/A/a")?);
+        Ok(())
+    }
+
+    #[test]
+    fn refresh_keeps_unsynced_edits_and_ignores_incomplete_pins() -> Result<()> {
+        use std::os::unix::fs::FileExt;
+        let tmp = tempfile::tempdir()?;
+        let drive = Local(tmp.path().join("remote"));
+        fs::create_dir(&drive.0)?;
+        fs::write(drive.0.join("a"), "old")?;
+        fs::write(drive.0.join("b"), "not pinned")?;
+        let cache = Cache::open(&tmp.path().join("state"), 0)?;
+        cache.pin(&drive, "/a")?;
+        cache
+            .db
+            .lock()
+            .execute("INSERT INTO pins VALUES('/b',0)", [])?;
+        let original = drive.list("/")?;
+        let writer = cache.acquire(&drive, "/a", Some(&original["a"]), true, true)?;
+        cache.start_edit("/a")?;
+        writer.write_all_at(b"mine", 0)?;
+        cache.enqueue("/a", &writer, None)?;
+        cache.release("/a")?;
+        fs::write(drive.0.join("a"), "theirs")?;
+        let listing = drive.list("/")?;
+        cache.store_directory("/", &listing)?;
+        let mount = Mount::new(Box::new(drive), cache, true, BATCH)?;
+        let actions = Actions::new(&mount);
+        let retry = actions.refresh(&changed("/"), &AtomicBool::new(false))?;
+        assert_eq!(retry.dirs, changed("/").dirs);
+        let queued = mount.cache.queued("/a")?.unwrap();
+        assert_eq!(fs::read(mount.cache.blobs.join(queued.blob))?, b"mine");
+        assert!(!mount.cache.current_copy("/b", &listing["b"])?);
+        Ok(())
+    }
+
+    #[test]
+    fn startup_recovers_stale_file_but_defers_open_files_and_respects_unpin() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let drive = Local(tmp.path().join("remote"));
+        fs::create_dir(&drive.0)?;
+        fs::write(drive.0.join("a"), "v1")?;
+        let cache = Cache::open(&tmp.path().join("state"), 0)?;
+        cache.pin(&drive, "/a")?;
+        let mount = Mount::new(Box::new(Local(drive.0.clone())), cache, false, BATCH)?;
+        let actions = Actions::new(&mount);
+        let cache = &mount.cache;
+        let node = mount.index.lock().register("/a".into());
+        let reader = mount.begin(&node, fuser::OpenFlags(libc::O_RDONLY), false)?;
+        fs::write(drive.0.join("a"), "updated")?;
+        let listing = drive.list("/")?;
+        cache.store_directory("/", &listing)?;
+        *mount.index.lock().paths["/"].listing.lock() = None;
+        let stop = AtomicBool::new(false);
+        let startup = Work {
+            initial: true,
+            ..Work::default()
+        };
+        let retry = actions.refresh(&startup, &stop)?;
+        assert_eq!(retry.dirs, changed("/").dirs);
+        assert!(!cache.current_copy("/a", &listing["a"])?);
+        mount.finish(&node, reader, true)?;
+        assert!(actions.refresh(&retry, &stop)?.dirs.is_empty());
+        assert!(cache.current_copy("/a", &listing["a"])?);
+        fs::write(drive.0.join("a"), "another edit")?;
+        let newer = drive.list("/")?;
+        cache.store_directory("/", &newer)?;
+        cache.remove_pin("/a")?;
+        actions.refresh(&changed("/"), &stop)?;
+        assert!(!cache.current_copy("/a", &newer["a"])?);
+        assert!(!cache.covered_by_pin("/a")?);
+        Ok(())
+    }
+}

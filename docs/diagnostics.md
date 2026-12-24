@@ -27,6 +27,7 @@ transfer counters. They reset at each mount.
 | `Graph: no requests` | No connection result yet. An offline mount makes no Graph requests. |
 | `No live activity report` | Expected when stopped. If mounted, verify the profile and state path, then check the service. |
 | Old directory contents | Refresh the file manager. Check the [polling interval and listing lifetime](cache.md#directory-refresh). |
+| `Delta: last success` | `status --details` shows the last successful check in UTC, plus the current interval, a check in progress, or the delay after a failure. Activity displays the time in your local time zone. |
 | Missing data offline | Check `cache stats` for incomplete pins. [Refresh the pin online](cache.md#pin-files-for-offline-use) before mounting offline again. |
 
 **If an upload failed, keep the state directory.** It may contain the

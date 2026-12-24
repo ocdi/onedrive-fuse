@@ -1,4 +1,5 @@
-//! Explicit Nautilus actions. Only the mounted client can publish downloads
+//! Nautilus actions and automatic refresh of completed offline pins.
+//! Only the mounted client can publish downloads
 //! and release cached data safely while opens and write-back are in flight.
 use super::{Index, Mount};
 use crate::{
@@ -18,6 +19,9 @@ use std::{
     },
     time::{Duration, Instant},
 };
+
+mod refresh;
+pub(super) use refresh::Refresh;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -102,6 +106,8 @@ impl Actions {
             let applied = if self.cache.local_only(&path)? {
                 false
             } else if matches!(action, Action::Unpin) {
+                // Serialize removal with the final check of a staged refresh.
+                let _names = self.namespace.write();
                 self.cache.remove_pin(&path).is_ok()
             } else {
                 self.cache
@@ -110,7 +116,7 @@ impl Actions {
                         self.cache.pin_tree(
                             relative,
                             |dir| self.list(dir, start, stop),
-                            |_, _, path, item| self.pin_file(path, item, stop),
+                            |_, _, path, item| self.pin_file(path, item, stop, false),
                         )
                     })
                     .is_ok()
@@ -128,7 +134,7 @@ impl Actions {
     // A concurrent listing refresh or rename wins over a late pin response.
     fn list(&self, dir: &str, start: Instant, stop: &AtomicBool) -> Result<Listing> {
         ensure!(!stop.load(Ordering::Acquire), "Stopping");
-        let (node, stamp) = {
+        let (node, stamp, generation) = {
             let _names = self.namespace.read();
             ensure!(
                 !self.cache.local_only(dir)? && !self.cache.pending_folder(dir)?,
@@ -143,7 +149,8 @@ impl Actions {
             }
             let stamp = cached.as_ref().map(|p| p.0);
             drop(cached);
-            (node, stamp)
+            let generation = node.invalidations.load(Ordering::Relaxed);
+            (node, stamp, generation)
         };
         let previous = self.cache.snapshot(dir)?;
         let listing = self.drive.list(self.cache.relative(dir)?)?;
@@ -160,7 +167,9 @@ impl Actions {
         );
         let mut cached = node.listing.try_lock().context("Listing busy")?;
         ensure!(
-            cached.as_ref().map(|p| p.0) == stamp && self.cache.snapshot(dir)? == previous,
+            node.invalidations.load(Ordering::Relaxed) == generation
+                && cached.as_ref().map(|p| p.0) == stamp
+                && self.cache.snapshot(dir)? == previous,
             "Listing changed"
         );
         self.cache.store_directory(dir, &listing)?;
@@ -168,28 +177,37 @@ impl Actions {
         Ok(listing)
     }
 
-    fn pin_file(&self, path: &str, item: &Item, stop: &AtomicBool) -> Result<()> {
+    fn pin_file(&self, path: &str, item: &Item, stop: &AtomicBool, refresh: bool) -> Result<()> {
         let mut staged = None;
         loop {
             ensure!(!stop.load(Ordering::Acquire), "Stopping");
             {
                 let _names = self.namespace.read();
+                if refresh && !self.cache.covered_by_pin(path)? {
+                    return Ok(());
+                }
+                self.cache.require_parent(path)?;
                 let (dir, name) = split(path);
                 let (node, parent) = {
                     let mut index = self.index.lock();
-                    (
-                        index.register(path.into()),
-                        index.paths.get(dir).cloned().context("Missing parent")?,
-                    )
+                    (index.register(path.into()), index.register(dir.into()))
                 };
                 let live = node.live.try_lock().context("Busy")?;
                 ensure!(live.is_none() && !self.cache.local_only(path)?, "In use");
                 self.cache.require_clean(path)?;
                 let listing = parent.listing.try_lock().context("Listing busy")?;
+                // On remount a current snapshot may exist only on disk.
+                let disk = if refresh && listing.is_none() {
+                    self.cache.refresh_listing(dir)?
+                } else {
+                    None
+                };
                 ensure!(
                     listing
                         .as_ref()
-                        .and_then(|(_, l)| l.get(name))
+                        .map(|(_, l)| l)
+                        .or(disk.as_ref())
+                        .and_then(|l| l.get(name))
                         .is_some_and(|i| !i.folder
                             && i.version == item.version
                             && i.size == item.size),

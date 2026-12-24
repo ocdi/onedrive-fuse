@@ -574,6 +574,25 @@ fn send(operation: &'static str, mut request: RequestBuilder) -> Result<Response
         return Ok(response);
     }
     let err = graph_error(status, &body);
+    // Preserve server deadlines across delta and pin refresh batches.
+    if matches!(
+        operation,
+        "delta"
+            | "delta_root"
+            | "list_children"
+            | "download_metadata"
+            | "download"
+            | "verify_download"
+    ) && matches!(status.as_u16(), 429 | 503)
+    {
+        let seconds = response
+            .headers()
+            .get("retry-after")
+            .and_then(|s| s.to_str().ok())
+            .and_then(retry_after)
+            .unwrap_or(30);
+        return Err(err.context(crate::drive::RetryAfter(Duration::from_secs(seconds))));
+    }
     // A status probe after a lost PUT response cannot establish that the
     // write failed. Only classify explicit refusals of the upload itself.
     if status == StatusCode::LOCKED
@@ -1592,6 +1611,41 @@ mod tests {
             status,
             &json!({"error":{"code":"other"}})
         ));
+    }
+
+    #[test]
+    fn background_requests_preserve_long_throttle_delays_for_the_worker() -> Result<()> {
+        use std::{io::Write, net::TcpListener};
+        let server = TcpListener::bind("127.0.0.1:0")?;
+        let url = format!("http://{}/", server.local_addr()?);
+        let client = Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()?;
+        for (operation, status) in [
+            ("delta", 429),
+            ("delta_root", 503),
+            ("list_children", 429),
+            ("download", 503),
+        ] {
+            let err = std::thread::scope(|scope| -> Result<_> {
+                let request = client.get(&url);
+                let response = scope.spawn(move || send(operation, request));
+                let (mut stream, _) = server.accept()?;
+                stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+                assert!(stream.read(&mut [0; 1024])? > 0);
+                write!(
+                    stream,
+                    "HTTP/1.1 {status} Throttled\r\nRetry-After: 600\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+                )?;
+                Ok(response.join().unwrap().unwrap_err())
+            })?;
+            assert_eq!(
+                err.downcast_ref::<crate::drive::RetryAfter>().unwrap().0,
+                Duration::from_secs(600)
+            );
+        }
+        Ok(())
     }
 
     #[test]

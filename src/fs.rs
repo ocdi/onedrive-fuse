@@ -12,6 +12,7 @@ use std::fs::File;
 use std::io;
 use std::os::unix::fs::FileExt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 pub(crate) mod actions;
@@ -48,6 +49,9 @@ struct Node {
     live: Mutex<Option<Live>>,
     released: Condvar,
     listing: Mutex<Option<(Instant, Listing)>>,
+    // Also changes when delta invalidates an already-empty listing while
+    // a background pin is fetching it without the namespace lock.
+    invalidations: AtomicU64,
 }
 
 #[derive(Default)]
@@ -69,6 +73,7 @@ impl Index {
                     live: Mutex::new(None),
                     released: Condvar::new(),
                     listing: Mutex::new(None),
+                    invalidations: AtomicU64::new(0),
                 });
                 self.nodes.push(node.clone());
                 node
@@ -108,6 +113,7 @@ impl Index {
                 live: Mutex::new(old.live.lock().take()),
                 released: Condvar::new(),
                 listing: Mutex::new(None),
+                invalidations: AtomicU64::new(0),
             });
             self.nodes[old.ino.0 as usize - 1] = node.clone();
             if to.is_some() {
@@ -119,7 +125,7 @@ impl Index {
 
 pub struct Mount {
     local: Overlay,
-    delta: Option<crate::delta::Worker>,
+    pub(crate) delta: Option<crate::delta::Worker>,
     pub(crate) notifier: Arc<std::sync::OnceLock<Notifier>>,
     // Stop accepting decisions before the write-back workers drain.
     conflicts: Option<conflicts::Server>,
@@ -184,6 +190,7 @@ impl Mount {
         }
         let (namespace, index) = (self.namespace.clone(), self.index.clone());
         let (cache, notifier) = (self.cache.clone(), self.notifier.clone());
+        let mut pins = actions::Refresh::start(&self)?;
         self.delta = Some(crate::delta::Worker::start(
             self.drive.clone(),
             cache.clone(),
@@ -193,6 +200,7 @@ impl Mount {
                 // refreshes, then release all locks before calling into the kernel.
                 let guard = namespace.write();
                 let dirty = cache.apply_delta(root, batch)?;
+                pins.schedule(&dirty);
                 if dirty.is_empty() {
                     return Ok(());
                 }
@@ -200,6 +208,7 @@ impl Mount {
                 let mut parents = HashMap::new();
                 for n in &nodes {
                     if dirty.contains(&n.path) {
+                        n.invalidations.fetch_add(1, Ordering::Relaxed);
                         *n.listing.lock() = None;
                         parents.insert(n.path.as_str(), n.ino);
                     }
@@ -349,6 +358,14 @@ impl Mount {
         self.conflicts = Some(conflicts::Server::start(&self)?);
         event!("write-back enabled");
         Ok(self)
+    }
+
+    // Signal once per FUSE callback, before taking filesystem locks. Internal
+    // work (including registering each entry in readdir) is not new activity.
+    fn request_activity(&self) {
+        if let Some(worker) = &self.delta {
+            worker.activity();
+        }
     }
 
     fn node(&self, ino: INodeNo) -> Result<Arc<Node>> {
@@ -1161,6 +1178,7 @@ fn empty(reply: ReplyEmpty, result: Result<()>) {
 
 impl Filesystem for Mount {
     fn statfs(&self, _: &Request, _: INodeNo, reply: ReplyStatfs) {
+        self.request_activity();
         let result = (|| -> Result<_> {
             let local = crate::drive::space(&self.cache.blobs)?;
             let (total, remaining) = self.drive.quota()?.unwrap_or(local);
@@ -1182,6 +1200,7 @@ impl Filesystem for Mount {
     }
 
     fn rmdir(&self, _: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
+        self.request_activity();
         let _guard = self.namespace.write();
         let result = (|| -> Result<()> {
             self.writable()?;
@@ -1256,6 +1275,7 @@ impl Filesystem for Mount {
     }
 
     fn lookup(&self, _: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
+        self.request_activity();
         let _guard = self.namespace.read();
         match self.child(parent, name).and_then(|n| self.attr(&n)) {
             Ok(attr) => reply.entry(&TTL, &attr, Generation(0)),
@@ -1264,6 +1284,7 @@ impl Filesystem for Mount {
     }
 
     fn getattr(&self, _: &Request, ino: INodeNo, _: Option<FileHandle>, reply: ReplyAttr) {
+        self.request_activity();
         let _guard = self.namespace.read();
         match self.node(ino).and_then(|n| self.attr(&n)) {
             Ok(attr) => reply.attr(&TTL, &attr),
@@ -1280,6 +1301,7 @@ impl Filesystem for Mount {
         _: bool,
         reply: ReplyAttr,
     ) {
+        self.request_activity();
         let _guard = self.namespace.read();
         let result = self.node(ino).and_then(|n| {
             self.writable()?;
@@ -1347,6 +1369,7 @@ impl Filesystem for Mount {
         offset: u64,
         mut reply: ReplyDirectory,
     ) {
+        self.request_activity();
         let _guard = self.namespace.read();
         let result = self.node(ino).and_then(|n| {
             // Keep the listing locked through the overlay. A worker may
@@ -1390,6 +1413,7 @@ impl Filesystem for Mount {
     }
 
     fn open(&self, _: &Request, ino: INodeNo, flags: OpenFlags, _: bool, reply: ReplyOpen) {
+        self.request_activity();
         match self.open_existing(ino, flags) {
             Ok(fh) => reply.opened(fh, DIRECT),
             Err(e) => reply.error(errno(e)),
@@ -1409,6 +1433,7 @@ impl Filesystem for Mount {
         _: &[SecurityContext<'_>],
         reply: ReplyCreate,
     ) {
+        self.request_activity();
         let _guard = self.namespace.read();
         let result = self.child(parent, name).and_then(|n| {
             let fh = self.begin(&n, flags, true)?;
@@ -1431,6 +1456,7 @@ impl Filesystem for Mount {
         _: &[SecurityContext<'_>],
         reply: ReplyEntry,
     ) {
+        self.request_activity();
         let _guard = self.namespace.read();
         let result = self.child(parent, name).and_then(|n| {
             self.writable()?;
@@ -1499,6 +1525,7 @@ impl Filesystem for Mount {
         _: Option<Owner>,
         reply: ReplyEmpty,
     ) {
+        self.request_activity();
         empty(
             reply,
             self.change_name(Some((parent, name, flags)), newparent, newname),
@@ -1506,6 +1533,7 @@ impl Filesystem for Mount {
     }
 
     fn unlink(&self, _: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
+        self.request_activity();
         empty(reply, self.change_name(None, parent, name));
     }
 
@@ -1520,6 +1548,7 @@ impl Filesystem for Mount {
         _: Option<LockOwner>,
         reply: ReplyData,
     ) {
+        self.request_activity();
         let mut buf = vec![0; size as usize];
         match self.read_at(ino, offset, &mut buf) {
             Ok(count) => reply.data(&buf[..count]),
@@ -1539,6 +1568,7 @@ impl Filesystem for Mount {
         _: Option<LockOwner>,
         reply: ReplyWrite,
     ) {
+        self.request_activity();
         let _guard = self.namespace.read();
         let result = self.node(ino).and_then(|n| {
             if fh != WRITER {
@@ -1556,6 +1586,7 @@ impl Filesystem for Mount {
     }
 
     fn flush(&self, _: &Request, ino: INodeNo, fh: FileHandle, _: LockOwner, reply: ReplyEmpty) {
+        self.request_activity();
         let _guard = self.namespace.read();
         empty(
             reply,
@@ -1564,6 +1595,7 @@ impl Filesystem for Mount {
     }
 
     fn fsync(&self, _: &Request, ino: INodeNo, fh: FileHandle, _: bool, reply: ReplyEmpty) {
+        self.request_activity();
         let _guard = self.namespace.read();
         empty(
             reply,
@@ -1581,6 +1613,7 @@ impl Filesystem for Mount {
         _: bool,
         reply: ReplyEmpty,
     ) {
+        self.request_activity();
         let _guard = self.namespace.read();
         empty(
             reply,

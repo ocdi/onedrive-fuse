@@ -71,7 +71,7 @@ impl Drop for Transfer<'_> {
     }
 }
 
-fn snapshot() -> String {
+fn snapshot(delta: Option<&crate::delta::Wake>) -> String {
     let link = match NETWORK.load(Relaxed) {
         1 => "reachable",
         2 => "connection failed",
@@ -79,14 +79,18 @@ fn snapshot() -> String {
     };
     let hits = HITS.load(Relaxed);
     let total = hits + MISSES.load(Relaxed);
-    format!(
+    let mut report = format!(
         "Mounted for {}s | Graph: {link} | Retries: {}\nUploads: {}\nDownloads: {}\nCache hits: {hits}/{total} ({:.1}%)\n",
         START.elapsed().as_secs(),
         RETRIES.load(Relaxed),
         UPLOAD.summary(),
         DOWNLOAD.summary(),
         100.0 * hits as f64 / total.max(1) as f64
-    )
+    );
+    if let Some(line) = delta.and_then(crate::delta::Wake::report) {
+        report.push_str(&line);
+    }
+    report
 }
 
 fn socket(dir: &File) -> PathBuf {
@@ -99,7 +103,8 @@ pub struct Server(
     Option<thread::JoinHandle<()>>,
 );
 impl Server {
-    pub fn start(state: &Path) -> Result<Self> {
+    pub fn start(state: &Path, mount: &crate::fs::Mount) -> Result<Self> {
+        let delta = mount.delta.as_ref().map(|w| w.wake.clone());
         LazyLock::force(&START);
         let dir = File::open(state)?;
         let path = socket(&dir);
@@ -122,7 +127,7 @@ impl Server {
                 ) {
                     if let Ok((mut client, _)) = listener.accept() {
                         let _ = client.set_nonblocking(true);
-                        let _ = client.write_all(snapshot().as_bytes());
+                        let _ = client.write_all(snapshot(delta.as_deref()).as_bytes());
                     }
                 }
             })?;

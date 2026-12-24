@@ -26,6 +26,34 @@ Downloads: 0 active, 0 bytes remaining, 2048 bytes transferred
 Cache hits: 3/4 (75.0%)\n";
 
 #[test]
+fn delta_status_is_optional_and_distinguishes_checks_from_retries() {
+    let parse = |line: &str| Activity::parse(&format!("{REPORT}{line}\n")).unwrap().delta;
+    assert!(parse("").is_none());
+    assert!(parse("Delta: last success invalid | interval 300s").is_none());
+    assert!(parse("Delta: last success never | interval NaNs").is_none());
+    assert_eq!(
+        parse("Delta: last success never | checking").unwrap(),
+        "No successful delta check yet    ·    Checking…"
+    );
+    let time = "2026-01-01T12:00:00Z";
+    let local = gtk::glib::DateTime::from_iso8601(time, None)
+        .unwrap()
+        .to_local()
+        .unwrap()
+        .format("%H:%M:%S")
+        .unwrap();
+    for (phase, expected) in [
+        ("interval 5s", "Interval 5 s"),
+        ("interval 300s", "Interval 5 min"),
+        ("retry delay 120s", "Check failed · Retry delay 2 min"),
+    ] {
+        let caption = parse(&format!("Delta: last success {time} | {phase}")).unwrap();
+        assert!(caption.contains(local.as_str()));
+        assert!(caption.ends_with(expected));
+    }
+}
+
+#[test]
 fn reads_activity_from_a_private_profile_socket() {
     let home = tempdir().unwrap();
     let mut paths = paths(home.path());

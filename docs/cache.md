@@ -50,11 +50,24 @@ onedrive-fuse cache pin /Documents
 onedrive-fuse cache stats
 ```
 
-Check for `downloaded` before disconnecting. Pinning a folder recursively
-downloads complete files and protects them from eviction. A pin is a
-snapshot. Repeat `cache pin` to finish an incomplete download or include
-new and changed remote files. Pinning `/` can download the entire selection
-even if it exceeds your cache limit.
+Pinning a folder recursively downloads complete files and protects them from
+eviction. Pinning `/` can download the entire selection even if it exceeds
+your cache limit. Repeat `cache pin` to finish an incomplete initial download.
+
+With [delta polling](#directory-refresh) enabled on an online Graph mount,
+completed pins refresh automatically. The first successful check schedules
+a catch-up pass. After that, changes are grouped into one-minute batches.
+The worker checks affected directories and downloads new or changed files
+one at a time, including new files inside pinned folders. It skips matching
+copies and leaves ordinary unpinned files on demand. Pins follow paths
+within the selected mount.
+
+A cloud icon can appear while the latest version is waiting to download.
+Open files, unsynced edits and failed downloads are deferred for a later
+batch, normally after five minutes. Close files and resolve any outstanding
+edits to allow refresh. `downloaded` in `cache stats` records completion of
+the original pin. Before going offline, check the solid green emblem in
+Nautilus or repeat `cache pin` while online to verify the latest contents.
 
 After unmounting, `onedrive-fuse cache unpin /Documents` makes those files
 eligible for eviction again.
@@ -146,8 +159,26 @@ moves or disappears, the local tree remains at the path shown by `cache stats`.
 ## Directory refresh
 
 The client saves complete listings of visited directories in SQLite.
-Graph mounts check for changes at startup and every 30 seconds by default
-(`delta_interval` or `--delta-interval`). The first poll obtains a
+Graph mounts check for changes at startup. After each check, the background
+worker adjusts its wait based on the last FUSE request. `delta_interval`
+or `--delta-interval` sets the base in seconds (default 30).
+
+| Time since last request | Default wait | Wait for a custom base |
+| --- | --- | --- |
+| Under 30 seconds | 5 seconds | Base / 6, at least 1 second |
+| 30 seconds to 2 minutes | 15 seconds | Base / 2, at least 1 second |
+| 2 to 5 minutes | 30 seconds | Base |
+| 5 minutes or more, or no requests yet | 5 minutes | Base × 10 |
+
+When activity resumes, the worker checks immediately if the active wait
+has elapsed since the last completed check. Otherwise it waits only the
+remaining time. Requests never wait for this check, and a burst of requests
+cannot start overlapping checks. Background programs that access the mount
+also count as activity. After failures, retries back off from at least
+30 seconds to 5 minutes (or the base if longer). Activity respects this
+backoff and longer `Retry-After` delays from Graph.
+
+The first poll obtains a
 `token=latest` baseline. Later polls follow the drive-wide Graph delta
 feed, even for a subfolder mount, and expire affected listings by item ID.
 Delta links stay in the private database.

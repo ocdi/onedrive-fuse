@@ -66,7 +66,7 @@ fn bytes(size: u64) -> String {
     format!("{value:.1} TiB")
 }
 
-fn profile_row(p: &Profile, state: &Snapshot, events: &Sender) -> gtk::Frame {
+fn profile_row(p: &Profile, state: &Snapshot, events: &Sender, delta: &Label) -> gtk::Frame {
     let card = gtk::Frame::new(None);
     let body = padded(Orientation::Vertical, 6, 14);
     card.set_child(Some(&body));
@@ -101,6 +101,9 @@ fn profile_row(p: &Profile, state: &Snapshot, events: &Sender) -> gtk::Frame {
             ),
             "caption",
         ));
+        delta.set_wrap(true);
+        delta.set_tooltip_text(Some("Last successful check for remote changes, in local time. The polling interval adjusts to filesystem activity."));
+        body.append(delta);
     }
     let actions = tray::profile_actions(p, state);
     if !actions.is_empty() {
@@ -166,6 +169,7 @@ struct View {
     summary: Label,
     cloud: gtk::Image,
     rows: Box,
+    delta_labels: Vec<Label>,
 }
 
 impl View {
@@ -229,10 +233,19 @@ impl View {
             summary,
             cloud,
             rows,
+            delta_labels: Vec::new(),
         }
     }
 
-    fn render(&self, state: &Snapshot, events: &Sender) {
+    fn update_delta(&self, state: &Snapshot) {
+        for (label, p) in self.delta_labels.iter().zip(&state.profiles) {
+            let caption = p.live.as_ref().and_then(|a| a.delta.as_deref());
+            label.set_visible(caption.is_some());
+            label.set_text(caption.unwrap_or_default());
+        }
+    }
+
+    fn render(&mut self, state: &Snapshot, events: &Sender) {
         // Most of the time only the panel icon is visible. Defer widget creation
         // until the activity window is mapped, including after a second launch.
         if !self.window.is_mapped() {
@@ -250,9 +263,13 @@ impl View {
         while let Some(row) = self.rows.first_child() {
             self.rows.remove(&row);
         }
+        self.delta_labels.clear();
         for p in &state.profiles {
-            self.rows.append(&profile_row(p, state, events));
+            let delta = label("", "caption");
+            self.rows.append(&profile_row(p, state, events, &delta));
+            self.delta_labels.push(delta);
         }
+        self.update_delta(state);
         for folder in &state.folders {
             if !state
                 .profiles
@@ -282,7 +299,7 @@ impl View {
 pub fn run(app: &gtk::Application, show: bool) {
     let (events, rx) = async_channel::unbounded();
     crate::conflicts::register(app, &events);
-    let view = View::new(app, &events);
+    let mut view = View::new(app, &events);
     let window = view.window.clone();
 
     let indicator = tray::Indicator {
@@ -312,6 +329,21 @@ pub fn run(app: &gtk::Application, show: bool) {
                 Event::Update(state) => {
                     if initialized && state == current {
                         continue;
+                    }
+                    // A new poll timestamp shouldn't recreate the buttons
+                    // under the pointer or cause a tray menu refresh.
+                    if initialized {
+                        for (old, new) in current.profiles.iter_mut().zip(&state.profiles) {
+                            if let (Some(a), Some(b)) = (&mut old.live, &new.live) {
+                                a.delta.clone_from(&b.delta);
+                            }
+                        }
+                        if state == current {
+                            if window.is_mapped() {
+                                view.update_delta(&state);
+                            }
+                            continue;
+                        }
                     }
                     initialized = true;
                     crate::conflicts::notify(&app, &current, &state);

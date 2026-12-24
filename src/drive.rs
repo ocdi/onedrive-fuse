@@ -11,6 +11,16 @@ pub fn error(code: i32) -> anyhow::Error {
     io::Error::from_raw_os_error(code).into()
 }
 
+/// A server delay that outlasted the inline HTTP retries.
+#[derive(Debug)]
+pub(crate) struct RetryAfter(pub Duration);
+
+impl std::fmt::Display for RetryAfter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Retry after {} seconds", self.0.as_secs())
+    }
+}
+
 /// The server explicitly refused an upload because the file was locked.
 /// An ordinary EBUSY or an ambiguous transport failure is not sufficient.
 #[derive(Debug)]

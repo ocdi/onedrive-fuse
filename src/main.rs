@@ -81,7 +81,7 @@ enum Command {
         /// Refresh directory listings on access after this many seconds.
         #[arg(long)]
         ttl: Option<u64>,
-        /// Seconds between Graph change checks (0 disables polling).
+        /// Base seconds for adaptive Graph checks (default 30; 5 active, 300 idle; 0 disables).
         #[arg(long)]
         delta_interval: Option<u64>,
         /// Use only this profile's cached data. Offline edits require --write --write-back.
@@ -583,6 +583,6 @@ fn serve(fs: Mount, mount: &Path, state: &Path, write: bool, ready: impl FnOnce(
         mount.display(),
         if write { "read/write" } else { "read-only" }
     );
-    let _activity = onedrive_fuse::activity::Server::start(state)?;
+    let _activity = onedrive_fuse::activity::Server::start(state, &fs)?;
     onedrive_fuse::shutdown::run_with_ready(fs, mount, &config, ready)
 }

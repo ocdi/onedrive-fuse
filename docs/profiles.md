@@ -56,6 +56,8 @@ again; it rewrites the file after confirmation.
   override it with `mount --read-only`, `mount --write` or
   `mount --write --write-back`. See [save behavior](filesystem.md).
 - `cache_mib`, `ttl` and `delta_interval` control [storage and refresh](cache.md).
+  `delta_interval` is the base for [adaptive polling](cache.md#directory-refresh).
+  The default of 30 seconds gives 5 seconds during use and 5 minutes when idle.
   `local_only` and `ignore_file` apply [directory rules](cache.md#local-only-directories).
 - `verbose` and `log_file` enable [diagnostics](diagnostics.md#collect-a-private-log)
   for mounts and `sync`.

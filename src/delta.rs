@@ -2,15 +2,15 @@
 //! expires affected snapshots; the next lookup reloads them through /children.
 use crate::{
     cache::Cache,
-    drive::{Change, DeltaPage, Drive},
+    drive::{Change, DeltaPage, Drive, RetryAfter},
 };
 use anyhow::{Result, ensure};
+use parking_lot::{Condvar, Mutex};
 use rusqlite::{OptionalExtension, params};
 use std::collections::{HashMap, HashSet};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
-    mpsc,
 };
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -24,16 +24,13 @@ pub(crate) struct Batch {
 fn collect(
     mut fetch: impl FnMut(Option<&str>) -> Result<DeltaPage>,
     mut cursor: Option<String>,
-    stop: &mpsc::Receiver<()>,
+    wake: &Wake,
 ) -> Result<Batch> {
     let mut reset = cursor.is_none();
     let mut changes = HashMap::new();
     let mut seen = HashSet::new();
     loop {
-        ensure!(
-            matches!(stop.try_recv(), Err(mpsc::TryRecvError::Empty)),
-            "Stopping"
-        );
+        ensure!(!wake.state.lock().stopping, "Stopping");
         let page = match fetch(cursor.as_deref()) {
             Err(e)
                 if !reset
@@ -165,8 +162,129 @@ impl Cache {
     }
 }
 
+// Unlike Instant on Linux, this clock includes time spent suspended. The first
+// request after opening a laptop can therefore wake an overdue poll.
+fn now() -> Duration {
+    rustix::time::clock_gettime(rustix::time::ClockId::Boottime)
+        .try_into()
+        .expect("nonnegative boot time")
+}
+
+fn poll_interval(base: Duration, idle: Duration) -> Duration {
+    match idle.as_secs() {
+        0..30 => (base / 6).max(Duration::from_secs(1)),
+        30..120 => (base / 2).max(Duration::from_secs(1)),
+        120..300 => base,
+        _ => base.saturating_mul(10),
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+enum Phase {
+    #[default]
+    Checking,
+    Waiting(Duration),
+    Retry(Duration),
+    Unavailable,
+}
+
+#[derive(Default)]
+struct State {
+    last_request: Option<Duration>,
+    stopping: bool,
+    last_success: Option<i64>,
+    phase: Phase,
+}
+
+impl State {
+    fn schedule(
+        &mut self,
+        base: Duration,
+        finished: Duration,
+        retry: Option<Duration>,
+        t: Duration,
+    ) -> Duration {
+        let idle = self.last_request.map_or(Duration::MAX, |last| t - last);
+        // Count from the last completed poll, never from the request.
+        // Activity can shorten a normal wait but cannot defeat backoff.
+        let interval = if let Some(delay) = retry {
+            self.phase = Phase::Retry(delay);
+            delay
+        } else {
+            let delay = poll_interval(base, idle);
+            self.phase = Phase::Waiting(delay);
+            delay
+        };
+        interval.saturating_sub(t - finished)
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Wake {
+    state: Mutex<State>,
+    changed: Condvar,
+}
+
+impl Wake {
+    pub(crate) fn report(&self) -> Option<String> {
+        let (last, phase) = {
+            let state = self.state.lock();
+            (state.last_success, state.phase)
+        };
+        let last = last
+            .and_then(|t| chrono::DateTime::from_timestamp(t, 0))
+            .map_or_else(
+                || "never".into(),
+                |t| t.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+            );
+        let status = match phase {
+            Phase::Checking => "checking".into(),
+            Phase::Waiting(d) => format!("interval {}s", d.as_secs_f64()),
+            Phase::Retry(d) => format!("retry delay {}s", d.as_secs_f64()),
+            Phase::Unavailable => return None,
+        };
+        Some(format!("Delta: last success {last} | {status}\n"))
+    }
+
+    fn activity(&self) {
+        let mut state = self.state.lock();
+        let t = now();
+        // A burst of reads only needs one wakeup. Keep recording its tail
+        // so sustained traffic doesn't age into the idle schedule.
+        if state
+            .last_request
+            .replace(t)
+            .is_none_or(|prev| t - prev >= Duration::from_secs(1))
+        {
+            self.changed.notify_one();
+        }
+    }
+
+    fn stop(&self) {
+        self.state.lock().stopping = true;
+        self.changed.notify_one();
+    }
+
+    fn wait(&self, base: Duration, finished: Duration, retry: Option<Duration>) -> bool {
+        let mut state = self.state.lock();
+        if retry.is_none() {
+            state.last_success = Some(
+                chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now()).timestamp(),
+            );
+        }
+        while !state.stopping {
+            let left = state.schedule(base, finished, retry, now());
+            if left.is_zero() || self.changed.wait_for(&mut state, left).timed_out() {
+                state.phase = Phase::Checking;
+                return !state.stopping;
+            }
+        }
+        false
+    }
+}
+
 pub(crate) struct Worker {
-    stop: Option<mpsc::Sender<()>>,
+    pub(crate) wake: Arc<Wake>,
     worker: Option<JoinHandle<()>>,
     healthy: Arc<AtomicBool>,
 }
@@ -176,15 +294,23 @@ impl Worker {
         drive: Arc<dyn Drive>,
         cache: Arc<Cache>,
         interval: Duration,
-        apply: impl Fn(&str, Batch) -> Result<()> + Send + 'static,
+        mut apply: impl FnMut(&str, Batch) -> Result<()> + Send + 'static,
     ) -> Result<Self> {
-        let (stop, rx) = mpsc::channel();
-        let healthy = Arc::new(AtomicBool::new(cache.cursor()?.is_some()));
+        let wake = Arc::new(Wake::default());
+        let signal = wake.clone();
+        let last = cache
+            .lookup
+            .lock()
+            .query_row("SELECT checked FROM delta", [], |row| row.get(0))
+            .optional()?;
+        wake.state.lock().last_success = last;
+        let healthy = Arc::new(AtomicBool::new(last.is_some()));
         let active = healthy.clone();
         let worker = thread::Builder::new()
             .name("onedrive-delta".into())
             .spawn(move || {
                 let mut root = None;
+                let mut backoff = Duration::ZERO;
                 loop {
                     let result = (|| -> Result<bool> {
                         if root.is_none() {
@@ -193,27 +319,41 @@ impl Worker {
                         let Some(root) = &root else {
                             return Ok(false);
                         };
-                        let batch = collect(|link| drive.delta_page(link), cache.cursor()?, &rx)?;
+                        let batch =
+                            collect(|link| drive.delta_page(link), cache.cursor()?, &signal)?;
                         apply(root, batch)?;
                         Ok(true)
                     })();
                     if matches!(result, Ok(false)) {
+                        signal.state.lock().phase = Phase::Unavailable;
                         return;
                     }
                     active.store(result.is_ok(), Ordering::Release);
-                    if result.is_err() {
-                        event!("delta poll failed; falling back to metadata TTL");
-                    }
-                    if !matches!(
-                        rx.recv_timeout(interval),
-                        Err(mpsc::RecvTimeoutError::Timeout)
-                    ) {
+                    let retry = if let Err(err) = result {
+                        backoff = backoff
+                            .saturating_mul(2)
+                            .min(Duration::from_secs(300))
+                            .max(interval)
+                            .max(Duration::from_secs(30));
+                        let delay = err
+                            .downcast_ref::<RetryAfter>()
+                            .map_or(backoff, |r| backoff.max(r.0));
+                        event!(
+                            "delta poll failed; falling back to metadata TTL retry_s={}",
+                            delay.as_secs()
+                        );
+                        Some(delay)
+                    } else {
+                        backoff = Duration::ZERO;
+                        None
+                    };
+                    if !signal.wait(interval, now(), retry) {
                         return;
                     }
                 }
             })?;
         Ok(Self {
-            stop: Some(stop),
+            wake,
             worker: Some(worker),
             healthy,
         })
@@ -222,11 +362,15 @@ impl Worker {
     pub fn healthy(&self) -> bool {
         self.healthy.load(Ordering::Acquire)
     }
+
+    pub fn activity(&self) {
+        self.wake.activity();
+    }
 }
 
 impl Drop for Worker {
     fn drop(&mut self) {
-        self.stop.take();
+        self.wake.stop();
         if self.worker.take().unwrap().join().is_err() {
             event!("delta worker stopped unexpectedly");
         }
@@ -238,6 +382,102 @@ mod tests {
     use super::*;
     use crate::drive::{Local, error};
     use std::fs;
+
+    #[test]
+    fn status_reports_the_actual_wait_and_preserves_the_last_success_on_failure() {
+        let secs = Duration::from_secs;
+        let wake = Wake::default();
+        assert_eq!(
+            wake.report().unwrap(),
+            "Delta: last success never | checking\n"
+        );
+        {
+            let mut state = wake.state.lock();
+            state.last_success = Some(1);
+            state.schedule(secs(30), secs(100), None, secs(100));
+        }
+        assert_eq!(
+            wake.report().unwrap(),
+            "Delta: last success 1970-01-01T00:00:01Z | interval 300s\n"
+        );
+        {
+            let mut state = wake.state.lock();
+            assert_eq!(state.last_request, None);
+            state.last_request = Some(secs(110));
+            state.schedule(secs(30), secs(110), None, secs(110));
+        }
+        assert!(wake.report().unwrap().ends_with("interval 5s\n"));
+        wake.state
+            .lock()
+            .schedule(secs(30), secs(120), Some(secs(600)), secs(120));
+        assert_eq!(
+            wake.report().unwrap(),
+            "Delta: last success 1970-01-01T00:00:01Z | retry delay 600s\n"
+        );
+        wake.state.lock().phase = Phase::Unavailable;
+        assert!(wake.report().is_none());
+    }
+
+    #[test]
+    fn adaptive_intervals_follow_fuse_inactivity() {
+        let secs = Duration::from_secs;
+        for (idle, wait) in [
+            (0, 5),
+            (29, 5),
+            (30, 15),
+            (119, 15),
+            (120, 30),
+            (299, 30),
+            (300, 300),
+        ] {
+            assert_eq!(poll_interval(secs(30), secs(idle)), secs(wait));
+        }
+        assert_eq!(poll_interval(secs(60), secs(0)), secs(10));
+        assert_eq!(poll_interval(secs(60), secs(300)), secs(600));
+        assert_eq!(poll_interval(secs(1), secs(0)), secs(1));
+        assert_eq!(poll_interval(Duration::MAX, secs(300)), Duration::MAX);
+    }
+
+    #[test]
+    fn activity_advances_poll_without_restarting_timer_or_bypassing_backoff() {
+        let secs = Duration::from_secs;
+        let mut state = State::default();
+        let base = secs(30);
+        let finished = secs(100);
+        assert_eq!(state.schedule(base, finished, None, secs(102)), secs(298));
+        for t in 102..105 {
+            state.last_request = Some(secs(t));
+            assert_eq!(state.schedule(base, finished, None, secs(t)), secs(105 - t));
+        }
+        assert_eq!(state.schedule(base, finished, None, secs(105)), secs(0));
+        // Activity during a long poll must not queue a second immediate poll.
+        assert_eq!(state.schedule(base, secs(112), None, secs(112)), secs(5));
+        state.last_request = Some(secs(150));
+        assert_eq!(
+            state.schedule(base, finished, Some(secs(180)), secs(150)),
+            secs(130)
+        );
+    }
+
+    #[test]
+    fn resumed_activity_wakes_stale_poll_and_stop_interrupts_idle_wait() {
+        let secs = Duration::from_secs;
+        let wake = Wake::default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let finished = now().saturating_sub(secs(10));
+        thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                tx.send(wake.wait(secs(30), finished, None)).unwrap();
+                wake.wait(secs(30), now(), None)
+            });
+            assert!(rx.recv_timeout(Duration::from_millis(20)).is_err());
+            wake.activity();
+            let polled = rx.recv_timeout(secs(2));
+            wake.stop();
+            assert!(polled.unwrap());
+            assert!(!worker.join().unwrap());
+        });
+    }
 
     fn page(id: &str, parent: Option<&str>, more: bool) -> DeltaPage {
         DeltaPage {
@@ -271,7 +511,7 @@ mod tests {
         let folders = drive.list("/")?;
         let children = drive.list("/a")?;
         let id = &children["note"].version.as_ref().unwrap().id;
-        let (_tx, rx) = mpsc::channel();
+        let wake = Wake::default();
         let batch = collect(
             |link| match link {
                 Some("start") => Ok(page(id, Some("root"), true)),
@@ -283,7 +523,7 @@ mod tests {
                 _ => unreachable!(),
             },
             Some("start".into()),
-            &rx,
+            &wake,
         )?;
         assert_eq!(
             cache.apply_delta("root", batch)?,
@@ -298,7 +538,7 @@ mod tests {
                 ))
             },
             cache.cursor()?,
-            &rx,
+            &wake,
         )?;
         let dirty = cache.apply_delta("root", deleted)?;
         assert!(dirty.contains("/a/sub") && dirty.contains("/"));
@@ -317,18 +557,18 @@ mod tests {
         for path in ["/", "/sub"] {
             cache.store_directory(path, &Default::default())?;
         }
-        let (_tx, rx) = mpsc::channel();
+        let wake = Wake::default();
         let other = collect(
             |_| Ok(page("elsewhere", Some("drive-root"), false)),
             Some("start".into()),
-            &rx,
+            &wake,
         )?;
         assert!(cache.apply_delta("mounted-folder", other)?.is_empty());
         assert!(cache.directory("/", Duration::from_secs(3600))?.is_some());
         let deleted = collect(
             |_| Ok(page("mounted-folder", None, false)),
             cache.cursor()?,
-            &rx,
+            &wake,
         )?;
         assert_eq!(cache.apply_delta("mounted-folder", deleted)?.len(), 2);
         assert!(
@@ -350,11 +590,11 @@ mod tests {
         cache.db.lock().execute_batch(
             "INSERT INTO folder_roots VALUES('/A','a'),('/A/B','b'),('/Other','other')",
         )?;
-        let (_tx, rx) = mpsc::channel();
+        let wake = Wake::default();
         let changed = collect(
             |_| Ok(page("new", Some("b"), false)),
             Some("cursor".into()),
-            &rx,
+            &wake,
         )?;
         assert_eq!(
             cache.apply_delta("root", changed)?,
@@ -363,13 +603,13 @@ mod tests {
         let other = collect(
             |_| Ok(page("new2", Some("other"), false)),
             cache.cursor()?,
-            &rx,
+            &wake,
         )?;
         assert_eq!(
             cache.apply_delta("root", other)?,
             HashSet::from(["/Other".into()])
         );
-        let deleted = collect(|_| Ok(page("a", None, false)), cache.cursor()?, &rx)?;
+        let deleted = collect(|_| Ok(page("a", None, false)), cache.cursor()?, &wake)?;
         let dirty = cache.apply_delta("root", deleted)?;
         assert!(dirty.contains("/A/B/sub") && dirty.contains("/") && !dirty.contains("/Other"));
         Ok(())
@@ -377,8 +617,8 @@ mod tests {
 
     #[test]
     fn interrupted_pages_and_expired_cursors() -> Result<()> {
-        let (_tx, rx) = mpsc::channel();
-        assert!(collect(|_| Ok(page("a", None, true)), Some("old".into()), &rx).is_err());
+        let wake = Wake::default();
+        assert!(collect(|_| Ok(page("a", None, true)), Some("old".into()), &wake).is_err());
         let reset = collect(
             |link| {
                 if link.is_some() {
@@ -388,11 +628,11 @@ mod tests {
                 }
             },
             Some("old".into()),
-            &rx,
+            &wake,
         )?;
         assert!(reset.reset);
-        drop(_tx);
-        assert!(collect(|_| panic!(), None, &rx).is_err());
+        wake.stop();
+        assert!(collect(|_| panic!(), None, &wake).is_err());
         Ok(())
     }
 }
