@@ -2,10 +2,10 @@
 //! request, directly from the selected mount's private control socket.
 use crate::{
     Action, Event, Sender,
-    conflict_protocol::{Choice, Conflict, Reply, Request, send},
+    conflict_protocol::{Choice, Conflict, Reply, Request, exchange, send},
     profiles::{Profile, Snapshot},
 };
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use gtk::{Dialog, ResponseType, gio, glib, prelude::*};
 use std::path::PathBuf;
 
@@ -59,10 +59,31 @@ pub fn notify(app: &gtk::Application, old: &Snapshot, new: &Snapshot) {
     }
 }
 
-async fn request(state: PathBuf, req: Request) -> Result<Reply> {
-    gio::spawn_blocking(move || send(&state, &req))
-        .await
-        .map_err(|_| anyhow::anyhow!("Could not contact the mount"))?
+#[derive(Clone)]
+enum Target {
+    Profile(PathBuf),
+    Device(String),
+}
+
+async fn request(target: Target, req: Request) -> Result<Reply> {
+    gio::spawn_blocking(move || match target {
+        Target::Profile(state) => send(&state, &req),
+        Target::Device(device) => {
+            use std::os::{
+                linux::net::SocketAddrExt,
+                unix::net::{SocketAddr, UnixStream},
+            };
+            let uid = rustix::process::getuid().as_raw();
+            let address =
+                SocketAddr::from_abstract_name(format!("onedrive-fuse.review.v1.{uid}.{device}"))?;
+            let stream = UnixStream::connect_addr(&address).context(
+                "Start the updated mount in online write-back mode to review conflicts.",
+            )?;
+            exchange(stream, &req)
+        }
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("Could not contact the mount"))?
 }
 
 fn text(body: &gtk::Box, value: &str, class: &str) -> gtk::Label {
@@ -148,13 +169,18 @@ async fn confirm(parent: &Dialog, files: &[Conflict]) -> bool {
     accepted
 }
 
-async fn review(dialog: &Dialog, state: Option<PathBuf>, events: &Sender) -> Result<()> {
+async fn review(
+    dialog: &Dialog,
+    state: Option<Target>,
+    initial: Request,
+    events: Option<&Sender>,
+) -> Result<()> {
     let state =
         state.context("Start the profile in online write-back mode, then review conflicts.")?;
     let body = dialog.content_area();
     let heading = text(&body, "Checking current OneDrive versions…", "heading");
     dialog.present();
-    let Reply::Review { files, manual } = request(state.clone(), Request::Review).await? else {
+    let Reply::Review { files, manual } = request(state.clone(), initial).await? else {
         bail!("Could not read current OneDrive versions. Check the connection and try again.");
     };
     if !dialog.is_visible() {
@@ -258,8 +284,15 @@ async fn review(dialog: &Dialog, state: Option<PathBuf>, events: &Sender) -> Res
         dialog.set_sensitive(false);
         let result = request(state.clone(), Request::Apply { tickets, choice }).await;
         dialog.set_sensitive(true);
-        let _ = events.try_send(Event::Action(Action::Refresh));
-        match result? {
+        if let Some(events) = events {
+            let _ = events.try_send(Event::Action(Action::Refresh));
+        }
+        let reply = result?;
+        if events.is_none() && matches!(&reply, Reply::Applied { queued, .. } if *queued > 0) {
+            // The extension can refresh the original tab after a Keep both.
+            println!("changed");
+        }
+        match reply {
             Reply::Applied { skipped: 0, queued } if queued == selected.len() => index += queued,
             Reply::Applied { queued, skipped } => bail!(
                 "Queued {queued}. {skipped} file(s) were busy or changed. Close open files and review again."
@@ -273,24 +306,73 @@ async fn review(dialog: &Dialog, state: Option<PathBuf>, events: &Sender) -> Res
     Ok(())
 }
 
-pub fn open(parent: &gtk::ApplicationWindow, profile: &Profile, events: Sender) -> Dialog {
-    let dialog = Dialog::builder()
-        .title(format!("Resolve conflicts — {}", profile.label()))
-        .transient_for(parent)
-        .modal(true)
-        .destroy_with_parent(true)
-        .default_width(490)
-        .build();
+fn layout(dialog: &Dialog) {
+    dialog.set_default_width(490);
     let body = dialog.content_area();
     body.set_spacing(12);
     body.set_margin_top(18);
     body.set_margin_bottom(18);
     body.set_margin_start(20);
     body.set_margin_end(20);
-    let state = profile.state.clone();
+}
+
+// Nautilus supplies the selection over a pipe, never in the process list.
+// A standalone dialog works without a running tray or a configured profile.
+pub fn selection() -> Result<()> {
+    use std::io::Read;
+    let (device, paths): (String, Vec<String>) =
+        serde_json::from_reader(std::io::stdin().take(32769))?;
+    ensure!(
+        device
+            .split_once(':')
+            .is_some_and(|(a, b)| a.parse::<u32>().is_ok() && b.parse::<u32>().is_ok())
+            && !paths.is_empty()
+            && paths.len() <= 256,
+        "Invalid selection"
+    );
+    glib::set_application_name("OneDrive");
+    gtk::init()?;
+    let dialog = Dialog::builder()
+        .title("Resolve OneDrive conflicts")
+        .build();
+    layout(&dialog);
+    glib::MainContext::default().block_on(async {
+        let result = review(
+            &dialog,
+            Some(Target::Device(device)),
+            Request::ReviewSelection(paths),
+            None,
+        )
+        .await;
+        if dialog.is_visible()
+            && let Err(err) = result
+        {
+            dialog.set_visible(false);
+            let error = gtk::MessageDialog::builder()
+                .text("Could not complete conflict review")
+                .secondary_text(err.to_string())
+                .buttons(gtk::ButtonsType::Close)
+                .build();
+            error.run_future().await;
+            error.close();
+        }
+        dialog.close();
+    });
+    Ok(())
+}
+
+pub fn open(parent: &gtk::ApplicationWindow, profile: &Profile, events: Sender) -> Dialog {
+    let dialog = Dialog::builder()
+        .title(format!("Resolve conflicts — {}", profile.label()))
+        .transient_for(parent)
+        .modal(true)
+        .destroy_with_parent(true)
+        .build();
+    layout(&dialog);
+    let state = profile.state.clone().map(Target::Profile);
     let window = dialog.clone();
     glib::spawn_future_local(async move {
-        if let Err(err) = review(&window, state, &events).await {
+        if let Err(err) = review(&window, state, Request::Review, Some(&events)).await {
             let _ = events.try_send(Event::Error(format!("{err:#}")));
         }
         window.close();

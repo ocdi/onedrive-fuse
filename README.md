@@ -55,7 +55,7 @@ name on every command, for example `onedrive-fuse --profile work status`.
 | --- | --- |
 | Connect personal, work or SharePoint accounts | [Microsoft setup and permissions](docs/setup.md) |
 | Use the tray or monitor transfers | [OneDrive Activity](gui/README.md) |
-| See sync and offline status in GNOME Files | [Nautilus emblems](docs/nautilus.md) |
+| Check status, pin files, free space or resolve conflicts in GNOME Files | [Nautilus emblems and menu](docs/nautilus.md) |
 | Configure profiles, credentials and login startup | [Profiles and services](docs/profiles.md) |
 | Pin files, work offline, switch folders or exclude build trees | [Caching and offline access](docs/cache.md) |
 | Choose a write mode or understand moves and deletes | [Saving files and Linux behavior](docs/filesystem.md) |

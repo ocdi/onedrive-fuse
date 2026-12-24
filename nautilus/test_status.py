@@ -22,6 +22,9 @@ class File(GObject.GObject):
     def get_uri_scheme(self):
         return "file"
 
+    def is_directory(self):
+        return False
+
     def get_location(self):
         return Gio.File.new_for_path(self.path)
 
@@ -65,16 +68,78 @@ class StatusTests(unittest.TestCase):
             status.read_status(mount, "/Work", previous, results.append)
             self.assertFalse(results)
             with server.accept()[0] as client:
-                self.assertEqual(json.loads(client.recv(1024)), ["/Work", expected])
+                request = ["/Work", expected]
+                if expected is None or len(previous) == 4:
+                    request.append(True)
+                self.assertEqual(json.loads(client.recv(1024)), request)
                 client.sendall(reply)
             while not results:
                 GLib.MainContext.default().iteration(True)
             return results[0]
 
-        previous = exchange((("2", device), 7, {}), None, b'[1,{"item":"online"}]')
+        previous = exchange((("2", device), 7, {}), None, b'[1,{"item":"online"},{"pins":[]}]')
         self.assertEqual(previous[2], {"item": "online"})
         self.assertIs(exchange(previous, 1, b"[1,null]"), previous)
         self.assertEqual(exchange(previous, 1, b"invalid"), (mount, None, {}))
+
+    def test_menu_only_on_one_owned_mount_and_explicit_unpin(self):
+        provider = status.OneDriveStatus()
+        hints = dict(directory="/docs", local=False, offline=False, pins=["pin"])
+        provider.cache["/Work/docs"] = (("1", "0:1"), 1,
+                                        {"build": "local", "a": "conflict"}, hints)
+        provider.cache["/Personal"] = (("2", "0:2"), 1, {}, hints)
+
+        def menu(*names):
+            items = provider.get_file_items([File(os.path.join("/Work/docs", n)) for n in names])
+            if not items:
+                return {}
+            self.assertEqual(items[0].props.label, "OneDrive")
+            return {i.props.label: i for i in items[0].props.menu.get_items()}
+
+        for names in [[], ["build"], ["/elsewhere"], ["a", "/Personal/file"]]:
+            self.assertFalse(menu(*names))
+        self.assertEqual(list(menu("file")), ["Always keep on this device", "Free up space", "View online"])
+        self.assertIn("Unpin", menu("pin"))
+        self.assertNotIn("Free up space", menu("pin"))
+        self.assertEqual(list(menu("a")), ["Resolve conflicts…", "View online"])
+        self.assertNotIn("View online", menu("a", "pin"))
+        with patch.object(status, "activate") as act:
+            menu("a", "pin")["Resolve conflicts…"].activate()
+            self.assertEqual(act.call_args.args[1:], ("review", ("1", "0:1"), [("/Work/docs/a", "/docs/a")]))
+        hints["inherited"] = True
+        self.assertNotIn("Unpin", menu("file"))
+        self.assertNotIn("Free up space", menu("file"))
+        hints["offline"] = True
+        self.assertEqual(list(menu("pin")), ["Unpin"])
+        self.assertFalse(menu("file"))
+
+    def test_action_rechecks_mount_and_only_passes_relative_names(self):
+        mount = ("1", "0:1")
+        table = {"/Work": ("2", "0:1")}
+        entries = [("/Work/é", "/é")]
+        with patch.object(status, "read_mounts", side_effect=lambda done: done(table)), \
+                patch.object(status, "exchange") as exchange, patch.object(status, "notify") as notice:
+            status.activate(None, "free", mount, entries)
+            exchange.assert_not_called()
+            self.assertIn("Mount changed", notice.call_args.args[1])
+            table["/Work"] = mount
+            status.activate(None, "free", mount, entries)
+            self.assertEqual(exchange.call_args.args[:3], ("actions", mount, ["free", ["/é"]]))
+            exchange.call_args.args[3](b'{"done":1,"bytes":10,"skipped":2}')
+            self.assertIn("Kept 2", notice.call_args.args[1])
+            with patch.object(status, "review_selection") as review:
+                status.activate(None, "review", mount, entries)
+                self.assertEqual(review.call_args.args[:2], ("0:1", ["/é"]))
+
+    def test_only_launch_microsoft_browser_addresses(self):
+        with patch.object(Gio.AppInfo, "launch_default_for_uri_async") as launch, \
+                patch.object(status, "notify"):
+            for url in ["file:///etc/passwd", "https://onedrive.live.com@other.com/",
+                        "https://evil.sharepoint.com.evil/", "https://onedrive.live.com\\@evil/"]:
+                status.open_online(url, "test")
+            launch.assert_not_called()
+            status.open_online("https://team.sharepoint.com/sites/foo", "test")
+            launch.assert_called_once()
 
     def test_updates_are_batched_and_only_changes_invalidate(self):
         provider = status.OneDriveStatus()

@@ -66,37 +66,41 @@ def locate(mounts, directory):
 
 
 def decode(data, mount, previous):
-    version, badges = json.loads(data)
+    version, badges, *extra = json.loads(data)
     if badges is None and previous and previous[:2] == (mount, version):
         return previous
     if not isinstance(version, int) or not isinstance(badges, dict):
         raise ValueError("Unexpected status response")
-    return mount, version, {k: v for k, v in badges.items()
-                            if isinstance(v, str) and v in STATES}
+    if extra and (len(extra) != 1 or not isinstance(extra[0], dict)):
+        raise ValueError("Unexpected menu state")
+    return (mount, version, {k: v for k, v in badges.items()
+                             if isinstance(v, str) and v in STATES}, *extra)
 
 
-def read_status(mount, path, previous, done):
+def exchange(purpose, mount, request, done, timeout):
     """Use the GLib loop: some Nautilus Python hosts hold the GIL between calls."""
     uid = os.getuid()
-    revision = previous[1] if previous and previous[0] == mount else None
-    missing = (mount, None, {})
+    payload = json.dumps(request, ensure_ascii=False).encode()
+    if len(payload) > 32768:
+        done(None)
+        return
     try:
         client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     except OSError:
-        done(missing)
+        done(None)
         return
     try:
         # Linux AF_UNIX connects immediately or returns EAGAIN if busy.
         client.setblocking(False)
-        client.connect(f"\0onedrive-fuse.status.v1.{uid}.{mount[1]}")
+        client.connect(f"\0onedrive-fuse.{purpose}.v1.{uid}.{mount[1]}")
         creds = client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
         if struct.unpack("iII", creds)[1] != uid:
             raise PermissionError("Unexpected mount owner")
-        client.sendall(json.dumps([path, revision]).encode())
+        client.sendall(payload)
         client.shutdown(socket.SHUT_WR)
     except OSError:
         client.close()
-        done(missing)
+        done(None)
         return
     data = bytearray()
 
@@ -107,12 +111,12 @@ def read_status(mount, path, previous, done):
                 data.extend(chunk)
                 if len(data) <= 8 * 1024 * 1024:
                     return GLib.SOURCE_CONTINUE
-                raise ValueError("Oversized status response")
-            result = decode(data, mount, previous)
+                raise ValueError("Oversized response")
+            result = data
         except BlockingIOError:
             return GLib.SOURCE_CONTINUE
-        except (OSError, TypeError, ValueError, RecursionError):
-            result = missing
+        except (OSError, ValueError):
+            result = None
         GLib.source_remove(timer)
         client.close()
         done(result)
@@ -121,25 +125,53 @@ def read_status(mount, path, previous, done):
     def expired():
         GLib.source_remove(watch)
         client.close()
-        done(missing)
+        done(None)
         return GLib.SOURCE_REMOVE
 
     watch = GLib.io_add_watch(client.fileno(), GLib.PRIORITY_DEFAULT,
                               GLib.IO_IN | GLib.IO_HUP | GLib.IO_ERR, receive)
-    timer = GLib.timeout_add(1000, expired)
+    timer = GLib.timeout_add(timeout, expired)
 
 
-def refresh(previous, done):
-    """Read mountinfo once per batch. Deliver each directory independently."""
-    pending = iter(previous)
+def read_status(mount, path, previous, done):
+    current = previous if previous and previous[0] == mount else None
+    revision = current[1] if current else None
+    request = [path, revision]
+    if revision is None or len(current) > 3:
+        request.append(True)
 
+    def received(data):
+        if data == b"" and len(request) == 3:
+            # A pre-menu mount closes the connection on the extra field.
+            request.pop()
+            exchange("status", mount, request, received, 1000)
+            return
+        try:
+            result = decode(data, mount, current)
+        except (TypeError, ValueError, RecursionError):
+            result = (mount, None, {})
+        done(result)
+
+    exchange("status", mount, request, received, 1000)
+
+
+def read_mounts(done):
     def loaded(file, response):
         try:
             _, data, _ = file.load_contents_finish(response)
             mounts = mount_table(data.decode("utf-8", "surrogateescape").split("\n"))
         except GLib.Error:
             mounts = {}
+        done(mounts)
 
+    Gio.File.new_for_path("/proc/self/mountinfo").load_contents_async(None, loaded)
+
+
+def refresh(previous, done):
+    """Read mountinfo once per batch. Deliver each directory independently."""
+    pending = iter(previous)
+
+    def loaded(mounts):
         def next_directory():
             for directory in pending:
                 target = locate(mounts, directory)
@@ -157,10 +189,136 @@ def refresh(previous, done):
         for _ in range(min(4, len(previous))):
             next_directory()
 
-    Gio.File.new_for_path("/proc/self/mountinfo").load_contents_async(None, loaded)
+    read_mounts(loaded)
 
 
-class OneDriveStatus(GObject.GObject, Nautilus.InfoProvider, Nautilus.ColumnProvider):
+def notify(key, message):
+    app = Gio.Application.get_default()
+    if app and app.get_is_registered():
+        note = Gio.Notification.new("OneDrive")
+        note.set_body(message)
+        app.send_notification(key, note)
+
+
+def reload_reviewed(directories):
+    # Keep both changes names outside Nautilus. Some versions expose
+    # the active tab and its reload action. Never refresh an unrelated tab.
+    gi.require_version("Gtk", "4.0")
+    from gi.repository import Gtk
+    app = Gio.Application.get_default()
+    window = app.get_active_window() if hasattr(app, "get_active_window") else None
+    if window and window.find_property("active-slot"):
+        slot = window.get_property("active-slot")
+        if slot and slot.find_property("location"):
+            location = slot.get_property("location")
+            if isinstance(location, Gio.File) and location.get_path() in directories:
+                return Gtk.Widget.activate_action(slot, "slot.reload", None)
+    return False
+
+
+def review_selection(device, paths, key, directories):
+    error = "Could not open conflict review. Install the matching onedrive-fuse-tray."
+
+    def finished(proc, result):
+        try:
+            _, output, _ = proc.communicate_utf8_finish(result)
+            if not proc.get_successful():
+                notify(key, error)
+            elif "changed" in output.splitlines() and not reload_reviewed(directories):
+                notify(key, "Conflict decision queued. Press F5 to refresh the folder.")
+        except GLib.Error:
+            notify(key, error)
+
+    try:
+        helper = os.path.join(os.path.dirname(os.path.dirname(__file__)), "onedrive-fuse-tray")
+        if not os.access(helper, os.X_OK):
+            helper = "onedrive-fuse-tray"
+        proc = Gio.Subprocess.new([helper, "--review-selection"],
+                                  Gio.SubprocessFlags.STDIN_PIPE | Gio.SubprocessFlags.STDOUT_PIPE)
+        proc.communicate_utf8_async(json.dumps([device, paths], ensure_ascii=False),
+                                    None, finished)
+    except GLib.Error:
+        notify(key, error)
+
+
+def open_online(url, key):
+    def launched(_source, result):
+        try:
+            Gio.AppInfo.launch_default_for_uri_finish(result)
+        except GLib.Error:
+            notify(key, "Could not open your default browser.")
+
+    if (isinstance(url, str) and len(url) <= 8192 and
+            re.fullmatch(r"https://(?:onedrive\.live\.com|[a-zA-Z0-9-]+\.sharepoint\.com)"
+                         r"(?:[/?][^\\#\s\x00-\x1f]*)?", url)):
+        Gio.AppInfo.launch_default_for_uri_async(url, None, None, launched)
+    else:
+        notify(key, "No supported online link. Check the connection and sync status.")
+
+
+def activate(_item, action, mount, selection):
+    key = f"onedrive-fuse-{GLib.get_monotonic_time()}"
+
+    def checked(mounts):
+        if any(locate(mounts, path) != (mount, relative) for path, relative in selection):
+            notify(key, "Mount changed. Select the items again.")
+            return
+        paths = [relative for _, relative in selection]
+        if len(json.dumps([mount[1], paths], ensure_ascii=False).encode()) > 32768:
+            notify(key, "Selection too large. Select fewer items and try again.")
+            return
+        if action == "review":
+            review_selection(mount[1], paths, key,
+                             {os.path.dirname(path) for path, _ in selection})
+            return
+
+        def progress(*_):
+            notify(key, {"pin": "Downloading for offline use…",
+                         "free": "Checking saved versions on OneDrive…",
+                         "unpin": "Removing pins…", "view": "Looking up the online link…"}[action])
+            return GLib.SOURCE_REMOVE
+
+        timer = GLib.timeout_source_new(1000)
+        timer.set_callback(progress)
+        timer.attach(None)
+
+        def finished(data):
+            timer.destroy()
+            try:
+                reply = json.loads(data)
+                done, skipped, size = (reply[k] for k in ("done", "skipped", "bytes"))
+                if not all(isinstance(n, int) and 0 <= n < 2**64 for n in (done, skipped, size)):
+                    raise ValueError()
+                if action == "view":
+                    app = Gio.Application.get_default()
+                    if app and app.get_is_registered():
+                        app.withdraw_notification(key)
+                    open_online(reply["url"], key)
+                    return
+                if action == "free":
+                    message = f"Freed {GLib.format_size(size)} from {done} file(s)."
+                    if skipped:
+                        message += (f" Kept {skipped} open, pinned, unsynced or unverified item(s)."
+                                    " Check sync and connectivity before retrying.")
+                elif action == "pin":
+                    message = f"Pinned {done} item(s) for offline use."
+                    if skipped:
+                        message += f" {skipped} incomplete. Check sync, connection and space, then retry."
+                else:
+                    message = f"Removed {done} pin(s)."
+                    if skipped:
+                        message += f" Skipped {skipped}. Parent pins still apply."
+            except (ValueError, TypeError, KeyError, RecursionError):
+                message = "Could not confirm the result. Check the mount and OneDrive status."
+            notify(key, message)
+
+        exchange("actions", mount, [action, paths], finished, 24 * 60 * 60 * 1000)
+
+    read_mounts(checked)
+
+
+class OneDriveStatus(GObject.GObject, Nautilus.InfoProvider, Nautilus.ColumnProvider,
+                     Nautilus.MenuProvider):
     def __init__(self):
         super().__init__()
         self.files = {}
@@ -175,6 +333,65 @@ class OneDriveStatus(GObject.GObject, Nautilus.InfoProvider, Nautilus.ColumnProv
             name="OneDriveFuse::status", attribute=ATTRIBUTE, label="OneDrive",
             description="Local availability and pending OneDrive changes",
         )]
+
+    def get_file_items(self, files):
+        if not files or len(files) > 256:
+            return []
+        mount = None
+        selection, pinned, conflicts = [], [], []
+        can_pin = can_free = False
+        for file in files:
+            if file.get_uri_scheme() != "file":
+                return []
+            path = file.get_location().get_path()
+            if not path:
+                return []
+            directory, name = os.path.split(path)
+            current = self.cache.get(directory)
+            if not current or len(current) != 4 or (mount and current[0] != mount):
+                return []
+            mount, _, badges, hints = current
+            if hints.get("local", True) or badges.get(name) == "local":
+                return []
+            relative = hints.get("directory")
+            if not isinstance(relative, str) or not name:
+                return []
+            entry = (path, os.path.join(relative, name))
+            selection.append(entry)
+            state = badges.get(name)
+            protected = state in ("conflict", "pending", "editing", "interrupted")
+            if not protected and (state != "pinned" or file.is_directory()):
+                can_pin = True
+            if name in hints.get("pins", []):
+                pinned.append(entry)
+            elif not hints.get("inherited") and (not protected or file.is_directory()):
+                can_free = True
+            if state == "conflict":
+                conflicts.append(entry)
+
+        menu = Nautilus.Menu.new()
+
+        def add(action, label, tip, entries):
+            item = Nautilus.MenuItem.new("OneDriveFuse::" + action, label, tip, None)
+            item.connect("activate", activate, action, mount, entries)
+            menu.append_item(item)
+
+        online = not hints.get("offline", True)
+        if online and conflicts:
+            add("review", "Resolve conflicts…", "Review conflicts in the selection", conflicts)
+        if online and can_pin:
+            add("pin", "Always keep on this device", "Download and protect a snapshot", selection)
+        if pinned:
+            add("unpin", "Unpin", "Remove explicit pins from the selection", pinned)
+        if online and can_free:
+            add("free", "Free up space", "Remove only verified, unpinned local copies", selection)
+        if online and len(selection) == 1:
+            add("view", "View online", "Open the OneDrive web page in your browser", selection)
+        if not menu.get_items():
+            return []
+        root = Nautilus.MenuItem.new("OneDriveFuse::menu", "OneDrive", None, None)
+        root.set_submenu(menu)
+        return [root]
 
     def update_file_info(self, file):
         if file.get_uri_scheme() != "file":
@@ -255,6 +472,8 @@ class OneDriveStatus(GObject.GObject, Nautilus.InfoProvider, Nautilus.ColumnProv
             return
         before = old[2] if old else {}
         after = current[2] if current else {}
+        if (old and old[3:]) != (current and current[3:]) or before != after:
+            self.emit_items_updated_signal()
         for name, ref in list(files.items()):
             if before.get(name) == after.get(name):
                 continue

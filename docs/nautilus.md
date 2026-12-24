@@ -1,8 +1,9 @@
-# OneDrive status in Nautilus
+# OneDrive status and actions in Nautilus
 
 **Available in development builds after v0.1.0.** GNOME Files (Nautilus)
 can show emblems beside files in grid and list views. In list view, open
 the column chooser and enable **OneDrive** to see the status in words.
+Right-click a file or folder for the **OneDrive** menu.
 
 ## Enable the extension
 
@@ -18,8 +19,14 @@ emblems system-wide. From a source checkout, run this in the repository
 root as your desktop user:
 
 ```sh
+cargo build --locked
+cargo build --locked --manifest-path gui/Cargo.toml
 sh nautilus/install.sh
 ```
+
+The second build provides the [GTK conflict dialog](../gui/README.md).
+The installer copies the debug tray executable to the user's
+`nautilus-python` directory when available. The other actions work without it.
 
 For a tar archive, run these commands from the extracted directory instead:
 
@@ -29,6 +36,7 @@ icons=icons/hicolor/scalable/emblems
 ext=nautilus-python/extensions
 install -Dm644 -t "$data/$icons" share/$icons/onedrive-fuse-*.svg
 install -Dm644 -t "$data/$ext" share/$ext/onedrive_fuse.py
+install -Dm755 bin/onedrive-fuse-tray "$data/nautilus-python/onedrive-fuse-tray"
 ```
 
 Use a matching mount binary. If you run a login service, [update its
@@ -36,6 +44,34 @@ executable](profiles.md#upgrade-an-installed-service). Wait for file
 operations to finish, run `nautilus -q` to close Files, then reopen it.
 The tray is optional. A user-installed extension takes precedence over
 the packaged version; remove the user copy when switching to a package.
+
+## Right-click menu
+
+Select up to 256 files or folders on one mount, then right-click and choose
+**OneDrive**. Actions appear once Files receives local status. A mixed
+selection across mounts or including local-only items has no menu. Longer
+selections can hit a 32 KiB message limit; select the parent folder instead.
+
+| Action | What happens |
+| --- | --- |
+| Always keep on this device | Download and pin the current snapshot, including nested files. Repeat on a folder to pick up cloud changes or finish an interrupted pin. |
+| Unpin | Remove the explicit pins you selected. A parent pin still protects its children. Unpinned data is eligible for normal cache eviction. |
+| Free up space | Verify the saved versions online, then discard eligible local file data and partial ranges. This leaves cloud files, directory listings and GNOME thumbnails in place. |
+| View online | Open the current OneDrive or SharePoint item at this path in the default browser. Select one item. No sharing link is created. |
+| Resolve conflicts… | Review conflicts in the selected files or folders. **Apply to all** covers only the remaining files in that review. Requires an online write-back mount and the matching GTK executable. |
+
+**Free up space** checks the current online item ID, eTag and size for
+each file. It skips open files, pending edits and moves, conflicts, pins,
+and anything missing, changed or unverifiable online. A folder can contain
+both eligible and protected files. Notifications report the amount freed
+and skipped items. Close open files, wait for sync and retry if necessary.
+To free a pinned file, first **Unpin** it at the pin's origin.
+
+Downloads and verification run in the background. Pinned data can exceed
+the cache limit. Check **Pinned offline** or `onedrive-fuse cache stats`
+before disconnecting. Offline mounts only offer **Unpin** for explicit pins.
+Use [conflict review](recovery.md#review-file-conflicts) to compare versions.
+If the new name after **Keep both** hasn't appeared, press **F5**.
 
 ## Read the emblems
 
@@ -68,8 +104,8 @@ The extension batches new entries for 16 ms and checks for changes every
 they appear and how much the icons are dimmed. Badges use
 [local status only](adr/0001-nautilus-status.md). Nautilus itself can
 list folders for item counts and read files for previews, changing a
-cloud to a partial circle or check. Pinning and clearing space still use the
-[cache commands](cache.md); this extension has no write actions.
+cloud to a partial circle or check. Only an explicit
+[menu action](adr/0006-nautilus-actions.md) requests changes from the mount.
 
 ## Why badges can appear late
 
@@ -101,4 +137,4 @@ download the next time Files needs a preview.
 
 Even with a cached thumbnail or previews disabled, Files can read the
 start of a file to identify its type. This can leave a partial badge.
-See the [preview measurements and proposed cache policy](adr/0004-free-space-previews.md).
+See the [preview measurements and cache policy](adr/0004-free-space-previews.md).

@@ -48,6 +48,12 @@ fn main() -> gtk::glib::ExitCode {
     let mut args = std::env::args().skip(1);
     let show = match (args.next().as_deref(), args.next()) {
         (None, _) => false,
+        (Some("--review-selection"), None) => {
+            return match conflicts::selection() {
+                Ok(()) => gtk::glib::ExitCode::SUCCESS,
+                Err(_) => gtk::glib::ExitCode::FAILURE,
+            };
+        }
         (Some("--show"), None) => true,
         (Some("--help" | "-h"), None) => {
             println!("{USAGE}");

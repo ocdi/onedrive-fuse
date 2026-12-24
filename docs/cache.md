@@ -11,13 +11,17 @@ The examples use the default profile. For a named profile, include
 
 Run `onedrive-fuse cache stats` at any time to see cached full files and
 byte ranges, visited directories, available staging space, pins and
-local-only paths. To reclaim space, **unmount first**, then run:
+local-only paths. While mounted, use [OneDrive → Free up space](nautilus.md#right-click-menu)
+to check selected versions online before releasing local copies.
+
+For a whole-cache cleanup, **unmount first**, then run:
 
 ```sh
 onedrive-fuse cache clear
 ```
 
-This removes clean, unpinned content. It preserves directory metadata,
+This command and automatic eviction rely on the local journal without a
+fresh online check. The command removes clean, unpinned content. It preserves directory metadata,
 pinned files, unsynced changes, cached data for pending moves and local-only
 directories. A [move conflict](recovery.md#review-file-conflicts) can require
 space for a full copy even when the clean cache limit is zero.
@@ -37,8 +41,9 @@ hold your only copy of unsynced edits or local-only files.
 
 ## Pin files for offline use
 
-While online, stop the mount and resolve outstanding edits in the target
-tree. Paths start at the mounted folder. To prepare `/Documents`:
+Use **OneDrive → Always keep on this device** in Nautilus while mounted.
+For the CLI, stop the mount and resolve outstanding edits in the target
+tree. Paths start at the mounted folder. To prepare `/Documents` while online:
 
 ```sh
 onedrive-fuse cache pin /Documents

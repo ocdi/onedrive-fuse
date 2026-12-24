@@ -39,6 +39,13 @@ first. In **OneDrive Activity**, click the notification or choose **Review
 conflicts** on the affected profile. Review compares your incoming copy
 with the current OneDrive listing.
 
+In [Nautilus](nautilus.md#right-click-menu), right-click a file or folder
+marked **Conflict** and choose **OneDrive → Resolve conflicts…**. This
+limits the review to that selection, including conflicts below selected
+folders. A move may appear through its source or destination folder.
+Starting another review on the same mount replaces the previous tickets;
+reopen the review if your choices are reported as skipped.
+
 - **Keep both** uses a free name such as `notes (2).txt`. The original
   destination stays untouched. A new collision stops the operation again.
 - **Overwrite** replaces the displayed OneDrive version. Check the paths
