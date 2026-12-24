@@ -14,7 +14,10 @@ use std::{
     collections::{HashMap, HashSet},
     fs::{self, File},
     io::{self, Read, Write},
-    os::unix::{fs::FileTypeExt, net::UnixListener},
+    os::unix::{
+        fs::{FileTypeExt, MetadataExt},
+        net::UnixListener,
+    },
     path::Path,
     sync::{Arc, OnceLock, mpsc},
     thread,
@@ -96,10 +99,24 @@ impl Server {
                                 review.load(&roots)
                             }
                             Request::Apply { tickets, choice } => {
+                                if choice == Choice::OverwriteLocal {
+                                    let mut restored = 0;
+                                    for ticket in &tickets {
+                                        if let Some(job) = review.tickets.remove(ticket)
+                                            && review.restore(job).is_ok()
+                                        {
+                                            restored += 1;
+                                        }
+                                    }
+                                    return Ok(Reply::Restored {
+                                        restored,
+                                        skipped: tickets.len() - restored,
+                                    });
+                                }
                                 let mut queued = 0;
                                 for ticket in &tickets {
                                     if let Some(job) = review.tickets.remove(ticket)
-                                        && let Ok(path) = review.apply(job, choice)
+                                        && let Ok(path) = review.queue(job, choice)
                                     {
                                         schedule(&path);
                                         queued += 1;
@@ -150,7 +167,8 @@ struct Review {
 struct Job {
     path: String,
     alternative: String,
-    target: Option<Version>,
+    target: Option<Item>,
+    edit: Option<(String, fs::Metadata)>,
     moving: Option<Version>,
 }
 
@@ -192,8 +210,8 @@ impl Review {
                 continue;
             }
             if file.state == "conflict" {
-                let size = cache.blobs.join(file.blob).metadata()?.len();
-                entries.push((file.path, size, None));
+                let meta = cache.blobs.join(&file.blob).metadata()?;
+                entries.push((file.path, meta.len(), Some((file.blob, meta)), None));
             } else if file.state == "interrupted" {
                 manual += 1;
             }
@@ -210,7 +228,12 @@ impl Review {
             )?;
             let item: Item = serde_json::from_slice(&bytes)?;
             let version = item.version.context("Missing move version")?;
-            entries.push((job.path, item.size, Some((job.source, version, parent))));
+            entries.push((
+                job.path,
+                item.size,
+                None,
+                Some((job.source, version, parent)),
+            ));
         }
         let nonce: String =
             cache
@@ -220,7 +243,7 @@ impl Review {
         let mut files = Vec::new();
         let mut directories = HashMap::new();
         let mut reserved = HashMap::<String, HashSet<String>>::new();
-        for (path, size, origin) in entries {
+        for (path, size, edit, origin) in entries {
             let (parent, name) = split(&path);
             let mut source = None;
             let mut moving = None;
@@ -291,6 +314,7 @@ impl Review {
                 source,
                 alternative: cache.relative(&alternative)?.into(),
                 overwrite_size: target.map(|i| i.size),
+                can_overwrite_local: edit.is_some() && target.is_some(),
             });
             self.tickets.insert(
                 ticket,
@@ -298,7 +322,8 @@ impl Review {
                     path,
                     alternative,
                     moving,
-                    target: target.and_then(|i| i.version.clone()),
+                    target: target.cloned(),
+                    edit,
                 },
             );
         }
@@ -331,14 +356,88 @@ impl Review {
         Ok(dirs[dir].as_ref())
     }
 
-    fn apply(&self, job: Job, choice: Choice) -> Result<String> {
+    /// A download replaces a closed file's journal overlay. It never enters
+    /// the upload queue or changes either side of a pending move.
+    fn restore(&self, job: Job) -> Result<()> {
+        let cache = &self.cache;
+        let path = &job.path;
+        let (dir, name) = split(path);
+        let (blob, reviewed) = job.edit.context("Not a file edit")?;
+        let item = job.target.context("No online file")?;
+        let (node, parent) = {
+            let _names = self.namespace.read();
+            let mut index = self.index.lock();
+            let node = index.register(path.clone());
+            ensure!(
+                node.live.try_lock().is_some_and(|live| live.is_none()),
+                "File open"
+            );
+            (node, index.register(dir.into()))
+        };
+        // The backend verifies the path and version after transferring the
+        // bytes. Stage and sync the entire file without holding FUSE locks.
+        cache.download_capacity(item.size)?;
+        let previous = cache.snapshot(dir)?;
+        let staged = cache.stage(&*self.drive, path, Some(&item), false)?;
+        {
+            let _names = self.namespace.read();
+            ensure!(
+                self.index
+                    .lock()
+                    .paths
+                    .get(path)
+                    .is_some_and(|n| Arc::ptr_eq(n, &node)),
+                "File moved"
+            );
+            let live = node.live.try_lock().context("Busy")?;
+            ensure!(
+                live.is_none() && !cache.local_only(path)? && cache.move_view(path)?.is_none(),
+                "File in use"
+            );
+            let mut listing = parent.listing.try_lock().context("Listing busy")?;
+            // A delta invalidation or another directory refresh may have
+            // arrived while the verified bytes were being flushed to disk.
+            ensure!(cache.snapshot(dir)? == previous, "Listing changed");
+            let current = cache.blobs.join(&blob).metadata()?;
+            ensure!(
+                current.ino() == reviewed.ino()
+                    && current.len() == reviewed.len()
+                    && current.ctime() == reviewed.ctime()
+                    && current.ctime_nsec() == reviewed.ctime_nsec(),
+                "Local edit changed"
+            );
+            cache.replace_conflict(path, &blob, &item, staged)?;
+            if let Some((_, entries)) = listing.as_mut() {
+                entries.insert(name.into(), item);
+            }
+        }
+        if let Some(notify) = self.notifier.get() {
+            let _ = notify.inval_entry(parent.ino, std::ffi::OsStr::new(name));
+            let _ = notify.inval_inode(node.ino, 0, 0);
+        }
+        event!("conflict resolved with online copy");
+        if cache.evict().is_err() {
+            event!("cache eviction failed after local replacement");
+        }
+        Ok(())
+    }
+
+    fn queue(&self, job: Job, choice: Choice) -> Result<String> {
         let names = self.namespace.write();
         let cache = &self.cache;
         let path = &job.path;
         let (dir, _) = split(path);
         let (dest, target) = match choice {
-            Choice::Overwrite => (path, Some(job.target.context("No safe target")?)),
+            Choice::Overwrite => (
+                path,
+                Some(
+                    job.target
+                        .and_then(|i| i.version)
+                        .context("No safe target")?,
+                ),
+            ),
             Choice::KeepBoth => (&job.alternative, None),
+            Choice::OverwriteLocal => anyhow::bail!("Local replacement cannot be uploaded"),
         };
         let mut index = self.index.lock();
         for key in [path, dest] {

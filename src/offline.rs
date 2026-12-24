@@ -54,7 +54,7 @@ impl Cache {
                     "Resolve outstanding edits before pinning"
                 );
                 if self.cached(name, Some(item), false)?.is_none() {
-                    self.pin_capacity(item.size)?;
+                    self.download_capacity(item.size)?;
                     self.acquire(drive, name, Some(item), false, false)?;
                 }
                 self.release(name)
@@ -62,10 +62,10 @@ impl Cache {
         )
     }
 
-    pub(crate) fn pin_capacity(&self, size: u64) -> Result<()> {
+    pub(crate) fn download_capacity(&self, size: u64) -> Result<()> {
         ensure!(
             space(&self.blobs)?.1 >= size.saturating_add(1024 * 1024),
-            "Insufficient local space. Pin is incomplete."
+            "Insufficient local space for download."
         );
         Ok(())
     }

@@ -112,15 +112,19 @@ enum Command {
         /// Mount-relative path shown by status (the destination for a move).
         path: String,
         /// Create a numbered sibling, leaving the other version untouched.
+        #[arg(long, required_unless_present_any = ["overwrite", "overwrite_local"],
+            conflicts_with_all = ["overwrite", "overwrite_local"])]
+        keep_both: bool,
+        /// Replace the current OneDrive version with your local file.
         #[arg(
             long,
-            required_unless_present = "overwrite",
-            conflicts_with = "overwrite"
+            visible_alias = "overwrite-online",
+            conflicts_with = "overwrite_local"
         )]
-        keep_both: bool,
-        /// Replace only the version currently at this path.
-        #[arg(long)]
         overwrite: bool,
+        /// Discard the unsynced local edit and download the current OneDrive file.
+        #[arg(long)]
+        overwrite_local: bool,
     },
     /// Remove this profile's saved read and write credentials (unmount first).
     Logout,
@@ -323,7 +327,10 @@ fn main() -> Result<()> {
     )?;
     let state = state_path(cli.state.or_else(|| settings.state.clone()), profile)?;
     if let Command::Resolve {
-        path, overwrite, ..
+        path,
+        overwrite,
+        overwrite_local,
+        ..
     } = cli.command
     {
         use onedrive_fuse::conflict_protocol::{Choice, Reply, Request, send};
@@ -334,7 +341,13 @@ fn main() -> Result<()> {
             .into_iter()
             .find(|file| file.path == path)
             .context("No resolvable conflict at this path. Check status and the recovery guide.")?;
-        let (choice, dest) = if overwrite {
+        let (choice, dest) = if overwrite_local {
+            ensure!(
+                file.can_overwrite_local,
+                "No verified OneDrive file for this edit, or the mount needs updating"
+            );
+            (Choice::OverwriteLocal, path)
+        } else if overwrite {
             ensure!(file.overwrite_size.is_some(), "No safe overwrite target");
             (Choice::Overwrite, path)
         } else {
@@ -347,6 +360,20 @@ fn main() -> Result<()> {
                 choice,
             },
         )?;
+        if overwrite_local {
+            ensure!(
+                matches!(
+                    reply,
+                    Reply::Restored {
+                        restored: 1,
+                        skipped: 0
+                    }
+                ),
+                "Could not replace the local file. Close it, check connectivity and disk space, then review again."
+            );
+            println!("Replaced {dest:?} locally. OneDrive was unchanged.");
+            return Ok(());
+        }
         ensure!(
             matches!(
                 reply,

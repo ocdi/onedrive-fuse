@@ -426,6 +426,21 @@ fn review_is_scoped_to_current_conflicts_and_overwrite_checks_the_reviewed_versi
     let files = review()?;
     assert_eq!(files.len(), 2);
     assert!(files.iter().all(|file| file.overwrite_size == Some(6)));
+    assert!(files.iter().all(|file| !file.can_overwrite_local));
+    assert!(matches!(
+        send(
+            &state,
+            &Request::Apply {
+                tickets: files.into_iter().map(|file| file.ticket).collect(),
+                choice: Choice::OverwriteLocal,
+            }
+        )?,
+        Reply::Restored {
+            restored: 0,
+            skipped: 2
+        }
+    ));
+    let files = review()?;
     fs::write(remote.join("to/b.txt"), "newer")?;
     collide("c.txt")?;
     wait_status(root, "move-conflict", 3)?;
@@ -519,6 +534,97 @@ fn missing_source_folder_and_busy_file_do_not_block_other_conflicts() -> Result<
     assert_eq!(fs::read(remote.join("to/busy"))?, b"theirs");
     assert_eq!(fs::read(m.join("to/lost"))?, b"ours");
     assert_eq!(fs::read(remote.join("to/lost"))?, b"theirs");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires /dev/fuse and fusermount3"]
+fn overwrite_local_rechecks_both_copies_and_never_uploads() -> Result<()> {
+    use onedrive_fuse::conflict_protocol::{Choice, Reply, Request, send};
+    use serde_json::json;
+    let tmp = write_back_fixture()?;
+    let root = tmp.path();
+    let state = root.join("state");
+    let remote = root.join("remote");
+    let m = root.join("mnt");
+    let session = start_cached(root)?;
+    assert_eq!(
+        desktop(&m, "actions", json!(["pin", ["/notes"]]))?["done"],
+        1
+    );
+    for name in ["notes", "busy", "gone", "stale", "other"] {
+        fs::write(m.join(name), "unsynced edit")?;
+        fs::write(remote.join(name), "online")?;
+    }
+    wait_status(root, "conflict", 5)?;
+    let Reply::Review { files, manual: 0 } = send(
+        &state,
+        &Request::ReviewSelection(
+            ["notes", "busy", "gone", "stale"]
+                .map(|n| format!("/{n}"))
+                .to_vec(),
+        ),
+    )?
+    else {
+        anyhow::bail!("Missing review")
+    };
+    assert_eq!(files.len(), 4);
+    assert!(files.iter().all(|f| f.can_overwrite_local));
+    let held = File::open(m.join("busy"))?;
+    fs::remove_file(remote.join("gone"))?;
+    fs::write(remote.join("stale"), "new version")?;
+    let apply = Request::Apply {
+        tickets: files.into_iter().map(|f| f.ticket).collect(),
+        choice: Choice::OverwriteLocal,
+    };
+    assert!(matches!(
+        send(&state, &apply)?,
+        Reply::Restored {
+            restored: 1,
+            skipped: 3
+        }
+    ));
+    drop(held);
+    assert!(matches!(
+        send(&state, &apply)?,
+        Reply::Restored {
+            restored: 0,
+            skipped: 4
+        }
+    ));
+    assert_eq!(fs::metadata(m.join("notes"))?.len(), 6);
+    assert_eq!(fs::read(m.join("notes"))?, b"online");
+    assert_eq!(fs::read(remote.join("notes"))?, b"online");
+    assert_eq!(
+        desktop(&m, "status", json!(["/", null]))?[1]["notes"],
+        "pinned"
+    );
+    for name in ["busy", "gone", "stale", "other"] {
+        assert_eq!(fs::read(m.join(name))?, b"unsynced edit");
+    }
+    assert!(!remote.join("gone").exists());
+    let resolve = |path: &str| {
+        client(root)
+            .arg("--state")
+            .arg(&state)
+            .args(["resolve", path, "--overwrite-local"])
+            .output()
+    };
+    assert!(!resolve("/gone")?.status.success());
+    assert!(resolve("/stale")?.status.success());
+    assert_eq!(fs::read(m.join("stale"))?, b"new version");
+    wait_status(root, "conflict", 3)?;
+    drop(session);
+    let mut cmd = client(root);
+    cmd.arg("--state")
+        .arg(&state)
+        .arg("mount")
+        .arg(&m)
+        .arg("--offline");
+    let _offline = start_command(cmd, m.clone())?;
+    assert_eq!(fs::read(m.join("notes"))?, b"online");
+    assert_eq!(fs::read(m.join("gone"))?, b"unsynced edit");
+    assert!(!fs::read_to_string(root.join("events.log"))?.contains("upload committed"));
     Ok(())
 }
 

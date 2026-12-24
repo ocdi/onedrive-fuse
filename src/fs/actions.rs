@@ -203,7 +203,7 @@ impl Actions {
                     return self.cache.release_handle(path);
                 }
             }
-            self.cache.pin_capacity(item.size)?;
+            self.cache.download_capacity(item.size)?;
             staged = Some(self.cache.stage(&*self.drive, path, Some(item), false)?);
         }
     }

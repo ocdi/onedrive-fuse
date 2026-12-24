@@ -702,6 +702,57 @@ impl Cache {
         Ok(file)
     }
 
+    /// Publish a verified staged download and clear exactly the reviewed
+    /// conflict in one transaction. Never unlink the only local edit until
+    /// both the replacement blob and the new journal row are durable.
+    pub(crate) fn replace_conflict(
+        &self,
+        path: &str,
+        old: &str,
+        item: &Item,
+        staged: NamedTempFile,
+    ) -> Result<()> {
+        let v = item.version.as_ref().context("Missing online version")?;
+        ensure!(
+            !item.folder
+                && !v.id.is_empty()
+                && !v.etag.is_empty()
+                && staged.as_file().metadata()?.len() == item.size,
+            "Unverified file"
+        );
+        let new = staged.path().file_name().unwrap().to_str().unwrap();
+        let mut db = self.db.lock();
+        let tx = db.transaction()?;
+        let changed = tx.execute(
+            "UPDATE files SET blob=?,id=?,etag=?,size=?,touched=?,state='clean'
+             WHERE path=? AND state='conflict' AND blob=? AND pinned=0",
+            params![
+                new,
+                v.id,
+                v.etag,
+                i64::try_from(item.size)?,
+                now(),
+                path,
+                old
+            ],
+        )?;
+        ensure!(changed == 1, "Conflict changed or still open");
+        let ranges = tx
+            .prepare("DELETE FROM ranges WHERE path=? RETURNING blob")?
+            .query_map([path], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Self::store_member(&tx, path, item)?;
+        staged.keep()?;
+        tx.commit()?;
+        drop(db);
+        for blob in std::iter::once(old).chain(ranges.iter().map(String::as_str)) {
+            if fs::remove_file(self.blobs.join(blob)).is_err() {
+                event!("could not remove superseded cache blob");
+            }
+        }
+        Ok(())
+    }
+
     fn clear_ranges(&self, db: &Connection, path: &str) -> Result<()> {
         let mut stmt = db.prepare("SELECT blob FROM ranges WHERE path=?")?;
         for name in stmt.query_map([path], |row| row.get::<_, String>(0))? {
@@ -1046,6 +1097,57 @@ impl Cache {
             total -= size;
             event!("cache evicted bytes={size}");
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::drive::Local;
+
+    #[test]
+    fn local_overwrite_keeps_the_edit_on_wrong_blob_short_download_or_rollback() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let drive = Local(tmp.path().join("remote"));
+        fs::create_dir(&drive.0)?;
+        fs::write(drive.0.join("a"), b"online")?;
+        let cache = Cache::open(&tmp.path().join("state"), 1024)?;
+        cache.bind(&drive)?;
+        let listing = drive.list("/")?;
+        cache.store_directory("/", &listing)?;
+        let item = &listing["a"];
+        let file = cache.acquire(&drive, "/a", Some(item), true, true)?;
+        file.write_all_at(b"unsynced", 0)?;
+        drop(file);
+        cache.release("/a")?;
+        cache.mark("/a", "conflict")?;
+        let old = &cache.pending()?[0].blob;
+        let stage = || cache.stage(&drive, "/a", Some(item), false);
+        assert!(
+            cache
+                .replace_conflict("/a", "different", item, stage()?)
+                .is_err()
+        );
+        let short = stage()?;
+        short.as_file().set_len(2)?;
+        assert!(cache.replace_conflict("/a", old, item, short).is_err());
+        cache.db.lock().execute_batch(
+            "CREATE TRIGGER reject_snapshot BEFORE UPDATE ON directories
+             BEGIN SELECT RAISE(ABORT,'snapshot failed'); END;",
+        )?;
+        assert!(cache.replace_conflict("/a", old, item, stage()?).is_err());
+        assert_eq!(cache.pending()?[0].state, "conflict");
+        assert_eq!(fs::read(cache.blobs.join(old))?, b"unsynced");
+        assert_eq!(cache.blobs.read_dir()?.count(), 1);
+        cache
+            .db
+            .lock()
+            .execute_batch("DROP TRIGGER reject_snapshot")?;
+        cache.replace_conflict("/a", old, item, stage()?)?;
+        assert!(cache.pending()?.is_empty());
+        assert!(!cache.blobs.join(old).exists());
+        assert_eq!(cache.blobs.read_dir()?.count(), 1);
         Ok(())
     }
 }

@@ -18,7 +18,9 @@ use std::{
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
 pub enum Choice {
     KeepBoth,
+    // Keep the original wire name for older clients.
     Overwrite,
+    OverwriteLocal,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -39,12 +41,16 @@ pub struct Conflict {
     pub size: u64,
     pub alternative: String,
     pub overwrite_size: Option<u64>,
+    // Older mounts can only queue uploads.
+    #[serde(default)]
+    pub can_overwrite_local: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 pub enum Reply {
     Review { files: Vec<Conflict>, manual: usize },
     Applied { queued: usize, skipped: usize },
+    Restored { restored: usize, skipped: usize },
     Failed,
 }
 
@@ -70,7 +76,18 @@ pub fn exchange(mut stream: UnixStream, request: &Request) -> Result<Reply> {
         "Unexpected mount owner"
     );
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
-    stream.set_read_timeout(Some(Duration::from_secs(90)))?;
+    // A local overwrite downloads the reviewed copies before replying.
+    // Let the mount's transfer timeouts govern this operation so the UI
+    // doesn't report failure while a replacement can still commit.
+    if !matches!(
+        request,
+        Request::Apply {
+            choice: Choice::OverwriteLocal,
+            ..
+        }
+    ) {
+        stream.set_read_timeout(Some(Duration::from_secs(90)))?;
+    }
     stream.write_all(&serde_json::to_vec(request)?)?;
     stream.shutdown(Shutdown::Write)?;
     let mut bytes = Vec::new();
