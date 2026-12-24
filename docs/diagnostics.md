@@ -175,6 +175,7 @@ first. `authorization_pending` is expected while you complete device sign-in.
 
 | Message | Action |
 | --- | --- |
+| Browser says `invalid_request` and asks for `redirect_uri` after entering a device code | Select **Back**, then **Sign in** to get a fresh code. Open the exact page shown beside it, in a private browser window if needed. For a personal account on `common`, the wizard also offers `www.microsoft.com/link` when Microsoft returns the general device page. Device-code sign-in needs no redirect URI. |
 | Tenant does not have a SPO license | Graph looked for a work OneDrive without SharePoint Online. For a personal account, use a registration that accepts personal accounts and try tenant `consumers`. |
 | `AADSTS50059` or `AADSTS50194` | A single-tenant app needs its Directory (tenant) ID. |
 | `AADSTS700016` | Check the Application (client) ID and supported account types. |

@@ -106,7 +106,7 @@ impl Form {
             "Use an app with public client flows enabled. Never enter a client secret.",
         ));
         app.append(&link);
-        let tenant = entry("common, organizations or a directory ID");
+        let tenant = entry("common, consumers, organizations or a directory ID");
         tenant.set_text(&std::env::var("ONEDRIVE_TENANT").unwrap_or_else(|_| "common".into()));
         let mode = DropDown::from_strings(&ACCESS);
         account.append(&field("File access", &mode));
@@ -337,6 +337,10 @@ impl Form {
             .set_text(o.mountpoint.to_str().unwrap_or_default());
         self.login.set_active(o.login || install);
         self.login.set_sensitive(!managed);
+    }
+
+    pub fn mixed_onedrive(&self) -> bool {
+        self.kind.selected() != 2 && self.tenant.text().trim().eq_ignore_ascii_case("common")
     }
 
     pub fn account(&self, local: bool) -> Result<Account> {

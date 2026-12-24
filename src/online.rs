@@ -1,5 +1,20 @@
 //! Browser links are separate from Graph API endpoints and signed download URLs.
 //! Check both the Graph response and the private cache before opening a link.
+pub const PERSONAL_LOGIN: &str = "https://www.microsoft.com/link";
+
+// The verification page belongs to the specific device-code challenge.
+// Never open arbitrary response URLs or put the user's code in the browser URL.
+pub fn device_login_url(value: &str) -> Option<&'static str> {
+    match value.strip_suffix('/').unwrap_or(value) {
+        PERSONAL_LOGIN | "https://microsoft.com/link" => Some(PERSONAL_LOGIN),
+        "https://microsoft.com/devicelogin" | "https://www.microsoft.com/devicelogin" => {
+            Some("https://microsoft.com/devicelogin")
+        }
+        "https://login.microsoft.com/device" => Some("https://login.microsoft.com/device"),
+        _ => None,
+    }
+}
+
 pub fn browser_url(value: &str) -> bool {
     if value.len() > 8192
         || value.contains(['\\', '#'])
@@ -49,6 +64,33 @@ pub fn browser_url(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn device_pages_are_exact_https_destinations_without_parameters() {
+        for url in [
+            PERSONAL_LOGIN,
+            "https://microsoft.com/devicelogin",
+            "https://login.microsoft.com/device",
+        ] {
+            assert_eq!(device_login_url(url), Some(url));
+            assert!(!browser_url(url));
+        }
+        assert_eq!(
+            device_login_url("https://microsoft.com/link/"),
+            Some(PERSONAL_LOGIN)
+        );
+        for url in [
+            "http://www.microsoft.com/link",
+            "https://www.microsoft.com.evil.example/link",
+            "https://www.microsoft.com@evil.example/link",
+            "https://www.microsoft.com/link?otc=secret",
+            "https://microsoft.com/devicelogin#secret",
+            "https://www.microsoft.com/link/other",
+            "file:///tmp/link",
+        ] {
+            assert_eq!(device_login_url(url), None);
+        }
+    }
 
     #[test]
     fn accepts_only_microsoft_browser_links_without_transfer_credentials() {

@@ -37,19 +37,38 @@ fn graph_url(url: &str) -> bool {
 struct DeviceCode {
     device_code: String,
     user_code: String,
+    verification_uri: Option<String>,
     message: String,
     interval: u64,
     expires_in: u64,
 }
 
-/// The desktop receives only the short code intended for the user. The
-/// device credential, OAuth responses and refresh tokens stay in this process.
+impl DeviceCode {
+    fn show(&self, sign_in: SignIn) -> Result<()> {
+        match sign_in {
+            SignIn::Desktop { prompt, .. } => {
+                let url = self.verification_uri.as_deref()
+                    .and_then(crate::online::device_login_url)
+                    .context("Microsoft did not return a supported device sign-in page. Try signing in from the terminal.")?;
+                prompt(&self.user_code, url)
+            }
+            SignIn::Terminal => {
+                eprintln!("{}", self.message);
+                Ok(())
+            }
+            SignIn::Unattended => unreachable!(),
+        }
+    }
+}
+
+/// The desktop receives only the short user code and approved verification
+/// page. Device credentials, OAuth responses and tokens stay in this process.
 #[derive(Clone, Copy)]
 pub enum SignIn {
     Unattended,
     Terminal,
     Desktop {
-        prompt: fn(&str) -> Result<()>,
+        prompt: fn(&str, &str) -> Result<()>,
         fresh: bool,
     },
 }
@@ -269,11 +288,7 @@ impl Auth {
             .send()?;
         let code: DeviceCode =
             serde_json::from_value(auth_response(response, "device code request", false)?)?;
-        match sign_in {
-            SignIn::Desktop { prompt, .. } => prompt(&code.user_code)?,
-            SignIn::Terminal => eprintln!("{}", code.message),
-            SignIn::Unattended => unreachable!(),
-        }
+        code.show(sign_in)?;
         let start = Instant::now();
         let mut interval = code.interval.max(1);
         while start.elapsed().as_secs() < code.expires_in {
@@ -1577,6 +1592,41 @@ mod tests {
         assert!(verify_range(StatusCode::OK, None, 64, 99, 100).is_err());
         assert!(verify_range(StatusCode::OK, None, 0, 35, 100).is_err());
         assert!(verify_range(StatusCode::OK, None, 0, 99, 100).is_ok());
+    }
+
+    #[test]
+    fn desktop_uses_the_verification_page_from_each_device_challenge() -> Result<()> {
+        let mut body = json!({
+            "device_code": "private-device-credential", "user_code": "TEST-CODE",
+            "verification_uri": "https://www.microsoft.com/link",
+            "message": "Terminal instructions", "interval": 5, "expires_in": 900,
+        });
+        let show = |body: &Value, prompt| -> Result<()> {
+            let code: DeviceCode = serde_json::from_value(body.clone())?;
+            code.show(SignIn::Desktop {
+                fresh: false,
+                prompt,
+            })
+        };
+        show(&body, |code, url| {
+            assert_eq!(code, "TEST-CODE");
+            assert_eq!(url, "https://www.microsoft.com/link");
+            Ok(())
+        })?;
+        body["verification_uri"] = json!("https://microsoft.com/devicelogin");
+        show(&body, |_, url| {
+            assert_eq!(url, "https://microsoft.com/devicelogin");
+            Ok(())
+        })?;
+        for uri in [
+            Value::Null,
+            json!("https://www.microsoft.com/link?token=private"),
+        ] {
+            body["verification_uri"] = uri;
+            let err = show(&body, |_, _| panic!("unexpected prompt")).unwrap_err();
+            assert!(!err.to_string().contains("private"));
+        }
+        Ok(())
     }
 
     #[test]

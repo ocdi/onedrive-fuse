@@ -62,6 +62,8 @@ pub enum Reply {
     },
     Code {
         code: String,
+        // Older clients sent only the user code.
+        verification_uri: Option<String>,
     },
     Libraries {
         names: Vec<String>,

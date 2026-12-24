@@ -61,8 +61,10 @@ uses your default web browser for Microsoft sign-in.
    and determines which permissions the browser will ask for.
    To [browse shared folder shortcuts](../docs/sharing.md), keep read-only
    access and select the experimental option before signing in.
-3. Select **Sign in**. Enter the short code on Microsoft's device login page
-   and complete sign-in in your browser. The wizard continues automatically.
+3. Select **Sign in**. Enter the short code on the Microsoft page the wizard
+   opens for this request. If the browser shows a [redirect error](../docs/diagnostics.md#microsoft-sign-in-errors)
+   for a personal account, check the **www.microsoft.com/link** option.
+   The wizard continues automatically after sign-in.
    Choose a document library if prompted. An existing profile can reuse its
    saved sign-in. To replace an expired sign-in, select **Sign in again**
    under **Sign-in options**.

@@ -5,6 +5,7 @@ mod form;
 use crate::{
     Action, Event, Sender,
     commands::Session,
+    online::{PERSONAL_LOGIN, device_login_url},
     preferences::Defaults,
     profiles::Snapshot,
     setup_protocol::{Reply, Request},
@@ -14,8 +15,6 @@ use anyhow::{Context, Result};
 use form::{Form, note, page};
 use gtk::prelude::*;
 use gtk::{Align, Box, Button, Label, Orientation, glib};
-
-const LOGIN_URL: &str = "https://microsoft.com/devicelogin";
 
 enum Input {
     Next,
@@ -51,6 +50,8 @@ struct Wizard {
     status: Label,
     spinner: gtk::Spinner,
     code: Label,
+    login: gtk::LinkButton,
+    personal: gtk::LinkButton,
     challenge: Box,
     library: gtk::DropDown,
     error: Label,
@@ -80,7 +81,7 @@ fn control(text: &str, tx: &Tx, input: fn() -> Input) -> Button {
 
 impl Wizard {
     fn new(
-        parent: &gtk::ApplicationWindow,
+        parent: &impl IsA<gtk::Window>,
         action: Action,
         state: &Snapshot,
         tx: Tx,
@@ -160,10 +161,13 @@ impl Wizard {
         copy.connect_clicked(move |button| button.clipboard().set_text(&text.text()));
         code_row.append(&copy);
         challenge.append(&code_row);
-        challenge.append(&gtk::LinkButton::with_label(
-            LOGIN_URL,
-            "Open microsoft.com/devicelogin",
-        ));
+        let login = gtk::LinkButton::builder().build();
+        challenge.append(&login);
+        let personal = gtk::LinkButton::with_label(
+            PERSONAL_LOGIN,
+            "Personal account? Try www.microsoft.com/link",
+        );
+        challenge.append(&personal);
         challenge.append(&note("Only use this code for the sign-in you just started. Return here when you finish in your browser."));
         let choice = page(&stack, "library");
         choice.append(&note("Select a document library from your SharePoint site. The profile will remember your selection."));
@@ -204,6 +208,8 @@ impl Wizard {
             status,
             spinner,
             code,
+            login,
+            personal,
             challenge,
             library,
             error,
@@ -347,6 +353,21 @@ impl Wizard {
         }
     }
 
+    fn show_code(&self, code: &str, uri: Option<&str>) -> Result<&'static str> {
+        let uri = uri.context("Update onedrive-fuse to match the tray and sign in again. The older client did not send the sign-in page.")?;
+        let url = device_login_url(uri).context("Unsupported Microsoft device sign-in page.")?;
+        self.login.set_uri(url);
+        self.login
+            .set_label(&format!("Open {}", url.trim_start_matches("https://")));
+        self.personal
+            .set_visible(self.form.mixed_onedrive() && url != PERSONAL_LOGIN);
+        self.status
+            .set_text("Waiting for you to finish in your browser…");
+        self.code.set_text(code);
+        self.challenge.set_visible(true);
+        Ok(url)
+    }
+
     fn message(&mut self, event: Reply) -> Result<()> {
         match event {
             Reply::Profile {
@@ -369,12 +390,12 @@ impl Wizard {
                     self.connect()?;
                 }
             }
-            Reply::Code { code } => {
-                self.status
-                    .set_text("Waiting for you to finish in your browser…");
-                self.code.set_text(&code);
-                self.challenge.set_visible(true);
-                gtk::show_uri(Some(&self.window), LOGIN_URL, 0);
+            Reply::Code {
+                code,
+                verification_uri,
+            } => {
+                let url = self.show_code(&code, verification_uri.as_deref())?;
+                gtk::show_uri(Some(&self.window), url, 0);
             }
             Reply::Libraries { names } => {
                 let items: Vec<_> = names.iter().map(String::as_str).collect();
@@ -552,4 +573,59 @@ pub fn open(
         }
     });
     window
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[gtk::test]
+    #[ignore = "needs a GTK display"]
+    fn editing_profile_uses_the_current_code_page_for_both_browser_and_button() {
+        let parent = gtk::Window::new();
+        let (tx, _) = async_channel::unbounded();
+        let mut wizard = Wizard::new(&parent, Action::Setup(None), &Snapshot::default(), tx, None);
+        wizard.window.present();
+        let profile = |tenant: &str, library: bool| {
+            serde_json::from_value::<Reply>(serde_json::json!({
+                "event":"profile", "library":library, "managed":true, "local":false,
+                "account":{"client_id":"00001111-aaaa-2222-bbbb-3333cccc4444","tenant":tenant,
+                    "mode":"write-back","remember":true,"fresh":false},
+                "options":{"folder":"/","mountpoint":"~/Drive","cache_mib":256,
+                    "mount":true,"login":true,"pin":false},
+            }))
+            .unwrap()
+        };
+        let device = "https://microsoft.com/devicelogin";
+        for (tenant, library, url, alternate) in [
+            ("common", false, PERSONAL_LOGIN, false),
+            ("common", false, device, true),
+            ("organizations", false, device, false),
+            ("common", true, device, false),
+            ("consumers", false, PERSONAL_LOGIN, false),
+        ] {
+            wizard.show(Step::Loading);
+            wizard.message(profile(tenant, library)).unwrap();
+            assert_eq!(wizard.form.account(false).unwrap().tenant, tenant);
+            wizard.show(Step::SigningIn);
+            let browser = wizard.show_code("TEST-CODE", Some(url)).unwrap();
+            assert_eq!(browser, url);
+            assert_eq!(wizard.login.uri(), browser);
+            assert!(wizard.login.label().unwrap().contains(&url[8..]));
+            assert_eq!(wizard.personal.is_visible(), alternate);
+            assert_eq!(wizard.personal.uri(), PERSONAL_LOGIN);
+            wizard.back();
+            assert_eq!(wizard.code.text(), "");
+            assert!(!wizard.challenge.is_visible());
+        }
+        assert!(
+            wizard
+                .show_code("TEST-CODE", Some("https://example.com/link"))
+                .is_err()
+        );
+        assert!(wizard.show_code("TEST-CODE", None).is_err());
+        assert!(!wizard.challenge.is_visible());
+        wizard.window.destroy();
+        parent.destroy();
+    }
 }

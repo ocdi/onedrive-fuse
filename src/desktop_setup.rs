@@ -91,9 +91,10 @@ fn sign_in(settings: &mut Settings, state: &Path, account: Account) -> Result<Op
             .remember
             .then_some(existing.as_deref().unwrap_or(state)),
         SignIn::Desktop {
-            prompt: |code| {
+            prompt: |code, url| {
                 reply(Reply::Code {
                     code: code.to_owned(),
+                    verification_uri: Some(url.to_owned()),
                 })
             },
             fresh: account.fresh || existing.is_none(),
