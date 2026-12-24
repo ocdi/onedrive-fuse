@@ -85,6 +85,7 @@ If the new name after **Keep both** hasn't appeared, press **F5**.
 | Question mark | Availability unknown / Pinned snapshot · contents unknown | The folder is known, but its full contents cannot be verified. |
 | Pencil | Editing | The mount has recorded a local edit. |
 | Circular arrow | Pending sync | A file, folder or move is waiting for confirmation, possibly offline. |
+| Orange padlock | Locked online | OneDrive refused an upload. Close the online document to release the lock. [Write-back retries automatically](filesystem.md#background-uploads). |
 | Red exclamation mark | Conflict / Interrupted edit | Check [recovery options](recovery.md) before editing further. |
 | Disk | Local only | This directory is excluded from OneDrive. |
 

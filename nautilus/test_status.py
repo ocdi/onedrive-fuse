@@ -86,7 +86,7 @@ class StatusTests(unittest.TestCase):
         provider = status.OneDriveStatus()
         hints = dict(directory="/docs", local=False, offline=False, pins=["pin"])
         provider.cache["/Work/docs"] = (("1", "0:1"), 1,
-                                        {"build": "local", "a": "conflict"}, hints)
+                                        {"build": "local", "a": "conflict", "sheet": "locked"}, hints)
         provider.cache["/Personal"] = (("2", "0:2"), 1, {}, hints)
 
         def menu(*names):
@@ -102,6 +102,7 @@ class StatusTests(unittest.TestCase):
         self.assertIn("Unpin", menu("pin"))
         self.assertNotIn("Free up space", menu("pin"))
         self.assertEqual(list(menu("a")), ["Resolve conflicts…", "View online"])
+        self.assertEqual(list(menu("sheet")), ["View online"])
         self.assertNotIn("View online", menu("a", "pin"))
         with patch.object(status, "activate") as act:
             menu("a", "pin")["Resolve conflicts…"].activate()
