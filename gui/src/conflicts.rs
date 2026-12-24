@@ -210,10 +210,14 @@ async fn review(
         dialog.run_future().await;
         return Ok(());
     }
+    let closing = text(&body, "", "dim-label");
     let all = gtk::CheckButton::new();
     body.append(&all);
-    dialog.add_button("Later", ResponseType::Cancel);
-    let skip = dialog.add_button("Skip", ResponseType::Reject);
+    dialog.add_button("Close review", ResponseType::Cancel);
+    let skip = dialog.add_button("Skip this file", ResponseType::Reject);
+    skip.set_tooltip_text(Some(
+        "Leave this conflict unresolved and review the next file.",
+    ));
     let overwrite = dialog.add_button("Overwrite…", ResponseType::Other(1));
     overwrite.add_css_class("destructive-action");
     dialog
@@ -232,6 +236,11 @@ async fn review(
             "Keep both saves your file as {}",
             path(&file.alternative)
         ));
+        closing.set_text(if remaining.len() == 1 {
+            "If you close now, this file stays unsynced until you resolve the conflict."
+        } else {
+            "If you close now, the remaining files stay unsynced until you resolve their conflicts."
+        });
         skip.set_visible(remaining.len() > 1);
         all.set_visible(remaining.len() > 1);
         all.set_active(false);
@@ -424,7 +433,7 @@ mod tests {
         let dir = File::open(tmp.path()).unwrap();
         let listener = UnixListener::bind(crate::conflict_protocol::socket(&dir)).unwrap();
         let server = std::thread::spawn(move || {
-            for n in 0..4 {
+            for n in 0..5 {
                 let (mut stream, _) = listener.accept().unwrap();
                 let mut bytes = Vec::new();
                 stream.read_to_end(&mut bytes).unwrap();
@@ -433,7 +442,11 @@ mod tests {
                     assert!(matches!(request, Request::Review));
                     let files = ["a", "b", "c"]
                         .into_iter()
-                        .take(if n == 0 { 2 } else { 3 })
+                        .take(match n {
+                            0 => 2,
+                            4 => 1,
+                            _ => 3,
+                        })
                         .map(|id| Conflict {
                             ticket: id.into(),
                             path: format!("/{id}"),
@@ -507,6 +520,24 @@ mod tests {
         confirmation().unwrap().response(ResponseType::Accept);
         until(|| !dialog.is_visible()).await;
         assert!(matches!(rx.try_recv(), Ok(Event::Action(Action::Refresh))));
+
+        let (dialog, all) = controls().await;
+        assert!(!all.is_visible());
+        assert!(
+            !dialog
+                .widget_for_response(ResponseType::Reject)
+                .unwrap()
+                .is_visible()
+        );
+        let close = dialog
+            .widget_for_response(ResponseType::Cancel)
+            .unwrap()
+            .downcast::<gtk::Button>()
+            .unwrap();
+        assert_eq!(close.label().as_deref(), Some("Close review"));
+        close.emit_clicked();
+        until(|| !dialog.is_visible()).await;
+        assert!(rx.is_empty());
         server.join().unwrap();
         parent.destroy();
     }

@@ -55,8 +55,11 @@ reopen the review if your choices are reported as skipped.
   upload the cached copy and recycle the source in separate steps.
   [Replacement is not atomic](filesystem.md#rename-and-replace-files).
 - **Apply to all** covers the remaining files in this review for this
-  profile. Later conflicts always need a new choice. **Skip** leaves one
-  conflict for later; **Later** closes the review.
+  profile. Later conflicts always need a new choice.
+- **Skip this file** leaves it unresolved and shows the next conflict.
+- **Close review** leaves unresolved edits saved locally and unsynced.
+  It keeps earlier decisions and schedules no reminder. Reopen the review
+  from Files or OneDrive Activity when you’re ready.
 
 The terminal equivalent handles one file at a time. Use the **destination**
 path for a move. Choose one of these commands, then check `status`:
