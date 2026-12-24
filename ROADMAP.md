@@ -6,8 +6,8 @@ maintenance.
 
 ## v0.2.0 priorities
 
-1. [ ] Show live status emblems and an optional OneDrive column in
-   Nautilus ([ADR 0001](docs/adr/0001-nautilus-status.md)).
+1. [x] Show live status emblems and an optional OneDrive column in
+   [Nautilus](docs/nautilus.md) ([ADR 0001](docs/adr/0001-nautilus-status.md)).
 2. [ ] Add **Always keep on this device**, **Free up space** and **View
    online** to the context menu. Support pinning and unpinning while mounted.
 3. [ ] Prototype read-only shared shortcuts with protected `.shared-dest`

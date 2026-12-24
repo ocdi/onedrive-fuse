@@ -55,6 +55,13 @@ cargo fmt --check
 cargo clippy --locked --all-targets --all-features -- -D warnings
 ```
 
+With the [Nautilus Python loader](nautilus.md#enable-the-extension) installed,
+run the extension tests without a display or a Microsoft account:
+
+```sh
+/usr/bin/python3 -B nautilus/test_status.py
+```
+
 These additional integration tests exercise real Linux FUSE mounts against
 temporary drives and the Secret Service in a private D-Bus session with
 GNOME Keyring:

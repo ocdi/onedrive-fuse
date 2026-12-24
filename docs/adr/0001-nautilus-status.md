@@ -19,7 +19,8 @@ the tray, Nautilus and the mount independently usable.
   Unix socket by FUSE device number so it also works in a different mount
   namespace. Check the peer UID at both ends before sending
   names or status. Keep the protocol read-only.
-- Group lookups by directory on a background worker. Consult a read-only
+- Group lookups by directory using GLib asynchronous I/O. A Python worker
+  stalled in Nautilus 51 between extension callbacks. Consult a read-only
   SQLite snapshot scoped to the selected folder. Never fetch Graph data,
   read file content or change cache recency for a badge.
 - Prioritize conflicts and interrupted changes over pending work, then

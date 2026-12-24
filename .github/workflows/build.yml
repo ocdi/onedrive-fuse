@@ -49,7 +49,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential pkg-config libgtk-4-dev desktop-file-utils libarchive-tools fuse3
+            build-essential pkg-config libgtk-4-dev desktop-file-utils libarchive-tools fuse3 \
+            python3-nautilus
           arch=$(dpkg --print-architecture)
           curl -fsSL --retry 3 -o "$RUNNER_TEMP/nfpm.deb" \
             "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}/nfpm_${NFPM_VERSION}_${arch}.deb"
@@ -65,10 +66,11 @@ jobs:
             gui -> target
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      - name: Test client and GUI
+      - name: Test client, GUI and Nautilus extension
         run: |
           cargo test --locked --release
           cargo test --locked --release --manifest-path gui/Cargo.toml
+          /usr/bin/python3 -B nautilus/test_status.py
 
       - name: Build and check all four package formats
         run: |
