@@ -201,6 +201,7 @@ fn changes(db: &Connection, dir: &str) -> Result<Badges> {
         let label = match (old, state.as_str()) {
             (Some("conflict"), _) | (_, "conflict") => "conflict",
             (Some("interrupted"), _) | (_, "interrupted") => "interrupted",
+            (Some("locked"), _) | (_, "locked") => "locked",
             (_, "editing") if split(&path).0 == dir => "editing",
             _ => "pending",
         };
@@ -459,6 +460,15 @@ mod tests {
             "INSERT INTO pending_dirs VALUES('/A/nested/new','/A/nested',0,'queued')",
         )?;
         assert_eq!(root()?["A"], "pending");
+        cache
+            .db
+            .lock()
+            .execute_batch("UPDATE files SET state='locked' WHERE path='/A/nested/two'")?;
+        assert_eq!(root()?["A"], "locked");
+        assert_eq!(
+            source.directory(&cache.lookup.lock(), "/A/nested")?["two"],
+            "locked"
+        );
         cache
             .db
             .lock()
