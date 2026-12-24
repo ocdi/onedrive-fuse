@@ -26,6 +26,20 @@ pub(crate) fn init(db: &Connection) -> Result<()> {
 }
 
 impl Cache {
+    /// Uploads can update a single member without advancing the directory
+    /// timestamp. Compare the listing too before publishing a background pin.
+    pub(crate) fn snapshot(&self, path: &str) -> Result<Option<(i64, Vec<u8>)>> {
+        Ok(self
+            .lookup
+            .lock()
+            .query_row(
+                "SELECT checked,listing FROM directories WHERE path=?",
+                [path],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
+    }
+
     pub(crate) fn directory(
         &self,
         path: &str,

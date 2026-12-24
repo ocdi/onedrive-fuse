@@ -10,12 +10,19 @@ use std::{fs::File, path::Path};
 impl Cache {
     pub fn unpin(&self, path: &str) -> Result<()> {
         let absolute = scope::absolute(&scope::selected(&self.db.lock())?, path)?;
+        self.remove_pin(&absolute)?;
+        self.evict()
+    }
+
+    /// A live Unpin changes protection only. Normal cache pressure can
+    /// evict the file later; explicit Free up space first verifies it online.
+    pub(crate) fn remove_pin(&self, absolute: &str) -> Result<()> {
         let count = self
             .db
             .lock()
             .execute("DELETE FROM pins WHERE path=?", [absolute])?;
         ensure!(count == 1, "No pin at that path");
-        self.evict()
+        Ok(())
     }
 
     pub fn pin(&self, drive: &dyn Drive, path: &str) -> Result<()> {
@@ -33,6 +40,44 @@ impl Cache {
         mut progress: impl FnMut(usize, usize, u64),
     ) -> Result<usize> {
         self.bind(drive)?;
+        self.pin_tree(
+            path,
+            |dir| {
+                let listing = drive.list(self.relative(dir)?)?;
+                self.store_directory(dir, &listing)?;
+                Ok(listing)
+            },
+            |i, count, name, item| {
+                progress(i, count, item.size);
+                ensure!(
+                    self.unsynced(name)?.is_none(),
+                    "Resolve outstanding edits before pinning"
+                );
+                if self.cached(name, Some(item), false)?.is_none() {
+                    self.pin_capacity(item.size)?;
+                    self.acquire(drive, name, Some(item), false, false)?;
+                }
+                self.release(name)
+            },
+        )
+    }
+
+    pub(crate) fn pin_capacity(&self, size: u64) -> Result<()> {
+        ensure!(
+            space(&self.blobs)?.1 >= size.saturating_add(1024 * 1024),
+            "Insufficient local space. Pin is incomplete."
+        );
+        Ok(())
+    }
+
+    /// Both the unmounted CLI and the live mount use the same persistent
+    /// snapshot and incomplete-pin semantics. The mount guards publication.
+    pub(crate) fn pin_tree(
+        &self,
+        path: &str,
+        mut list: impl FnMut(&str) -> Result<Listing>,
+        mut save: impl FnMut(usize, usize, &str, &Item) -> Result<()>,
+    ) -> Result<usize> {
         let absolute = scope::absolute(self.root(), path)?;
         ensure!(
             self.pending_moves()?.iter().all(|job| {
@@ -48,9 +93,6 @@ impl Cache {
             }),
             "Sync pending folders before pinning this path"
         );
-        self.db
-            .lock()
-            .execute("INSERT OR REPLACE INTO pins VALUES(?,0)", [&absolute])?;
         let mut pending = Vec::new();
         let mut files = Vec::new();
         if path == "/" {
@@ -58,8 +100,7 @@ impl Cache {
         } else {
             let mut dir = self.root().to_owned();
             for name in path[1..].split('/') {
-                let listing = drive.list(self.relative(&dir)?)?;
-                self.store_directory(&dir, &listing)?;
+                let listing = list(&dir)?;
                 let item = listing.get(name).context("Pin target missing")?;
                 dir = format!("{}/{name}", dir.trim_end_matches('/'));
                 if dir == absolute {
@@ -73,9 +114,11 @@ impl Cache {
                 }
             }
         }
+        self.db
+            .lock()
+            .execute("INSERT OR REPLACE INTO pins VALUES(?,0)", [&absolute])?;
         while let Some(dir) = pending.pop() {
-            let listing = drive.list(self.relative(&dir)?)?;
-            self.store_directory(&dir, &listing)?;
+            let listing = list(&dir)?;
             for (name, item) in listing {
                 let child = format!("{}/{name}", dir.trim_end_matches('/'));
                 if item.folder {
@@ -87,19 +130,7 @@ impl Cache {
         }
         let count = files.len();
         for (i, (name, item)) in files.into_iter().enumerate() {
-            progress(i + 1, count, item.size);
-            ensure!(
-                self.unsynced(&name)?.is_none(),
-                "Resolve outstanding edits before pinning"
-            );
-            if self.cached(&name, Some(&item), false)?.is_none() {
-                ensure!(
-                    space(&self.blobs)?.1 >= item.size.saturating_add(1024 * 1024),
-                    "Insufficient local space. Pin is incomplete."
-                );
-                self.acquire(drive, &name, Some(&item), false, false)?;
-            }
-            self.release(&name)?;
+            save(i + 1, count, &name, &item)?;
         }
         self.db
             .lock()

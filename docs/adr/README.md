@@ -9,8 +9,9 @@ An accepted design can still have unfinished work.
 | [0001](0001-nautilus-status.md) | Serve local status to an optional Nautilus extension | Accepted |
 | [0002](0002-shared-shortcuts.md) | Represent OneDrive shortcuts as generated links into `.shared-dest` | Proposed |
 | [0003](0003-folder-availability.md) | Summarize folder availability from bounded local snapshots | Accepted |
-| [0004](0004-free-space-previews.md) | Keep desktop thumbnails separate when freeing OneDrive space | Proposed |
+| [0004](0004-free-space-previews.md) | Keep desktop thumbnails separate when freeing OneDrive space | Accepted |
 | [0005](0005-adaptive-reads.md) | Size range requests for previews and sequential reads | Accepted |
+| [0006](0006-nautilus-actions.md) | Verify live cache actions and limit conflict review to the selection | Accepted |
 
 ## Adding a decision
 

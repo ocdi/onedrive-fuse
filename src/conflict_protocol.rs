@@ -24,6 +24,7 @@ pub enum Choice {
 #[derive(Serialize, Deserialize)]
 pub enum Request {
     Review,
+    ReviewSelection(Vec<String>),
     Apply {
         tickets: Vec<String>,
         choice: Choice,
@@ -58,8 +59,12 @@ pub fn send(state: &Path, request: &Request) -> Result<Reply> {
         meta.is_dir() && meta.uid() == getuid().as_raw() && meta.mode() & 0o077 == 0,
         "Unsafe state directory"
     );
-    let mut stream = UnixStream::connect(socket(&dir))
+    let stream = UnixStream::connect(socket(&dir))
         .context("Start an online write-back mount with the updated client to review conflicts")?;
+    exchange(stream, request)
+}
+
+pub fn exchange(mut stream: UnixStream, request: &Request) -> Result<Reply> {
     ensure!(
         socket_peercred(&stream)?.uid == getuid(),
         "Unexpected mount owner"

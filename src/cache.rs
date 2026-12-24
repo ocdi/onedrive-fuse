@@ -12,6 +12,8 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tempfile::{NamedTempFile, TempPath};
 
+mod space;
+
 const BLOCK: u64 = 256 * 1024;
 const SMALL_FILE: u64 = 2 * BLOCK;
 const HEADER: u64 = 16 * 1024;
@@ -186,6 +188,11 @@ impl Cache {
             UPDATE files SET state='interrupted' WHERE state='editing';
         ",
         )?;
+        // Older ranges only recorded the extent length. A live Free up space
+        // request also checks the original file length against OneDrive.
+        if !db.column_exists(None, "ranges", "total")? {
+            db.execute("ALTER TABLE ranges ADD COLUMN total INTEGER", [])?;
+        }
         Ok(Self {
             _lock: lock,
             scope: Default::default(),
@@ -467,11 +474,11 @@ impl Cache {
     pub(crate) fn require_clean(&self, path: &str) -> Result<()> {
         let busy: bool = self.db.lock().query_row(
             "SELECT EXISTS(SELECT 1 FROM files WHERE state!='clean'
-               AND (path=?1 OR instr(path, ?1 || '/')=1)
-               UNION ALL SELECT 1 FROM pending_dirs WHERE path=?1 OR instr(path,?1||'/')=1
+               AND (path=?1 OR instr(path,?2)=1)
+               UNION ALL SELECT 1 FROM pending_dirs WHERE path=?1 OR instr(path,?2)=1
                UNION ALL SELECT 1 FROM pending_moves WHERE path=?1 OR source=?1
-                OR instr(path,?1||'/')=1 OR instr(source,?1||'/')=1)",
-            [path],
+                OR instr(path,?2)=1 OR instr(source,?2)=1)",
+            params![path, format!("{}/", path.trim_end_matches('/'))],
             |r| r.get(0),
         )?;
         if busy {
@@ -607,6 +614,17 @@ impl Cache {
         if let Some(file) = self.cached(path, remote, write)? {
             return Ok(file);
         }
+        let tmp = self.stage(drive, path, remote, truncate)?;
+        self.install(path, remote, truncate, tmp)
+    }
+
+    pub(crate) fn stage(
+        &self,
+        drive: &dyn Drive,
+        path: &str,
+        remote: Option<&Item>,
+        truncate: bool,
+    ) -> Result<NamedTempFile> {
         let version = remote.and_then(|m| m.version.as_ref());
         let mut tmp = NamedTempFile::new_in(&self.blobs)?;
         let editing = remote.is_none() || truncate;
@@ -631,9 +649,26 @@ impl Cache {
         }
         tmp.as_file().sync_all()?;
         File::open(&self.blobs)?.sync_all()?;
+        Ok(tmp)
+    }
+
+    /// Caller holds the inode lock and has rechecked any live pin download.
+    pub(crate) fn install(
+        &self,
+        path: &str,
+        remote: Option<&Item>,
+        truncate: bool,
+        tmp: NamedTempFile,
+    ) -> Result<File> {
+        let version = remote.and_then(|m| m.version.as_ref());
+        let editing = remote.is_none() || truncate;
         let name = tmp.path().file_name().unwrap().to_str().unwrap();
         let db = self.db.lock();
         let old = Self::get(&db, path)?;
+        ensure!(
+            old.as_ref().is_none_or(|e| e.state == "clean"),
+            "Outstanding edit"
+        );
         self.clear_ranges(&db, path)?;
         db.execute(
             "INSERT OR REPLACE INTO files VALUES (?,?,?,?,?,?,?,?,1)",
@@ -761,7 +796,7 @@ impl Cache {
         let file = {
             let db = self.db.lock();
             db.execute(
-                "INSERT INTO ranges(path,id,etag,start,size,blob,touched) VALUES (?,?,?,?,?,?,?)",
+                "INSERT INTO ranges(path,id,etag,start,size,blob,touched,total) VALUES (?,?,?,?,?,?,?,?)",
                 params![
                     path,
                     version.id,
@@ -769,7 +804,8 @@ impl Cache {
                     i64::try_from(start)?,
                     i64::try_from(size)?,
                     name,
-                    now()
+                    now(),
+                    i64::try_from(item.size)?
                 ],
             )?;
             tmp.keep()?.0
@@ -946,10 +982,15 @@ impl Cache {
     }
 
     pub fn release(&self, path: &str) -> Result<()> {
+        self.release_handle(path)?;
+        self.evict()
+    }
+
+    pub(crate) fn release_handle(&self, path: &str) -> Result<()> {
         self.db
             .lock()
             .execute("UPDATE files SET pinned=0 WHERE path=?", [path])?;
-        self.evict()
+        Ok(())
     }
 
     pub fn evict(&self) -> Result<()> {

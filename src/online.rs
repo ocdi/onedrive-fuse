@@ -25,7 +25,19 @@ pub fn browser_url(value: &str) -> bool {
     // retain arbitrary query parameters such as authkey, sig or access_token.
     query.is_empty()
         || query.split('&').all(|part| {
-            part.split_once('=').is_some_and(|(key, _)| {
+            part.split_once('=').is_some_and(|(key, value)| {
+                if sharepoint
+                    && location
+                        .to_ascii_lowercase()
+                        .ends_with("/_layouts/15/doc.aspx")
+                {
+                    match key.to_ascii_lowercase().as_str() {
+                        "sourcedoc" | "file" => return !value.is_empty(),
+                        "action" => return matches!(value, "default" | "view" | "edit"),
+                        "mobileredirect" => return matches!(value, "true" | "false"),
+                        _ => {}
+                    }
+                }
                 matches!(
                     key.to_ascii_lowercase().as_str(),
                     "cid" | "id" | "resid" | "rootfolder" | "viewid"
@@ -44,6 +56,7 @@ mod tests {
             "https://onedrive.live.com/?cid=abc&id=abc%2112",
             "https://contoso-my.sharepoint.com/personal/kai/Documents",
             "https://contoso.sharepoint.com/sites/Team/Shared%20Documents",
+            "https://team.sharepoint.com/sites/Team/_layouts/15/Doc.aspx?sourcedoc=%7Babc%7D&file=Report.docx&action=default&mobileredirect=true",
         ] {
             assert!(browser_url(url));
         }
@@ -55,6 +68,7 @@ mod tests {
             "https://example.org\\@work.sharepoint.com/",
             "https://graph.microsoft.com/v1.0/me/drive",
             "https://work.sharepoint.com/files?tempauth=private",
+            "https://team.sharepoint.com/_layouts/15/Doc.aspx?file=a&sig=private",
             "https://onedrive.live.com/?id=1&authKey=private",
             "https://onedrive.live.com/#access_token=private",
         ] {

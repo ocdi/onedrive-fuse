@@ -14,6 +14,7 @@ use std::os::unix::fs::FileExt;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
+pub(crate) mod actions;
 mod conflicts;
 
 const TTL: Duration = Duration::from_secs(1);
@@ -136,6 +137,12 @@ pub struct Mount {
 }
 
 impl Mount {
+    pub(crate) fn review_listener(
+        &self,
+    ) -> Option<Arc<std::sync::OnceLock<std::os::unix::net::UnixListener>>> {
+        self.conflicts.as_ref().map(|s| s.desktop.clone())
+    }
+
     pub(crate) fn badges(&self) -> crate::badges::Source {
         crate::badges::Source::new(&self.cache, self.drive.offline(), !self.ttl.is_zero())
     }

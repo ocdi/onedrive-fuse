@@ -2,25 +2,28 @@
 //! opens on the mount, or changes to the LRU when a desktop asks for status.
 use crate::{
     cache::Cache,
+    desktop,
     drive::{Version, split},
     scope,
 };
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Statement, params};
-use rustix::event::{PollFd, PollFlags, poll};
 use std::{
     collections::{BTreeMap, HashSet},
-    io::{Read, Write},
-    os::{
-        linux::net::SocketAddrExt,
-        unix::net::{SocketAddr, UnixListener, UnixStream},
-    },
     path::{Path, PathBuf},
-    thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 type Badges = BTreeMap<String, &'static str>;
+
+// Older extensions still receive the original pair. The optional third
+// request field asks only for local menu state, never a cache mutation.
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum Request {
+    Status(String, Option<i64>),
+    WithMenu(String, Option<i64>, bool),
+}
 
 // Summaries need no timestamps. Avoid parsing RFC 3339 for every descendant.
 #[derive(serde::Deserialize)]
@@ -274,105 +277,53 @@ impl Source {
 
     // JSON [mount-relative directory, previous revision or null] -> [revision,
     // status by basename or null if unchanged]. One connection per request.
-    fn reply(&self, db: &mut Connection, mut client: UnixStream) -> Result<()> {
-        let peer = rustix::net::sockopt::socket_peercred(&client)?;
-        ensure!(
-            peer.uid == rustix::process::getuid(),
-            "Unexpected status client"
-        );
-        let timeout = Duration::from_millis(250);
-        client.set_read_timeout(Some(timeout))?;
-        client.set_write_timeout(Some(timeout))?;
-        let start = Instant::now();
-        let mut data = Vec::new();
-        let mut buf = [0; 4096];
-        loop {
-            let n = client.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            data.extend_from_slice(&buf[..n]);
-            ensure!(
-                data.len() <= 32768 && start.elapsed() < timeout,
-                "Invalid status request"
-            );
-        }
-        let (path, previous): (String, Option<i64>) = serde_json::from_slice(&data)?;
+    fn reply(&self, db: &mut Connection, data: &[u8]) -> Result<Vec<u8>> {
+        let (path, previous, menu) = match serde_json::from_slice(data)? {
+            Request::Status(path, rev) => (path, rev, false),
+            Request::WithMenu(path, rev, menu) => (path, rev, menu),
+        };
         let dir = scope::absolute(&self.root, &path)?;
         // data_version is comparable only on this connection. Sample before
         // the read so a concurrent commit can at worst cause an extra refresh.
         let version: i64 = db.pragma_query_value(None, "data_version", |r| r.get(0))?;
-        let statuses = if previous == Some(version) {
-            None
-        } else {
-            let tx = db.transaction()?;
-            Some(self.directory(&tx, &dir)?)
-        };
-        let bytes = serde_json::to_vec(&(version, statuses))?;
-        ensure!(bytes.len() <= 8 * 1024 * 1024, "Status response too large");
-        let start = Instant::now();
-        for chunk in bytes.chunks(32768) {
-            ensure!(start.elapsed() < timeout, "Slow status client");
-            client.write_all(chunk)?;
+        if previous == Some(version) {
+            return Ok(serde_json::to_vec(&(version, None::<Badges>))?);
         }
-        Ok(())
-    }
-
-    pub(crate) fn start(self, id: u64) -> Result<Server> {
-        // A desktop in another mount namespace sees the same FUSE device
-        // with a different mount ID. Look up the device without stat'ing
-        // the root before the FUSE request loop has started.
-        let table = std::fs::read("/proc/self/mountinfo")?;
-        let id = id.to_string();
-        for line in table.split(|&b| b == b'\n') {
-            let mut fields = line.split(|&b| b == b' ');
-            if fields.next() == Some(id.as_bytes())
-                && let Some(device) = fields.nth(1)
-            {
-                return self.listen(std::str::from_utf8(device)?);
+        let tx = db.transaction()?;
+        let statuses = self.directory(&tx, &dir)?;
+        if !menu {
+            return Ok(serde_json::to_vec(&(version, statuses))?);
+        }
+        let local: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM local_dirs WHERE path=?1 OR instr(?1,path||'/')=1)",
+            [&dir],
+            |r| r.get(0),
+        )?;
+        let mut inherited = false;
+        let mut pins = Vec::new();
+        for pin in tx
+            .prepare_cached("SELECT path FROM pins")?
+            .query_map([], |r| r.get::<_, String>(0))?
+        {
+            let pin = pin?;
+            let (parent, name) = split(&pin);
+            if Path::new(&dir).starts_with(&pin) {
+                inherited = true;
+            } else if parent == dir {
+                pins.push(name.to_owned());
             }
         }
-        anyhow::bail!("Mount no longer present")
+        let hints = serde_json::json!({
+            "directory": path, "local": local, "offline": self.offline,
+            "pins": pins, "inherited": inherited,
+        });
+        Ok(serde_json::to_vec(&(version, statuses, hints))?)
     }
 
-    fn listen(self, device: &str) -> Result<Server> {
-        let uid = rustix::process::getuid().as_raw();
-        let addr =
-            SocketAddr::from_abstract_name(format!("onedrive-fuse.status.v1.{uid}.{device}"))?;
-        let listener = UnixListener::bind_addr(&addr)?;
-        listener.set_nonblocking(true)?;
+    pub(crate) fn listen(self, device: &str) -> Result<desktop::Server> {
         let mut db = Connection::open_with_flags(&self.database, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         db.busy_timeout(Duration::from_millis(100))?;
-        let (stop, wake) = UnixStream::pair()?;
-        let worker = thread::Builder::new()
-            .name("onedrive-badges".into())
-            .spawn(move || {
-                let mut fds = [
-                    PollFd::new(&listener, PollFlags::IN),
-                    PollFd::new(&wake, PollFlags::IN),
-                ];
-                loop {
-                    match poll(&mut fds, None) {
-                        Err(rustix::io::Errno::INTR) => continue,
-                        Err(_) => break,
-                        Ok(_) if !fds[1].revents().is_empty() => break,
-                        Ok(_) => {}
-                    }
-                    if let Ok((client, _)) = listener.accept() {
-                        let _ = self.reply(&mut db, client);
-                    }
-                }
-            })?;
-        Ok(Server(stop, Some(worker)))
-    }
-}
-
-pub(crate) struct Server(UnixStream, Option<thread::JoinHandle<()>>);
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        let _ = self.0.shutdown(std::net::Shutdown::Both);
-        let _ = self.1.take().unwrap().join();
+        desktop::listen("status", device, move |data, _| self.reply(&mut db, data))
     }
 }
 
@@ -382,6 +333,13 @@ mod tests {
     use crate::drive::{Drive, Local};
     use serde_json::{Value, json};
     use std::{fs, net::Shutdown};
+    use std::{
+        io::Write,
+        os::{
+            linux::net::SocketAddrExt,
+            unix::net::{SocketAddr, UnixStream},
+        },
+    };
 
     #[test]
     fn availability_requires_matching_versions_and_whole_files_or_ranges() -> Result<()> {
@@ -412,7 +370,7 @@ mod tests {
         for (name, offset) in [("part", 0), ("whole", 0), ("whole", 2)] {
             let v = items[name].version.as_ref().unwrap();
             db.execute(
-                "INSERT INTO ranges VALUES(?,?,?,?,2,?,0)",
+                "INSERT INTO ranges VALUES(?,?,?,?,2,?,0,4)",
                 params![
                     format!("/{name}"),
                     v.id,
@@ -493,7 +451,7 @@ mod tests {
         assert_eq!(root()?["A"], "online");
         let version = nested["two"].version.as_ref().unwrap();
         cache.db.lock().execute(
-            "INSERT INTO ranges VALUES('/A/nested/two',?,?,0,1,'part',0)",
+            "INSERT INTO ranges VALUES('/A/nested/two',?,?,0,1,'part',0,NULL)",
             params![version.id, version.etag],
         )?;
         assert_eq!(root()?["A"], "partial");

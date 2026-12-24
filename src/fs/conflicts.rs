@@ -1,6 +1,6 @@
 //! Only the mounted client may retarget journal rows and inodes. Review
 //! refreshes each affected remote directory once, outside FUSE locks. The
-//! caller gets one-use tickets, never a way to submit a path or an eTag.
+//! selection filters the review. Decisions still take only one-use tickets.
 use super::{Index, Mount};
 use crate::{
     cache::Cache,
@@ -16,12 +16,13 @@ use std::{
     io::{self, Read, Write},
     os::unix::{fs::FileTypeExt, net::UnixListener},
     path::Path,
-    sync::{Arc, mpsc},
+    sync::{Arc, OnceLock, mpsc},
     thread,
     time::Duration,
 };
 
 pub(super) struct Server {
+    pub(super) desktop: Arc<OnceLock<UnixListener>>,
     dir: File,
     stop: Option<mpsc::Sender<()>>,
     worker: Option<thread::JoinHandle<()>>,
@@ -48,6 +49,8 @@ impl Server {
         let listener = UnixListener::bind(path)?;
         listener.set_nonblocking(true)?;
         let (tx, rx) = mpsc::channel();
+        let desktop = Arc::new(OnceLock::<UnixListener>::new());
+        let menu = desktop.clone();
         let schedule = mount.uploads.as_ref().unwrap().rescheduler();
         let mut review = Review {
             cache: mount.cache.clone(),
@@ -64,7 +67,9 @@ impl Server {
                     rx.recv_timeout(Duration::from_millis(100)),
                     Err(mpsc::RecvTimeoutError::Timeout)
                 ) {
-                    let Ok((mut stream, _)) = listener.accept() else {
+                    // Both entry points share a single ticket store and worker.
+                    let stream = listener.accept().ok().or_else(|| menu.get()?.accept().ok());
+                    let Some((mut stream, _)) = stream else {
                         continue;
                     };
                     if !rustix::net::sockopt::socket_peercred(&stream)
@@ -78,7 +83,18 @@ impl Server {
                         let mut bytes = Vec::new();
                         (&stream).take(1024 * 1024).read_to_end(&mut bytes)?;
                         match serde_json::from_slice(&bytes)? {
-                            Request::Review => review.load(),
+                            Request::Review => review.load(&[]),
+                            Request::ReviewSelection(paths) => {
+                                ensure!(
+                                    !paths.is_empty() && paths.len() <= 256,
+                                    "Invalid selection"
+                                );
+                                let roots = paths
+                                    .iter()
+                                    .map(|path| crate::scope::absolute(review.cache.root(), path))
+                                    .collect::<Result<Vec<_>>>()?;
+                                review.load(&roots)
+                            }
                             Request::Apply { tickets, choice } => {
                                 let mut queued = 0;
                                 for ticket in &tickets {
@@ -106,6 +122,7 @@ impl Server {
                 }
             })?;
         Ok(Self {
+            desktop,
             dir,
             stop: Some(tx),
             worker: Some(worker),
@@ -158,16 +175,22 @@ fn sibling(name: &str, used: &mut HashSet<String>) -> String {
 }
 
 impl Review {
-    fn load(&mut self) -> Result<Reply> {
+    fn load(&mut self, roots: &[String]) -> Result<Reply> {
         self.tickets.clear();
         let cache = &self.cache;
+        let selected = |path: &str| {
+            roots.is_empty() || roots.iter().any(|root| Path::new(path).starts_with(root))
+        };
         let mut manual = cache
             .pending_folders()?
             .iter()
-            .filter(|(_, s)| s == "conflict")
+            .filter(|(path, s)| s == "conflict" && selected(path))
             .count();
         let mut entries = Vec::new();
         for file in cache.pending()? {
+            if !selected(&file.path) {
+                continue;
+            }
             if file.state == "conflict" {
                 let size = cache.blobs.join(file.blob).metadata()?.len();
                 entries.push((file.path, size, None));
@@ -178,7 +201,7 @@ impl Review {
         for job in cache
             .pending_moves()?
             .into_iter()
-            .filter(|m| m.state == "conflict")
+            .filter(|m| m.state == "conflict" && (selected(&m.path) || selected(&m.source)))
         {
             let (bytes, parent): (Vec<u8>, Option<String>) = cache.lookup.lock().query_row(
                 "SELECT item,parent_id FROM pending_moves WHERE path=?",

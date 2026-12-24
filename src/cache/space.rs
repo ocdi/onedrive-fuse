@@ -1,0 +1,190 @@
+//! Manual eviction from a live mount. Automatic LRU eviction and the
+//! unmounted CLI's cache clear have separate policies.
+use super::Cache;
+use crate::drive::Item;
+use anyhow::{Context, Result, ensure};
+use rusqlite::params;
+use std::{collections::BTreeSet, fs, io};
+
+impl Cache {
+    pub(crate) fn local_only(&self, path: &str) -> Result<bool> {
+        Ok(self.lookup.lock().query_row(
+            "SELECT EXISTS(SELECT 1 FROM local_dirs WHERE path=?1 OR instr(?1,path||'/')=1)",
+            [path],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Only visit the selected cache keys. Include dirty files so callers
+    /// can report skips even when there is nothing safe to evict.
+    pub(crate) fn space_candidates(&self, paths: &[String]) -> Result<BTreeSet<String>> {
+        let db = self.lookup.lock();
+        let mut query = db.prepare(
+            "SELECT path FROM files WHERE path=?1 OR (path>=?2 AND path<?3)
+             UNION SELECT path FROM ranges WHERE path=?1 OR (path>=?2 AND path<?3)
+             UNION SELECT path FROM pending_moves WHERE path=?1 OR (path>=?2 AND path<?3)
+             UNION SELECT path FROM pending_dirs WHERE path=?1 OR (path>=?2 AND path<?3)",
+        )?;
+        let mut result = BTreeSet::new();
+        for path in paths {
+            let base = path.trim_end_matches('/');
+            for row in query
+                .query_map(params![path, format!("{base}/"), format!("{base}0")], |r| {
+                    r.get(0)
+                })?
+            {
+                result.insert(row?);
+            }
+        }
+        Ok(result)
+    }
+
+    /// Called under the namespace and inode guards, *after* getting a fresh
+    /// remote listing. Test every blob before unlinking any part of a file.
+    pub(crate) fn free_verified(
+        &self,
+        path: &str,
+        remote: &Item,
+        previous: Option<&Item>,
+    ) -> Result<u64> {
+        self.relative(path)?;
+        let v = remote.version.as_ref().context("Missing version")?;
+        ensure!(
+            !remote.folder && !v.id.is_empty() && !v.etag.is_empty(),
+            "Unverified file"
+        );
+        let legacy = previous.is_some_and(|item| {
+            !item.folder && item.version == remote.version && item.size == remote.size
+        });
+        let mut db = self.db.lock();
+        let tx = db.transaction()?;
+        let protected: bool = tx.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM pins WHERE path='/' OR path=?1 OR instr(?1,path||'/')=1
+                UNION ALL SELECT 1 FROM local_dirs WHERE path=?1 OR instr(?1,path||'/')=1
+                UNION ALL SELECT 1 FROM pending_dirs WHERE path=?1 OR instr(?1,path||'/')=1
+                UNION ALL SELECT 1 FROM pending_moves WHERE path=?1 OR source=?1
+                UNION ALL SELECT 1 FROM files WHERE path=?1 AND (state!='clean' OR pinned!=0))",
+            [path],
+            |r| r.get(0),
+        )?;
+        ensure!(!protected, "Protected file");
+        let blobs = tx
+            .prepare(
+                "SELECT blob,size,id IS ?2 AND etag IS ?3 AND size=?4 FROM files WHERE path=?1
+             UNION ALL SELECT blob,size,id=?2 AND etag=?3 AND start>=0 AND size<=?4-start
+               AND coalesce(total=?4,?5) FROM ranges WHERE path=?1",
+            )?
+            .query_map(
+                params![path, v.id, v.etag, i64::try_from(remote.size)?, legacy],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, bool>(2)?,
+                    ))
+                },
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        ensure!(!blobs.is_empty(), "Cache changed");
+        let mut bytes = 0;
+        for (blob, size, verified) in &blobs {
+            let size = u64::try_from(*size)?;
+            ensure!(
+                *verified && self.blobs.join(blob).metadata()?.len() == size,
+                "Version or size mismatch"
+            );
+            bytes += size;
+        }
+        tx.execute("DELETE FROM ranges WHERE path=?", [path])?;
+        tx.execute("DELETE FROM files WHERE path=?", [path])?;
+        tx.commit()?;
+        drop(db);
+        for (blob, _, _) in blobs {
+            if let Err(err) = fs::remove_file(self.blobs.join(blob))
+                && err.kind() != io::ErrorKind::NotFound
+            {
+                return Err(err.into());
+            }
+        }
+        Ok(bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        cache::Window,
+        drive::{Drive, Local},
+    };
+
+    #[test]
+    fn late_pin_download_cannot_replace_a_new_local_edit() -> Result<()> {
+        use std::os::unix::fs::FileExt;
+        let tmp = tempfile::tempdir()?;
+        let drive = Local(tmp.path().join("remote"));
+        fs::create_dir(&drive.0)?;
+        fs::write(drive.0.join("a"), b"original")?;
+        let cache = Cache::open(&tmp.path().join("state"), 1024)?;
+        cache.bind(&drive)?;
+        let item = &drive.list("/")?["a"];
+        let staged = cache.stage(&drive, "/a", Some(item), false)?;
+        let writer = cache.acquire(&drive, "/a", Some(item), true, true)?;
+        writer.write_all_at(b"new edit", 0)?;
+        cache.enqueue("/a", &writer, None)?;
+        cache.release("/a")?;
+        assert!(cache.install("/a", Some(item), false, staged).is_err());
+        let file = cache.queued("/a")?.unwrap();
+        assert_eq!(fs::read(cache.blobs.join(file.blob))?, b"new edit");
+        Ok(())
+    }
+
+    #[test]
+    fn verification_rejects_mismatched_sizes_ids_and_edits_after_the_online_check() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let drive = Local(tmp.path().join("remote"));
+        fs::create_dir(&drive.0)?;
+        fs::write(drive.0.join("a"), b"data")?;
+        let cache = Cache::open(&tmp.path().join("state"), 1024)?;
+        cache.bind(&drive)?;
+        let item = &drive.list("/")?["a"];
+        cache.read_range(&drive, "/a", item, &mut Window::default(), 0, &mut [0])?;
+        let free = |remote| cache.free_verified("/a", remote, None);
+        let mut larger = item.clone();
+        larger.size += 1;
+        assert!(free(&larger).is_err());
+        let mut other = item.clone();
+        other.version.as_mut().unwrap().id.push('2');
+        assert!(free(&other).is_err());
+        cache
+            .db
+            .lock()
+            .execute("UPDATE ranges SET total=NULL", [])?;
+        assert!(free(item).is_err());
+        assert!(cache.free_verified("/a", item, Some(&other)).is_err());
+        assert_eq!(cache.free_verified("/a", item, Some(item))?, 4);
+
+        cache.acquire(&drive, "/a", Some(item), false, false)?;
+        assert!(free(item).is_err());
+        cache.release("/a")?;
+        assert!(free(&larger).is_err());
+        assert!(free(&other).is_err());
+        for state in ["editing", "queued", "pending", "conflict", "interrupted"] {
+            cache
+                .db
+                .lock()
+                .execute("UPDATE files SET state=?", [state])?;
+            assert!(free(item).is_err());
+        }
+        cache
+            .db
+            .lock()
+            .execute_batch("UPDATE files SET state='clean'; INSERT INTO pins VALUES('/',0)")?;
+        assert!(free(item).is_err());
+        cache.remove_pin("/")?;
+        assert_eq!(free(item)?, 4);
+        assert_eq!(cache.blobs.read_dir()?.count(), 0);
+        Ok(())
+    }
+}

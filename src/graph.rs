@@ -880,6 +880,18 @@ impl Drive for Graph {
             .or(self.drive_web_url.as_deref())
     }
 
+    fn item_url(&self, path: &str) -> Result<String> {
+        let url = endpoint(&self.root, path, "") + "?$select=name,webUrl,remoteItem,deleted";
+        let row = self.get("view_online", &url)?;
+        ensure!(
+            row["remoteItem"].is_null()
+                && row["deleted"].is_null()
+                && (path == "/" || row["name"].as_str() == Some(split(path).1)),
+            "Item unavailable"
+        );
+        web_url(&row).context("No supported browser address")
+    }
+
     fn drive_identity(&self) -> String {
         match &self.library_user {
             Some(user) => format!("{}/root#user={}", self.base, encode(user)),
@@ -938,7 +950,7 @@ impl Drive for Graph {
         let url = endpoint(
             &self.root,
             path,
-            "/children?$select=id,name,size,eTag,lastModifiedDateTime,file,folder,remoteItem",
+            "/children?$select=id,name,size,eTag,lastModifiedDateTime,file,folder,remoteItem,deleted",
         );
         let mut next = Some(url);
         let mut entries = Listing::new();
@@ -948,6 +960,7 @@ impl Drive for Graph {
                 let name = text(row, "name")?;
                 if valid_name(name)
                     && row["remoteItem"].is_null()
+                    && row["deleted"].is_null()
                     && (row["file"].is_object() || row["folder"].is_object())
                 {
                     entries.insert(name.into(), item(row)?);

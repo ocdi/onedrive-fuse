@@ -205,6 +205,120 @@ fn write_back_fixture() -> Result<tempfile::TempDir> {
     Ok(tmp)
 }
 
+fn desktop(mount: &Path, purpose: &str, request: serde_json::Value) -> Result<serde_json::Value> {
+    use std::os::{
+        linux::net::SocketAddrExt,
+        unix::net::{SocketAddr, UnixStream},
+    };
+    let dev = mount.metadata()?.dev();
+    let addr = SocketAddr::from_abstract_name(format!(
+        "onedrive-fuse.{purpose}.v1.{}.{}:{}",
+        rustix::process::getuid().as_raw(),
+        libc::major(dev),
+        libc::minor(dev)
+    ))?;
+    let mut stream = UnixStream::connect_addr(&addr)?;
+    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    serde_json::to_writer(&mut stream, &request)?;
+    stream.shutdown(std::net::Shutdown::Write)?;
+    Ok(serde_json::from_reader(stream)?)
+}
+
+#[test]
+#[ignore = "requires /dev/fuse and fusermount3"]
+fn desktop_free_requires_current_online_version_and_protects_open_files_and_pins() -> Result<()> {
+    use serde_json::json;
+    let tmp = write_back_fixture()?;
+    let root = tmp.path();
+    let remote = root.join("remote");
+    let m = root.join("mnt");
+    fs::create_dir_all(remote.join("a_%/nested"))?;
+    for name in ["same", "gone", "changed", "open", "nested/pin"] {
+        fs::write(remote.join("a_%").join(name), "data")?;
+    }
+    fs::write(remote.join("a_%more"), "other")?;
+    let action = |op: &str, path: &str| desktop(&m, "actions", json!([op, [path]]));
+    let badges = |path: &str| desktop(&m, "status", json!([path, null, true]));
+    {
+        let _session = start_with_ttl(root, false, "3600")?;
+        for name in ["same", "gone", "changed", "open"] {
+            assert_eq!(fs::read(m.join("a_%").join(name))?, b"data");
+        }
+        assert_eq!(fs::read(m.join("a_%more"))?, b"other");
+        assert_eq!(action("pin", "/a_%/nested")?["done"], 1);
+        assert_eq!(badges("/a_%")?[2]["pins"], json!(["nested"]));
+        assert_eq!(badges("/a_%/nested")?[1]["pin"], "pinned");
+        assert_eq!(badges("/a_%/nested")?[2]["inherited"], true);
+        let held = File::open(m.join("a_%/open"))?;
+        fs::remove_file(remote.join("a_%/gone"))?;
+        fs::write(remote.join("a_%/changed"), "new version")?;
+        assert!(desktop(&m, "actions", json!(["free", ["/a_%", "/../other"]])).is_err());
+        assert!(desktop(&m, "status", json!(["free", ["/a_%"]])).is_err());
+        let result = action("free", "/a_%")?;
+        assert_eq!(result, json!({"done":1,"skipped":4,"bytes":4,"url":null}));
+        let view = badges("/a_%")?;
+        assert_eq!(view[1]["same"], "online");
+        for name in ["changed", "gone", "open"] {
+            assert_eq!(view[1][name], "cached");
+        }
+        assert_eq!(badges("/")?[1]["a_%more"], "cached");
+        drop(held);
+        fs::rename(remote.join("a_%"), remote.join("missing"))?;
+        assert_eq!(action("free", "/a_%")?["done"], 0);
+        assert_eq!(badges("/a_%")?[1]["open"], "cached");
+        fs::rename(remote.join("missing"), remote.join("a_%"))?;
+    }
+    {
+        let mut cmd = client(root);
+        cmd.arg("--state")
+            .arg(root.join("state"))
+            .arg("mount")
+            .arg(&m)
+            .arg("--offline");
+        let _session = start_command(cmd, m.clone())?;
+        assert_eq!(action("free", "/a_%/open")?["done"], 0);
+        assert_eq!(fs::read(m.join("a_%/gone"))?, b"data");
+        assert_eq!(fs::read(m.join("a_%/changed"))?, b"data");
+        assert_eq!(fs::read(m.join("a_%/nested/pin"))?, b"data");
+        assert!(fs::read(m.join("a_%/same")).is_err());
+    }
+    let _session = start_with_ttl(root, true, "3600")?;
+    assert_eq!(action("unpin", "/a_%/nested")?["done"], 1);
+    assert_eq!(action("free", "/a_%/nested")?["bytes"], 4);
+    assert_eq!(fs::read(remote.join("a_%/nested/pin"))?, b"data");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires /dev/fuse and fusermount3"]
+fn desktop_free_skips_queued_edits_until_upload_is_confirmed() -> Result<()> {
+    use serde_json::json;
+    let tmp = write_back_fixture()?;
+    let root = tmp.path();
+    let m = root.join("mnt");
+    let mut cmd = client(root);
+    cmd.arg("--state")
+        .arg(root.join("state"))
+        .arg("mount")
+        .arg(&m)
+        .arg("--local")
+        .arg(root.join("remote"))
+        .args(["--write", "--write-back", "--ttl", "60"]);
+    let _session = start_command(cmd, m.clone())?;
+    let free = || desktop(&m, "actions", json!(["free", ["/notes"]]));
+    fs::write(m.join("notes"), "edited")?;
+    assert_eq!(free()?["skipped"], 1);
+    assert_eq!(fs::read(m.join("notes"))?, b"edited");
+    wait_status(root, "0 unsynced file(s)", 1)?;
+    assert_eq!(fs::read(root.join("remote/notes"))?, b"edited");
+    assert_eq!(free()?["bytes"], 6);
+    assert_eq!(
+        desktop(&m, "status", json!(["/", null]))?[1]["notes"],
+        "online"
+    );
+    Ok(())
+}
+
 #[test]
 #[ignore = "requires /dev/fuse and fusermount3"]
 fn move_into_new_folder_queues_and_preserves_unseen_files() -> Result<()> {
@@ -277,6 +391,32 @@ fn review_is_scoped_to_current_conflicts_and_overwrite_checks_the_reviewed_versi
     collide("a.txt")?;
     collide("b.txt")?;
     wait_status(root, "move-conflict", 2)?;
+    let selected =
+        |path: &str| desktop(&m, "review", serde_json::json!({"ReviewSelection":[path]}));
+    assert_eq!(
+        selected("/to/a.txt")?["Review"]["files"][0]["path"],
+        "/to/a.txt"
+    );
+    assert_eq!(
+        selected("/to/a.txt")?["Review"]["files"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        selected("/to")?["Review"]["files"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(selected("/t")?["Review"]["files"], serde_json::json!([]));
+    assert_eq!(selected("/../to")?, "Failed");
+    assert_eq!(
+        desktop(&m, "actions", serde_json::json!(["free", ["/to"]]))?["done"],
+        0
+    );
     let review = || -> Result<_> {
         let Reply::Review { files, manual: 0 } = send(&state, &Request::Review)? else {
             anyhow::bail!("Missing review")

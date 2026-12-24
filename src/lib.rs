@@ -6,6 +6,7 @@ pub mod cache;
 pub mod conflict_protocol;
 pub mod credentials;
 mod delta;
+mod desktop;
 pub mod drive;
 mod folders;
 pub mod fs;

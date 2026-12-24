@@ -1,6 +1,6 @@
 # 0004. Keep desktop thumbnails separate when freeing OneDrive space
 
-**Proposed · 2026-12-24**
+**Accepted · 2026-12-24**
 
 ## Context
 
@@ -29,7 +29,7 @@ read 16 KiB from this PNG. The initial window was 256 KiB for these tests.
 [ADR 0005](0005-adaptive-reads.md) records the follow-up measurements
 and the new read policy.
 
-## Proposed decision
+## Decision
 
 - **Free up space** should release eligible clean data in the selection
   regardless of file extension. Leave GNOME's thumbnails and the mount's
@@ -37,7 +37,8 @@ and the new read policy.
 - Recheck the active mount, open handles, pins and pending changes at
   execution time. Preserve edits, move data, local-only content and pins.
   Keep removing a pin an explicit action. The [status socket](0001-nautilus-status.md)
-  stays read-only.
+  stays read-only. [ADR 0006](0006-nautilus-actions.md) requires a fresh
+  online version check before manual eviction.
 - Treat small file-type probes as a read-performance issue. Measure a
   smaller first window for short reads at offset zero before changing
   sequential read behavior.
@@ -50,7 +51,7 @@ thumbnail cache would tie eviction to a particular desktop, preview size
 and cache lifetime. A user who needs the original available offline can
 pin it instead.
 
-Revisit this proposal if repeated browsing of unchanged files routinely
+Revisit this decision if repeated browsing of unchanged files routinely
 causes full downloads. Check other thumbnailers, larger videos, changed
 paths and live OneDrive transfers. Compare request counts and latency for
 file-type checks, random reads and sequential reads before tuning ranges.

@@ -31,6 +31,8 @@ pub fn run_with_ready(
     let (tx, rx) = mpsc::channel();
     fs.shutdown = Some(tx.clone());
     let badges = fs.badges();
+    let actions = crate::fs::actions::Actions::new(&fs);
+    let review = fs.review_listener();
     let cache = fs.cache.clone();
     let notifier = fs.notifier.clone();
     let mut session = Session::new(fs, path, config)?;
@@ -38,10 +40,25 @@ pub fn run_with_ready(
     drop(notifier);
     let id = mount_id(path);
     // Desktop integration is optional, including in a private network namespace.
-    let _badges = id.and_then(|id| {
+    let device = id.and_then(|id| crate::desktop::device(id).ok());
+    if let (Some(review), Some(device)) = (review, device.as_deref()) {
+        match crate::desktop::listener("review", device) {
+            Ok(listener) => {
+                let _ = review.set(listener);
+            }
+            Err(_) => event!("desktop conflict review unavailable"),
+        }
+    }
+    let _badges = device.as_deref().and_then(|device| {
         badges
-            .start(id)
+            .listen(device)
             .inspect_err(|_| event!("desktop status unavailable"))
+            .ok()
+    });
+    let actions = device.as_deref().and_then(|device| {
+        actions
+            .listen(device)
+            .inspect_err(|_| event!("desktop actions unavailable"))
             .ok()
     });
     let unmount = session.unmount_callable();
@@ -55,6 +72,7 @@ pub fn run_with_ready(
     ready();
     // run() includes dropping the filesystem and joining its upload worker.
     let result = session.run();
+    drop(actions);
     let _ = tx.send(Event::Finished(result.is_ok()));
     monitor
         .join()
