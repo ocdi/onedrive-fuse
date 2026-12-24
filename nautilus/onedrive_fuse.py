@@ -321,7 +321,16 @@ def activate(_item, action, mount, selection):
     read_mounts(checked)
 
 
+def shortcut(current, name):
+    if current and len(current) == 4:
+        shortcuts = current[3].get("shortcuts") or {}
+        return shortcuts.get("inside") or shortcuts.get("links", {}).get(name)
+    return None
+
+
 def sharing(current, name):
+    if shortcut(current, name):
+        return "Shared · Read-only"
     if current and len(current) == 4:
         hints = current[3]
         if name in hints.get("shared", ()):
@@ -350,11 +359,19 @@ class OneDriveStatus(GObject.GObject, Nautilus.InfoProvider, Nautilus.ColumnProv
         if len(files) != 1 or files[0].get_uri_scheme() != "file":
             return []
         directory, name = os.path.split(files[0].get_location().get_path() or "")
-        shared = sharing(self.cache.get(directory), name)
+        current = self.cache.get(directory)
+        shared = sharing(current, name)
         if not shared:
             return []
         rows = Gio.ListStore.new(Nautilus.PropertiesItem)
         rows.append(Nautilus.PropertiesItem.new("Sharing", shared))
+        info = shortcut(current, name)
+        if info:
+            for key, label in [("destination", "Shared folder"), ("owner", "Owner")]:
+                value = info.get(key)
+                if isinstance(value, str) and value:
+                    rows.append(Nautilus.PropertiesItem.new(label, value))
+            rows.append(Nautilus.PropertiesItem.new("Availability", "Online only"))
         return [Nautilus.PropertiesModel.new("OneDrive", rows)]
 
     def get_file_items(self, files):
@@ -374,6 +391,10 @@ class OneDriveStatus(GObject.GObject, Nautilus.InfoProvider, Nautilus.ColumnProv
             if not current or len(current) != 4 or (mount and current[0] != mount):
                 return []
             mount, _, badges, hints = current
+            shortcuts = hints.get("shortcuts") or {}
+            if (shortcut(current, name) or shortcuts.get("catalog")
+                    or (shortcuts.get("root") and name == ".shared-dest")):
+                return []
             if hints.get("local", True) or badges.get(name) == "local":
                 return []
             relative = hints.get("directory")
@@ -431,6 +452,8 @@ class OneDriveStatus(GObject.GObject, Nautilus.InfoProvider, Nautilus.ColumnProv
         files[name] = file.weak_ref()
         current = self.cache.get(directory)
         status = current and current[2].get(name)
+        if shortcut(current, name):
+            status = "online"
         shared = sharing(current, name)
         labels = []
         if status:

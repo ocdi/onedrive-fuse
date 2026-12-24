@@ -213,6 +213,7 @@ fn changes(db: &Connection, dir: &str) -> Result<Badges> {
 }
 
 pub(crate) struct Source {
+    pub(crate) shortcuts: Option<std::sync::Arc<crate::fs::shared::Shared>>,
     database: PathBuf,
     root: String,
     offline: bool,
@@ -222,6 +223,7 @@ pub(crate) struct Source {
 impl Source {
     pub(crate) fn new(cache: &Cache, offline: bool, snapshots: bool) -> Self {
         Self {
+            shortcuts: None,
             database: cache.blobs.with_file_name("index.sqlite"),
             root: cache.root().into(),
             offline,
@@ -296,7 +298,10 @@ impl Source {
         let dir = scope::absolute(&self.root, &path)?;
         // data_version is comparable only on this connection. Sample before
         // the read so a concurrent commit can at worst cause an extra refresh.
-        let version: i64 = db.pragma_query_value(None, "data_version", |r| r.get(0))?;
+        let mut version: i64 = db.pragma_query_value(None, "data_version", |r| r.get(0))?;
+        if let Some(s) = &self.shortcuts {
+            version = version.wrapping_add(s.revision.load(std::sync::atomic::Ordering::Acquire));
+        }
         if previous == Some(version) {
             return Ok(serde_json::to_vec(&(version, None::<Badges>))?);
         }
@@ -328,6 +333,7 @@ impl Source {
         let hints = serde_json::json!({
             "directory": path, "local": local, "offline": self.offline,
             "pins": pins, "inherited": inherited, "shared": shared,
+            "shortcuts": self.shortcuts.as_ref().map(|s| s.hints(&path)),
         });
         Ok(serde_json::to_vec(&(version, statuses, hints))?)
     }

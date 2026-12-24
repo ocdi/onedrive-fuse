@@ -172,7 +172,7 @@ pub trait Drive: Send + Sync {
     fn verify_shortcut(&self, _path: &str, _link: &Shortcut) -> Result<()> {
         bail!(error(libc::EOPNOTSUPP))
     }
-    fn shared_children(&self, _link: &Shortcut, _path: &str) -> Result<Listing> {
+    fn shared_children(&self, _link: &Shortcut, _path: &str, _folder_id: &str) -> Result<Listing> {
         bail!(error(libc::EOPNOTSUPP))
     }
     fn shared_range(

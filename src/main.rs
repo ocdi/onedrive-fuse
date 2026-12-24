@@ -90,6 +90,9 @@ enum Command {
         /// Allow desktop Trash even if the profile sets no_trash.
         #[arg(long, conflicts_with = "no_trash")]
         trash: bool,
+        /// Browse shared folder shortcuts (experimental, read-only; requests Files.Read.All).
+        #[arg(long, conflicts_with_all = ["write", "offline", "local"])]
+        shared_folders: bool,
         /// Use only this profile's cached data. Offline edits require --write --write-back.
         #[arg(long,conflicts_with_all=["local","folder","remember","drive_id"])]
         offline: bool,
@@ -240,7 +243,14 @@ impl Source {
                     .or_else(|| settings.client_id.clone())
                     .context("Run setup or set ONEDRIVE_CLIENT_ID or --client-id")?,
                 self.tenant.as_deref().unwrap_or(&settings.tenant),
-                id.map_or(Target::OneDrive, Target::Library),
+                id.map_or(
+                    if mount.is_some() && settings.shared_folders {
+                        Target::SharedOneDrive
+                    } else {
+                        Target::OneDrive
+                    },
+                    Target::Library,
+                ),
                 folder,
                 write,
                 ((self.remember || settings.remember) && !self.no_remember).then_some(state),
@@ -515,6 +525,7 @@ fn main() -> Result<()> {
             delta_interval,
             no_trash,
             trash,
+            shared_folders,
             offline,
         } => {
             ensure!(
@@ -524,6 +535,11 @@ fn main() -> Result<()> {
             let write_back = write_back
                 || (!offline && !write && !read_only && settings.mode == Mode::WriteBack);
             let write = write || (!offline && !read_only && settings.mode != Mode::ReadOnly);
+            settings.shared_folders = (shared_folders || settings.shared_folders) && !offline;
+            ensure!(
+                !settings.shared_folders || (!write && settings.local.is_none()),
+                "Shared folders require an online Microsoft mount with --read-only"
+            );
             let ttl = ttl.unwrap_or(settings.ttl);
             let mountpoint = mountpoint
                 .as_deref()
@@ -548,7 +564,8 @@ fn main() -> Result<()> {
                 },
             )?
             .with_rules(rules)
-            .with_no_trash(no_trash || (settings.no_trash && !trash));
+            .with_no_trash(no_trash || (settings.no_trash && !trash))
+            .with_shared_folders(settings.shared_folders)?;
             let fs = if offline {
                 eprintln!(
                     "Offline: using cached data only. Edits stay queued until an online sync."

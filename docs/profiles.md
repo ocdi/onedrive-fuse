@@ -58,6 +58,9 @@ again; it rewrites the file after confirmation.
 - `no_trash = true` asks [GNOME Files to skip Trash](filesystem.md#skip-gnome-trash)
   on writable mounts. The default is `false`. An existing Trash directory
   takes precedence. Upgrade older service executables before adding this key.
+- `shared_folders = true` enables experimental [shared folder shortcuts](sharing.md)
+  on online read-only mounts. It requests delegated `Files.Read.All`.
+  The default is `false`.
 - `cache_mib`, `ttl` and `delta_interval` control [storage and refresh](cache.md).
   `delta_interval` is the base for [adaptive polling](cache.md#directory-refresh).
   The default of 30 seconds gives 5 seconds during use and 5 minutes when idle.

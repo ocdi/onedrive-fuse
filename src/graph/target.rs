@@ -13,6 +13,7 @@ pub struct Library {
 
 pub enum Target<'a> {
     OneDrive,
+    SharedOneDrive,
     Library(&'a str),
     Site {
         url: &'a str,
@@ -110,11 +111,12 @@ fn libraries(
 impl Target<'_> {
     pub fn validate(&self, tenant: &str) -> Result<()> {
         ensure!(
-            matches!(self, Self::OneDrive) || !tenant.trim().eq_ignore_ascii_case("consumers"),
+            matches!(self, Self::OneDrive | Self::SharedOneDrive)
+                || !tenant.trim().eq_ignore_ascii_case("consumers"),
             "SharePoint requires a work or school account; use --tenant organizations or a directory ID"
         );
         match self {
-            Self::OneDrive => Ok(()),
+            Self::OneDrive | Self::SharedOneDrive => Ok(()),
             Self::Library(id) => validate_id(id),
             Self::Site { url, .. } => site_endpoint(url).map(|_| ()),
         }
@@ -124,6 +126,7 @@ impl Target<'_> {
         match (self, write) {
             (Self::OneDrive, false) => "Files.Read offline_access",
             (Self::OneDrive, true) => "Files.ReadWrite offline_access",
+            (Self::SharedOneDrive, _) => "Files.Read.All offline_access",
             (Self::Library(_), false) => "User.Read Files.Read.All offline_access",
             (Self::Library(_), true) => "User.Read Files.ReadWrite.All offline_access",
             (Self::Site { .. }, false) => "User.Read Files.Read.All Sites.Read.All offline_access",
@@ -138,7 +141,7 @@ impl Target<'_> {
         mut get: impl FnMut(&'static str, &str) -> Result<Value>,
     ) -> Result<(Value, Option<String>)> {
         let id = match self {
-            Self::OneDrive => {
+            Self::OneDrive | Self::SharedOneDrive => {
                 let drive = get("default_drive", &format!("{GRAPH}/me/drive"))
                     .context("Signed in, but Microsoft Graph could not open the account's default OneDrive (GET /me/drive)")?;
                 return Ok((drive, None));
@@ -256,6 +259,10 @@ mod tests {
             );
         }
         assert_eq!(Target::OneDrive.scope(false), "Files.Read offline_access");
+        assert_eq!(
+            Target::SharedOneDrive.scope(false),
+            "Files.Read.All offline_access"
+        );
         assert_eq!(
             Target::OneDrive.scope(true),
             "Files.ReadWrite offline_access"

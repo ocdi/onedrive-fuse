@@ -17,6 +17,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 pub(crate) mod actions;
 mod conflicts;
+pub(crate) mod shared;
 
 const TTL: Duration = Duration::from_secs(1);
 const DIRECT: FopenFlags = FopenFlags::FOPEN_DIRECT_IO;
@@ -140,6 +141,7 @@ pub struct Mount {
     namespace: Arc<RwLock<()>>,
     index: Arc<Mutex<Index>>,
     trash_probe: Option<String>,
+    shared: Option<Arc<shared::Shared>>,
     write: bool,
     ttl: Duration,
     started: SystemTime,
@@ -153,7 +155,10 @@ impl Mount {
     }
 
     pub(crate) fn badges(&self) -> crate::badges::Source {
-        crate::badges::Source::new(&self.cache, self.drive.offline(), !self.ttl.is_zero())
+        let mut source =
+            crate::badges::Source::new(&self.cache, self.drive.offline(), !self.ttl.is_zero());
+        source.shortcuts = self.shared.clone();
+        source
     }
 
     pub fn new(drive: Box<dyn Drive>, cache: Cache, write: bool, ttl: Duration) -> Result<Self> {
@@ -177,6 +182,7 @@ impl Mount {
             namespace: Arc::new(RwLock::new(())),
             index: Arc::new(Mutex::new(index)),
             trash_probe: None,
+            shared: None,
             write,
             ttl,
             started: SystemTime::now(),
@@ -432,7 +438,9 @@ impl Mount {
             // the file and folder journals, and lookup checks them first.
             return Ok(f(&Listing::new()));
         }
-        let ttl = if self.delta.as_ref().is_some_and(|w| w.healthy()) {
+        let ttl = if self.shared.is_some() {
+            self.ttl.min(Duration::from_secs(30))
+        } else if self.delta.as_ref().is_some_and(|w| w.healthy()) {
             self.ttl.max(Duration::from_secs(3600))
         } else {
             self.ttl
@@ -441,7 +449,8 @@ impl Mount {
             .as_ref()
             .is_none_or(|(when, _)| when.elapsed() >= ttl)
         {
-            if cached.is_none()
+            if self.shared.is_none()
+                && cached.is_none()
                 && !self.ttl.is_zero()
                 && let Some((age, items)) = self.cache.directory(&dir.path, ttl)?
             {
@@ -451,7 +460,14 @@ impl Mount {
                     items,
                 ));
             } else {
-                let items = self.drive.list(self.cache.relative(&dir.path)?)?;
+                let relative = self.cache.relative(&dir.path)?;
+                let items = if let Some(shared) = &self.shared {
+                    let (items, links) = self.drive.list_with_shortcuts(relative)?;
+                    shared.publish(self, &dir.path, &items, links)?;
+                    items
+                } else {
+                    self.drive.list(relative)?
+                };
                 if !self.ttl.is_zero() {
                     self.cache.store_directory(&dir.path, &items)?;
                 }
@@ -553,6 +569,12 @@ impl Mount {
     }
 
     fn open_existing(&self, ino: INodeNo, flags: OpenFlags) -> Result<FileHandle> {
+        if let Some(shared) = &self.shared
+            && shared::virtual_ino(ino)
+        {
+            shared.open(ino, flags)?;
+            return Ok(FileHandle(0));
+        }
         let write = flags.0 & (libc::O_ACCMODE | libc::O_TRUNC) != libc::O_RDONLY;
         let deadline = Instant::now() + Duration::from_millis(50);
         loop {
@@ -1160,6 +1182,11 @@ impl Mount {
     }
 
     fn read_at(&self, ino: INodeNo, offset: u64, buf: &mut [u8]) -> Result<usize> {
+        if let Some(shared) = &self.shared
+            && shared::virtual_ino(ino)
+        {
+            return shared.read(self, ino, offset, buf);
+        }
         let mut retry = self.uploads.as_ref();
         loop {
             let names = self.namespace.read();
@@ -1322,18 +1349,54 @@ impl Filesystem for Mount {
         Ok(())
     }
 
+    fn readlink(&self, _: &Request, ino: INodeNo, reply: ReplyData) {
+        self.request_activity();
+        match self
+            .shared
+            .as_ref()
+            .ok_or_else(|| error(libc::EINVAL))
+            .and_then(|s| s.readlink(ino))
+        {
+            Ok(text) => reply.data(text.as_bytes()),
+            Err(e) => reply.error(errno(e)),
+        }
+    }
+
     fn lookup(&self, _: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
         self.request_activity();
-        let _guard = self.namespace.read();
-        let result = self
-            .child(parent, name)
-            .and_then(|n| match self.visible_attr(&n)? {
-                Some(attr) => Ok(attr),
-                None if self.trash_probe(&n) => Ok(self.trash_attr()),
-                None => Err(error(libc::ENOENT)),
-            });
+        let result = (|| {
+            if let Some(shared) = &self.shared
+                && shared::virtual_ino(parent)
+            {
+                return shared.lookup(
+                    self,
+                    parent,
+                    name.to_str().ok_or_else(|| error(libc::EINVAL))?,
+                );
+            }
+            let _guard = self.namespace.read();
+            let n = self.child(parent, name)?;
+            if let Some(shared) = &self.shared {
+                shared.guard_real(self.cache.relative(&n.path)?)?;
+            }
+            if let Some(attr) = self.visible_attr(&n)? {
+                return Ok(attr);
+            }
+            if self.trash_probe(&n) {
+                return Ok(self.trash_attr());
+            }
+            if let Some(shared) = &self.shared
+                && let Some(&(ino, _)) = shared
+                    .extra(self, &self.parent(&n), Some(split(&n.path).1))?
+                    .values()
+                    .next()
+            {
+                return shared.attr(self, ino);
+            }
+            Err(error(libc::ENOENT))
+        })();
         match result {
-            Ok(attr) if attr.ino == TRASH_MARKER => {
+            Ok(attr) if attr.ino == TRASH_MARKER || shared::virtual_ino(attr.ino) => {
                 reply.entry(&Duration::ZERO, &attr, Generation(0))
             }
             Ok(attr) => reply.entry(&TTL, &attr, Generation(0)),
@@ -1345,6 +1408,14 @@ impl Filesystem for Mount {
         self.request_activity();
         if ino == TRASH_MARKER && self.trash_probe.is_some() {
             return reply.attr(&Duration::ZERO, &self.trash_attr());
+        }
+        if let Some(shared) = &self.shared
+            && shared::virtual_ino(ino)
+        {
+            return match shared.attr(self, ino) {
+                Ok(attr) => reply.attr(&Duration::ZERO, &attr),
+                Err(e) => reply.error(errno(e)),
+            };
         }
         let _guard = self.namespace.read();
         match self.node(ino).and_then(|n| self.attr(&n)) {
@@ -1431,6 +1502,14 @@ impl Filesystem for Mount {
         mut reply: ReplyDirectory,
     ) {
         self.request_activity();
+        if let Some(shared) = &self.shared
+            && shared::virtual_ino(ino)
+        {
+            return match shared.readdir(self, ino, offset, &mut reply) {
+                Ok(()) => reply.ok(),
+                Err(e) => reply.error(errno(e)),
+            };
+        }
         let _guard = self.namespace.read();
         let result = self.node(ino).and_then(|n| {
             // Keep the listing locked through the overlay. A worker may
@@ -1462,7 +1541,21 @@ impl Filesystem for Mount {
                 };
                 let child = self.child(ino, OsStr::new(name))?;
                 if reply.add(child.ino, i as u64 + 3, kind, name) {
-                    break;
+                    return Ok(());
+                }
+            }
+            if let Some(shared) = &self.shared {
+                let start = items.len() as u64 + 2;
+                for (i, (name, (child, kind))) in shared
+                    .extra(self, &n, None)?
+                    .into_iter()
+                    .filter(|(name, _)| !items.contains_key(name))
+                    .enumerate()
+                    .skip(offset.saturating_sub(start) as usize)
+                {
+                    if reply.add(child, start + i as u64 + 1, kind, name) {
+                        break;
+                    }
                 }
             }
             Ok(())
@@ -1654,6 +1747,9 @@ impl Filesystem for Mount {
 
     fn flush(&self, _: &Request, ino: INodeNo, fh: FileHandle, _: LockOwner, reply: ReplyEmpty) {
         self.request_activity();
+        if shared::virtual_ino(ino) {
+            return reply.ok();
+        }
         let _guard = self.namespace.read();
         empty(
             reply,
@@ -1663,6 +1759,9 @@ impl Filesystem for Mount {
 
     fn fsync(&self, _: &Request, ino: INodeNo, fh: FileHandle, _: bool, reply: ReplyEmpty) {
         self.request_activity();
+        if shared::virtual_ino(ino) {
+            return reply.ok();
+        }
         let _guard = self.namespace.read();
         empty(
             reply,
@@ -1681,6 +1780,9 @@ impl Filesystem for Mount {
         reply: ReplyEmpty,
     ) {
         self.request_activity();
+        if shared::virtual_ino(ino) {
+            return reply.ok();
+        }
         let _guard = self.namespace.read();
         empty(
             reply,

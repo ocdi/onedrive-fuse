@@ -18,6 +18,7 @@ pub struct Account {
     pub tenant: String,
     pub site: Option<String>,
     pub mode: Mode,
+    pub shared_folders: Option<bool>,
     pub remember: bool,
     pub fresh: bool,
 }

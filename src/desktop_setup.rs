@@ -47,6 +47,11 @@ fn choose(libraries: &[Library]) -> Result<usize> {
 
 fn sign_in(settings: &mut Settings, state: &Path, account: Account) -> Result<Option<Graph>> {
     settings.mode = account.mode;
+    settings.shared_folders = account.shared_folders.unwrap_or(settings.shared_folders);
+    ensure!(
+        !settings.shared_folders || (settings.mode == Mode::ReadOnly && settings.local.is_none()),
+        "Shared folders require a read-only Microsoft profile"
+    );
     if settings.local.is_some() {
         ensure!(
             !account.remember && account.site.is_none(),
@@ -59,12 +64,16 @@ fn sign_in(settings: &mut Settings, state: &Path, account: Account) -> Result<Op
             url,
             select: choose,
         },
-        None => settings
-            .drive_id
-            .as_deref()
-            .map_or(Target::OneDrive, Target::Library),
+        None => settings.drive_id.as_deref().map_or(
+            if settings.shared_folders {
+                Target::SharedOneDrive
+            } else {
+                Target::OneDrive
+            },
+            Target::Library,
+        ),
     };
-    let library = !matches!(target, Target::OneDrive);
+    let library = !matches!(target, Target::OneDrive | Target::SharedOneDrive);
     // Check keyring access before sending the user to the browser. A new
     // state directory must never inherit a previous profile's sign-in.
     let existing = if account.remember && state.try_exists()? {
@@ -183,6 +192,7 @@ fn session(profile: Option<&str>, create: bool, override_state: Option<PathBuf>)
                 tenant: settings.tenant.clone(),
                 site: None,
                 mode: settings.mode,
+                shared_folders: Some(settings.shared_folders),
                 remember: if exists { settings.remember } else { true },
                 fresh: false,
             },
@@ -302,6 +312,7 @@ fn session(profile: Option<&str>, create: bool, override_state: Option<PathBuf>)
         let mut fs = Mount::new(drive, cache, write, Duration::from_secs(settings.ttl))?
             .with_rules(rules)
             .with_no_trash(settings.no_trash)
+            .with_shared_folders(settings.shared_folders)?
             .with_delta(Duration::from_secs(settings.delta_interval))?;
         if settings.mode == Mode::WriteBack {
             fs = fs.with_write_back()?;

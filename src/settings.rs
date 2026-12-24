@@ -26,6 +26,8 @@ pub struct Settings {
     pub delta_interval: u64,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub no_trash: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub shared_folders: bool,
     pub local_only: Vec<String>,
     pub ignore_file: Option<PathBuf>,
     pub verbose: bool,
@@ -48,6 +50,7 @@ impl Default for Settings {
             ttl: 15,
             delta_interval: 30,
             no_trash: false,
+            shared_folders: false,
             local_only: Vec::new(),
             ignore_file: None,
             verbose: false,
@@ -234,6 +237,10 @@ impl Settings {
             "write-back" => Mode::WriteBack,
             _ => bail!("Choose read-only, write or write-back"),
         };
+        ensure!(
+            !self.shared_folders || self.mode == Mode::ReadOnly,
+            "Disable shared_folders before selecting writable access"
+        );
         self.remember = confirm(
             "Remember sign-in in the desktop keyring",
             !path.exists() || self.remember,

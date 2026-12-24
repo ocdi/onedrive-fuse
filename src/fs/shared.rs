@@ -1,0 +1,525 @@
+//! Read-only shortcut projection. Virtual inodes never enter the ordinary
+//! path index, upload queue, pin traversal or cache of file contents.
+use super::{Mount, Node, error, split, valid_name};
+use crate::drive::{Item, Listing, Shortcut, Shortcuts};
+use anyhow::{Result, bail, ensure};
+use fuser::{FileAttr, FileType, INodeNo, OpenFlags, ReplyDirectory};
+use parking_lot::{Mutex, RwLock};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    sync::{
+        Arc,
+        atomic::{AtomicI64, Ordering},
+    },
+    time::{Duration, Instant, SystemTime},
+};
+
+const BASE: &str = "/.shared-dest";
+const FIRST: u64 = 1 << 62;
+const CATALOG: INodeNo = INodeNo(FIRST);
+
+pub(super) fn virtual_ino(ino: INodeNo) -> bool {
+    (FIRST..super::TRASH_MARKER.0).contains(&ino.0)
+}
+
+fn join(dir: &str, name: &str) -> String {
+    format!("{}/{name}", dir.trim_end_matches('/'))
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct Alias {
+    link: Shortcut,
+    key: String,
+}
+
+struct Entry {
+    ino: INodeNo,
+    parent: INodeNo,
+    key: String,
+    // Relative to the selected drive for links, to the owner folder otherwise.
+    path: String,
+    link: Option<String>,
+    item: Item,
+    children: Mutex<Option<(Instant, Listing)>>,
+}
+
+impl Entry {
+    fn kind(&self) -> FileType {
+        if self.link.is_some() {
+            FileType::Symlink
+        } else if self.item.folder {
+            FileType::Directory
+        } else {
+            FileType::RegularFile
+        }
+    }
+
+    fn link_text(&self) -> String {
+        let levels = self.path.matches('/').count() - 1;
+        format!("{}{}/{}", "../".repeat(levels), &BASE[1..], self.key)
+    }
+}
+
+#[derive(Default)]
+struct Registry {
+    disabled: bool,
+    aliases: BTreeMap<String, Alias>,
+    issued: HashSet<String>,
+    index: HashMap<(INodeNo, String), INodeNo>,
+    entries: Vec<Arc<Entry>>,
+}
+
+impl Registry {
+    fn register(
+        &mut self,
+        parent: INodeNo,
+        key: &str,
+        path: &str,
+        link: Option<&str>,
+        item: Item,
+    ) -> Arc<Entry> {
+        let name = if path == "/" { key } else { split(path).1 };
+        let index = (parent, name.to_owned());
+        if let Some(&ino) = self.index.get(&index) {
+            let old = &self.entries[(ino.0 - FIRST - 1) as usize];
+            if old.key == key
+                && old.path == path
+                && old.link.as_deref() == link
+                && old.item.version == item.version
+                && old.item.folder == item.folder
+            {
+                return old.clone();
+            }
+        }
+        let ino = INodeNo(FIRST + 1 + self.entries.len() as u64);
+        let entry = Arc::new(Entry {
+            ino,
+            parent,
+            key: key.into(),
+            path: path.into(),
+            link: link.map(str::to_owned),
+            item,
+            children: Mutex::new(None),
+        });
+        self.entries.push(entry.clone());
+        self.index.insert(index, ino);
+        entry
+    }
+
+    fn current(&self, entry: &Entry) -> bool {
+        if let Some(id) = &entry.link {
+            self.aliases
+                .get(&entry.path)
+                .is_some_and(|a| a.link.id == *id && a.key == entry.key)
+        } else {
+            self.aliases.values().any(|a| a.key == entry.key)
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Shared {
+    registry: RwLock<Registry>,
+    pub(crate) revision: AtomicI64,
+}
+
+impl Shared {
+    fn entry(&self, ino: INodeNo) -> Result<Arc<Entry>> {
+        let reg = self.registry.read();
+        reg.entries
+            .get(ino.0.wrapping_sub(FIRST + 1) as usize)
+            .filter(|e| reg.current(e))
+            .cloned()
+            .ok_or_else(|| error(libc::ESTALE))
+    }
+
+    fn catalog(&self) -> bool {
+        !self.registry.read().aliases.is_empty()
+    }
+
+    pub(crate) fn protected(&self, path: &str) -> bool {
+        let reg = self.registry.read();
+        !reg.aliases.is_empty()
+            && (path == BASE
+                || path.starts_with("/.shared-dest/")
+                || std::path::Path::new(path)
+                    .ancestors()
+                    .any(|p| p.to_str().is_some_and(|p| reg.aliases.contains_key(p))))
+    }
+
+    // Desktop requests only see the last published metadata. Never reveal
+    // Graph IDs, credentials or transfer URLs, or fetch anything from here.
+    pub(crate) fn hints(&self, dir: &str) -> serde_json::Value {
+        let reg = self.registry.read();
+        if reg.aliases.is_empty() {
+            return serde_json::Value::Null;
+        }
+        let info = |a: &Alias| {
+            serde_json::json!({
+                "destination": a.link.destination, "owner": a.link.owner,
+            })
+        };
+        let mut links = BTreeMap::new();
+        if dir == BASE {
+            for a in reg.aliases.values() {
+                links.insert(&a.key, info(a));
+            }
+            return serde_json::json!({"links": links, "catalog":true});
+        }
+        let key = dir
+            .strip_prefix("/.shared-dest/")
+            .and_then(|s| s.split('/').next());
+        let mut children = BTreeMap::new();
+        for (path, a) in &reg.aliases {
+            if key == Some(a.key.as_str()) || std::path::Path::new(dir).starts_with(path) {
+                return serde_json::json!({"inside":info(a)});
+            }
+            let (parent, name) = split(path);
+            if parent == dir {
+                children.insert(name, info(a));
+            }
+        }
+        serde_json::json!({"links":children, "root":dir == "/"})
+    }
+
+    // Do not hold the registry across network operations. Multiple shortcuts
+    // can authorize the same destination; one may have been removed remotely.
+    fn verified(&self, mount: &Mount, entry: &Entry) -> Result<Shortcut> {
+        let candidates: Vec<_> = self
+            .registry
+            .read()
+            .aliases
+            .iter()
+            .filter(|(_, a)| a.key == entry.key)
+            .map(|(path, a)| (path.clone(), a.link.clone()))
+            .collect();
+        let mut failure = error(libc::ESTALE);
+        for (path, link) in candidates {
+            match mount.drive.verify_shortcut(&path, &link) {
+                Ok(()) if self.registry.read().current(entry) => return Ok(link),
+                Ok(()) => break,
+                Err(e) => failure = e,
+            }
+        }
+        Err(failure)
+    }
+
+    pub(super) fn publish(
+        &self,
+        mount: &Mount,
+        dir: &str,
+        items: &Listing,
+        links: Shortcuts,
+    ) -> Result<()> {
+        let path = mount.cache.relative(dir)?;
+        if self.registry.read().disabled {
+            return Ok(());
+        }
+        let mut occupied = HashSet::new();
+        if path == "/" || !links.is_empty() {
+            // A pending move can hide the source from the overlay. Either
+            // spelling still counts as occupied for namespace protection.
+            let mut local = Listing::new();
+            mount.cache.overlay(dir, &mut local)?;
+            mount.local.merge(dir, &mut local)?;
+            occupied.extend(
+                items
+                    .keys()
+                    .chain(local.keys())
+                    .map(|name| name.to_lowercase()),
+            );
+        }
+        if path == "/"
+            && (occupied.contains(&BASE[1..])
+                || links.keys().any(|n| n.eq_ignore_ascii_case(&BASE[1..])))
+        {
+            let mut reg = self.registry.write();
+            if !reg.disabled {
+                eprintln!("Shared shortcuts disabled: the mount already contains .shared-dest");
+                reg.disabled = true;
+                reg.aliases.clear();
+                self.revision.fetch_add(1, Ordering::Release);
+            }
+            return Ok(());
+        }
+        let mut fresh = BTreeMap::new();
+        if !links.is_empty() {
+            let mut db = mount.cache.db.lock();
+            let tx = db.transaction()?;
+            for (name, link) in links {
+                if !valid_name(&name) || occupied.contains(&name.to_lowercase()) {
+                    continue;
+                }
+                let ids = [&link.drive, &link.folder];
+                tx.execute(
+                    "INSERT OR IGNORE INTO shared_keys(drive,folder,key)
+                    VALUES(?1,?2,lower(hex(randomblob(16))))",
+                    ids,
+                )?;
+                let key: String = tx.query_row(
+                    "SELECT key FROM shared_keys WHERE drive=? AND folder=?",
+                    ids,
+                    |r| r.get(0),
+                )?;
+                ensure!(
+                    key.len() == 32 && key.bytes().all(|c| c.is_ascii_hexdigit()),
+                    "Invalid shortcut key"
+                );
+                fresh.insert(join(path, &name), Alias { key, link });
+            }
+            tx.commit()?;
+        }
+        let mut reg = self.registry.write();
+        if reg.disabled {
+            return Ok(());
+        }
+        // Drop descendants of a folder that has disappeared or changed type.
+        let prefix = join(path, "");
+        let before = reg.aliases.len();
+        reg.aliases.retain(|p, _| match p.strip_prefix(&prefix) {
+            Some(tail) => tail
+                .split_once('/')
+                .is_some_and(|(first, _)| items.get(first).is_some_and(|i| i.folder)),
+            None => true,
+        });
+        if before == reg.aliases.len() && fresh.is_empty() {
+            return Ok(());
+        }
+        reg.issued.extend(fresh.values().map(|a| a.key.clone()));
+        reg.aliases.extend(fresh);
+        self.revision.fetch_add(1, Ordering::Release);
+        Ok(())
+    }
+
+    fn placeholder(started: SystemTime, folder: bool) -> Item {
+        Item {
+            version: None,
+            shared: true,
+            modified: started,
+            size: 0,
+            folder,
+        }
+    }
+
+    pub(super) fn extra(
+        &self,
+        mount: &Mount,
+        parent: &Node,
+        only: Option<&str>,
+    ) -> Result<BTreeMap<String, (INodeNo, FileType)>> {
+        let dir = mount.cache.relative(&parent.path)?;
+        let mut result = BTreeMap::new();
+        let mut reg = self.registry.write();
+        if dir == "/" && !reg.aliases.is_empty() && only.is_none_or(|name| name == &BASE[1..]) {
+            result.insert(BASE[1..].into(), (CATALOG, FileType::Directory));
+        }
+        let aliases: Vec<_> = if let Some(name) = only {
+            reg.aliases
+                .get_key_value(&join(dir, name))
+                .into_iter()
+                .map(|(p, a)| (p.clone(), a.clone()))
+                .collect()
+        } else {
+            reg.aliases
+                .iter()
+                .filter(|(p, _)| split(p).0 == dir)
+                .map(|(p, a)| (p.clone(), a.clone()))
+                .collect()
+        };
+        for (path, a) in aliases {
+            let entry = reg.register(
+                parent.ino,
+                &a.key,
+                &path,
+                Some(&a.link.id),
+                Self::placeholder(mount.started, false),
+            );
+            result.insert(split(&path).1.to_owned(), (entry.ino, FileType::Symlink));
+        }
+        Ok(result)
+    }
+
+    pub(super) fn guard_real(&self, path: &str) -> Result<()> {
+        // An in-flight symlink walk must not land in a newly arrived real
+        // directory, even if it contains the exact previously issued key.
+        let (dir, name) = split(path);
+        if dir == BASE && self.registry.read().issued.contains(name) {
+            bail!(error(libc::ESTALE));
+        }
+        Ok(())
+    }
+
+    pub(super) fn attr(&self, mount: &Mount, ino: INodeNo) -> Result<FileAttr> {
+        if ino == CATALOG && self.catalog() {
+            return Ok(mount.item_attr(ino, Self::placeholder(mount.started, true)));
+        }
+        let entry = self.entry(ino)?;
+        let mut attr = mount.item_attr(ino, entry.item.clone());
+        if entry.link.is_some() {
+            attr.kind = FileType::Symlink;
+            attr.size = entry.link_text().len() as u64;
+            attr.perm = 0o777;
+        }
+        Ok(attr)
+    }
+
+    pub(super) fn readlink(&self, ino: INodeNo) -> Result<String> {
+        let entry = self.entry(ino)?;
+        if entry.link.is_none() {
+            bail!(error(libc::EINVAL));
+        }
+        Ok(entry.link_text())
+    }
+
+    fn children(
+        &self,
+        mount: &Mount,
+        ino: INodeNo,
+        only: Option<&str>,
+    ) -> Result<(INodeNo, BTreeMap<String, Arc<Entry>>)> {
+        let mut children = BTreeMap::new();
+        if ino == CATALOG {
+            let mut reg = self.registry.write();
+            let keys: HashSet<_> = reg.aliases.values().map(|a| a.key.clone()).collect();
+            for key in keys {
+                if only.is_none_or(|n| n == key) {
+                    let entry =
+                        reg.register(ino, &key, "/", None, Self::placeholder(mount.started, true));
+                    children.insert(key, entry);
+                }
+            }
+            return Ok((INodeNo(1), children));
+        }
+        let entry = self.entry(ino)?;
+        if !entry.item.folder {
+            bail!(error(libc::ENOTDIR));
+        }
+        let mut cached = entry.children.lock();
+        if cached
+            .as_ref()
+            .is_none_or(|(t, _)| t.elapsed() >= mount.ttl.min(Duration::from_secs(15)))
+        {
+            let link = self.verified(mount, &entry)?;
+            let folder_id = entry
+                .item
+                .version
+                .as_ref()
+                .map_or(link.folder.as_str(), |v| v.id.as_str());
+            let listing = mount.drive.shared_children(&link, &entry.path, folder_id)?;
+            *cached = Some((Instant::now(), listing));
+        }
+        let listing = &cached.as_ref().unwrap().1;
+        let mut reg = self.registry.write();
+        if !reg.current(&entry) {
+            bail!(error(libc::ESTALE));
+        }
+        let mut add = |name: &str, item: &Item| {
+            if valid_name(name) {
+                let child = reg.register(
+                    ino,
+                    &entry.key,
+                    &join(&entry.path, name),
+                    None,
+                    item.clone(),
+                );
+                children.insert(name.to_owned(), child);
+            }
+        };
+        if let Some(name) = only {
+            if let Some(item) = listing.get(name) {
+                add(name, item);
+            }
+        } else {
+            for (name, item) in listing {
+                add(name, item);
+            }
+        }
+        Ok((entry.parent, children))
+    }
+
+    pub(super) fn lookup(&self, mount: &Mount, parent: INodeNo, name: &str) -> Result<FileAttr> {
+        let (_, entries) = self.children(mount, parent, Some(name))?;
+        let child = entries.get(name).ok_or_else(|| error(libc::ENOENT))?;
+        self.attr(mount, child.ino)
+    }
+
+    pub(super) fn readdir(
+        &self,
+        mount: &Mount,
+        ino: INodeNo,
+        offset: u64,
+        reply: &mut ReplyDirectory,
+    ) -> Result<()> {
+        let (parent, children) = self.children(mount, ino, None)?;
+        if offset == 0 && reply.add(ino, 1, FileType::Directory, ".") {
+            return Ok(());
+        }
+        if offset < 2 && reply.add(parent, 2, FileType::Directory, "..") {
+            return Ok(());
+        }
+        for (i, (name, child)) in children
+            .iter()
+            .enumerate()
+            .skip(offset.saturating_sub(2) as usize)
+        {
+            if reply.add(child.ino, i as u64 + 3, child.kind(), name) {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn open(&self, ino: INodeNo, flags: OpenFlags) -> Result<()> {
+        if flags.0 & (libc::O_ACCMODE | libc::O_TRUNC) != libc::O_RDONLY {
+            bail!(error(libc::EROFS));
+        }
+        let entry = self.entry(ino)?;
+        if entry.kind() != FileType::RegularFile {
+            bail!(error(libc::EINVAL));
+        }
+        Ok(())
+    }
+
+    pub(super) fn read(
+        &self,
+        mount: &Mount,
+        ino: INodeNo,
+        offset: u64,
+        buf: &mut [u8],
+    ) -> Result<usize> {
+        let entry = self.entry(ino)?;
+        if entry.kind() != FileType::RegularFile {
+            bail!(error(libc::EINVAL));
+        }
+        let count = entry.item.size.saturating_sub(offset).min(buf.len() as u64) as usize;
+        if count != 0 {
+            let link = self.verified(mount, &entry)?;
+            mount
+                .drive
+                .shared_range(&link, &entry.path, &entry.item, offset, &mut buf[..count])?;
+            if !self.registry.read().current(&entry) {
+                bail!(error(libc::ESTALE));
+            }
+        }
+        Ok(count)
+    }
+}
+
+impl Mount {
+    pub fn with_shared_folders(mut self, enabled: bool) -> Result<Self> {
+        if enabled {
+            ensure!(
+                !self.write && !self.drive.offline(),
+                "Shared folders require an online read-only mount"
+            );
+            // Cache::bind has already checked the account and drive.
+            self.cache.db.lock().execute_batch(
+                "CREATE TABLE IF NOT EXISTS shared_keys(
+                drive TEXT NOT NULL, folder TEXT NOT NULL, key TEXT UNIQUE NOT NULL,
+                PRIMARY KEY(drive,folder))",
+            )?;
+            self.shared = Some(Arc::new(Shared::default()));
+        }
+        Ok(self)
+    }
+}

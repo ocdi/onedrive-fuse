@@ -41,6 +41,7 @@ struct Report {
 }
 
 pub(crate) struct Actions {
+    shared: Option<Arc<super::shared::Shared>>,
     cache: Arc<Cache>,
     drive: Arc<dyn Drive>,
     namespace: Arc<RwLock<()>>,
@@ -50,6 +51,7 @@ pub(crate) struct Actions {
 impl Actions {
     pub(crate) fn new(mount: &Mount) -> Self {
         Self {
+            shared: mount.shared.clone(),
             cache: mount.cache.clone(),
             drive: mount.drive.clone(),
             namespace: mount.namespace.clone(),
@@ -68,6 +70,12 @@ impl Actions {
 
     fn run(&self, action: Action, paths: Vec<String>, stop: &AtomicBool) -> Result<Report> {
         ensure!(!paths.is_empty() && paths.len() <= 256, "Invalid selection");
+        if let Some(shared) = &self.shared {
+            ensure!(
+                !paths.iter().any(|p| shared.protected(p)),
+                "Shared targets are online only"
+            );
+        }
         let mut paths = paths
             .iter()
             .map(|p| scope::absolute(self.cache.root(), p))
@@ -173,7 +181,12 @@ impl Actions {
             "Listing changed"
         );
         self.cache.store_directory(dir, &listing)?;
-        *cached = Some((Instant::now(), listing.clone()));
+        // A pin traversal lists only ordinary items. The next foreground
+        // lookup must rediscover shortcuts before publishing the directory.
+        *cached = self
+            .shared
+            .is_none()
+            .then(|| (Instant::now(), listing.clone()));
         Ok(listing)
     }
 

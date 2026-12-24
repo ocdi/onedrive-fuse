@@ -47,6 +47,7 @@ pub struct Form {
     advanced: gtk::Expander,
     tenant: Entry,
     mode: DropDown,
+    shared_folders: CheckButton,
     remember: CheckButton,
     fresh: CheckButton,
     pub remote: Entry,
@@ -109,6 +110,21 @@ impl Form {
         tenant.set_text(&std::env::var("ONEDRIVE_TENANT").unwrap_or_else(|_| "common".into()));
         let mode = DropDown::from_strings(&ACCESS);
         account.append(&field("File access", &mode));
+        let shared_folders =
+            CheckButton::with_label("Browse shared folder shortcuts (experimental)");
+        let shared_note = note(
+            "Read-only mounts only. This requests Files.Read.All to read files you can access, including other people’s folders. Shared files require an internet connection.",
+        );
+        account.append(&shared_folders);
+        account.append(&shared_note);
+        let checkbox = shared_folders.clone();
+        mode.connect_selected_notify(move |m| {
+            checkbox.set_sensitive(m.selected() == 0);
+            shared_note.set_visible(m.selected() == 0);
+            if m.selected() != 0 {
+                checkbox.set_active(false);
+            }
+        });
         let remember = CheckButton::with_label("Remember sign-in in the desktop keyring");
         remember.set_active(defaults.remember);
         account.append(&remember);
@@ -243,6 +259,7 @@ impl Form {
             advanced,
             tenant,
             mode,
+            shared_folders,
             remember,
             fresh,
             remote,
@@ -311,6 +328,8 @@ impl Form {
         }
         self.tenant.set_text(&a.tenant);
         self.mode.set_selected(a.mode as u32);
+        self.shared_folders
+            .set_active(a.shared_folders == Some(true));
         self.no_trash.set_active(o.no_trash.unwrap_or(false));
         self.remember.set_sensitive(!managed);
         self.remote.set_text(&o.folder);
@@ -348,6 +367,7 @@ impl Form {
             tenant,
             site,
             mode: [Mode::ReadOnly, Mode::Write, Mode::WriteBack][self.mode.selected() as usize],
+            shared_folders: Some(self.shared_folders.is_active()),
             remember: self.remember.is_active(),
             fresh: self.fresh.is_active(),
         })
@@ -408,6 +428,11 @@ impl Form {
         let mut warning = String::new();
         if o.pin {
             warning.push_str("All files under the selected folder will be downloaded. This may take a long time and use significant disk space.\n");
+        }
+        if self.shared_folders.is_active() {
+            warning.push_str(
+                "Shared folder shortcuts are read-only and excluded from offline downloads.\n",
+            );
         }
         if self.mode.selected() != 0 {
             warning.push_str("Changes and deletions in this folder also affect the cloud.\n");
@@ -492,12 +517,17 @@ mod tests {
         assert!(!form.account(false).unwrap().remember);
         assert_eq!(form.cache.value(), 384.);
         assert!(form.account(false).unwrap().mode == Mode::ReadOnly);
+        assert_eq!(form.account(false).unwrap().shared_folders, Some(false));
+        form.shared_folders.set_active(true);
+        assert_eq!(form.account(false).unwrap().shared_folders, Some(true));
         form.kind.set_selected(2);
         assert!(form.account(false).is_err());
         form.site
             .set_text("https://company.sharepoint.com/sites/Research");
         form.mode.set_selected(2);
         let account = form.account(false).unwrap();
+        assert_eq!(account.shared_folders, Some(false));
+        assert!(!form.shared_folders.is_sensitive());
         assert_eq!(account.tenant, "organizations");
         assert!(account.mode == Mode::WriteBack);
         assert!(account.site.is_some());

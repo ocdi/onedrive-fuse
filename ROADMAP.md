@@ -18,7 +18,7 @@ maintenance.
 
 ## Next: shared folders
 
-1. [ ] Prototype read-only shared shortcuts with protected `.shared-dest`
+1. [x] Prototype [read-only shared shortcuts](docs/sharing.md) with protected `.shared-dest`
    targets ([ADR 0002](docs/adr/0002-shared-shortcuts.md)). Show the
    destination and access in Properties.
 2. [ ] Decide how to safely support writable shares after deletion and

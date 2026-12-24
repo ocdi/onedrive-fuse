@@ -59,6 +59,8 @@ uses your default web browser for Microsoft sign-in.
    flows. Never enter a password or client secret here. **Sign-in options**
    lets you set a specific Microsoft tenant. Access defaults to read-only
    and determines which permissions the browser will ask for.
+   To [browse shared folder shortcuts](../docs/sharing.md), keep read-only
+   access and select the experimental option before signing in.
 3. Select **Sign in**. Enter the short code on Microsoft's device login page
    and complete sign-in in your browser. The wizard continues automatically.
    Choose a document library if prompted. An existing profile can reuse its

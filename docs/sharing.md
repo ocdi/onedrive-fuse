@@ -1,0 +1,66 @@
+# Shared folders (experimental)
+
+Use **Add shortcut to My files** on the OneDrive website for a folder
+someone has shared with you. The prototype can open that shortcut from
+your Linux mount. It does not enumerate **Shared with me** or open an
+arbitrary sharing URL. Folders you own and share with others continue to
+work as ordinary folders.
+
+## Enable browsing
+
+1. Allow the Microsoft Graph delegated permission `Files.Read.All` on
+   your [app registration](setup.md#register-a-microsoft-application).
+   This allows the app to read files the signed-in account can access,
+   including files outside its own drive. Your organization may require
+   administrator approval. Ordinary OneDrive mounts still use `Files.Read`
+   or `Files.ReadWrite`.
+2. In **OneDrive Activity → Add profile**, select **Read only** and
+   **Browse shared folder shortcuts** before signing in. Pick the drive
+   root or an ordinary folder containing the shortcut. For an existing
+   profile, unmount it first and use **Configure profile**. If the saved
+   sign-in lacks consent, select **Sign in again** under **Sign-in options**.
+3. Open the shortcut in your file manager. The **entire mount is read-only**.
+   Use a separate [profile](profiles.md#find-your-profile) and an empty
+   mount folder to keep another mount writable.
+
+For a foreground session with an existing, unmounted profile:
+
+```sh
+onedrive-fuse mount --read-only --shared-folders
+```
+
+Add `--no-remember` to sign in for this session without using the keyring.
+To save the choice, set `mode = "read-only"` and `shared_folders = true`
+in the profile. Use a matching client and [login service](profiles.md#upgrade-an-installed-service).
+Disable the setting before switching to writable access.
+
+## What to expect
+
+- In [GNOME Files](nautilus.md#read-the-emblems), purple people indicate
+  sharing. A shared shortcut and its contents also have a blue cloud.
+  **Properties → OneDrive** shows the destination folder, owner when
+  supplied by Graph and the access provided by this mount.
+- The client reads ranges online, checking the shortcut and file version.
+  It keeps shared directory names in memory for up to 15 seconds. It never
+  puts the owner's file bytes in the local drive cache. Applications can
+  still save copies or thumbnails. Offline mounts and recursive pins skip
+  shortcuts. Availability summaries cover ordinary descendants only.
+- Each shortcut is a generated relative symlink into `.shared-dest`.
+  The hidden folder lists destinations discovered while browsing. Two
+  links to one folder share a stable key within the profile. Open the
+  original shortcut after remounting to rediscover it. Some editors show
+  the resolved path. Links inside someone else's folder are skipped.
+- If a real item at the root uses the name `.shared-dest` in any case,
+  shortcuts are disabled for that mount. Real data is preserved. If
+  that happens during a session, a real child named exactly like an
+  already issued key is inaccessible until remount to prevent redirection.
+- Use OneDrive on the web to remove or move a shortcut. Deleting, renaming
+  and moving shortcuts to Trash from this mount are blocked. The prototype
+  never changes the owner's data or grants permissions.
+
+The implementation has been tested with simulated drives on Linux FUSE.
+[Two-account verification](adr/0002-shared-shortcuts.md#acceptance-checks)
+is still needed, including work tenants, cross-tenant access and SharePoint
+transfers requiring a token for a different host. If Graph omits the owner
+drive or folder ID, the shortcut is skipped. If identity, permission or
+file-version checks fail, the read fails.

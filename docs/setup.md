@@ -130,8 +130,8 @@ The cache, change cursor and queued edits are bound to the Graph user and
 library. Use a new profile if either changes. You can [change folders](cache.md#changing-the-mounted-folder)
 within the same library. Offline access uses previously stored data without
 checking current permissions. Use storage approved for this data.
-Cross-library shortcuts, SharePoint lists and on-premises sites are
-unsupported. Graph normally omits folder `cTag` values on SharePoint,
+Cross-drive folder shortcuts have an experimental [read-only mode](sharing.md).
+SharePoint lists and on-premises sites are unsupported. Graph normally omits folder `cTag` values on SharePoint,
 so [removing empty remote folders](filesystem.md#remove-files-and-folders) is unavailable.
 
 SharePoint discovery and transfer authentication have local test coverage

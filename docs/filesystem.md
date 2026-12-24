@@ -151,9 +151,10 @@ there. It never appears in listings or uploads. See [ADR 0009](adr/0009-gnome-tr
   filesystem. Inode mappings last for the lifetime of the mount.
 - **Links:** Graph's [driveItem](https://learn.microsoft.com/graph/api/resources/driveitem)
   has no portable POSIX symlink or hard-link type. The mount rejects link
-  creation, skips shared-drive shortcuts and never treats remote contents
-  as a link target. This prevents a remote path from directing an application
-  outside the mount. The same limits apply to local-only trees.
+  creation and never treats remote contents as link text. With
+  [shared folders enabled](sharing.md), it generates relative links to
+  read-only virtual folders. Arbitrary links remain unsupported, including
+  in local-only trees.
 - **Timestamps:** the mount displays `lastModifiedDateTime` and keeps it
   on full downloads. Access and change times mirror that value. Local-only
   files support setting modification times. Explicit remote times are

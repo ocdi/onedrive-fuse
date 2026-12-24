@@ -670,6 +670,10 @@ impl Graph {
         interactive: impl Into<SignIn>,
     ) -> Result<Self> {
         validate_settings(&client_id, tenant, folder)?;
+        ensure!(
+            !write || !matches!(target, Target::SharedOneDrive),
+            "Shared folders require read-only access"
+        );
         target.validate(tenant)?;
         let http = Client::builder()
             .https_only(true)
@@ -1013,12 +1017,34 @@ impl Drive for Graph {
         )
     }
 
-    fn shared_children(&self, link: &crate::drive::Shortcut, path: &str) -> Result<Listing> {
+    fn shared_children(
+        &self,
+        link: &crate::drive::Shortcut,
+        path: &str,
+        folder_id: &str,
+    ) -> Result<Listing> {
         let root = shared::address(&link.drive, &link.folder)?;
-        Ok(shared::children(&root, path, &link.drive, false, |url| {
+        let folder = shared::address(&link.drive, folder_id)?;
+        let listing = shared::children(&folder, "/", &link.drive, false, |url| {
             self.get("shared_children", url)
         })?
-        .0)
+        .0;
+        // A stale open directory must never follow a replacement at its path
+        // or expose children of a folder moved out of the shared subtree.
+        if path != "/" {
+            let url =
+                endpoint(&root, path, "") + "?$select=id,folder,remoteItem,deleted,parentReference";
+            let row = self.get("verify_shared_folder", &url)?;
+            if row["id"] != folder_id
+                || row["parentReference"]["driveId"] != link.drive
+                || !row["folder"].is_object()
+                || !row["remoteItem"].is_null()
+                || !row["deleted"].is_null()
+            {
+                bail!(error(libc::ESTALE));
+            }
+        }
+        Ok(listing)
     }
 
     fn shared_range(

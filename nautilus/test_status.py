@@ -39,6 +39,26 @@ class File(GObject.GObject):
 
 
 class StatusTests(unittest.TestCase):
+    def test_shortcut_and_contents_have_online_and_people_icons_and_properties(self):
+        provider = status.OneDriveStatus()
+        info = {"destination": "Research", "owner": "Alex"}
+        for directory, name, shortcuts in [
+            ("/Work", "Reports", {"links": {"Reports": info}}),
+            ("/Work/Reports", "notes", {"inside": info}),
+            ("/Work/.shared-dest/key/folder", "notes", {"inside": info}),
+        ]:
+            file = File(os.path.join(directory, name))
+            hints = dict(directory="/", local=False, offline=False, shortcuts=shortcuts)
+            provider.cache[directory] = (("1", "0:1"), 1, {}, hints)
+            with patch.object(GLib, "timeout_add", return_value=1):
+                provider.update_file_info(file)
+            self.assertEqual(file.emblems, ["onedrive-fuse-cloud", status.PEOPLE])
+            self.assertIn("Shared · Read-only", file.attributes[status.ATTRIBUTE])
+            self.assertFalse(provider.get_file_items([file]))
+            rows = provider.get_models([file])[0].props.model
+            self.assertEqual([r.props.value for r in rows],
+                             ["Shared · Read-only", "Research", "Alex", "Online only"])
+
     def test_people_emblem_supplements_availability_and_conflicts(self):
         provider = status.OneDriveStatus()
         doc = File("/Work/report")
