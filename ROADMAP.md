@@ -21,9 +21,11 @@ maintenance.
 1. [x] Prototype [read-only shared shortcuts](docs/sharing.md) with protected `.shared-dest`
    targets ([ADR 0002](docs/adr/0002-shared-shortcuts.md)). Show the
    destination and access in Properties.
-2. [ ] Decide how to safely support writable shares after deletion and
-   permission tests with two accounts.
-3. [ ] Create and manage sharing links from Nautilus and the CLI.
+2. [x] Support [online shared edits](docs/adr/0013-shared-writes.md) with
+   owner and version checks, protected shortcuts and local recovery.
+3. [ ] Verify transfers, permission changes and recycling with two Microsoft
+   accounts and a disposable shared folder.
+4. [ ] Create and manage sharing links from Nautilus and the CLI.
 
 ## Everyday Linux desktop use
 

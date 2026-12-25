@@ -25,6 +25,7 @@ check the permissions below with your administrator. Otherwise:
    | Target | Read-only | Writable |
    | --- | --- | --- |
    | OneDrive Personal or Business | `Files.Read` | `Files.ReadWrite` |
+   | OneDrive with [shared shortcuts](sharing.md) | `Files.Read.All` | `Files.ReadWrite.All` |
    | SharePoint library by drive ID | `User.Read`, `Files.Read.All` | `User.Read`, `Files.ReadWrite.All` |
    | SharePoint library by site URL | `User.Read`, `Files.Read.All`, `Sites.Read.All` | `User.Read`, `Files.ReadWrite.All`, `Sites.Read.All` |
 
@@ -155,7 +156,7 @@ The cache, change cursor and queued edits are bound to the Graph user and
 library. Use a new profile if either changes. You can [change folders](cache.md#changing-the-mounted-folder)
 within the same library. Offline access uses previously stored data without
 checking current permissions. Use storage approved for this data.
-Cross-drive folder shortcuts have an experimental [read-only mode](sharing.md).
+Cross-drive folder shortcuts support experimental [online browsing and editing](sharing.md).
 SharePoint lists and on-premises sites are unsupported. Graph normally omits folder `cTag` values on SharePoint,
 so [removing empty remote folders](filesystem.md#remove-files-and-folders) is unavailable.
 

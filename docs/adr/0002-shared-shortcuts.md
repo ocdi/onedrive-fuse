@@ -2,6 +2,8 @@
 
 **Proposed · 2026-12-24 · Read-only prototype first**
 
+[ADR 0013](0013-shared-writes.md) extends the prototype to writable mounts.
+
 ## Context
 
 OneDrive's **Add shortcut to My files** creates a reference to a folder

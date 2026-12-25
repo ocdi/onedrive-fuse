@@ -59,7 +59,8 @@ again; it rewrites the file after confirmation.
   on writable mounts. The default is `false`. An existing Trash directory
   takes precedence. Upgrade older service executables before adding this key.
 - `shared_folders = true` enables experimental [shared folder shortcuts](sharing.md)
-  on online read-only mounts. It requests delegated `Files.Read.All`.
+  on online mounts. OneDrive requests delegated `Files.Read.All` for reading
+  or `Files.ReadWrite.All` for editing. Shared saves always wait for Microsoft.
   The default is `false`.
 - `cache_mib`, `ttl` and `delta_interval` control [storage and refresh](cache.md).
   `delta_interval` is the base for [adaptive polling](cache.md#directory-refresh).

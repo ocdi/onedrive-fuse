@@ -104,8 +104,10 @@ If the new name after **Keep both** hasn't appeared, press **F5**.
 Sharing also appears in **Properties → OneDrive** for a single item.
 The absence of an emblem does not establish that a file is private.
 For a [shared shortcut](sharing.md) or a file inside it, the blue cloud
-and purple people appear together. The column includes **Shared · Read-only**.
-Properties shows the shared folder name and owner when known. Cache
+and purple people appear together. The column includes **Shared · Read-only**
+on read-only mounts and **Shared · Online only** on writable mounts.
+Properties shows the shared folder name and owner when known. Microsoft
+checks your permission to edit each item when you save. Cache
 actions are unavailable on these online-only items.
 
 Folder badges summarize the [whole tree visible to the mount](adr/0003-folder-availability.md)

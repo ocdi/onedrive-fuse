@@ -59,8 +59,9 @@ uses your default web browser for Microsoft sign-in.
    flows. Never enter a password or client secret here. **Sign-in options**
    lets you set a specific Microsoft tenant. Access defaults to read-only
    and determines which permissions the browser will ask for.
-   To [browse shared folder shortcuts](../docs/sharing.md), keep read-only
-   access and select the experimental option before signing in.
+   Select **Enable shared folder shortcuts** before signing in to
+   [browse or edit shared folders](../docs/sharing.md). Writable access
+   requests `Files.ReadWrite.All`. Saves in shared folders wait for Microsoft.
 3. To skip copying a code, [register `http://localhost`](../docs/setup.md#optional-browser-sign-in)
    and choose **Sign-in options → Sign in with browser instead of a device code**.
    This starts a fresh sign-in for this session. Select **Sign in** when

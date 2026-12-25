@@ -6,37 +6,69 @@ your Linux mount. It does not enumerate **Shared with me** or open an
 arbitrary sharing URL. Folders you own and share with others continue to
 work as ordinary folders.
 
-## Enable browsing
+## Enable shared folders
 
-1. Allow the Microsoft Graph delegated permission `Files.Read.All` on
-   your [app registration](setup.md#register-a-microsoft-application).
-   This allows the app to read files the signed-in account can access,
-   including files outside its own drive. Your organization may require
-   administrator approval. Ordinary OneDrive mounts still use `Files.Read`
-   or `Files.ReadWrite`.
-2. In **OneDrive Activity → Add profile**, select **Read only** and
-   **Browse shared folder shortcuts** before signing in. Pick the drive
-   root or an ordinary folder containing the shortcut. For an existing
-   profile, unmount it first and use **Configure profile**. Set **File access**
-   to **Read only**, check **Browse shared folder shortcuts**, then select
-   **Continue**. Read-only and writable sign-ins are separate. The first
-   switch from write-back may require signing in and granting `Files.Read.All`.
-   If the saved read-only sign-in lacks consent, select **Sign in again**
-   under **Sign-in options**. Leave the tenant unchanged.
-3. Open the shortcut in your file manager. The **entire mount is read-only**.
-   Use a separate [profile](profiles.md#find-your-profile) and an empty
-   mount folder to keep another mount writable.
+1. On your [app registration](setup.md#register-a-microsoft-application),
+   allow the delegated Graph permission `Files.Read.All` for read-only access
+   or `Files.ReadWrite.All` for either writable mode. These permissions cover
+   files the signed-in account can access across drives. The owner still
+   decides what you can edit. Your organization may require administrator approval.
+2. In **OneDrive Activity → Add profile**, choose file access and check
+   **Enable shared folder shortcuts** before signing in. Select the drive
+   root or an ordinary folder containing the shortcut.
+3. For an existing profile, [upgrade the client and service](profiles.md#upgrade-an-installed-service),
+   unmount first, then use **Configure profile**. Keep the same account
+   and tenant. Writable and read-only credentials are separate. If the
+   saved sign-in lacks consent, use **Sign-in options → Sign in again**.
 
 For a foreground session with an existing, unmounted profile:
 
 ```sh
 onedrive-fuse mount --read-only --shared-folders
+# Or enable editing, with background uploads on your own drive:
+onedrive-fuse mount --write --write-back --shared-folders
 ```
 
 Add `--no-remember` to sign in for this session without using the keyring.
-To save the choice, set `mode = "read-only"` and `shared_folders = true`
-in the profile. Use a matching client and [login service](profiles.md#upgrade-an-installed-service).
-Disable the setting before switching to writable access.
+To save the choice, set `shared_folders = true` in the profile and choose
+`mode = "read-only"`, `"write"` or `"write-back"`.
+
+## Editing and moving files
+
+**Edits and deletions affect the owner and everyone using the shared folder.**
+Open the shortcut to create files and folders, edit files, rename or move
+items within the destination, or recycle files where Microsoft permits it.
+Removing an empty folder requires [safe conditional deletion](filesystem.md#remove-files-and-folders).
+Moving a shortcut itself, replacing it or sending it to Trash is blocked.
+
+To move a file from your drive into a share, use **Cut → Paste** in Files
+or `gio move`. Cross-drive rename returns `EXDEV` so the application can
+copy the file and remove the source after the copy succeeds. This is a
+transfer through your computer. It can use bandwidth and disk space, and
+an interruption can leave both copies. For important data, copy first,
+verify the destination online, then remove the source.
+
+Shared files require a connection, including in write-back mode. An edit
+uses a private working copy. Opening an existing file for partial changes
+downloads it in full. Creating a new file first reserves an empty file
+online. Saving on `fsync` or close waits for Microsoft. An editor may
+create a temporary file in the owner's folder. A denied or interrupted
+save can leave an empty file or temporary file there.
+
+### Recover a failed save
+
+If access changes, another person edits the file, or the upload fails,
+the application can receive a save error. Some applications ignore close
+errors. Check **OneDrive Activity** or run `onedrive-fuse status` with the
+appropriate profile. A `shared-edit` line identifies a private `data` file
+under `shared-edits/edit-…` in the profile state directory. `info.json` beside
+it records the original path within the destination and its opaque key.
+
+Copy `data` somewhere safe, compare it with the online version and confirm
+the destination before uploading again. A crash can leave a partial working
+copy or an already committed edit. Remove that individual recovery directory
+only after checking the result. Cache cleanup, background sync and ordinary
+conflict review leave these copies alone. See [ADR 0013](adr/0013-shared-writes.md).
 
 ## What to expect
 
@@ -53,7 +85,11 @@ Disable the setting before switching to writable access.
   still save copies or thumbnails. Offline mounts and recursive pins skip
   shortcuts. Availability summaries cover ordinary descendants only.
 - Each shortcut is a generated relative symlink into `.shared-dest`.
-  The hidden folder lists destinations discovered while browsing. Two
+  On writable mounts this directory is protected and lists no keys, so a
+  recursive scan of the mount without link following skips the targets.
+  **A known `.shared-dest/<key>/…` path has the same permissions as the
+  shortcut.** Recursive commands that follow links or operate inside the
+  destination can delete the owner's files. Read-only mounts list the keys. Two
   links to one folder share a stable key within the profile. After a
   remount, browsing a cached parent can restore the link from its name
   and IDs. The owner and destination labels return after the background
@@ -64,8 +100,8 @@ Disable the setting before switching to writable access.
   that happens during a session, a real child named exactly like an
   already issued key is inaccessible until remount to prevent redirection.
 - Use OneDrive on the web to remove or move a shortcut. Deleting, renaming
-  and moving shortcuts to Trash from this mount are blocked. The prototype
-  never changes the owner's data or grants permissions.
+  and moving shortcuts to Trash from this mount are blocked. Managing
+  sharing permissions still requires OneDrive on the web.
 
 ## Browsing during previews
 
@@ -85,10 +121,10 @@ letter cases on the shortcut and the owner's files. The client accepts
 that difference for 16-digit hexadecimal owner IDs. Item IDs, file
 versions and opaque drive IDs must still match exactly.
 
-Tests cover simulated drives on Linux FUSE and a live personal shared
-folder listing with file metadata checked by path and ID.
+Tests cover editing and transfers on simulated drives with Linux FUSE.
+Live checks so far cover a personal shared folder listing and file metadata.
 [Two-account verification](adr/0002-shared-shortcuts.md#acceptance-checks)
 is still needed, including work tenants, cross-tenant access and SharePoint
 transfers requiring a token for a different host. If Graph omits the owner
 drive or folder ID, the shortcut is skipped. If identity, permission or
-file-version checks fail, the read fails.
+file-version checks fail, the operation fails.
