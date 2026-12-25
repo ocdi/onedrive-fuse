@@ -171,6 +171,12 @@ pub trait Drive: Send + Sync {
         Ok(())
     }
     fn list(&self, path: &str) -> Result<Listing>;
+    fn checked_file(&self, path: &str, version: &Version) -> Result<Item> {
+        let (parent, name) = split(path);
+        let item = self.list(parent)?.remove(name);
+        check(item.as_ref(), Some(version))?;
+        item.ok_or_else(|| error(libc::ESTALE))
+    }
     fn list_with_shortcuts(&self, path: &str) -> Result<(Listing, Shortcuts)> {
         Ok((self.list(path)?, Shortcuts::new()))
     }
@@ -179,6 +185,16 @@ pub trait Drive: Send + Sync {
     }
     fn shared_children(&self, _link: &Shortcut, _path: &str, _folder_id: &str) -> Result<Listing> {
         bail!(error(libc::EOPNOTSUPP))
+    }
+    /// Verify the owner folder at this path and return a short-lived drive
+    /// rooted at that exact folder ID. Never rebind the main drive cache.
+    fn shared_parent(
+        &self,
+        _link: &Shortcut,
+        _path: &str,
+        _folder_id: &str,
+    ) -> Result<Box<dyn Drive>> {
+        bail!(error(libc::EROFS))
     }
     /// Fill a verified range. Check that the caller still wants the data
     /// between network operations, especially before starting the download.

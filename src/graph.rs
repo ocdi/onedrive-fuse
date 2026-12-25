@@ -13,6 +13,7 @@ use std::fs::File;
 use std::io::{self, Read, Seek};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use url::Url;
 
@@ -392,8 +393,9 @@ impl Auth {
 
 pub struct Graph {
     http: Client,
-    auth: Mutex<Auth>,
-    sharepoint: Mutex<Option<transfer::SharePoint>>,
+    auth: Arc<Mutex<Auth>>,
+    sharepoint: Arc<Mutex<Option<transfer::SharePoint>>>,
+    shared_writes: bool,
     drive_id: String,
     library_user: Option<String>,
     drive_web_url: Option<String>,
@@ -703,10 +705,6 @@ impl Graph {
         interactive: impl Into<SignIn>,
     ) -> Result<Self> {
         validate_settings(&client_id, tenant, folder)?;
-        ensure!(
-            !write || !matches!(target, Target::SharedOneDrive),
-            "Shared folders require read-only access"
-        );
         target.validate(tenant)?;
         let http = Client::builder()
             .https_only(true)
@@ -732,8 +730,9 @@ impl Graph {
         let sessions = Sessions::open(remember_in.filter(|_| write && auth.credential.is_some()))?;
         let mut graph = Self {
             http,
-            auth: Mutex::new(auth),
-            sharepoint: Mutex::new(None),
+            auth: Arc::new(Mutex::new(auth)),
+            sharepoint: Arc::new(Mutex::new(None)),
+            shared_writes: write && target.scope(write).contains("Files.ReadWrite.All"),
             drive_id: String::new(),
             library_user: None,
             drive_web_url: None,
@@ -745,7 +744,7 @@ impl Graph {
             quota: Mutex::new((Instant::now(), None)),
         };
         let (drive, user) = target.resolve(|op, url| graph.get(op, url))?;
-        *graph.sharepoint.get_mut() = transfer::SharePoint::from_drive(&drive);
+        *graph.sharepoint.lock() = transfer::SharePoint::from_drive(&drive);
         graph.drive_web_url = web_url(&drive);
         graph.library_user = user;
         graph.drive_id = text(&drive, "id")?.into();
@@ -786,7 +785,7 @@ impl Graph {
 
     /// The setup client calls this only after Cache::bind verifies the drive.
     pub fn remember_after_bind(&mut self, state: &Path, write: bool) -> Result<()> {
-        self.auth.get_mut().credential = Some(Credential::new(state, write)?);
+        self.auth.lock().credential = Some(Credential::new(state, write)?);
         self.sessions = Sessions::open(write.then_some(state))?;
         self.save_login()
     }
@@ -816,6 +815,9 @@ impl Graph {
 
     fn verify_path(&self, path: &str, version: &Version) -> Result<Item> {
         let row = self.get("check_path", &endpoint(&self.root, path, ""))?;
+        if self.shared_writes {
+            shared::check_member(&row, &self.drive_id, split(path).1)?;
+        }
         let current = item(&row)?;
         if current.version.as_ref() != Some(version) || !row["remoteItem"].is_null() {
             bail!(error(libc::ESTALE));
@@ -825,8 +827,8 @@ impl Graph {
 
     fn move_parent(&self, path: &str, expected: Option<&str>) -> Result<String> {
         self.move_parents.get(path, expected, |tag| {
-            let url =
-                endpoint(&self.root, path, "") + "?$select=id,name,eTag,folder,remoteItem,deleted";
+            let url = endpoint(&self.root, path, "")
+                + "?$select=id,name,eTag,folder,remoteItem,deleted,parentReference";
             let mut request = self.request(Method::GET, &url)?;
             if let Some(tag) = tag {
                 request = request.header("If-None-Match", tag);
@@ -835,7 +837,11 @@ impl Graph {
             if response.status() == StatusCode::NOT_MODIFIED {
                 return Ok(None);
             }
-            Ok(Some(response.json().map_err(reqwest::Error::without_url)?))
+            let row = response.json().map_err(reqwest::Error::without_url)?;
+            if self.shared_writes && path != "/" {
+                shared::check_member(&row, &self.drive_id, split(path).1)?;
+            }
+            Ok(Some(row))
         })
     }
 
@@ -954,6 +960,9 @@ impl Drive for Graph {
         // Check raw children including types hidden by the mount. Graph can
         // otherwise recycle an entire tree with a single DELETE.
         let row = self.get("check_folder", &endpoint(&self.root, path, ""))?;
+        if self.shared_writes {
+            shared::check_member(&row, &self.drive_id, split(path).1)?;
+        }
         let url = self.by_id(&version.id);
         let children = self.get("check_empty", &format!("{url}/children?$top=1&$select=id"))?;
         let content_tag = empty_folder(&row, &children, version)?;
@@ -1044,6 +1053,12 @@ impl Drive for Graph {
         Ok(self.list_with_shortcuts(path)?.0)
     }
 
+    fn checked_file(&self, path: &str, version: &Version) -> Result<Item> {
+        let item = self.verify_path(path, version)?;
+        check(Some(&item), Some(version))?;
+        Ok(item)
+    }
+
     fn list_with_shortcuts(&self, path: &str) -> Result<(Listing, crate::drive::Shortcuts)> {
         let entries = shared::children(&self.root, path, &self.drive_id, true, |url| {
             self.get("list_children", url)
@@ -1086,6 +1101,43 @@ impl Drive for Graph {
             )?;
         }
         Ok(listing)
+    }
+
+    fn shared_parent(
+        &self,
+        link: &crate::drive::Shortcut,
+        path: &str,
+        folder_id: &str,
+    ) -> Result<Box<dyn Drive>> {
+        if !self.shared_writes {
+            bail!(error(libc::EROFS));
+        }
+        let target = shared::address(&link.drive, &link.folder)?;
+        let root = shared::address(&link.drive, folder_id)?;
+        let url = endpoint(&target, path, "")
+            + "?$select=id,name,folder,remoteItem,deleted,parentReference";
+        let row = self.get("verify_shared_parent", &url)?;
+        shared::check_folder(&row, &link.drive, folder_id)?;
+        if path != "/" {
+            shared::check_member(&row, &link.drive, split(path).1)?;
+        }
+        // Share only the signed-in session and its existing transfer policy.
+        // No persistent upload URLs or cached moves across owner operations.
+        Ok(Box::new(Self {
+            http: self.http.clone(),
+            auth: self.auth.clone(),
+            sharepoint: self.sharepoint.clone(),
+            shared_writes: true,
+            drive_id: link.drive.clone(),
+            library_user: None,
+            drive_web_url: None,
+            folder_web_url: None,
+            base: format!("{GRAPH}/drives/{}", encode(&link.drive)),
+            root,
+            sessions: None,
+            move_parents: Default::default(),
+            quota: Mutex::new((Instant::now(), None)),
+        }))
     }
 
     fn shared_range(
@@ -1149,7 +1201,15 @@ impl Drive for Graph {
             "check_upload"
         };
         let current = match self.get(operation, &endpoint(&self.root, path, "")) {
-            Ok(row) => Some(item(&row)?),
+            Ok(row) => {
+                if self.shared_writes {
+                    shared::check_member(&row, &self.drive_id, split(path).1)?;
+                }
+                if !row["remoteItem"].is_null() {
+                    bail!(error(libc::EEXIST));
+                }
+                Some(item(&row)?)
+            }
             Err(e)
                 if e.downcast_ref::<io::Error>()
                     .and_then(io::Error::raw_os_error)
@@ -1161,15 +1221,23 @@ impl Drive for Graph {
         };
         check(current.as_ref(), version)?;
         let behavior = if version.is_some() { "replace" } else { "fail" };
+        let (parent, name) = split(path);
+        let create_root = if self.shared_writes && version.is_none() && parent != "/" {
+            Some(self.by_id(&self.move_parent(parent, None)?))
+        } else {
+            None
+        };
         let conditional = |method, action: &str| -> Result<RequestBuilder> {
             if let Some(v) = version {
                 Ok(self
                     .request(method, &format!("{}{action}", self.by_id(&v.id)))?
                     .header("If-Match", &v.etag))
             } else {
-                Ok(self
-                    .request(method, &endpoint(&self.root, path, action))?
-                    .header("If-None-Match", "*"))
+                let url = match &create_root {
+                    Some(root) => endpoint(root, &format!("/{name}"), action),
+                    None => endpoint(&self.root, path, action),
+                };
+                Ok(self.request(method, &url)?.header("If-None-Match", "*"))
             }
         };
         let mut file = File::open(source)?;
@@ -1301,7 +1369,11 @@ impl Drive for Graph {
     fn create_folder(&self, path: &str) -> Result<Item> {
         let (parent, name) = split(path);
         self.move_parents.forget(path);
-        let url = endpoint(&self.root, parent, "/children");
+        let url = if self.shared_writes && parent != "/" {
+            format!("{}/children", self.by_id(&self.move_parent(parent, None)?))
+        } else {
+            endpoint(&self.root, parent, "/children")
+        };
         let response = send(
             "create_folder",
             self.request(Method::POST, &url)?

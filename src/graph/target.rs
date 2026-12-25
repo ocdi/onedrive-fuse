@@ -126,7 +126,8 @@ impl Target<'_> {
         match (self, write) {
             (Self::OneDrive, false) => "Files.Read offline_access",
             (Self::OneDrive, true) => "Files.ReadWrite offline_access",
-            (Self::SharedOneDrive, _) => "Files.Read.All offline_access",
+            (Self::SharedOneDrive, false) => "Files.Read.All offline_access",
+            (Self::SharedOneDrive, true) => "Files.ReadWrite.All offline_access",
             (Self::Library(_), false) => "User.Read Files.Read.All offline_access",
             (Self::Library(_), true) => "User.Read Files.ReadWrite.All offline_access",
             (Self::Site { .. }, false) => "User.Read Files.Read.All Sites.Read.All offline_access",
@@ -262,6 +263,10 @@ mod tests {
         assert_eq!(
             Target::SharedOneDrive.scope(false),
             "Files.Read.All offline_access"
+        );
+        assert_eq!(
+            Target::SharedOneDrive.scope(true),
+            "Files.ReadWrite.All offline_access"
         );
         assert_eq!(
             Target::OneDrive.scope(true),

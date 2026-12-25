@@ -1,5 +1,5 @@
 //! Graph returns an alias in the selected drive and a remoteItem in the
-//! owner's drive. Only GETs may use the latter. Never accept a target URL.
+//! owner's drive. Resolve the parent by ID before writing. Never accept a target URL.
 use super::{GRAPH, encode, endpoint, graph_url, item, text};
 use crate::drive::{Item, Listing, Shortcut, Shortcuts, error, split, valid_name};
 use anyhow::{Context, Result, bail, ensure};
@@ -17,7 +17,7 @@ fn same_drive(expected: &str, actual: &str) -> bool {
         || (super::personal_drive_id(expected) && expected.eq_ignore_ascii_case(actual))
 }
 
-fn in_drive(row: &Value, drive: &str) -> bool {
+pub(super) fn in_drive(row: &Value, drive: &str) -> bool {
     row["parentReference"]["driveId"]
         .as_str()
         .is_some_and(|id| same_drive(drive, id))
@@ -30,6 +30,18 @@ pub(super) fn address(drive: &str, id: &str) -> Result<String> {
         encode(drive),
         encode(id)
     ))
+}
+
+pub(super) fn check_member(row: &Value, drive: &str, name: &str) -> Result<()> {
+    if !in_drive(row, drive)
+        || row["name"] != name
+        || !row["deleted"].is_null()
+        || !row["remoteItem"].is_null()
+        || !row["id"].as_str().is_some_and(valid_id)
+    {
+        bail!(error(libc::ESTALE));
+    }
+    Ok(())
 }
 
 fn shortcut(row: &Value, source: &str) -> Option<Shortcut> {
@@ -218,6 +230,23 @@ mod tests {
                 .is_err()
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn mutations_require_an_exact_ordinary_owner_item() -> Result<()> {
+        let mut row =
+            json!({"name":"note","id":"abc","file":{},"parentReference":{"driveId":"owner"}});
+        check_member(&row, "owner", "note")?;
+        assert!(check_member(&row, "other", "note").is_err());
+        assert!(check_member(&row, "owner", "Note").is_err());
+        for key in ["remoteItem", "deleted"] {
+            row[key] = json!({});
+            assert!(check_member(&row, "owner", "note").is_err());
+            row[key] = Value::Null;
+        }
+        row["id"] = json!("..");
+        assert!(check_member(&row, "owner", "note").is_err());
         Ok(())
     }
 
