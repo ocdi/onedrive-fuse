@@ -731,6 +731,15 @@ fn scoped_delta_reuses_nested_counts_across_remounts_and_rechecks_changes() -> R
             .exists([])?
     );
 
+    // The root and nested snapshots are older than the former five-minute
+    // cutoff. Neither alias should wait for Graph after remounting.
+    assert_eq!(
+        db()?.execute(
+            "UPDATE shared_listings SET checked=unixepoch()-600,listed=unixepoch()-600",
+            [],
+        )?,
+        2
+    );
     let (ready, resume) = gate();
     let session = start()?;
     let began = Instant::now();
@@ -781,7 +790,78 @@ fn scoped_delta_reuses_nested_counts_across_remounts_and_rechecks_changes() -> R
 
 #[test]
 #[ignore = "requires /dev/fuse and fusermount3"]
-fn shared_disk_snapshots_require_recent_access_and_exact_folder_ids() -> Result<()> {
+fn serial_counts_of_eight_idle_shares_do_not_wait_for_delta() -> Result<()> {
+    let (tmp, access) = fixture()?;
+    let home = tmp.path();
+    let m = home.join("mnt");
+    access.scoped.store(true, Ordering::Release);
+    for i in 0..8 {
+        let name = format!("share{i}");
+        access.add(&format!("/{name}"), &format!("alias{i}"), &name);
+        fs::create_dir(home.join("owner").join(&name))?;
+        fs::write(home.join("owner").join(name).join("file"), "content")?;
+    }
+    let start = || -> Result<_> {
+        let mount =
+            mount(home, &access, Duration::from_secs(15))?.with_delta(Duration::from_secs(30))?;
+        Ok(fuser::Session::new(mount, &m, &fuser::Config::default())?.spawn()?)
+    };
+    let count = |i| -> Result<()> {
+        let items =
+            fs::read_dir(m.join(format!("share{i}")))?.collect::<std::io::Result<Vec<_>>>()?;
+        assert_eq!(items.len(), 1);
+        Ok(())
+    };
+    let session = start()?;
+    for i in 0..8 {
+        count(i)?;
+    }
+    session.umount_and_join()?;
+    let db = rusqlite::Connection::open(home.join("state/index.sqlite"))?;
+    assert_eq!(
+        db.execute(
+            "UPDATE shared_listings SET checked=unixepoch()-420,listed=unixepoch()-420",
+            [],
+        )?,
+        8
+    );
+    let (started, ready) = mpsc::channel();
+    let (resume, wait) = mpsc::channel();
+    *access.delta_gate.lock().unwrap() = Some((started, wait));
+    let session = start()?;
+    let began = Instant::now();
+    count(0)?;
+    ready.recv_timeout(Duration::from_secs(2))?;
+    for i in 1..8 {
+        count(i)?;
+    }
+    eprintln!(
+        "Eight seven-minute-old counts with delta blocked: {:?}",
+        began.elapsed()
+    );
+    assert!(began.elapsed() < Duration::from_secs(2));
+    resume.send(())?;
+    // All checks must still run, and a quiet delta should renew each
+    // snapshot without fetching any children again.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while db.query_row(
+        "SELECT count(*) FROM shared_listings WHERE checked >= unixepoch()-60",
+        [],
+        |r| r.get::<_, i64>(0),
+    )? != 8
+    {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(10));
+    }
+    session.umount_and_join()?;
+    assert_eq!(access.polls.load(Ordering::Acquire), 16);
+    assert_eq!(access.owner_lists.load(Ordering::Acquire), 8);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires /dev/fuse and fusermount3"]
+fn shared_disk_snapshots_respect_retention_exact_folder_ids_and_zero_ttl() -> Result<()> {
     let (tmp, access) = fixture()?;
     let home = tmp.path();
     let m = home.join("mnt");
@@ -807,18 +887,9 @@ fn shared_disk_snapshots_require_recent_access_and_exact_folder_ids() -> Result<
     session.umount_and_join()?;
     assert_eq!(access.owner_lists.load(Ordering::Acquire), 3);
 
-    // Outside the grace period a quiet poll can still reuse the metadata,
-    // but browsing must wait for permission before revealing any names.
+    // Snapshots past the disk retention period are pruned before browsing.
     db()?.execute(
-        "UPDATE shared_listings SET checked=unixepoch()-600,listed=unixepoch()-600",
-        [],
-    )?;
-    let session = start(ttl)?;
-    assert!(m.join("Projects/nested").is_dir());
-    session.umount_and_join()?;
-    assert_eq!(access.owner_lists.load(Ordering::Acquire), 3);
-    db()?.execute(
-        "UPDATE shared_listings SET checked=unixepoch()-600,listed=unixepoch()-600",
+        "UPDATE shared_listings SET checked=unixepoch()-90000,listed=unixepoch()-90000",
         [],
     )?;
     access.revoked.store(true, Ordering::Release);

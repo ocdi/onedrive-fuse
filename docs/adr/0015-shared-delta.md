@@ -17,6 +17,11 @@ excluded only the vault in a comparison with the default response.
 All eight incoming destinations then completed a scoped round trip.
 The preference is a compatibility measure; avoid guessing from names.
 
+With a five-minute cutoff, Files waited 18 seconds to count eight cached
+destinations after seven minutes of inactivity. All eight checks found
+no changes. The cutoff made returning to a cached folder as dependent on
+network latency as a first visit.
+
 ## Decision
 
 - With background refresh enabled, verify the alias and obtain a baseline
@@ -36,23 +41,27 @@ The preference is a compatibility measure; avoid guessing from names.
   path and nested folder ID to match. Preserve existing directory streams
   through refresh. Discard affected snapshots after mutations and reject
   late publications after access failures or alias changes.
-- Reuse metadata checked less than five minutes ago during a background
-  check, including on remount. Check older data synchronously. Prune
-  listings older than a day at shared mount startup. If unsupported, keep
-  only in-memory listings and repeat the verified children request.
+- Reuse a matching snapshot while its check is queued or running, including
+  after a remount. Age determines when to check, without forcing a wait.
+  Fall back to a foreground check for future timestamps or a full queue.
+  Prune listings older than a day at shared mount startup. If scoped delta
+  is unsupported, keep only in-memory listings and repeat the verified
+  children request.
   Briefly remember invalid root listing errors to avoid serial retries.
 
 ## Consequences and checks
 
-Names can remain visible briefly after revocation. The private profile
-now contains owner metadata for visited directories. File bytes, write
+Cached names can remain visible until a check detects revocation, even
+after a long idle period. The private profile contains owner metadata
+for visited directories. File bytes, write
 authorization, offline access and recovery rules remain as described in
 [0011](0011-shared-reads.md) and [0013](0013-shared-writes.md).
 The first listing can cost an additional request. A busy destination can
 need more listings than an implementation that merges individual changes.
 
-`tests/shared.rs` exercises blocked checks across remounts, nested counts,
-changed folders, duplicate aliases, expiry, failed checks and writes.
+`tests/shared.rs` exercises blocked checks across remounts, serial counts
+of eight idle shares, nested counts, changed folders, duplicate aliases,
+retention, failed checks and writes.
 The [live test](../development.md#live-graph-delta-test) checks token
 round trips. Confirm change propagation and revocation with two accounts
 and a disposable folder before treating those behaviors as verified live.

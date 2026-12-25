@@ -210,9 +210,10 @@ use the configured TTL capped at 30 seconds. This keeps checking for name
 collisions and removed links. Each incoming destination can have its own
 folder-scoped delta cursor and separate private listing cache. [Shared
 listings](sharing.md#browsing-during-previews) are due for a check on
-access after at most 15 seconds. A recent listing can be shown while that
-check runs, including inside subfolders. Older ordinary snapshots without shortcut
-information show ordinary entries while the mount checks for shortcuts.
+access after at most 15 seconds. Cached listings remain available during
+background checks, even after a long pause and inside shared subfolders.
+Older ordinary snapshots without shortcut information show ordinary
+entries while the mount checks for shortcuts.
 See [the caching decision](adr/0012-cache-first-browsing.md).
 
 For large directories the client asks Graph for up to 999 items per page

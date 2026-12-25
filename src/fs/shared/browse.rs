@@ -14,8 +14,7 @@ use std::{
 
 pub(super) struct Snapshot {
     pub listing: Listing,
-    // Include suspend time in the maximum age of owner metadata. A clock
-    // that moved backwards also requires a new online check.
+    // Include suspend time when deciding whether a refresh is due.
     pub checked: SystemTime,
     pub revision: u64,
     pub(super) queued: bool,
@@ -130,8 +129,9 @@ impl Refresh {
     }
 
     pub(super) fn schedule(&self, entry: &Arc<Entry>, snapshot: &mut Snapshot) -> bool {
-        // Never extend the grace period by repeatedly viewing a stale count.
-        if snapshot.age() >= Duration::from_secs(300) {
+        // Old counts can be served while we check the destination. A clock
+        // rollback still requires a foreground check, as on disk restore.
+        if snapshot.checked.elapsed().is_err() {
             return false;
         }
         if !snapshot.queued {
@@ -165,7 +165,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn repeat_counts_cannot_extend_expiry_or_claim_a_full_queue() {
+    fn old_counts_share_one_check_but_reject_full_queues_and_future_timestamps() {
         let (sender, jobs) = sync_channel(1);
         let refresh = Refresh {
             sender: Some(sender),
@@ -180,16 +180,18 @@ mod tests {
             Shared::placeholder(SystemTime::UNIX_EPOCH, true),
         );
         let mut snapshot = Snapshot::new(Listing::new(), 1);
+        let checked = SystemTime::now() - Duration::from_secs(7200);
+        snapshot.checked = checked;
         assert!(refresh.schedule(&entry, &mut snapshot));
         assert!(refresh.schedule(&entry, &mut snapshot));
+        assert_eq!(snapshot.checked, checked);
         let mut replacement = Snapshot::new(Listing::new(), 2);
         assert!(!refresh.schedule(&entry, &mut replacement));
         assert_eq!(jobs.try_recv().unwrap().revision, 1);
         assert!(refresh.schedule(&entry, &mut replacement));
         assert_eq!(jobs.try_recv().unwrap().revision, 2);
 
-        replacement.checked = SystemTime::now() - Duration::from_secs(300);
-        assert!(!refresh.schedule(&entry, &mut replacement));
+        replacement.checked = SystemTime::now() + Duration::from_secs(60);
         replacement.queued = false;
         assert!(!refresh.schedule(&entry, &mut replacement));
         assert!(jobs.try_recv().is_err());

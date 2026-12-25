@@ -129,12 +129,13 @@ listings as needed. Other destinations keep their own caches.
 
 **Privacy:** With scoped delta, the profile's private SQLite index stores
 visited folder paths, names, versions, sizes, timestamps and the cursor.
-It can restore listings checked within the last five minutes while
-rechecking access. You may briefly see names after the owner changes a
-folder or revokes access. A failed access check discards the destination's
-listings. Older listings require an online check first. The next shared
-mount removes listings last fetched more than a day ago. File downloads
-and saves still require verification.
+After idle time or a remount, Files can show cached names and counts
+immediately while the client checks the shortcut and destination in the
+background. If the owner revoked access, you may still see those names
+until the client detects the change. A failed access check discards the
+destination's listings. File downloads and saves have their own checks:
+an empty delta response alone cannot authorize them. The next shared mount
+removes listings last fetched more than a day ago.
 
 If Graph rejects folder delta, the mount uses in-memory listings and
 checks them by listing the folder again. If the folder itself is
