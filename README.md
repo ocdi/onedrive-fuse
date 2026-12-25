@@ -4,11 +4,15 @@ Mount OneDrive Personal, OneDrive for Business or a SharePoint Online
 document library as a folder on Linux. Browse in your file manager, open
 files in your usual apps and pin folders for offline use. The Rust FUSE
 client downloads the parts of a file you read and caches them across mounts.
+Revisit [cached folders](docs/cache.md#directory-refresh) while the client
+checks for changes in the background. To browse and edit folders added
+to **My files**, enable [shared folder shortcuts](docs/sharing.md).
 
 **Experimental and read-only by default.** Try [writable mounts](docs/filesystem.md)
-with disposable files first. In write-back mode, a successful save means
-the change is on local disk. Check `onedrive-fuse status` to see what still
-needs to reach OneDrive.
+with disposable files first. In write-back mode, saves on your own drive
+can finish locally before upload. Edits through shared shortcuts require
+a connection and affect the owner's files. Check `onedrive-fuse status`
+for pending uploads and recovery copies.
 
 [Personal Vault is unsupported](https://github.com/ocdi/onedrive-fuse/issues/2).
 Use [OneDrive on the web](https://onedrive.live.com/) to unlock it.

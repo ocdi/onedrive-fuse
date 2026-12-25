@@ -16,7 +16,7 @@ maintenance.
 4. [x] [Adapt Graph polling to filesystem activity](docs/cache.md#directory-refresh),
    show the check interval in Activity and refresh completed offline pins in batches.
 
-## Next: shared folders
+## v0.3.0
 
 1. [x] Prototype [read-only shared shortcuts](docs/sharing.md) with protected `.shared-dest`
    targets ([ADR 0002](docs/adr/0002-shared-shortcuts.md)). Show the
@@ -25,9 +25,11 @@ maintenance.
    owner and version checks, protected shortcuts and local recovery.
 3. [x] Cache visited listings and check [folder-scoped delta](docs/adr/0015-shared-delta.md)
    for supported destinations.
-4. [ ] Verify transfers, delta changes, permission changes and recycling with two Microsoft
-   accounts and a disposable shared folder.
-5. [ ] Create and manage sharing links from Nautilus and the CLI.
+4. [x] [Browse cached folders](docs/cache.md#directory-refresh) during
+   background checks and [preview downloads](docs/adr/0014-preview-navigation.md).
+5. [x] Add [browser sign-in](docs/setup.md#optional-browser-sign-in),
+   [service updates](docs/profiles.md#upgrade-an-installed-service) and
+   an option to [skip GNOME Trash](docs/filesystem.md#skip-gnome-trash).
 
 ## Everyday Linux desktop use
 
@@ -45,18 +47,19 @@ maintenance.
 
 ## Sharing and shared folders
 
-- [ ] Follow **Add shortcut to My files** folders in OneDrive. Track the
-  owning drive and item ID separately from the shortcut. Removing a
-  shortcut must leave the owner's folder and its contents intact.
+- [x] Follow **Add shortcut to My files** folders in OneDrive. Track the
+  owning drive and item ID separately from the shortcut. Protect shortcuts
+  from deletion through the mount.
 - [ ] Mount a shared folder from a Microsoft sharing link. Investigate
   discovery for **Shared with me** without the [retired Graph endpoint](https://learn.microsoft.com/graph/api/drive-sharedwithme).
   Detect duplicate shortcuts and loops, and isolate accounts.
 - [ ] Add **Copy sharing link** in Nautilus and the CLI. Show who will
   have access and let the user choose view or edit. Require confirmation
   before granting new access and respect the organization's sharing policy.
-- [ ] Test view-only shares, concurrent edits, revoked access and offline
-  changes with two accounts. Stop writes when permission is lost and keep
-  unsynced edits available for [recovery](docs/recovery.md).
+- [ ] Verify transfers, delta changes, view-only shares, concurrent edits,
+  revoked access and recycling with two Microsoft accounts and a disposable
+  shared folder. Check that failed saves remain available for
+  [recovery](docs/sharing.md#recover-a-failed-save).
 
 ## 1. Persistent metadata and remote changes
 

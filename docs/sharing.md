@@ -1,8 +1,8 @@
 # Shared folders (experimental)
 
 Use **Add shortcut to My files** on the OneDrive website for a folder
-someone has shared with you. The prototype can open that shortcut from
-your Linux mount. It does not enumerate **Shared with me** or open an
+someone has shared with you. Enable shortcuts in your profile to open
+that folder on Linux. The mount does not list **Shared with me** or open an
 arbitrary sharing URL. Folders you own and share with others continue to
 work as ordinary folders.
 
