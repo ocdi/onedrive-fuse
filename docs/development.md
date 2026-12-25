@@ -93,6 +93,15 @@ Omit `ONEDRIVE_TEST_CREDENTIAL` for the read-only sign-in. For SharePoint,
 also set `ONEDRIVE_TEST_DRIVE_ID` to the saved `drive_id`. The test checks
 the user and library against the cache binding.
 
+For a OneDrive root profile with shared folders enabled, use the same
+environment with `cargo test --locked --features live-tests --lib
+live_shared_folder_delta -- --ignored --nocapture`. This separate metadata
+test can run while mounted. It checks the account binding, verifies the
+shortcuts and requests and follows a fresh folder cursor per distinct
+destination. It reports how many succeeded without saving tokens or
+changing the mounted cache. A quiet round trip checks endpoint support;
+testing propagation of edits takes a second account.
+
 Personal sign-in, range reads, uploads, renames and a delta cursor round
 trip have been observed live. Local tests cover write-back, SharePoint
 discovery and transfer authentication. See the [roadmap](../ROADMAP.md)

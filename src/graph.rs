@@ -611,11 +611,15 @@ fn send(operation: &'static str, mut request: RequestBuilder) -> Result<Response
     if status.is_success() || unmodified {
         return Ok(response);
     }
+    if operation == "shared_delta" && matches!(status.as_u16(), 405 | 501) {
+        return Err(error(libc::EOPNOTSUPP));
+    }
     let err = graph_error(status, &body);
     // Preserve server deadlines across delta and pin refresh batches.
     if matches!(
         operation,
         "delta"
+            | "shared_delta"
             | "delta_root"
             | "list_children"
             | "download_metadata"
@@ -1077,6 +1081,21 @@ impl Drive for Graph {
             path,
             link,
         )
+    }
+
+    fn shared_delta(
+        &self,
+        link: &crate::drive::Shortcut,
+        cursor: Option<&str>,
+    ) -> Result<Option<crate::drive::SharedDelta>> {
+        shared::delta(link, cursor, |url| {
+            let request = self
+                .request(Method::GET, url)?
+                .timeout(Duration::from_secs(15));
+            Ok(send("shared_delta", request)?
+                .json()
+                .map_err(reqwest::Error::without_url)?)
+        })
     }
 
     fn shared_children(
@@ -1599,6 +1618,67 @@ mod tests {
         );
         row["webUrl"] = json!("https://team.sharepoint.com/download?sig=private");
         assert_eq!(web_url(&row), None);
+    }
+
+    /// Metadata only. Never save a login, change the drive cursor, follow
+    /// redirects, or fall back to enumerating the owner's drive.
+    #[cfg(feature = "live-tests")]
+    #[test]
+    #[ignore = "needs an explicitly selected OneDrive root profile with shared shortcuts"]
+    fn live_shared_folder_delta() -> Result<()> {
+        use std::env;
+        let state = std::path::PathBuf::from(
+            env::var_os("ONEDRIVE_TEST_PROFILE_STATE")
+                .context("Select a profile state directory")?,
+        )
+        .canonicalize()?;
+        let db = rusqlite::Connection::open_with_flags(
+            state.join("index.sqlite"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        let identity: String = match crate::scope::last_scope(&db)? {
+            Some((identity, _)) => identity,
+            None => db.query_row("SELECT identity FROM drive", [], |r| r.get(0))?,
+        };
+        let write = env::var("ONEDRIVE_TEST_CREDENTIAL").as_deref() == Ok("write");
+        let (app, tenant) = Credential::new(&state, write)?.registration()?;
+        let graph = Graph::login_target(
+            app,
+            &tenant,
+            Target::SharedOneDrive,
+            "/",
+            write,
+            Some(&state),
+            false,
+        )?;
+        graph.auth.lock().credential = None;
+        ensure!(
+            identity == graph.identity(),
+            "Expected the selected OneDrive root"
+        );
+        let (_, links) = graph.list_with_shortcuts("/")?;
+        let mut seen = std::collections::HashSet::new();
+        let mut confirmed = 0;
+        for (name, link) in &links {
+            if !seen.insert((&link.drive, &link.folder)) {
+                continue;
+            }
+            let Ok(()) = graph.verify_shortcut(&format!("/{name}"), link) else {
+                eprintln!("Shortcut verification failed");
+                continue;
+            };
+            let Some(start) = graph.shared_delta(link, None)? else {
+                eprintln!("No scoped baseline");
+                continue;
+            };
+            if let Some(check) = graph.shared_delta(link, Some(&start.cursor))? {
+                eprintln!("Scoped round trip; refresh required={}", check.changed);
+                confirmed += 1;
+            }
+        }
+        eprintln!("Confirmed {confirmed} of {} destinations", seen.len());
+        ensure!(confirmed > 0, "No confirmed incoming folders");
+        Ok(())
     }
 
     /// Opt in separately from the disposable local FUSE and keyring tests.

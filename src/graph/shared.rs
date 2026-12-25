@@ -51,6 +51,85 @@ pub(super) fn address(drive: &str, id: &str) -> Result<String> {
     ))
 }
 
+// Graph can unescape '!' and change the case of a personal drive ID.
+// Check both saved and returned cursors. Never accept an owner-wide feed.
+fn scoped(cursor: &str, link: &Shortcut) -> bool {
+    let Ok(url) = url::Url::parse(cursor) else {
+        return false;
+    };
+    if !graph_url(url.as_str()) || url.fragment().is_some() || url.query().is_none() {
+        return false;
+    }
+    let parts = url.path().split('/').collect::<Vec<_>>();
+    let ["", "v1.0", "drives", drive, "items", folder, "delta"] = parts.as_slice() else {
+        return false;
+    };
+    let decode = percent_encoding::percent_decode_str;
+    decode(drive)
+        .decode_utf8()
+        .is_ok_and(|d| same_drive(&link.drive, &d))
+        && decode(folder).decode_utf8().is_ok_and(|f| f == link.folder)
+}
+
+pub(super) fn delta(
+    link: &Shortcut,
+    cursor: Option<&str>,
+    mut get: impl FnMut(&str) -> Result<Value>,
+) -> Result<Option<crate::drive::SharedDelta>> {
+    let initial = format!(
+        "{}/delta?token=latest&$select=id",
+        address(&link.drive, &link.folder)?
+    );
+    let mut changed = cursor.is_none();
+    let mut url = cursor.filter(|c| scoped(c, link)).unwrap_or(&initial);
+    loop {
+        let page = match get(url) {
+            Ok(page) => page,
+            Err(e) => {
+                // Some libraries only support root delta. A refusal never
+                // certifies a snapshot: require a verified listing instead.
+                let errno = e
+                    .downcast_ref::<std::io::Error>()
+                    .and_then(std::io::Error::raw_os_error);
+                if !matches!(
+                    errno,
+                    Some(
+                        libc::EINVAL
+                            | libc::ESTALE
+                            | libc::ENOENT
+                            | libc::EACCES
+                            | libc::EOPNOTSUPP
+                    )
+                ) {
+                    return Err(e);
+                }
+                if url == initial {
+                    return Ok(None);
+                }
+                Value::Null
+            }
+        };
+        changed |= url == initial;
+        if let Some(rows) = page["value"].as_array()
+            && page["@odata.nextLink"].is_null()
+            && let Some(next) = page["@odata.deltaLink"]
+                .as_str()
+                .filter(|s| scoped(s, link))
+        {
+            return Ok(Some(crate::drive::SharedDelta {
+                cursor: next.into(),
+                changed: changed || !rows.is_empty(),
+            }));
+        }
+        // A paged round, expired token or scope mismatch already requires a
+        // fresh listing. Take a new baseline before listing, never crawl.
+        if url == initial {
+            return Ok(None);
+        }
+        url = &initial;
+    }
+}
+
 pub(super) fn check_member(row: &Value, drive: &str, name: &str) -> Result<()> {
     if !in_drive(row, drive)
         || row["name"] != name
@@ -209,6 +288,65 @@ pub(super) fn children(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn delta_never_follows_a_cursor_outside_the_shared_folder() -> Result<()> {
+        let link = shortcut(
+            &json!({"name":"team","id":"alias","remoteItem":{
+                "id":"ABC!123","folder":{},"parentReference":{"driveId":"0123456789abcdef"}
+            }}),
+            "mine",
+        )
+        .unwrap();
+        let owner = format!("{GRAPH}/drives/0123456789ABCDEF");
+        let cursor = format!("{owner}/items/ABC!123/delta?token=one");
+        let page = json!({"value":[],"@odata.deltaLink":cursor});
+        assert!(
+            !delta(&link, Some(&cursor), |url| {
+                assert_eq!(url, cursor);
+                Ok(page.clone())
+            })?
+            .unwrap()
+            .changed
+        );
+        for bad in [
+            format!("{owner}/root/delta?token=bad"),
+            cursor.replace("ABC!", "abc!"),
+            cursor.replace("ABC!", "ABC%2F!"),
+            cursor.replace("graph.microsoft.com", "example.com"),
+            cursor.replace("0123", "4567"),
+        ] {
+            let result = delta(&link, Some(&bad), |url| {
+                assert!(url.ends_with("/items/ABC%21123/delta?token=latest&$select=id"));
+                Ok(page.clone())
+            })?
+            .unwrap();
+            assert!(result.changed);
+            assert!(
+                delta(&link, None, |_| Ok(
+                    json!({"value":[],"@odata.deltaLink":bad})
+                ))?
+                .is_none()
+            );
+        }
+        for reset in [false, true] {
+            let result = delta(&link, Some(&cursor), |url| {
+                if url == cursor {
+                    if reset {
+                        bail!(error(libc::ESTALE));
+                    }
+                    return Ok(json!({"value":[],"@odata.nextLink":"unexpected"}));
+                }
+                assert!(url.contains("token=latest"));
+                Ok(page.clone())
+            })?
+            .unwrap();
+            assert!(result.changed);
+        }
+        assert!(delta(&link, None, |_| Err(error(libc::EINVAL)))?.is_none());
+        assert!(delta(&link, None, |_| Err(error(libc::EAGAIN))).is_err());
+        Ok(())
+    }
 
     #[test]
     fn personal_owner_cid_can_change_case_between_shortcut_and_listing() -> Result<()> {

@@ -21,6 +21,7 @@ ignore = "0.4.23"
 keyring = { version = "3.6", features = ["sync-secret-service", "crypto-rust", "vendored"] }
 libc = "0.2"
 parking_lot = "0.12"
+percent-encoding = "2"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
 rusqlite = { version = "0.38", features = ["bundled"] }
 rustix = { version = "1", features = ["event", "fs", "net", "process", "time"] }

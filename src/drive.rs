@@ -118,6 +118,13 @@ pub struct DeltaPage {
     pub more: bool,
 }
 
+/// A change anywhere under one incoming shortcut. Owner rows are never
+/// merged into the selected drive or used to authorize an operation.
+pub struct SharedDelta {
+    pub cursor: String,
+    pub changed: bool,
+}
+
 /// A verified ancestor of a selected mount, in drive-root order.
 pub struct Folder {
     pub name: String,
@@ -182,6 +189,10 @@ pub trait Drive: Send + Sync {
     }
     fn verify_shortcut(&self, _path: &str, _link: &Shortcut) -> Result<()> {
         bail!(error(libc::EOPNOTSUPP))
+    }
+    /// None means this destination requires ordinary listing checks.
+    fn shared_delta(&self, _link: &Shortcut, _cursor: Option<&str>) -> Result<Option<SharedDelta>> {
+        Ok(None)
     }
     fn shared_children(&self, _link: &Shortcut, _path: &str, _folder_id: &str) -> Result<Listing> {
         bail!(error(libc::EOPNOTSUPP))

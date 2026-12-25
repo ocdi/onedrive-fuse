@@ -1356,6 +1356,7 @@ dependencies = [
  "keyring",
  "libc",
  "parking_lot",
+ "percent-encoding",
  "reqwest",
  "rusqlite",
  "rustix",
