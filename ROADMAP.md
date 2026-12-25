@@ -23,9 +23,11 @@ maintenance.
    destination and access in Properties.
 2. [x] Support [online shared edits](docs/adr/0013-shared-writes.md) with
    owner and version checks, protected shortcuts and local recovery.
-3. [ ] Verify transfers, permission changes and recycling with two Microsoft
+3. [x] Cache visited listings and check [folder-scoped delta](docs/adr/0015-shared-delta.md)
+   for supported destinations.
+4. [ ] Verify transfers, delta changes, permission changes and recycling with two Microsoft
    accounts and a disposable shared folder.
-4. [ ] Create and manage sharing links from Nautilus and the CLI.
+5. [ ] Create and manage sharing links from Nautilus and the CLI.
 
 ## Everyday Linux desktop use
 

@@ -4,8 +4,8 @@ use onedrive_fuse::{
     activity,
     cache::Cache,
     drive::{
-        Change, DeltaPage, Drive, Item, Listing, Local, Replacement, Shortcut, Shortcuts, Version,
-        error, split,
+        Change, DeltaPage, Drive, Item, Listing, Local, Replacement, SharedDelta, Shortcut,
+        Shortcuts, Version, error, split,
     },
     fs::Mount,
 };
@@ -36,6 +36,12 @@ struct Access {
     hold_listings: parking_lot::Mutex<bool>,
     held_root: AtomicBool,
     owner_lists: AtomicUsize,
+    scoped: AtomicBool,
+    polls: AtomicUsize,
+    baselines: AtomicUsize,
+    generation: AtomicUsize,
+    bad_root: AtomicBool,
+    delta_gate: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
     owner_gate: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
     block: parking_lot::Mutex<bool>,
     resume: parking_lot::Condvar,
@@ -129,9 +135,37 @@ impl Drive for Drives {
         }
         Ok(())
     }
+    fn shared_delta(&self, link: &Shortcut, cursor: Option<&str>) -> Result<Option<SharedDelta>> {
+        if !self.access.scoped.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        let prefix = format!("owner/{}/", link.folder);
+        if let Some(c) = cursor {
+            assert!(c.starts_with(&prefix));
+        } else {
+            self.access.baselines.fetch_add(1, Ordering::Relaxed);
+        }
+        self.access.polls.fetch_add(1, Ordering::Relaxed);
+        let gate = self.access.delta_gate.lock().unwrap().take();
+        if let Some((started, wait)) = gate {
+            started.send(())?;
+            wait.recv_timeout(Duration::from_secs(5))?;
+        }
+        if self.access.revoked.load(Ordering::Acquire) {
+            bail!(error(libc::EACCES));
+        }
+        let token = format!("{prefix}{}", self.access.generation.load(Ordering::Acquire));
+        Ok(Some(SharedDelta {
+            changed: cursor != Some(token.as_str()),
+            cursor: token,
+        }))
+    }
     fn shared_children(&self, link: &Shortcut, path: &str, _folder_id: &str) -> Result<Listing> {
         assert_eq!(link.drive, "other");
         self.access.owner_lists.fetch_add(1, Ordering::Relaxed);
+        if link.folder == "b" && self.access.bad_root.load(Ordering::Acquire) {
+            bail!(error(libc::EINVAL));
+        }
         let listing = self.owner.list(&format!("/{}{path}", link.folder))?;
         let gate = self.access.owner_gate.lock().unwrap().take();
         if let Some((started, wait)) = gate {
@@ -648,6 +682,238 @@ fn cached_shortcut_counts_do_not_wait_for_graph_or_override_revocation() -> Resu
     // A late pre-revocation result must not make cached names visible again.
     assert!(count("Work/Reports").is_err());
     assert!(count("Projects").is_err());
+    session.umount_and_join()?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires /dev/fuse and fusermount3"]
+fn scoped_delta_reuses_nested_counts_across_remounts_and_rechecks_changes() -> Result<()> {
+    let (tmp, access) = fixture()?;
+    let home = tmp.path();
+    let m = home.join("mnt");
+    access.scoped.store(true, Ordering::Release);
+    let ttl = Duration::from_millis(400);
+    let start = || -> Result<_> {
+        let mount = mount(home, &access, ttl)?.with_delta(Duration::from_secs(30))?;
+        Ok(fuser::Session::new(mount, &m, &fuser::Config::default())?.spawn()?)
+    };
+    let count = |path: &str| -> std::io::Result<usize> {
+        Ok(fs::read_dir(m.join(path))?
+            .collect::<std::io::Result<Vec<_>>>()?
+            .len())
+    };
+    let db = || rusqlite::Connection::open(home.join("state/index.sqlite"));
+    let saved = || {
+        db()?.query_row("SELECT count(*) FROM shared_listings", [], |r| {
+            r.get::<_, i64>(0)
+        })
+    };
+    let gate = || {
+        let (started, ready) = mpsc::channel();
+        let (resume, wait) = mpsc::channel();
+        *access.delta_gate.lock().unwrap() = Some((started, wait));
+        (ready, resume)
+    };
+    for i in 0..2860 {
+        File::create(home.join(format!("owner/a/nested/{i}")))?;
+    }
+    let session = start()?;
+    assert_eq!(count("Projects/nested")?, 2861);
+    assert_eq!(count("Work/Reports/nested")?, 2861);
+    session.umount_and_join()?;
+    assert_eq!(saved()?, 2);
+    assert_eq!(access.owner_lists.load(Ordering::Acquire), 2);
+    assert_eq!(access.baselines.load(Ordering::Acquire), 1);
+    assert!(
+        !db()?
+            .prepare("SELECT 1 FROM members WHERE name='notes'")?
+            .exists([])?
+    );
+
+    let (ready, resume) = gate();
+    let session = start()?;
+    let began = Instant::now();
+    assert_eq!(count("Projects")?, 1);
+    ready.recv_timeout(Duration::from_secs(2))?;
+    assert_eq!(count("Projects/nested")?, 2861);
+    assert_eq!(count("Work/Reports/nested")?, 2861);
+    eprintln!(
+        "Restored shared root and two 2,861-entry counts with delta blocked: {:?}",
+        began.elapsed()
+    );
+    assert!(began.elapsed() < Duration::from_secs(2));
+    resume.send(())?;
+    thread::sleep(ttl + Duration::from_millis(50));
+    assert_eq!(access.polls.load(Ordering::Acquire), 2);
+    assert_eq!(access.baselines.load(Ordering::Acquire), 1);
+    assert_eq!(access.owner_lists.load(Ordering::Acquire), 2);
+
+    // One change affects the generation of every listing under the share,
+    // including a nested folder reached via an alternate alias.
+    File::create(home.join("owner/a/nested/added"))?;
+    access.generation.fetch_add(1, Ordering::Release);
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while count("Work/Reports/nested")? != 2862 {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(15));
+    }
+    assert_eq!(access.owner_lists.load(Ordering::Acquire), 4);
+    let (ready, resume) = gate();
+    thread::sleep(ttl + Duration::from_millis(50));
+    assert_eq!(count("Projects/nested")?, 2862);
+    ready.recv_timeout(Duration::from_secs(2))?;
+    access.revoked.store(true, Ordering::Release);
+    resume.send(())?;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while saved()? != 0 {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(count("Projects/nested").is_err());
+    session.umount_and_join()?;
+    let session = start()?;
+    assert!(count("Work/Reports").is_err());
+    session.umount_and_join()?;
+    assert_eq!(access.bytes.load(Ordering::Acquire), 0);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires /dev/fuse and fusermount3"]
+fn shared_disk_snapshots_require_recent_access_and_exact_folder_ids() -> Result<()> {
+    let (tmp, access) = fixture()?;
+    let home = tmp.path();
+    let m = home.join("mnt");
+    access.scoped.store(true, Ordering::Release);
+    let start = |ttl| -> Result<_> {
+        let mount = mount(home, &access, ttl)?.with_delta(Duration::from_secs(30))?;
+        Ok(fuser::Session::new(mount, &m, &fuser::Config::default())?.spawn()?)
+    };
+    let db = || rusqlite::Connection::open(home.join("state/index.sqlite"));
+    let ttl = Duration::from_secs(15);
+    let session = start(ttl)?;
+    assert!(m.join("Projects/nested/notes").is_file());
+    session.umount_and_join()?;
+    // Replace a nested directory while retaining a disk snapshot from a
+    // different ID at the very same path.
+    db()?.execute(
+        "UPDATE shared_listings SET folder='previous-id' WHERE path='/nested'",
+        [],
+    )?;
+    fs::remove_file(home.join("owner/a/nested/notes"))?;
+    let session = start(ttl)?;
+    assert!(!m.join("Projects/nested/notes").try_exists()?);
+    session.umount_and_join()?;
+    assert_eq!(access.owner_lists.load(Ordering::Acquire), 3);
+
+    // Outside the grace period a quiet poll can still reuse the metadata,
+    // but browsing must wait for permission before revealing any names.
+    db()?.execute(
+        "UPDATE shared_listings SET checked=unixepoch()-600,listed=unixepoch()-600",
+        [],
+    )?;
+    let session = start(ttl)?;
+    assert!(m.join("Projects/nested").is_dir());
+    session.umount_and_join()?;
+    assert_eq!(access.owner_lists.load(Ordering::Acquire), 3);
+    db()?.execute(
+        "UPDATE shared_listings SET checked=unixepoch()-600,listed=unixepoch()-600",
+        [],
+    )?;
+    access.revoked.store(true, Ordering::Release);
+    let session = start(ttl)?;
+    assert_eq!(
+        m.join("Projects/nested")
+            .metadata()
+            .unwrap_err()
+            .raw_os_error(),
+        Some(libc::EACCES)
+    );
+    session.umount_and_join()?;
+    assert!(!db()?.prepare("SELECT 1 FROM shared_listings")?.exists([])?);
+
+    access.revoked.store(false, Ordering::Release);
+    let session = start(ttl)?;
+    assert!(m.join("Projects/nested").is_dir());
+    session.umount_and_join()?;
+    let polls = access.polls.load(Ordering::Acquire);
+    access.revoked.store(true, Ordering::Release);
+    let session = start(Duration::ZERO)?;
+    assert_eq!(
+        m.join("Projects/nested")
+            .metadata()
+            .unwrap_err()
+            .raw_os_error(),
+        Some(libc::EACCES)
+    );
+    session.umount_and_join()?;
+    assert_eq!(access.polls.load(Ordering::Acquire), polls);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires /dev/fuse and fusermount3"]
+fn shared_mutations_cannot_restore_a_pre_save_listing() -> Result<()> {
+    let (tmp, access) = fixture()?;
+    let home = tmp.path();
+    let m = home.join("mnt");
+    access.scoped.store(true, Ordering::Release);
+    let start = || -> Result<_> {
+        let drive = Drives {
+            mine: Local(home.join("mine")),
+            owner: Local(home.join("owner")),
+            access: access.clone(),
+        };
+        let mount = Mount::new(
+            Box::new(drive),
+            Cache::open(&home.join("state"), 1 << 20)?,
+            true,
+            Duration::from_secs(15),
+        )?
+        .with_shared_folders(true)?
+        .with_delta(Duration::from_secs(30))?;
+        Ok(fuser::Session::new(mount, &m, &fuser::Config::default())?.spawn()?)
+    };
+    let session = start()?;
+    let file = m.join("Projects/nested/notes");
+    assert!(file.is_file());
+    fs::write(&file, "new")?;
+    session.umount_and_join()?;
+    assert_eq!(fs::read(home.join("owner/a/nested/notes"))?, b"new");
+    let db = rusqlite::Connection::open(home.join("state/index.sqlite"))?;
+    assert!(
+        !db.prepare("SELECT 1 FROM shared_listings WHERE path='/nested'")?
+            .exists([])?
+    );
+    drop(db);
+    // Simulate Graph returning no changes yet. The saved directory still
+    // needs a new listing, even when reached through a different alias.
+    let session = start()?;
+    assert_eq!(m.join("Work/Reports/nested/notes").metadata()?.len(), 3);
+    session.umount_and_join()?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires /dev/fuse and fusermount3"]
+fn invalid_shared_root_is_cooled_down_without_hiding_other_shares() -> Result<()> {
+    let (tmp, access) = fixture()?;
+    let home = tmp.path();
+    access.add("/Broken", "ref3", "b");
+    access.bad_root.store(true, Ordering::Release);
+    let mount =
+        mount(home, &access, Duration::from_secs(15))?.with_delta(Duration::from_secs(30))?;
+    let m = home.join("mnt");
+    let session = fuser::Session::new(mount, &m, &fuser::Config::default())?.spawn()?;
+    for _ in 0..3 {
+        let err = fs::read_dir(m.join("Broken"))
+            .and_then(|mut d| d.next().transpose())
+            .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EINVAL));
+    }
+    assert_eq!(access.owner_lists.load(Ordering::Acquire), 1);
+    assert!(m.join("Projects/nested/notes").is_file());
     session.umount_and_join()?;
     Ok(())
 }

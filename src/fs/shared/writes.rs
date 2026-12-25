@@ -152,6 +152,7 @@ impl Shared {
         for dir in dirs {
             *dir.children.lock() = None;
         }
+        self.purge(&parent.key, Some(&parent.path));
     }
 
     fn stage(
@@ -345,7 +346,7 @@ impl Shared {
             path,
             link: None,
             item,
-            children: Mutex::new(None),
+            children: Arc::default(),
         });
     }
 

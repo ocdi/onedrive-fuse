@@ -20,6 +20,7 @@ An accepted design can still have unfinished work.
 | [0012](0012-cache-first-browsing.md) | Serve cached directory listings while checking for changes | Accepted |
 | [0013](0013-shared-writes.md) | Save shared edits synchronously against the verified owner | Accepted |
 | [0014](0014-preview-navigation.md) | Keep preview downloads and repeated shortcut counts off the navigation path | Accepted |
+| [0015](0015-shared-delta.md) | Check incoming folders with separate delta cursors and cache visited listings | Accepted |
 
 ## Adding a decision
 

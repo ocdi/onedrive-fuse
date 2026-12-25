@@ -2,6 +2,8 @@
 
 **Accepted · 2026-12-25**
 
+**Superseded by** [0015](0015-shared-delta.md) for shared directory checks and persistence.
+
 **Supersedes** [0011](0011-shared-reads.md) for ordinary read scheduling
 and [0012](0012-cache-first-browsing.md) for shortcut root listing reuse.
 

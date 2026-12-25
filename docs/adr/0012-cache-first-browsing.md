@@ -3,6 +3,7 @@
 **Accepted · 2026-12-25**
 
 **Superseded by** [0014](0014-preview-navigation.md) for repeat visits to shortcut roots.
+See [0015](0015-shared-delta.md) for persistence inside incoming shares.
 
 ## Context
 

@@ -15,6 +15,7 @@ use std::{
 };
 
 pub(super) mod browse;
+mod feed;
 pub(crate) mod reads;
 mod writes;
 
@@ -47,7 +48,7 @@ struct Entry {
     path: String,
     link: Option<String>,
     item: Item,
-    children: Mutex<Option<browse::Snapshot>>,
+    children: Arc<Mutex<Option<browse::Snapshot>>>,
 }
 
 impl Entry {
@@ -75,6 +76,8 @@ struct Registry {
     // A removed alias or refused request affects only its owner folder.
     // Discovering an unrelated shortcut must not evict every cached count.
     revisions: HashMap<String, u64>,
+    feeds: HashMap<String, Arc<Mutex<feed::Feed>>>,
+    failures: HashMap<String, std::time::Instant>,
     index: HashMap<(INodeNo, String), INodeNo>,
     entries: Vec<Arc<Entry>>,
 }
@@ -94,6 +97,7 @@ impl Registry {
     ) -> Arc<Entry> {
         let name = if path == "/" { key } else { split(path).1 };
         let index = (parent, name.to_owned());
+        let mut children = None;
         if let Some(&ino) = self.index.get(&index) {
             let old = &self.entries[(ino.0 - FIRST - 1) as usize];
             if old.key == key
@@ -104,6 +108,18 @@ impl Registry {
             {
                 return old.clone();
             }
+            // An edit below a folder may also change its eTag. Keep the new
+            // version for conditional mutations, but share the listing and
+            // pending refresh for this exact folder at the same path.
+            if item.folder
+                && old.item.folder
+                && old.key == key
+                && old.path == path
+                && let (Some(a), Some(b)) = (&old.item.version, &item.version)
+                && a.id == b.id
+            {
+                children = Some(old.children.clone());
+            }
         }
         let ino = INodeNo(FIRST + 1 + self.entries.len() as u64);
         let entry = Arc::new(Entry {
@@ -113,7 +129,7 @@ impl Registry {
             path: path.into(),
             link: link.map(str::to_owned),
             item,
-            children: Mutex::new(None),
+            children: children.unwrap_or_default(),
         });
         self.entries.push(entry.clone());
         self.index.insert(index, ino);
@@ -134,6 +150,7 @@ impl Registry {
 #[derive(Default)]
 pub(crate) struct Shared {
     registry: RwLock<Registry>,
+    cache: std::sync::Weak<crate::cache::Cache>,
     writable: bool,
     writers: writes::Writers,
     next_handle: AtomicU64,
@@ -159,6 +176,7 @@ impl Shared {
 
     pub(super) fn forget(&self, dir: &str) {
         let mut reg = self.registry.write();
+        let mut removed = HashSet::new();
         let before = reg.aliases.len();
         let Registry {
             aliases, revisions, ..
@@ -166,12 +184,17 @@ impl Shared {
         aliases.retain(|path, alias| {
             if std::path::Path::new(path).starts_with(dir) {
                 *revisions.entry(alias.key.clone()).or_default() += 1;
+                removed.insert(alias.key.clone());
                 return false;
             }
             true
         });
         if reg.aliases.len() != before {
             self.revision.fetch_add(1, Ordering::Release);
+        }
+        drop(reg);
+        for key in removed {
+            self.purge(&key, None);
         }
     }
 
@@ -265,6 +288,7 @@ impl Shared {
             .entry(key.into())
             .or_default() += 1;
         self.read_epoch.fetch_add(1, Ordering::Release);
+        self.purge(key, None);
     }
 
     fn verified_alias(&self, drive: &dyn Drive, entry: &Entry) -> Result<(String, Shortcut)> {
@@ -329,8 +353,13 @@ impl Shared {
             if !reg.disabled {
                 eprintln!("Shared shortcuts disabled: the mount already contains .shared-dest");
                 reg.disabled = true;
+                let keys: HashSet<_> = reg.aliases.values().map(|a| a.key.clone()).collect();
                 reg.aliases.clear();
                 self.revision.fetch_add(1, Ordering::Release);
+                drop(reg);
+                for key in keys {
+                    self.purge(&key, None);
+                }
             }
             return Ok(());
         }
@@ -374,6 +403,7 @@ impl Shared {
         // Drop descendants of a folder that has disappeared or changed type.
         let prefix = join(path, "");
         let mut changed = false;
+        let mut removed = HashSet::new();
         let Registry {
             aliases, revisions, ..
         } = &mut *reg;
@@ -381,10 +411,22 @@ impl Shared {
             Some(tail) => {
                 let keep = match tail.split_once('/') {
                     Some((first, _)) => items.get(first).is_some_and(|i| i.folder),
-                    None => fresh.get(p) == Some(old),
+                    None => fresh.get_mut(p).is_some_and(|next| {
+                        if old.key != next.key || old.link.id != next.link.id {
+                            return false;
+                        }
+                        // Restored links omit display labels. Filling them in
+                        // must not invalidate the owner's in-flight checks.
+                        if next.link.destination.is_empty() {
+                            *next = old.clone();
+                        }
+                        changed |= next != old;
+                        true
+                    }),
                 };
                 if !keep {
                     *revisions.entry(old.key.clone()).or_default() += 1;
+                    removed.insert(old.key.clone());
                     changed = true;
                 }
                 keep
@@ -397,6 +439,10 @@ impl Shared {
         reg.issued.extend(fresh.values().map(|a| a.key.clone()));
         reg.aliases.extend(fresh);
         self.revision.fetch_add(1, Ordering::Release);
+        drop(reg);
+        for key in removed {
+            self.purge(&key, None);
+        }
         Ok(())
     }
 
@@ -486,16 +532,27 @@ impl Shared {
         Ok(entry.link_text())
     }
 
-    fn fetch_children(&self, drive: &dyn Drive, entry: &Entry) -> Result<Listing> {
-        let link = self.verified(drive, entry)?;
+    fn fetch_children(&self, drive: &dyn Drive, entry: &Entry, link: &Shortcut) -> Result<Listing> {
         let folder_id = entry
             .item
             .version
             .as_ref()
             .map_or(link.folder.as_str(), |v| v.id.as_str());
         drive
-            .shared_children(&link, &entry.path, folder_id)
-            .inspect_err(|_| self.invalidate_access(&entry.key))
+            .shared_children(link, &entry.path, folder_id)
+            .inspect_err(|e| {
+                self.invalidate_access(&entry.key);
+                if entry.path == "/"
+                    && e.downcast_ref::<std::io::Error>()
+                        .and_then(std::io::Error::raw_os_error)
+                        == Some(libc::EINVAL)
+                {
+                    self.registry
+                        .write()
+                        .failures
+                        .insert(entry.key.clone(), std::time::Instant::now());
+                }
+            })
     }
 
     fn children(
@@ -530,20 +587,47 @@ impl Shared {
         let mut cached = entry.children.lock();
         let revision = self.registry.read().revision(&entry.key);
         let ttl = mount.ttl.min(Duration::from_secs(15));
+        if browse && mount.shared_refresh.is_some() {
+            if self
+                .registry
+                .read()
+                .failures
+                .get(&entry.key)
+                .is_some_and(|t| t.elapsed() < ttl)
+            {
+                bail!(error(libc::EINVAL));
+            }
+            if cached.is_none() && revision == 0 {
+                *cached = browse::Snapshot::restore(&mount.cache, &entry)?;
+            }
+        }
         let reuse = cached.as_mut().is_some_and(|snapshot| {
             snapshot.revision == revision
-                && (snapshot.checked.elapsed() < ttl
+                && ((!snapshot.restored && snapshot.age() < ttl)
                     || (browse
-                        && entry.path == "/"
                         && mount
                             .shared_refresh
                             .as_ref()
                             .is_some_and(|worker| worker.schedule(&entry, snapshot))))
         });
         if !reuse {
-            *cached = None;
-            let listing = self.fetch_children(&*mount.drive, &entry)?;
-            *cached = Some(browse::Snapshot::new(listing, revision));
+            let previous = cached.take();
+            let snapshot = if browse && mount.shared_refresh.is_some() {
+                let prior = previous
+                    .as_ref()
+                    .filter(|s| s.revision == revision)
+                    .map(|s| s.stamp());
+                let update = self.check_listing(&*mount.drive, &entry, revision, ttl, prior)?;
+                update.apply(previous, revision)
+            } else {
+                let link = self.verified(&*mount.drive, &entry)?;
+                let listing = self.fetch_children(&*mount.drive, &entry, &link)?;
+                browse::Snapshot::new(listing, revision)
+            };
+            if mount.shared_refresh.is_some() {
+                snapshot.persist(self, &mount.cache, &entry)?;
+            }
+            *cached = Some(snapshot);
         }
         let listing = &cached.as_ref().unwrap().listing;
         let mut reg = self.registry.write();
@@ -638,8 +722,10 @@ impl Mount {
                 drive TEXT NOT NULL, folder TEXT NOT NULL, key TEXT UNIQUE NOT NULL,
                 PRIMARY KEY(drive,folder))",
             )?;
+            feed::init(&self.cache)?;
             let shared = Arc::new(Shared {
                 writable: self.write,
+                cache: Arc::downgrade(&self.cache),
                 ..Default::default()
             });
             self.shared_reads = Some(reads::Pool::start(

@@ -1,5 +1,5 @@
 //! Files counts shortcuts serially before loading emblems. Recheck a
-//! previously visited destination root without blocking those counts.
+//! previously visited shared directory without blocking those counts.
 use super::{Entry, Listing, Mount, Shared};
 use std::{
     io,
@@ -9,30 +9,48 @@ use std::{
         mpsc::{SyncSender, sync_channel},
     },
     thread::{self, JoinHandle},
-    time::{Duration, Instant},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 pub(super) struct Snapshot {
     pub listing: Listing,
-    pub checked: Instant,
+    // Include suspend time in the maximum age of owner metadata. A clock
+    // that moved backwards also requires a new online check.
+    pub checked: SystemTime,
     pub revision: u64,
-    queued: bool,
+    pub(super) queued: bool,
+    pub(super) restored: bool,
+    pub(super) renewed: bool,
+    pub(super) generation: Option<i64>,
+    pub(super) listed: i64,
 }
 
 impl Snapshot {
     pub fn new(listing: Listing, revision: u64) -> Self {
+        let checked = SystemTime::now();
         Self {
             listing,
-            checked: Instant::now(),
+            checked,
             revision,
             queued: false,
+            restored: false,
+            renewed: false,
+            generation: None,
+            listed: checked
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs() as i64,
         }
+    }
+
+    pub(super) fn age(&self) -> Duration {
+        self.checked.elapsed().unwrap_or(Duration::MAX)
     }
 }
 
 struct Job {
     entry: Arc<Entry>,
-    checked: Instant,
+    checked: SystemTime,
     revision: u64,
 }
 
@@ -46,6 +64,8 @@ impl Refresh {
     pub(in crate::fs) fn start(shared: Arc<Shared>, mount: &Mount) -> io::Result<Self> {
         let (sender, jobs) = sync_channel::<Job>(128);
         let drive = mount.drive.clone();
+        let cache = mount.cache.clone();
+        let ttl = mount.ttl.min(Duration::from_secs(15));
         let notifier = mount.notifier.clone();
         let stop = Arc::new(AtomicBool::new(false));
         let stopping = stop.clone();
@@ -62,10 +82,14 @@ impl Refresh {
                             .is_some_and(|s| s.checked == job.checked && s.queued)
                             && shared.registry.read().revision(&job.entry.key) == job.revision
                     };
-                    if !current(&job.entry.children.lock()) {
-                        continue;
-                    }
-                    let result = shared.fetch_children(&*drive, &job.entry);
+                    let prior = {
+                        let cached = job.entry.children.lock();
+                        if !current(&cached) {
+                            continue;
+                        }
+                        cached.as_ref().unwrap().stamp()
+                    };
+                    let result = shared.check_listing(&*drive, &job.entry, job.revision, ttl, Some(prior));
                     let mut cached = job.entry.children.lock();
                     // An edit clears this snapshot, a foreground check replaces
                     // it, and a new shortcut map changes the revision.
@@ -77,11 +101,14 @@ impl Refresh {
                     }
                     let previous = cached.take().unwrap();
                     let changed = match result {
-                        Ok(listing)
+                        Ok(update)
                             if shared.registry.read().revision(&job.entry.key) == job.revision =>
                         {
-                            let changed = previous.listing != listing;
-                            *cached = Some(Snapshot::new(listing, job.revision));
+                            let changed = matches!(&update, super::feed::Update::Listed(listing, _) if previous.listing != *listing);
+                            let snapshot = update.apply(Some(previous), job.revision);
+                            if snapshot.persist(&shared, &cache, &job.entry).is_ok() {
+                                *cached = Some(snapshot);
+                            }
                             changed
                         }
                         _ => {
@@ -104,7 +131,7 @@ impl Refresh {
 
     pub(super) fn schedule(&self, entry: &Arc<Entry>, snapshot: &mut Snapshot) -> bool {
         // Never extend the grace period by repeatedly viewing a stale count.
-        if snapshot.checked.elapsed() >= Duration::from_secs(300) {
+        if snapshot.age() >= Duration::from_secs(300) {
             return false;
         }
         if !snapshot.queued {
@@ -136,7 +163,6 @@ impl Drop for Refresh {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::SystemTime;
 
     #[test]
     fn repeat_counts_cannot_extend_expiry_or_claim_a_full_queue() {
@@ -162,7 +188,7 @@ mod tests {
         assert!(refresh.schedule(&entry, &mut replacement));
         assert_eq!(jobs.try_recv().unwrap().revision, 2);
 
-        replacement.checked = Instant::now() - Duration::from_secs(300);
+        replacement.checked = SystemTime::now() - Duration::from_secs(300);
         assert!(!refresh.schedule(&entry, &mut replacement));
         replacement.queued = false;
         assert!(!refresh.schedule(&entry, &mut replacement));

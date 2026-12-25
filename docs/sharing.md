@@ -78,9 +78,9 @@ conflict review leave these copies alone. See [ADR 0013](adr/0013-shared-writes.
   **Properties → OneDrive** shows the destination folder, owner when
   supplied by Graph and the access provided by this mount.
 - The client checks the shortcut and file version for each range it
-  downloads. Shared listings stay in memory and are due for a check after
-  15 seconds or a shorter `ttl`. [Repeat visits](#browsing-during-previews)
-  can show the previous names and counts during the check.
+  downloads. [Shared listings](#browsing-during-previews) are due for a
+  check on access after 15 seconds or a shorter `ttl`. Recent names and
+  counts can appear immediately, including after a remount.
   A file can use [verified read-ahead](adr/0011-shared-reads.md) for up to
   five seconds while the same handle continues reading in order. Set
   `ttl = 0` to disable this buffering and directory reuse. The owner's
@@ -116,12 +116,31 @@ final close until a read finishes, and a network request already in progress
 can still complete.
 
 Files counts sibling folders one at a time. With [background refresh](cache.md#directory-refresh)
-enabled, the mount can show a shortcut's last verified top-level names,
-metadata and count while it rechecks access. The listing must be less than
-five minutes old and from this mount. This means you might briefly see names
-after the owner changes a folder or revokes access. A failed check discards
-the snapshot. Downloads and saves still require verification. First visits,
-older listings and expired subfolders inside a shortcut wait for Microsoft.
+enabled, the client can return cached names, metadata and counts throughout
+a shortcut while it checks for changes. Each folder needs one visit to
+populate its listing. Checks run on access, so idle shortcuts generate no
+polling traffic.
+
+Your drive's delta feed covers the shortcut itself. Where Graph supports
+[folder-scoped delta](adr/0015-shared-delta.md), the client also keeps a
+separate cursor for the destination. One quiet check can cover many nested
+listings and duplicate shortcuts. On a change the client fetches fresh
+listings as needed. Other destinations keep their own caches.
+
+**Privacy:** With scoped delta, the profile's private SQLite index stores
+visited folder paths, names, versions, sizes, timestamps and the cursor.
+It can restore listings checked within the last five minutes while
+rechecking access. You may briefly see names after the owner changes a
+folder or revokes access. A failed access check discards the destination's
+listings. Older listings require an online check first. The next shared
+mount removes listings last fetched more than a day ago. File downloads
+and saves still require verification.
+
+If Graph rejects folder delta, the mount uses in-memory listings and
+checks them by listing the folder again. If the folder itself is
+unavailable, Files can show an error. `delta_interval = 0` disables shared
+snapshot restoration and background checks; `ttl = 0` also disables
+in-memory listing reuse.
 
 ## Compatibility
 
@@ -131,7 +150,8 @@ that difference for 16-digit hexadecimal owner IDs. Item IDs, file
 versions and opaque drive IDs must still match exactly.
 
 Tests cover editing and transfers on simulated drives with Linux FUSE.
-Live checks so far cover a personal shared folder listing and file metadata.
+Live checks cover personal shared folder listings, file metadata and
+[folder delta round trips](development.md#live-graph-delta-test).
 [Two-account verification](adr/0002-shared-shortcuts.md#acceptance-checks)
 is still needed, including work tenants, cross-tenant access and SharePoint
 transfers requiring a token for a different host. If Graph omits the owner

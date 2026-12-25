@@ -1,0 +1,53 @@
+# 0015. Check incoming folders with separate delta cursors and cache visited listings
+
+**Accepted · 2026-12-25**
+
+## Context
+
+[Microsoft's sharing guide](https://learn.microsoft.com/en-us/onedrive/developer/rest-api/concepts/using-sharing-links?view=odsp-graph-online#using-delta-with-remote-items)
+requires a separate delta token per remote folder. The Graph v1.0 HTTP
+reference lists drive roots. In a read-only test, eight personal shortcuts
+accepted `GET /drives/{drive}/items/{folder}/delta?token=latest` and
+returned usable folder-scoped delta links. One other shortcut returned
+`400 invalidResourceId` for metadata, children and delta. The cause is
+unknown. Scope support needs to be detected per destination.
+
+## Decision
+
+- With background refresh enabled, verify the alias and obtain a baseline
+  before listing. Share a cursor across aliases and descendants of the same
+  destination key. Accept continuation tokens only at the expected Graph
+  host, API version, owner drive and exact folder ID. Never ask for the
+  owner's root feed.
+- On access, check at most once per destination per TTL (capped at 15
+  seconds) under normal conditions. An empty reply renews matching
+  snapshots. Any change, lost cursor or paged reply requires new listings.
+  For large batches take a fresh baseline and re-list visited directories
+  on demand. This avoids crawling the whole tree. Re-list at least hourly
+  on continued use to reconcile incomplete enumerations.
+- Store cursor and generation separately from the drive cursor. In one
+  transaction advance the generation on changes and discard the previous
+  disk listings for that destination. Require generation, key, relative
+  path and nested folder ID to match. Preserve existing directory streams
+  through refresh. Discard affected snapshots after mutations and reject
+  late publications after access failures or alias changes.
+- Reuse metadata checked less than five minutes ago during a background
+  check, including on remount. Check older data synchronously. Prune
+  listings older than a day at shared mount startup. If unsupported, keep
+  only in-memory listings and repeat the verified children request.
+  Briefly remember invalid root listing errors to avoid serial retries.
+
+## Consequences and checks
+
+Names can remain visible briefly after revocation. The private profile
+now contains owner metadata for visited directories. File bytes, write
+authorization, offline access and recovery rules remain as described in
+[0011](0011-shared-reads.md) and [0013](0013-shared-writes.md).
+The first listing can cost an additional request. A busy destination can
+need more listings than an implementation that merges individual changes.
+
+`tests/shared.rs` exercises blocked checks across remounts, nested counts,
+changed folders, duplicate aliases, expiry, failed checks and writes.
+The [live test](../development.md#live-graph-delta-test) checks token
+round trips. Confirm change propagation and revocation with two accounts
+and a disposable folder before treating those behaviors as verified live.
