@@ -147,7 +147,7 @@ fn monitor(rx: Receiver<Event>, mut unmount: SessionUnmounter, id: Option<u64>, 
                         "Waiting for FUSE to disconnect after {elapsed}s: {sync}. Close open files and leave mounted directories."
                     );
                     if let Some(id) = id {
-                        report_holders(id);
+                        let _ = report_holders(id);
                     }
                 }
                 interval = Duration::from_secs(10);
@@ -156,8 +156,20 @@ fn monitor(rx: Receiver<Event>, mut unmount: SessionUnmounter, id: Option<u64>, 
     }
 }
 
-fn report_holders(id: u64) {
-    for h in holders::scan(id).unwrap_or_default() {
+/// Call only after identifying the path as a OneDrive mount.
+pub fn check_idle(path: &Path) -> Result<()> {
+    let id = holders::mount_id(path).ok_or_else(|| anyhow!("Cannot identify the mount"))?;
+    if report_holders(id)? {
+        return Err(anyhow!(
+            "Mount is busy. Close the handles above and retry the update."
+        ));
+    }
+    Ok(())
+}
+
+fn report_holders(id: u64) -> std::io::Result<bool> {
+    let holders = holders::scan(id)?;
+    for h in &holders {
         let terminal = h
             .terminal
             .map(|n| format!(" on pts/{n}"))
@@ -173,4 +185,5 @@ fn report_holders(id: u64) {
             h.pid
         );
     }
+    Ok(!holders.is_empty())
 }

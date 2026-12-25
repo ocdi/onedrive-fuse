@@ -1287,6 +1287,64 @@ fn interrupt_unmounts_before_exiting() -> Result<()> {
 
 #[test]
 #[ignore = "requires /dev/fuse and fusermount3"]
+fn update_checks_open_handles_before_replacing_the_service() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    for dir in [
+        "remote",
+        "mnt",
+        "config/systemd/user",
+        "config/onedrive-fuse",
+    ] {
+        fs::create_dir_all(root.join(dir))?;
+    }
+    fs::write(root.join("remote/notes"), "test")?;
+    let session = start(root, false)?;
+    let config = root.join("config/onedrive-fuse/config.toml");
+    fs::write(&config, "mountpoint = '~/mnt'\nlocal = '~/remote'\n")?;
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o600))?;
+    let unit = root.join("config/systemd/user/onedrive-fuse.service");
+    let marker = "# Managed by onedrive-fuse service install\n";
+    fs::write(&unit, marker)?;
+    let ctl = root.join("systemctl");
+    fs::write(
+        &ctl,
+        "#!/bin/sh\necho \"$@\" >> \"$HOME/calls\"\necho active\n",
+    )?;
+    fs::set_permissions(&ctl, fs::Permissions::from_mode(0o700))?;
+    let update = || {
+        client(root)
+            .env("PATH", root)
+            .args(["service", "update"])
+            .output()
+    };
+    let reader = File::open(session.mount.join("notes"))?;
+    let busy = update()?;
+    assert!(!busy.status.success());
+    let warning = String::from_utf8(busy.stderr)?;
+    assert!(
+        warning.contains(&format!("PID {}", std::process::id())),
+        "{warning}"
+    );
+    assert!(!warning.contains("notes"));
+    assert_eq!(fs::read_to_string(&unit)?, marker);
+    assert!(!fs::read_to_string(root.join("calls"))?.contains("restart"));
+    drop(reader);
+    let ready = update()?;
+    assert!(
+        ready.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ready.stderr)
+    );
+    assert!(
+        fs::read_to_string(root.join("calls"))?
+            .contains("--user --no-pager try-restart onedrive-fuse.service")
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires /dev/fuse and fusermount3"]
 fn shutdown_reports_detached_working_directory_and_open_file() -> Result<()> {
     let tmp = write_back_fixture()?;
     let root = tmp.path();

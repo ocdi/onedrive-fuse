@@ -16,6 +16,10 @@ or install the CLI on your `PATH` with `cargo install --locked --path .`.
 See the [GTK app](../gui/README.md#run-from-the-checkout) for its separate
 build and tests, and [Linux packages](../packaging/README.md) for distribution.
 
+Run `./update.sh` to build and [refresh an installed mount service](profiles.md#upgrade-an-installed-service).
+Use `./update.sh --profile work` for a named profile. Add `--release` for
+an optimized build.
+
 ## Try a local mount
 
 This example uses a temporary directory as the drive. It needs no Microsoft

@@ -109,6 +109,7 @@ unlocked Secret Service keyring. It does not require `sudo`.
 | `onedrive-fuse service stop` | Unmount until you start it or log in again. |
 | `onedrive-fuse service start` | Start the installed service. |
 | `onedrive-fuse service restart` | Remount with updated settings. |
+| `onedrive-fuse service update` | Replace the installed client and restart the service if running. Keep the login startup setting. |
 | `onedrive-fuse service uninstall` | Stop and disable startup. Remove only the generated unit and executable, keeping settings, credentials, cache and pending edits. |
 
 ## Upgrade an installed service
@@ -118,16 +119,28 @@ own executable under `~/.local/lib/onedrive-fuse/`, so updating the system
 package or rebuilding from source leaves that copy in place.
 
 Close files and tabs on the mount and leave its directories in all shells.
-To refresh the **default** service after a package upgrade:
+From a source checkout, run one of these commands as your regular user:
 
 ```sh
-/usr/bin/onedrive-fuse service stop
-/usr/bin/onedrive-fuse service install
+./update.sh                  # default service, debug build
+./update.sh --profile work   # just the work service
+./update.sh --release        # optimized build for the default service
 ```
 
-For a named service, add `--profile NAME` before `service` on both lines.
-For a source build, use the new binary's path on both lines. Installing
-the new copy reuses your settings. No need to repeat setup.
+The script builds the current checkout first. It leaves Git, OneDrive
+Activity and the Nautilus extension alone. After a package upgrade, use
+`/usr/bin/onedrive-fuse service update` instead. For a named service, add
+`--profile NAME` before `service`.
+
+Both methods update an **existing** service. If the mount is running, the
+client checks for open files and working directories. If it reports a
+process, leave the folder or close the file and retry. The client installs
+the new copy before requesting a normal restart and checks for the mount
+for up to 30 seconds after restart. A stopped service stays stopped. The
+login startup setting, profile, keyring and cache are preserved.
+
+With older packages that lack `service update`, use `service stop` then
+`service install` with the new executable. This enables and starts the service.
 
 ## Refresh a sign-in
 

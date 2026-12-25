@@ -156,7 +156,7 @@ fn missing_named_service_explains_the_default_without_acting_on_it() -> Result<(
     assert!(run("install")?.contains("Run setup first"));
     let contents = "# Managed by onedrive-fuse service install\n";
     fs::write(&unit, contents)?;
-    for action in ["stop", "install", "uninstall"] {
+    for action in ["stop", "install", "update", "uninstall"] {
         let message = run(action)?;
         assert!(message.contains("onedrive-fuse@personal.service"));
         assert!(message.contains("onedrive-fuse.service"));
@@ -188,12 +188,77 @@ fn service_refuses_unattended_device_login_or_an_unmanaged_unit() -> Result<()> 
     let unit = home.join("config/systemd/user/onedrive-fuse@personal.service");
     fs::create_dir_all(unit.parent().unwrap())?;
     fs::write(&unit, "# existing unit")?;
-    for command in ["install", "uninstall"] {
+    for command in ["install", "update", "uninstall"] {
         let out = client(home).args(["service", command]).output()?;
         assert!(!out.status.success());
         assert!(String::from_utf8_lossy(&out.stderr).contains("unmanaged unit"));
         assert_eq!(fs::read_to_string(&unit)?, "# existing unit");
     }
+    Ok(())
+}
+
+#[test]
+fn update_preserves_stopped_service_and_refuses_uncertain_states() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let home = tmp.path();
+    let unit = home.join("config/systemd/user/onedrive-fuse@personal.service");
+    let binary = home.join(".local/lib/onedrive-fuse/onedrive-fuse@personal");
+    let config = home.join("config/onedrive-fuse/profiles/personal.toml");
+    for path in [&unit, &binary, &config] {
+        fs::create_dir_all(path.parent().unwrap())?;
+    }
+    fs::create_dir(home.join("mount"))?;
+    fs::write(&unit, "# Managed by onedrive-fuse service install\n")?;
+    fs::write(&binary, "old")?;
+    let settings = "mountpoint = '~/mount'\nlocal = '~/remote'\n";
+    fs::write(&config, settings)?;
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o600))?;
+    let ctl = home.join("systemctl");
+    fs::write(
+        &ctl,
+        r#"#!/bin/sh
+echo "$@" >> "$HOME/calls"
+case "$2" in
+    show) echo "$STATE" ;;
+    --no-pager) [ "$3" = daemon-reload ] ;;
+    *) exit 1 ;;
+esac
+"#,
+    )?;
+    fs::set_permissions(&ctl, fs::Permissions::from_mode(0o700))?;
+    let update = |state: &str| {
+        client(home)
+            .env("PATH", home)
+            .env("STATE", state)
+            .args(["service", "update"])
+            .output()
+    };
+    for state in ["deactivating", "active", "unknown"] {
+        assert!(!update(state)?.status.success());
+        assert_eq!(fs::read(&binary)?, b"old");
+    }
+    let result = update("inactive")?;
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(String::from_utf8(result.stdout)?.contains("left stopped"));
+    assert_eq!(
+        binary.metadata()?.len(),
+        fs::metadata(env!("CARGO_BIN_EXE_onedrive-fuse"))?.len()
+    );
+    assert!(fs::read_to_string(unit)?.contains("--profile=personal mount --non-interactive"));
+    assert_eq!(fs::read_to_string(config)?, settings);
+    assert!(!home.join(".local/state").exists());
+    let calls = fs::read_to_string(home.join("calls"))?;
+    assert_eq!(
+        calls
+            .lines()
+            .filter(|s| !s.contains(" show "))
+            .collect::<Vec<_>>(),
+        ["--user --no-pager daemon-reload"]
+    );
     Ok(())
 }
 

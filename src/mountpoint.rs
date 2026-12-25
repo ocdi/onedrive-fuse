@@ -56,6 +56,10 @@ fn mounted(path: &Path) -> Result<Mounted> {
     Ok(identify(&info, path, unsafe { libc::getuid() }))
 }
 
+pub fn is_ours(path: &Path) -> Result<bool> {
+    Ok(mounted(path)? == Mounted::Ours)
+}
+
 pub fn check_empty(path: &Path) -> Result<()> {
     ensure!(
         mounted(path)? == Mounted::No,

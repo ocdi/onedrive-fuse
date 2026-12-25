@@ -12,6 +12,7 @@ use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, Instant};
 use tempfile::NamedTempFile;
 
 const MARKER: &str = "# Managed by onedrive-fuse service install\n";
@@ -20,6 +21,8 @@ const MARKER: &str = "# Managed by onedrive-fuse service install\n";
 pub enum Action {
     /// Check sign-in, install this binary, enable login startup and start now.
     Install,
+    /// Refresh an installed copy and restart it only if already running.
+    Update,
     /// Stop and disable login startup, keeping the profile, keyring and cache.
     Uninstall,
     /// Start the installed mount.
@@ -196,9 +199,7 @@ WantedBy=default.target
         Ok(())
     }
 
-    /// Both setup paths have already bound the account to the cache and
-    /// saved its credentials. Never start an interactive login in systemd.
-    pub(crate) fn enable_verified(&self, profile: Option<&str>, now: bool) -> Result<()> {
+    fn install_files(&self, profile: Option<&str>) -> Result<()> {
         self.check_install()?;
         install_file(&self.file, 0o600, &mut self.definition(profile).as_bytes())?;
         install_file(
@@ -206,7 +207,83 @@ WantedBy=default.target
             0o700,
             &mut File::open(std::env::current_exe()?)?,
         )?;
-        systemctl(&["daemon-reload"])?;
+        systemctl(&["daemon-reload"])
+    }
+
+    fn active(&self) -> Result<bool> {
+        let output = Command::new("systemctl")
+            .args([
+                "--user",
+                "show",
+                "--property=ActiveState",
+                "--value",
+                &self.unit,
+            ])
+            .output()
+            .context("Cannot query the systemd user session")?;
+        ensure!(
+            output.status.success(),
+            "Cannot check the state of {}",
+            self.unit
+        );
+        match std::str::from_utf8(&output.stdout)?.trim() {
+            "active" => Ok(true),
+            "inactive" | "failed" => Ok(false),
+            state => anyhow::bail!(
+                "{} is {state}. Retry when the service is stable.",
+                self.unit
+            ),
+        }
+    }
+
+    fn update(&self, profile: Option<&str>) -> Result<()> {
+        let settings = Settings::load(&settings::path(profile)?)?;
+        let path = settings
+            .mountpoint
+            .context("No saved mountpoint. Run setup first.")?;
+        ensure!(
+            settings.local.is_some() || settings.remember,
+            "The service requires a remembered sign-in"
+        );
+        if !self.active()? {
+            self.install_files(profile)?;
+            println!("Updated {}. Service left stopped.", self.unit);
+            return Ok(());
+        }
+
+        let mount = path
+            .canonicalize()
+            .context("Cannot locate the running mount")?;
+        ensure!(
+            mountpoint::is_ours(&mount)?,
+            "No OneDrive mount at the configured path. Check service status before updating."
+        );
+        onedrive_fuse::shutdown::check_idle(&mount)?;
+        // Linux keeps the old executable open. Finish installing the new
+        // files before asking systemd to stop the current process.
+        self.install_files(profile)?;
+        println!("Restarting {}...", self.unit);
+        systemctl(&["try-restart", &self.unit])?;
+        // Type=exec reports success before sign-in and FUSE initialization.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while Instant::now() < deadline && self.active()? {
+            if mountpoint::is_ours(&mount)? {
+                println!("Updated {}. Mount ready.", self.unit);
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        anyhow::bail!(
+            "Updated {}, but the mount is not ready. Check systemctl --user status {}",
+            self.unit,
+            self.unit
+        )
+    }
+
+    /// Both setup paths have already bound the account to the cache and
+    /// saved its credentials. Never start an interactive login in systemd.
+    pub(crate) fn enable_verified(&self, profile: Option<&str>, now: bool) -> Result<()> {
+        self.install_files(profile)?;
         if now {
             systemctl(&["enable", "--now", &self.unit])
         } else {
@@ -229,6 +306,7 @@ impl Action {
         );
         let action = match self {
             Self::Install => unreachable!(),
+            Self::Update => return service.update(profile),
             Self::Uninstall => {
                 systemctl(&["disable", "--now", &service.unit])?;
                 fs::remove_file(&service.file)?;
