@@ -159,6 +159,13 @@ moves or disappears, the local tree remains at the path shown by `cache stats`.
 ## Directory refresh
 
 The client saves complete listings of visited directories in SQLite.
+With the default settings, browsing and counting entries in a previously
+listed folder use this local copy immediately, even after a remount.
+The count can be briefly out of date. Each subfolder needs its **own**
+listing: opening its parent alone doesn't populate all the subfolders.
+An uncached folder or a folder known to have been replaced waits for
+Microsoft. Opening file contents and changing files use stricter checks.
+
 Graph mounts check for changes at startup. After each check, the background
 worker adjusts its wait based on the last FUSE request. `delta_interval`
 or `--delta-interval` sets the base in seconds (default 30).
@@ -180,23 +187,30 @@ backoff and longer `Retry-After` delays from Graph.
 
 The first poll obtains a
 `token=latest` baseline. Later polls follow the drive-wide Graph delta
-feed, even for a subfolder mount, and expire affected listings by item ID.
-Delta links stay in the private database.
+feed, even for a subfolder mount. The client applies unambiguous file
+additions, updates and deletions directly to complete listings. Partial
+changes, folder moves and older delta cursors that supply fewer fields
+can require a fresh listing. Delta links stay in the private database.
 
-During catch-up you may briefly see the previous mount's listings. Changes
-appear on the next lookup; an open file manager may need a refresh.
-A successful poll permits reuse for up to an hour or a longer `ttl`.
-If polling fails, is disabled (`delta_interval = 0`), or you use `--local`,
-`ttl` or `--ttl` controls refresh on access (default 15 seconds). `ttl = 0`
-bypasses listing reuse and disables polling. Linux can cache attributes
-for another second.
+While polling is healthy, unchanged listings are due for a background
+check on access after an hour or a longer `ttl`. If polling fails, `ttl`
+(default 15 seconds) sets that interval. A failed refresh leaves the
+last usable listing visible; later visits can retry. Linux receives cache
+invalidations and Files updates emblems through the status extension.
+An open window may still need **Ctrl+R** to display new or removed names.
+Each directory scan keeps the same entries until it finishes or rewinds.
+
+With `delta_interval = 0` or `--local`, expired listings refresh synchronously
+on access. `ttl = 0` bypasses listing reuse and disables polling. Linux
+can cache attributes for another second.
 
 With [shared shortcuts](sharing.md) enabled, ordinary subfolders also
 benefit from delta tracking. The mount root and folders containing shortcuts
 use the configured TTL capped at 30 seconds. This keeps checking for name
 collisions and removed links. Listings inside another owner's folder have
-a 15-second cap. The first visit after mounting with shortcuts enabled
-still fetches a complete listing, since the disk snapshot omits shortcuts.
+a 15-second cap and stay in memory. Older snapshots without shortcut
+information show ordinary entries while the mount checks for shortcuts.
+See [the caching decision](adr/0012-cache-first-browsing.md).
 
 For large directories the client asks Graph for up to 999 items per page
 and follows Microsoft's continuation links. A server can return fewer

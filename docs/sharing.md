@@ -54,8 +54,10 @@ Disable the setting before switching to writable access.
   shortcuts. Availability summaries cover ordinary descendants only.
 - Each shortcut is a generated relative symlink into `.shared-dest`.
   The hidden folder lists destinations discovered while browsing. Two
-  links to one folder share a stable key within the profile. Open the
-  original shortcut after remounting to rediscover it. Some editors show
+  links to one folder share a stable key within the profile. After a
+  remount, browsing a cached parent can restore the link from its name
+  and IDs. The owner and destination labels return after the background
+  check. Some editors show
   the resolved path. Links inside someone else's folder are skipped.
 - If a real item at the root uses the name `.shared-dest` in any case,
   shortcuts are disabled for that mount. Real data is preserved. If
@@ -72,8 +74,9 @@ downloads run separately from directory listings and lookups. Use
 `onedrive-fuse status --watch` to see active and queued shared reads. A
 request interrupted while queued skips the download. Linux can delay the
 final close until a read finishes, and a network request already in progress
-can still complete. A directory that needs a fresh listing still waits for
-Microsoft.
+can still complete. [Cached ordinary folders](cache.md#directory-refresh)
+can display while the mount checks for changes. Uncached folders and expired
+listings in a shared destination still wait for Microsoft.
 
 ## Compatibility
 

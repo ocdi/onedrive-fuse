@@ -147,7 +147,9 @@ pub(super) fn children(
                     links.insert(name.into(), link);
                 }
             } else if row["file"].is_object() || row["folder"].is_object() {
-                if !aliases && !in_drive(row, drive) {
+                // A cached ordinary ancestor may have become a shortcut.
+                // Never import an owner's children into the local drive.
+                if !in_drive(row, drive) {
                     bail!(error(libc::ESTALE));
                 }
                 entries.insert(name.into(), item(row)?);
@@ -299,6 +301,12 @@ mod tests {
             })
         })?;
         assert!(entries["doc"].shared);
+        assert!(
+            children("root", "/old-folder", "other", true, |_| Ok(
+                json!({"value":[file]})
+            ))
+            .is_err()
+        );
         assert_eq!((entries.len(), links.len()), (1, 1));
         let (_, links) = children("root", "/", "mine", false, |_| Ok(json!({"value":[alias]})))?;
         assert!(links.is_empty());

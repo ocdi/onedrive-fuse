@@ -143,6 +143,16 @@ impl Shared {
         !self.registry.read().aliases.is_empty()
     }
 
+    pub(super) fn forget(&self, dir: &str) {
+        let mut reg = self.registry.write();
+        let before = reg.aliases.len();
+        reg.aliases
+            .retain(|path, _| !std::path::Path::new(path).starts_with(dir));
+        if reg.aliases.len() != before {
+            self.revision.fetch_add(1, Ordering::Release);
+        }
+    }
+
     // The root needs frequent collision checks. A shortcut's own ID
     // is absent from the ordinary member index used by delta deletions.
     pub(super) fn needs_short_ttl(&self, dir: &str) -> bool {
@@ -224,12 +234,12 @@ impl Shared {
 
     pub(super) fn publish(
         &self,
-        mount: &Mount,
+        cache: &crate::cache::Cache,
         dir: &str,
         items: &Listing,
-        links: Shortcuts,
+        links: &Shortcuts,
     ) -> Result<()> {
-        let path = mount.cache.relative(dir)?;
+        let path = cache.relative(dir)?;
         if self.registry.read().disabled {
             return Ok(());
         }
@@ -238,8 +248,16 @@ impl Shared {
             // A pending move can hide the source from the overlay. Either
             // spelling still counts as occupied for namespace protection.
             let mut local = Listing::new();
-            mount.cache.overlay(dir, &mut local)?;
-            mount.local.merge(dir, &mut local)?;
+            cache.overlay(dir, &mut local)?;
+            let db = cache.lookup.lock();
+            let mut roots = db.prepare_cached("SELECT path FROM local_dirs")?;
+            for row in roots.query_map([], |r| r.get::<_, String>(0))? {
+                let root = row?;
+                let (parent, name) = split(&root);
+                if parent == dir {
+                    occupied.insert(name.to_lowercase());
+                }
+            }
             occupied.extend(
                 items
                     .keys()
@@ -262,10 +280,10 @@ impl Shared {
         }
         let mut fresh = BTreeMap::new();
         if !links.is_empty() {
-            let mut db = mount.cache.db.lock();
+            let mut db = cache.db.lock();
             let tx = db.transaction()?;
             for (name, link) in links {
-                if !valid_name(&name) || occupied.contains(&name.to_lowercase()) {
+                if !valid_name(name) || occupied.contains(&name.to_lowercase()) {
                     continue;
                 }
                 let ids = [&link.drive, &link.folder];
@@ -283,7 +301,13 @@ impl Shared {
                     key.len() == 32 && key.bytes().all(|c| c.is_ascii_hexdigit()),
                     "Invalid shortcut key"
                 );
-                fresh.insert(join(path, &name), Alias { key, link });
+                fresh.insert(
+                    join(path, name),
+                    Alias {
+                        key,
+                        link: link.clone(),
+                    },
+                );
             }
             tx.commit()?;
         }
@@ -293,14 +317,19 @@ impl Shared {
         }
         // Drop descendants of a folder that has disappeared or changed type.
         let prefix = join(path, "");
-        let before = reg.aliases.len();
-        reg.aliases.retain(|p, _| match p.strip_prefix(&prefix) {
-            Some(tail) => tail
-                .split_once('/')
-                .is_some_and(|(first, _)| items.get(first).is_some_and(|i| i.folder)),
+        let mut changed = false;
+        reg.aliases.retain(|p, old| match p.strip_prefix(&prefix) {
+            Some(tail) => {
+                let keep = match tail.split_once('/') {
+                    Some((first, _)) => items.get(first).is_some_and(|i| i.folder),
+                    None => fresh.get(p) == Some(old),
+                };
+                changed |= !keep;
+                keep
+            }
             None => true,
         });
-        if before == reg.aliases.len() && fresh.is_empty() {
+        if !changed && fresh.keys().all(|p| reg.aliases.contains_key(p)) {
             return Ok(());
         }
         reg.issued.extend(fresh.values().map(|a| a.key.clone()));

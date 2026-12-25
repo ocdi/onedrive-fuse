@@ -31,6 +31,8 @@ struct Access {
     aliases: Mutex<BTreeMap<String, Shortcut>>,
     listings: Mutex<BTreeMap<String, usize>>,
     changes: Mutex<Vec<Change>>,
+    hold_listings: parking_lot::Mutex<bool>,
+    held_root: AtomicBool,
     block: parking_lot::Mutex<bool>,
     resume: parking_lot::Condvar,
 }
@@ -88,13 +90,37 @@ impl Drive for Drives {
                 links.insert(name.into(), link.clone());
             }
         }
-        Ok((self.list(path)?, links))
+        let items = self.list(path)?;
+        let mut blocked = self.access.hold_listings.lock();
+        if *blocked && path == "/" {
+            self.access.held_root.store(true, Ordering::Release);
+        }
+        if self
+            .access
+            .resume
+            .wait_while_for(&mut blocked, |b| *b, Duration::from_secs(10))
+            .timed_out()
+        {
+            bail!("Timed out waiting for listing release");
+        }
+        Ok((items, links))
     }
     fn verify_shortcut(&self, path: &str, link: &Shortcut) -> Result<()> {
         if self.access.revoked.load(Ordering::Acquire) {
             bail!(error(libc::EACCES));
         }
-        if self.access.aliases.lock().unwrap().get(path) != Some(link) {
+        if !self
+            .access
+            .aliases
+            .lock()
+            .unwrap()
+            .get(path)
+            .is_some_and(|current| {
+                current.id == link.id
+                    && current.drive == link.drive
+                    && current.folder == link.folder
+            })
+        {
             bail!(error(libc::ESTALE));
         }
         Ok(())
@@ -219,10 +245,16 @@ fn delta_reuses_ordinary_listings_but_rechecks_shortcut_parents() -> Result<()> 
         assert_eq!(count("Work")?, 1);
         assert_eq!(count("")?, 4); // two directories, shortcut and catalog
     }
-    {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
         let listings = access.listings.lock().unwrap();
         assert_eq!(listings["/ordinary"], 1);
-        assert!(listings["/Work"] >= 2 && listings["/"] >= 2);
+        if listings["/Work"] >= 2 && listings["/"] >= 2 {
+            break;
+        }
+        drop(listings);
+        assert!(Instant::now() < deadline, "no background shortcut check");
+        thread::sleep(Duration::from_millis(10));
     }
     // A new shortcut invalidates its previously ordinary parent by ID.
     let id = Local(home.join("mine")).list("/")?["ordinary"]
@@ -244,7 +276,126 @@ fn delta_reuses_ordinary_listings_but_rechecks_shortcut_parents() -> Result<()> 
         thread::sleep(Duration::from_millis(50));
     }
     access.aliases.lock().unwrap().remove("/ordinary/Incoming");
-    assert_eq!(count("ordinary")?, 0);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while count("ordinary")? != 0 {
+        assert!(Instant::now() < deadline, "removed shortcut still listed");
+        thread::sleep(Duration::from_millis(20));
+    }
+    session.umount_and_join()?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires /dev/fuse and fusermount3"]
+fn remount_browses_expired_listings_while_graph_is_blocked() -> Result<()> {
+    let (tmp, access) = fixture()?;
+    let home = tmp.path();
+    let m = home.join("mnt");
+    let remote = home.join("mine/large");
+    fs::create_dir(&remote)?;
+    for i in 0..2860 {
+        File::create(remote.join(format!("{i:04}")))?;
+    }
+    for i in 0..25 {
+        let sub = home.join(format!("mine/sub{i}"));
+        fs::create_dir(&sub)?;
+        for child in 0..i {
+            File::create(sub.join(child.to_string()))?;
+        }
+    }
+    let count_children = || -> Result<()> {
+        for i in 0..25 {
+            let entries =
+                fs::read_dir(m.join(format!("sub{i}")))?.collect::<std::io::Result<Vec<_>>>()?;
+            assert_eq!(entries.len(), i);
+        }
+        Ok(())
+    };
+    let count = || -> Result<usize> {
+        Ok(fs::read_dir(m.join("large"))?
+            .collect::<std::io::Result<Vec<_>>>()?
+            .len())
+    };
+    let start = || -> Result<_> {
+        let fs =
+            mount(home, &access, Duration::from_secs(15))?.with_delta(Duration::from_secs(6))?;
+        let stats = activity::Server::start(&home.join("state"), &fs)?;
+        let session = fuser::Session::new(fs, &m, &fuser::Config::default())?.spawn()?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !activity::read(&home.join("state"))?.contains("Delta: last success 2") {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(10));
+        }
+        Ok((session, stats))
+    };
+    let (session, stats) = start()?;
+    assert_eq!(count()?, 2860);
+    count_children()?;
+    let link = fs::read_link(m.join("Projects"))?;
+    session.umount_and_join()?;
+    drop(stats);
+    let db = rusqlite::Connection::open(home.join("state/index.sqlite"))?;
+    db.execute(
+        "UPDATE directories SET checked=CASE path WHEN '/' THEN 1 ELSE -1 END",
+        [],
+    )?;
+    drop(db);
+    File::create(remote.join("new"))?;
+    access.listings.lock().unwrap().clear();
+    *access.hold_listings.lock() = true;
+    access.revoked.store(true, Ordering::Release);
+    let (session, _stats) = start()?;
+    let began = Instant::now();
+    let mut scan = fs::read_dir(m.join("large"))?;
+    assert!(scan.next().transpose()?.is_some());
+    assert_eq!(count()?, 2860);
+    assert!(m.join("large/0100").metadata()?.is_file());
+    assert_eq!(fs::read_link(m.join("Projects"))?, link);
+    assert!(
+        fs::read_dir(m.join("Projects"))
+            .and_then(|mut d| d.next().transpose())
+            .is_err()
+    );
+    eprintln!("Remount with Graph blocked: {:?}", began.elapsed());
+    let start_counts = Instant::now();
+    count_children()?;
+    eprintln!("25 cached subfolder counts: {:?}", start_counts.elapsed());
+    access.revoked.store(false, Ordering::Release);
+    assert!(m.join("Projects/nested").is_dir());
+    assert!(began.elapsed() < Duration::from_secs(3));
+    // The old root response is still in flight. Commit a newer file delta
+    // before releasing it. No foreground lookup should be needed to do so.
+    assert!(access.held_root.load(Ordering::Acquire));
+    File::create(home.join("mine/added"))?;
+    let item = Local(home.join("mine")).list("/")?.remove("added").unwrap();
+    access.changes.lock().unwrap().push(Change {
+        id: item.version.as_ref().unwrap().id.clone(),
+        file: Some(item),
+        parent: Some("root".into()),
+        name: Some("added".into()),
+        deleted: false,
+    });
+    let db = rusqlite::Connection::open_with_flags(
+        home.join("state/index.sqlite"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
+    let mut added = db.prepare("SELECT 1 FROM members WHERE parent='/' AND name='added'")?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !added.exists([])? {
+        assert!(Instant::now() < deadline, "delta blocked behind listing");
+        thread::sleep(Duration::from_millis(20));
+    }
+    *access.hold_listings.lock() = false;
+    access.resume.notify_all();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while count()? != 2861 {
+        assert!(Instant::now() < deadline, "refresh did not publish");
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(scan.collect::<std::io::Result<Vec<_>>>()?.len(), 2859);
+    assert_eq!(access.listings.lock().unwrap()["/large"], 1);
+    assert!(added.exists([])?, "late listing undid the delta");
+    assert_eq!(access.bytes.load(Ordering::Relaxed), 0);
     session.umount_and_join()?;
     Ok(())
 }

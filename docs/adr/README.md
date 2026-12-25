@@ -17,6 +17,7 @@ An accepted design can still have unfinished work.
 | [0009](0009-gnome-trash.md) | Let writable mounts opt out of GNOME Trash | Accepted |
 | [0010](0010-browser-sign-in.md) | Offer desktop browser sign-in with PKCE and a temporary loopback callback | Accepted |
 | [0011](0011-shared-reads.md) | Keep shared file downloads off the FUSE dispatch threads | Accepted |
+| [0012](0012-cache-first-browsing.md) | Serve cached directory listings while checking for changes | Accepted |
 
 ## Adding a decision
 

@@ -136,7 +136,8 @@ pub(crate) fn reconcile_listing(
     tx: &Transaction<'_>,
     parent: &str,
     entries: &Listing,
-) -> Result<()> {
+) -> Result<Vec<String>> {
+    let mut detached = Vec::new();
     let prefix = format!("{}/", parent.trim_end_matches('/'));
     // Folder availability follows cached children, including directories
     // that haven't been opened in this session. A different ID at the
@@ -150,7 +151,9 @@ pub(crate) fn reconcile_listing(
             .get(&name)
             .is_some_and(|child| child.folder && child.version.as_ref().is_some_and(|v| v.id == id))
         {
-            forget_folder(tx, &format!("{prefix}{name}"))?;
+            let path = format!("{prefix}{name}");
+            forget_folder(tx, &path)?;
+            detached.push(path);
         }
     }
     let roots = tx
@@ -167,9 +170,10 @@ pub(crate) fn reconcile_listing(
             })
         {
             forget_folder(tx, &path)?;
+            detached.push(path);
         }
     }
-    Ok(())
+    Ok(detached)
 }
 
 /// Upgrade old mount-relative keys exactly once. Stage keys outside the

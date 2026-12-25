@@ -61,7 +61,9 @@ an `rmdir` guard runs. Keep the entire target tree read-only initially.
 
 The [opt-in prototype](../sharing.md) restricts the whole mount to online,
 read-only access. It stores a random key per owner drive and folder ID in
-the bound profile. Shortcut discovery and owner listings stay in memory.
+the bound profile. Initially shortcut discovery and owner listings stayed
+in memory. [ADR 0012](0012-cache-first-browsing.md) adds persistence of
+shortcut names and IDs for browsing across remounts.
 Virtual inodes have a separate index. Reads require a current reference
 and verify the owner's version before and after the range transfer. Skip
 further references inside targets to prevent cycles. Stop projection on

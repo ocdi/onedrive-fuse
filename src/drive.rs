@@ -90,12 +90,14 @@ pub type Listing = BTreeMap<String, Item>;
 
 /// An alias in this drive and a folder in another drive. Never use the
 /// latter's ID in this drive's file, change tracking or write APIs.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Shortcut {
     pub id: String,
     pub drive: String,
     pub folder: String,
+    #[serde(skip)]
     pub destination: String,
+    #[serde(skip)]
     pub owner: Option<String>,
 }
 

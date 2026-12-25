@@ -1,7 +1,7 @@
 //! Remote-only directory snapshots. Local edits are overlaid at read time.
 use crate::{
     cache::Cache,
-    drive::{Item, Listing, split},
+    drive::{Item, Listing, Shortcuts, split},
 };
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
@@ -18,6 +18,11 @@ pub(crate) fn init(db: &Connection) -> Result<()> {
             PRIMARY KEY(parent,name)
         );
         CREATE INDEX IF NOT EXISTS member_id ON members(id);
+        CREATE TABLE IF NOT EXISTS directory_links (
+            path TEXT PRIMARY KEY, links BLOB NOT NULL
+        );
+        CREATE TRIGGER IF NOT EXISTS clear_directory_links AFTER INSERT ON directories
+            BEGIN DELETE FROM directory_links WHERE path=NEW.path; END;
         CREATE TABLE IF NOT EXISTS delta (singleton INTEGER PRIMARY KEY CHECK(singleton=1),
             link TEXT NOT NULL, checked INTEGER NOT NULL);
     ",
@@ -26,6 +31,35 @@ pub(crate) fn init(db: &Connection) -> Result<()> {
 }
 
 impl Cache {
+    pub(crate) fn needs_refresh(&self, path: &str) -> Result<bool> {
+        Ok(self
+            .lookup
+            .lock()
+            .prepare_cached("SELECT 1 FROM directories WHERE path=? AND checked=-1")?
+            .exists([path])?)
+    }
+    /// None for links means an ordinary (or legacy) scan skipped shortcuts.
+    /// An empty map means the scan confirmed there weren't any.
+    pub(crate) fn browse_snapshot(&self, path: &str) -> Result<Option<BrowseSnapshot>> {
+        let row = self.lookup.lock().query_row(
+            "SELECT checked,listing,links FROM directories LEFT JOIN directory_links USING(path)
+             WHERE path=? AND checked>=-1", [path],
+            |r| Ok((r.get::<_,i64>(0)?,r.get::<_,Vec<u8>>(1)?,r.get::<_,Option<Vec<u8>>>(2)?))
+        ).optional()?;
+        let Some((checked, bytes, links)) = row else {
+            return Ok(None);
+        };
+        let age = u64::try_from(checked)
+            .ok()
+            .and_then(|ms| UNIX_EPOCH.checked_add(Duration::from_millis(ms)))
+            .and_then(|when| when.elapsed().ok());
+        Ok(Some(BrowseSnapshot {
+            age,
+            items: serde_json::from_slice(&bytes)?,
+            links: links.map(|b| serde_json::from_slice(&b)).transpose()?,
+        }))
+    }
+
     /// Uploads can update a single member without advancing the directory
     /// timestamp. Compare the listing too before publishing a background pin.
     pub(crate) fn snapshot(&self, path: &str) -> Result<Option<(i64, Vec<u8>)>> {
@@ -68,16 +102,35 @@ impl Cache {
     }
 
     pub(crate) fn store_directory(&self, path: &str, entries: &Listing) -> Result<()> {
-        let mut db = self.db.lock();
-        let tx = db.transaction()?;
-        Self::store_listing(&tx, path, entries)?;
-        tx.commit()?;
-        Ok(())
+        self.store_browsed(path, entries, None).map(drop)
     }
 
-    pub(crate) fn store_listing(tx: &Transaction<'_>, path: &str, entries: &Listing) -> Result<()> {
+    pub(crate) fn store_browsed(
+        &self,
+        path: &str,
+        entries: &Listing,
+        links: Option<&Shortcuts>,
+    ) -> Result<Vec<String>> {
+        let mut db = self.db.lock();
+        let tx = db.transaction()?;
+        let detached = Self::store_listing(&tx, path, entries)?;
+        if let Some(links) = links {
+            tx.execute(
+                "INSERT INTO directory_links VALUES(?,?)",
+                params![path, serde_json::to_vec(links)?],
+            )?;
+        }
+        tx.commit()?;
+        Ok(detached)
+    }
+
+    pub(crate) fn store_listing(
+        tx: &Transaction<'_>,
+        path: &str,
+        entries: &Listing,
+    ) -> Result<Vec<String>> {
         let bytes = serde_json::to_vec(entries)?;
-        crate::scope::reconcile_listing(tx, path, entries)?;
+        let detached = crate::scope::reconcile_listing(tx, path, entries)?;
         tx.execute(
             "INSERT OR REPLACE INTO directories VALUES(?,?,?)",
             params![
@@ -95,7 +148,7 @@ impl Cache {
                 }
             }
         }
-        Ok(())
+        Ok(detached)
     }
 
     /// An individual successful write updates an existing snapshot. Never
@@ -132,10 +185,42 @@ impl Cache {
     }
 }
 
+pub(crate) struct BrowseSnapshot {
+    pub age: Option<Duration>,
+    pub items: Listing,
+    pub links: Option<Shortcuts>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::drive::{Drive, Local};
+
+    #[test]
+    fn shortcut_snapshot_is_private_to_the_matching_full_listing() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let cache = Cache::open(&tmp.path().join("state"), 0)?;
+        let links = Shortcuts::from([(
+            "alias".into(),
+            crate::drive::Shortcut {
+                id: "alias-id".into(),
+                drive: "drive-id".into(),
+                folder: "folder-id".into(),
+                owner: Some("private owner".into()),
+                destination: "private destination".into(),
+            },
+        )]);
+        cache.store_browsed("/", &Listing::new(), Some(&links))?;
+        let restored = cache.browse_snapshot("/")?.unwrap().links.unwrap();
+        assert_eq!(restored["alias"].id, "alias-id");
+        assert_eq!(restored["alias"].owner, None);
+        assert!(restored["alias"].destination.is_empty());
+        cache.store_directory("/", &Listing::new())?;
+        assert!(cache.browse_snapshot("/")?.unwrap().links.is_none());
+        cache.invalidate("/child")?;
+        assert!(cache.browse_snapshot("/")?.is_none());
+        Ok(())
+    }
 
     #[test]
     fn listing_a_new_parent_rejects_snapshots_of_a_replaced_mount() -> Result<()> {

@@ -571,6 +571,8 @@ fn main() -> Result<()> {
                     "Offline: using cached data only. Edits stay queued until an online sync."
                 );
                 fs
+            } else if settings.local.is_some() {
+                fs
             } else {
                 fs.with_delta(Duration::from_secs(
                     delta_interval.unwrap_or(settings.delta_interval),

@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 pub(crate) mod actions;
+mod browse;
 mod conflicts;
 pub(crate) mod shared;
 
@@ -24,6 +25,7 @@ const DIRECT: FopenFlags = FopenFlags::FOPEN_DIRECT_IO;
 const WRITER: FileHandle = FileHandle(1);
 // Outside the index so a later real file or directory gets its own inode.
 const TRASH_MARKER: INodeNo = INodeNo(u64::MAX - 1);
+type DirectoryPage = Arc<Vec<(String, INodeNo, FileType)>>;
 
 enum Contents {
     Ranged(Item, Window),
@@ -51,7 +53,10 @@ struct Node {
     writer: Mutex<()>,
     live: Mutex<Option<Live>>,
     released: Condvar,
-    listing: Mutex<Option<(Instant, Listing)>>,
+    // Serialize foreground rechecks without locking out cached readdir.
+    recheck: Mutex<()>,
+    // A missing timestamp means the snapshot is for browsing only.
+    listing: Mutex<Option<(Option<Instant>, Listing)>>,
     // Also changes when delta invalidates an already-empty listing while
     // a background pin is fetching it without the namespace lock.
     invalidations: AtomicU64,
@@ -64,6 +69,41 @@ struct Index {
 }
 
 impl Index {
+    // Match SQLite's subtree invalidation when a previously browsed
+    // directory disappears or the same name acquires a different ID.
+    fn forget(
+        index: &Mutex<Self>,
+        cache: &Cache,
+        shared: Option<&shared::Shared>,
+        detached: &[String],
+    ) {
+        if detached.is_empty() {
+            return;
+        }
+        let nodes: Vec<_> = index
+            .lock()
+            .paths
+            .values()
+            .filter(|n| {
+                detached
+                    .iter()
+                    .any(|d| std::path::Path::new(&n.path).starts_with(d))
+            })
+            .cloned()
+            .collect();
+        for node in nodes {
+            node.invalidations.fetch_add(1, Ordering::Relaxed);
+            *node.listing.lock() = None;
+        }
+        if let Some(shared) = shared {
+            for path in detached {
+                if let Ok(dir) = cache.relative(path) {
+                    shared.forget(dir);
+                }
+            }
+        }
+    }
+
     fn register(&mut self, path: String) -> Arc<Node> {
         self.paths
             .entry(path.clone())
@@ -75,6 +115,7 @@ impl Index {
                     writer: Mutex::new(()),
                     live: Mutex::new(None),
                     released: Condvar::new(),
+                    recheck: Mutex::new(()),
                     listing: Mutex::new(None),
                     invalidations: AtomicU64::new(0),
                 });
@@ -115,6 +156,7 @@ impl Index {
                 writer: Mutex::new(()),
                 live: Mutex::new(old.live.lock().take()),
                 released: Condvar::new(),
+                recheck: Mutex::new(()),
                 listing: Mutex::new(None),
                 invalidations: AtomicU64::new(0),
             });
@@ -129,6 +171,9 @@ impl Index {
 pub struct Mount {
     local: Overlay,
     pub(crate) delta: Option<crate::delta::Worker>,
+    refresh: Option<browse::Refresh>,
+    next_directory: AtomicU64,
+    directories: Mutex<HashMap<FileHandle, DirectoryPage>>,
     pub(crate) notifier: Arc<std::sync::OnceLock<Notifier>>,
     // Stop accepting decisions before the write-back workers drain.
     conflicts: Option<conflicts::Server>,
@@ -174,6 +219,9 @@ impl Mount {
         Ok(Self {
             local: Overlay::load(&cache, Rules::new(Vec::new(), None)?)?,
             delta: None,
+            refresh: None,
+            next_directory: AtomicU64::new(1),
+            directories: Mutex::default(),
             notifier: Arc::default(),
             conflicts: None,
             uploads: None,
@@ -212,6 +260,9 @@ impl Mount {
         let (namespace, index) = (self.namespace.clone(), self.index.clone());
         let (cache, notifier) = (self.cache.clone(), self.notifier.clone());
         let mut pins = actions::Refresh::start(&self)?;
+        let refresh = browse::Refresh::start(&self)?;
+        let queue = refresh.queue.clone();
+        self.refresh = Some(refresh);
         self.delta = Some(crate::delta::Worker::start(
             self.drive.clone(),
             cache.clone(),
@@ -230,7 +281,12 @@ impl Mount {
                 for n in &nodes {
                     if dirty.contains(&n.path) {
                         n.invalidations.fetch_add(1, Ordering::Relaxed);
-                        *n.listing.lock() = None;
+                        let listed = n.listing.lock().take().is_some();
+                        if (listed || queue.contains(n))
+                            && cache.needs_refresh(&n.path).unwrap_or(false)
+                        {
+                            queue.schedule(n);
+                        }
                         parents.insert(n.path.as_str(), n.ino);
                     }
                 }
@@ -291,7 +347,7 @@ impl Mount {
                     if let Some((_, listing)) = cached.as_mut() {
                         listing.insert(name.into(), item);
                     }
-                    *contents = Some((Instant::now(), children));
+                    *contents = Some((Some(Instant::now()), children));
                     Ok(())
                 });
             }
@@ -427,10 +483,16 @@ impl Mount {
         Ok(())
     }
 
-    fn with_listing<T>(&self, dir: &Node, f: impl FnOnce(&Listing) -> T) -> Result<T> {
+    fn with_listing<T>(
+        &self,
+        dir: &Arc<Node>,
+        browse: bool,
+        f: impl FnOnce(&Listing) -> T,
+    ) -> Result<T> {
         if dir.unlinked {
             bail!(error(libc::ESTALE));
         }
+        let recheck = (!browse && self.refresh.is_some()).then(|| dir.recheck.lock());
         let mut cached = dir.listing.lock();
         if let Some(path) = self.local.path(&dir.path)? {
             return Ok(f(&Local(path).list("/")?));
@@ -450,9 +512,37 @@ impl Mount {
         } else {
             self.ttl
         };
+        if let Some(refresh) = self.refresh.as_ref().filter(|_| browse) {
+            if cached.is_none()
+                && let Some(snapshot) = self.cache.browse_snapshot(&dir.path)?
+            {
+                let mut age = snapshot.age;
+                if let Some(shared) = &self.shared {
+                    if snapshot
+                        .links
+                        .as_ref()
+                        .is_none_or(|links| !links.is_empty())
+                    {
+                        age = None;
+                    }
+                    let links = snapshot.links.unwrap_or_default();
+                    shared.publish(&self.cache, &dir.path, &snapshot.items, &links)?;
+                }
+                event!("directory disk hit entries={}", snapshot.items.len());
+                let stamp = age.and_then(|age| Instant::now().checked_sub(age));
+                *cached = Some((stamp, snapshot.items));
+            }
+            if let Some((stamp, items)) = cached.as_ref() {
+                if stamp.is_none_or(|when| when.elapsed() >= ttl) {
+                    refresh.queue.schedule(dir);
+                }
+                return Ok(f(items));
+            }
+        }
         if cached
             .as_ref()
-            .is_none_or(|(when, _)| when.elapsed() >= ttl)
+            .and_then(|p| p.0)
+            .is_none_or(|when| when.elapsed() >= ttl)
         {
             if self.shared.is_none()
                 && cached.is_none()
@@ -461,29 +551,59 @@ impl Mount {
             {
                 event!("directory disk hit entries={}", items.len());
                 *cached = Some((
-                    Instant::now().checked_sub(age).unwrap_or_else(Instant::now),
+                    Some(Instant::now().checked_sub(age).unwrap_or_else(Instant::now)),
                     items,
                 ));
             } else {
                 let relative = self.cache.relative(&dir.path)?;
-                let items = if let Some(shared) = &self.shared {
-                    let (items, links) = self.drive.list_with_shortcuts(relative)?;
-                    shared.publish(self, &dir.path, &items, links)?;
-                    items
+                let fetch = || -> Result<_> {
+                    if self.shared.is_some() {
+                        let (items, links) = self.drive.list_with_shortcuts(relative)?;
+                        Ok((items, Some(links)))
+                    } else {
+                        Ok((self.drive.list(relative)?, None))
+                    }
+                };
+                let (items, links) = if recheck.is_some() {
+                    let previous = self.cache.snapshot(&dir.path)?;
+                    let generation = dir.invalidations.load(Ordering::Relaxed);
+                    let start = Instant::now();
+                    let result = MutexGuard::unlocked(&mut cached, fetch);
+                    if let Some((Some(when), items)) = &*cached
+                        && *when >= start
+                    {
+                        return Ok(f(items));
+                    }
+                    if generation != dir.invalidations.load(Ordering::Relaxed)
+                        || previous != self.cache.snapshot(&dir.path)?
+                    {
+                        bail!(error(libc::ESTALE));
+                    }
+                    result?
                 } else {
-                    self.drive.list(relative)?
+                    fetch()?
                 };
                 if !self.ttl.is_zero() {
-                    self.cache.store_directory(&dir.path, &items)?;
+                    let detached = self
+                        .cache
+                        .store_browsed(&dir.path, &items, links.as_ref())?;
+                    Index::forget(&self.index, &self.cache, self.shared.as_deref(), &detached);
+                }
+                if let (Some(shared), Some(links)) = (&self.shared, &links) {
+                    shared.publish(&self.cache, &dir.path, &items, links)?;
                 }
                 event!("directory refreshed entries={}", items.len());
-                *cached = Some((Instant::now(), items));
+                *cached = Some((Some(Instant::now()), items));
             }
         }
         Ok(f(&cached.as_ref().unwrap().1))
     }
 
     fn lookup_item(&self, n: &Node) -> Result<Option<Item>> {
+        self.item(n, false)
+    }
+
+    fn item(&self, n: &Node, browse: bool) -> Result<Option<Item>> {
         if n.unlinked {
             bail!(error(libc::ESTALE));
         }
@@ -508,21 +628,22 @@ impl Mount {
         if let Some(item) = self.cache.unsynced(&n.path)? {
             return Ok(Some(item));
         }
-        self.with_listing(&self.parent(n), |items| items.get(name).cloned())
+        self.with_listing(&self.parent(n), browse, |items| items.get(name).cloned())
     }
 
-    fn visible_attr(&self, n: &Node) -> Result<Option<FileAttr>> {
+    fn visible_attr(&self, n: &Node, browse: bool) -> Result<Option<FileAttr>> {
         let live = n.live.lock();
         let item = match live.as_ref().map(|l| &l.contents) {
             Some(Contents::Ranged(item, _)) => Some(item.clone()),
             Some(Contents::Complete(file)) => Some(Item::local(file)?),
-            None => self.lookup_item(n)?,
+            None => self.item(n, browse)?,
         };
         Ok(item.map(|item| self.item_attr(n.ino, item)))
     }
 
     fn attr(&self, n: &Node) -> Result<FileAttr> {
-        self.visible_attr(n)?.ok_or_else(|| error(libc::ENOENT))
+        self.visible_attr(n, false)?
+            .ok_or_else(|| error(libc::ENOENT))
     }
 
     // GIO probes .Trash-$uid with lstat. A missing name on a writable
@@ -835,7 +956,7 @@ impl Mount {
             // Rename and unlink arrive by name, even for the virtual inode.
             // Check before a write-back move can claim an apparently free name.
             for n in std::iter::once(&dst).chain(src.as_ref().map(|(n, _)| n)) {
-                if self.trash_probe(n) && self.visible_attr(n)?.is_none() {
+                if self.trash_probe(n) && self.visible_attr(n, false)?.is_none() {
                     bail!(error(libc::EPERM));
                 }
             }
@@ -1387,7 +1508,7 @@ impl Filesystem for Mount {
             if let Some(shared) = &self.shared {
                 shared.guard_real(self.cache.relative(&n.path)?)?;
             }
-            if let Some(attr) = self.visible_attr(&n)? {
+            if let Some(attr) = self.visible_attr(&n, true)? {
                 return Ok(attr);
             }
             if self.trash_probe(&n) {
@@ -1426,7 +1547,10 @@ impl Filesystem for Mount {
             };
         }
         let _guard = self.namespace.read();
-        match self.node(ino).and_then(|n| self.attr(&n)) {
+        match self.node(ino).and_then(|n| {
+            self.visible_attr(&n, true)?
+                .ok_or_else(|| error(libc::ENOENT))
+        }) {
             Ok(attr) => reply.attr(&TTL, &attr),
             Err(e) => reply.error(errno(e)),
         }
@@ -1501,11 +1625,21 @@ impl Filesystem for Mount {
         }
     }
 
+    fn opendir(&self, _: &Request, _: INodeNo, _: OpenFlags, reply: ReplyOpen) {
+        let fh = FileHandle(self.next_directory.fetch_add(1, Ordering::Relaxed));
+        reply.opened(fh, FopenFlags::empty());
+    }
+
+    fn releasedir(&self, _: &Request, _: INodeNo, fh: FileHandle, _: OpenFlags, reply: ReplyEmpty) {
+        self.directories.lock().remove(&fh);
+        reply.ok();
+    }
+
     fn readdir(
         &self,
         _: &Request,
         ino: INodeNo,
-        _: FileHandle,
+        fh: FileHandle,
         offset: u64,
         mut reply: ReplyDirectory,
     ) {
@@ -1518,56 +1652,65 @@ impl Filesystem for Mount {
                 Err(e) => reply.error(errno(e)),
             };
         }
-        let _guard = self.namespace.read();
-        let result = self.node(ino).and_then(|n| {
-            // Keep the listing locked through the overlay. A worker may
-            // otherwise move a name from the journal to the listing in
-            // between and leave it out of this directory read.
-            let items = self.with_listing(&n, |listing| -> Result<_> {
-                let mut items = listing.clone();
-                if self.local.path(&n.path)?.is_none() {
-                    self.cache.overlay(&n.path, &mut items)?;
-                    self.local.merge(&n.path, &mut items)?;
-                }
-                Ok(items)
-            })??;
-            if offset == 0 && reply.add(ino, 1, FileType::Directory, ".") {
-                return Ok(());
-            }
-            if offset < 2 && reply.add(self.parent(&n).ino, 2, FileType::Directory, "..") {
-                return Ok(());
-            }
-            for (i, (name, item)) in items
-                .iter()
-                .enumerate()
-                .skip(offset.saturating_sub(2) as usize)
-            {
-                let kind = if item.folder {
-                    FileType::Directory
-                } else {
-                    FileType::RegularFile
-                };
-                let child = self.child(ino, OsStr::new(name))?;
-                if reply.add(child.ino, i as u64 + 3, kind, name) {
-                    return Ok(());
-                }
-            }
-            if let Some(shared) = &self.shared {
-                let start = items.len() as u64 + 2;
-                for (i, (name, (child, kind))) in shared
-                    .extra(self, &n, None)?
-                    .into_iter()
-                    .filter(|(name, _)| !items.contains_key(name))
-                    .enumerate()
-                    .skip(offset.saturating_sub(start) as usize)
-                {
-                    if reply.add(child, start + i as u64 + 1, kind, name) {
-                        break;
+        // A refresh or rename between FUSE pages must not shift the
+        // offsets in an already open enumeration. Rewinding reads anew.
+        let page = if offset == 0 {
+            self.directories.lock().remove(&fh);
+            None
+        } else {
+            self.directories.lock().get(&fh).cloned()
+        };
+        let result = (|| -> Result<()> {
+            let entries = if let Some(page) = page {
+                page
+            } else {
+                let _guard = self.namespace.read();
+                let n = self.node(ino)?;
+                // Keep the listing locked through the overlay. A worker may
+                // otherwise move a name from the journal to the listing in
+                // between and leave it out of this directory read.
+                let (items, extra) = self.with_listing(&n, true, |listing| -> Result<_> {
+                    let mut items = listing.clone();
+                    if self.local.path(&n.path)?.is_none() {
+                        self.cache.overlay(&n.path, &mut items)?;
+                        self.local.merge(&n.path, &mut items)?;
                     }
+                    let extra = self
+                        .shared
+                        .as_ref()
+                        .map(|s| s.extra(self, &n, None))
+                        .transpose()?
+                        .unwrap_or_default();
+                    Ok((items, extra))
+                })??;
+                let mut entries = Vec::with_capacity(items.len() + extra.len() + 2);
+                entries.push((".".into(), ino, FileType::Directory));
+                entries.push(("..".into(), self.parent(&n).ino, FileType::Directory));
+                for (name, item) in &items {
+                    let kind = if item.folder {
+                        FileType::Directory
+                    } else {
+                        FileType::RegularFile
+                    };
+                    let child = self.child(ino, OsStr::new(name))?;
+                    entries.push((name.clone(), child.ino, kind));
+                }
+                for (name, (child, kind)) in extra {
+                    if !items.contains_key(&name) {
+                        entries.push((name, child, kind));
+                    }
+                }
+                let page = Arc::new(entries);
+                self.directories.lock().insert(fh, page.clone());
+                page
+            };
+            for (i, (name, child, kind)) in entries.iter().enumerate().skip(offset as usize) {
+                if reply.add(*child, i as u64 + 1, *kind, name) {
+                    break;
                 }
             }
             Ok(())
-        });
+        })();
         match result {
             Ok(()) => reply.ok(),
             Err(e) => reply.error(errno(e)),

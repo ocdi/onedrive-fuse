@@ -46,6 +46,7 @@ pub(crate) struct Actions {
     drive: Arc<dyn Drive>,
     namespace: Arc<RwLock<()>>,
     index: Arc<Mutex<Index>>,
+    notifier: Arc<std::sync::OnceLock<fuser::Notifier>>,
 }
 
 impl Actions {
@@ -56,6 +57,7 @@ impl Actions {
             drive: mount.drive.clone(),
             namespace: mount.namespace.clone(),
             index: mount.index.clone(),
+            notifier: mount.notifier.clone(),
         }
     }
 
@@ -141,28 +143,63 @@ impl Actions {
     // Never hold the namespace, listing, inode or SQLite lock across Graph.
     // A concurrent listing refresh or rename wins over a late pin response.
     fn list(&self, dir: &str, start: Instant, stop: &AtomicBool) -> Result<Listing> {
+        self.fetch(dir, start, stop, None)
+    }
+
+    pub(super) fn fetch(
+        &self,
+        dir: &str,
+        start: Instant,
+        stop: &AtomicBool,
+        expected: Option<(&Arc<super::Node>, u64)>,
+    ) -> Result<Listing> {
         ensure!(!stop.load(Ordering::Acquire), "Stopping");
-        let (node, stamp, generation) = {
+        let (node, stamp, generation, previous) = {
             let _names = self.namespace.read();
+            let relative = self.cache.relative(dir)?;
             ensure!(
-                !self.cache.local_only(dir)? && !self.cache.pending_folder(dir)?,
+                !self.cache.local_only(dir)?
+                    && !self.cache.pending_folder(dir)?
+                    && !self.shared.as_ref().is_some_and(|s| s.protected(relative)),
                 "Unavailable"
             );
             let node = self.index.lock().register(dir.into());
-            let cached = node.listing.try_lock().context("Listing busy")?;
-            if let Some((when, listing)) = cached.as_ref()
+            let generation = node.invalidations.load(Ordering::Relaxed);
+            if let Some((old, version)) = expected {
+                ensure!(
+                    Arc::ptr_eq(old, &node) && generation == version,
+                    "Folder changed"
+                );
+            }
+            let cached = node
+                .listing
+                .try_lock_for(Duration::from_millis(50))
+                .context("Listing busy")?;
+            if let Some((Some(when), listing)) = cached.as_ref()
                 && *when >= start
             {
                 return Ok(listing.clone());
             }
-            let stamp = cached.as_ref().map(|p| p.0);
+            let stamp = cached.as_ref().and_then(|p| p.0);
+            let previous = self.cache.snapshot(dir)?;
+            if expected.is_some() {
+                ensure!(
+                    previous.as_ref().is_some_and(|(checked, _)| *checked >= -1),
+                    "No reusable listing"
+                );
+            }
             drop(cached);
-            let generation = node.invalidations.load(Ordering::Relaxed);
-            (node, stamp, generation)
+            (node, stamp, generation, previous)
         };
-        let previous = self.cache.snapshot(dir)?;
-        let listing = self.drive.list(self.cache.relative(dir)?)?;
-        let _names = self.namespace.read();
+        let relative = self.cache.relative(dir)?;
+        let (listing, links) = if self.shared.is_some() {
+            let (items, links) = self.drive.list_with_shortcuts(relative)?;
+            (items, Some(links))
+        } else {
+            (self.drive.list(relative)?, None)
+        };
+        ensure!(!stop.load(Ordering::Acquire), "Stopping");
+        let names = self.namespace.read();
         ensure!(
             self.index
                 .lock()
@@ -170,23 +207,50 @@ impl Actions {
                 .get(dir)
                 .is_some_and(|n| Arc::ptr_eq(n, &node))
                 && !self.cache.local_only(dir)?
-                && !self.cache.pending_folder(dir)?,
+                && !self.cache.pending_folder(dir)?
+                && !self.shared.as_ref().is_some_and(|s| s.protected(relative)),
             "Folder changed"
         );
-        let mut cached = node.listing.try_lock().context("Listing busy")?;
+        let mut cached = node
+            .listing
+            .try_lock_for(Duration::from_millis(50))
+            .context("Listing busy")?;
         ensure!(
             node.invalidations.load(Ordering::Relaxed) == generation
-                && cached.as_ref().map(|p| p.0) == stamp
+                && cached.as_ref().and_then(|p| p.0) == stamp
                 && self.cache.snapshot(dir)? == previous,
             "Listing changed"
         );
-        self.cache.store_directory(dir, &listing)?;
-        // A pin traversal lists only ordinary items. The next foreground
-        // lookup must rediscover shortcuts before publishing the directory.
-        *cached = self
-            .shared
-            .is_none()
-            .then(|| (Instant::now(), listing.clone()));
+        let mut changed = cached.as_ref().is_none_or(|p| p.1 != listing);
+        let detached = self.cache.store_browsed(dir, &listing, links.as_ref())?;
+        Index::forget(&self.index, &self.cache, self.shared.as_deref(), &detached);
+        if let (Some(shared), Some(links)) = (&self.shared, &links) {
+            let before = shared.revision.load(Ordering::Acquire);
+            shared.publish(&self.cache, dir, &listing, links)?;
+            changed |= shared.revision.load(Ordering::Acquire) != before;
+        }
+        *cached = Some((Some(Instant::now()), listing.clone()));
+        drop(cached);
+        drop(names);
+        if changed && let Some(notify) = self.notifier.get() {
+            let children: Vec<_> = self
+                .index
+                .lock()
+                .paths
+                .values()
+                .filter(|n| split(&n.path).0 == dir && n.path != dir)
+                .cloned()
+                .collect();
+            for child in children {
+                let _ = notify.inval_entry(node.ino, std::ffi::OsStr::new(split(&child.path).1));
+                let _ = notify.inval_inode(child.ino, -1, 0);
+            }
+            let _ = notify.inval_inode(node.ino, -1, 0);
+        }
+        event!(
+            "directory background refresh entries={} changed={changed}",
+            listing.len()
+        );
         Ok(listing)
     }
 
