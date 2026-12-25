@@ -8,9 +8,14 @@
 requires a separate delta token per remote folder. The Graph v1.0 HTTP
 reference lists drive roots. In a read-only test, eight personal shortcuts
 accepted `GET /drives/{drive}/items/{folder}/delta?token=latest` and
-returned usable folder-scoped delta links. One other shortcut returned
-`400 invalidResourceId` for metadata, children and delta. The cause is
-unknown. Scope support needs to be detected per destination.
+returned usable folder-scoped delta links. The entry returning
+`400 invalidResourceId` for metadata, children and delta was the
+[Personal Vault placeholder](https://github.com/ocdi/onedrive-fuse/issues/2).
+It lacked a `specialFolder` marker. Requesting
+`Prefer: Include-Feature=AddToOneDrive` on the personal root listing
+excluded only the vault in a comparison with the default response.
+All eight incoming destinations then completed a scoped round trip.
+The preference is a compatibility measure; avoid guessing from names.
 
 ## Decision
 

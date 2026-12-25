@@ -215,6 +215,16 @@ pub(super) fn check_file(row: &Value, drive: &str, expected: &Item) -> Result<()
     Ok(())
 }
 
+// Personal Vault can look like an incoming folder with no specialFolder
+// marker. Ask Graph for Add to OneDrive shortcuts without opting into Vault.
+// Never guess from a localized display name or the shape of an owner ID.
+pub(super) fn listing_preference(root: &str, path: &str, drive: &str) -> Option<&'static str> {
+    (path == "/"
+        && super::personal_drive_id(drive)
+        && root == format!("{GRAPH}/drives/{drive}/root"))
+    .then_some("Include-Feature=AddToOneDrive")
+}
+
 pub(super) fn children(
     root: &str,
     path: &str,
@@ -288,6 +298,34 @@ pub(super) fn children(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn request_shortcuts_without_vault_only_at_the_personal_drive_root() -> Result<()> {
+        let drive = "0123456789abcdef";
+        let root = format!("{GRAPH}/drives/{drive}/root");
+        assert_eq!(
+            listing_preference(&root, "/", drive),
+            Some("Include-Feature=AddToOneDrive")
+        );
+        assert_eq!(listing_preference(&root, "/nested", drive), None);
+        assert_eq!(
+            listing_preference(&address(drive, "folder")?, "/", drive),
+            None
+        );
+        assert_eq!(
+            listing_preference(&format!("{GRAPH}/drives/work/root"), "/", "work"),
+            None
+        );
+        let (_, links) = children(&root, "/", drive, true, |_| {
+            Ok(
+                json!({"value":[{"name":"Personal Vault","id":"normal-alias","remoteItem":{
+                    "id":"folder","folder":{},"parentReference":{"driveId":"other"}
+                }}]}),
+            )
+        })?;
+        assert!(links.contains_key("Personal Vault"));
+        Ok(())
+    }
 
     #[test]
     fn delta_never_follows_a_cursor_outside_the_shared_folder() -> Result<()> {

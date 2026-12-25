@@ -1066,8 +1066,15 @@ impl Drive for Graph {
     }
 
     fn list_with_shortcuts(&self, path: &str) -> Result<(Listing, crate::drive::Shortcuts)> {
+        let preference = shared::listing_preference(&self.root, path, &self.drive_id);
         let entries = shared::children(&self.root, path, &self.drive_id, true, |url| {
-            self.get("list_children", url)
+            let mut request = self.request(Method::GET, url)?;
+            if let Some(value) = preference {
+                request = request.header("Prefer", value);
+            }
+            Ok(send("list_children", request)?
+                .json()
+                .map_err(reqwest::Error::without_url)?)
         })?;
         self.move_parents.listed(path);
         Ok(entries)

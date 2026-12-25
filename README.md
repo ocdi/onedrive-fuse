@@ -10,6 +10,9 @@ with disposable files first. In write-back mode, a successful save means
 the change is on local disk. Check `onedrive-fuse status` to see what still
 needs to reach OneDrive.
 
+[Personal Vault is unsupported](https://github.com/ocdi/onedrive-fuse/issues/2).
+Use [OneDrive on the web](https://onedrive.live.com/) to unlock it.
+
 ## Install
 
 Choose a [release](https://github.com/ocdi/onedrive-fuse/releases) or

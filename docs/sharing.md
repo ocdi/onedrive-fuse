@@ -144,6 +144,14 @@ in-memory listing reuse.
 
 ## Compatibility
 
+**[Personal Vault is unsupported (issue #2)](https://github.com/ocdi/onedrive-fuse/issues/2).**
+Use [OneDrive on the web](https://onedrive.live.com/) for the additional
+identity check. Unlocking it there does not unlock it in the mount.
+Microsoft Graph can present the vault as an incoming shortcut. The client
+asks Graph to omit it when listing a personal drive root. An older cached
+shortcut can appear briefly until that listing refreshes. Folders you
+name “Personal Vault” are never filtered by name.
+
 Personal OneDrive can return the same hexadecimal drive ID in different
 letter cases on the shortcut and the owner's files. The client accepts
 that difference for 16-digit hexadecimal owner IDs. Item IDs, file
