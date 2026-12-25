@@ -1,0 +1,293 @@
+//! Ordinary files share one live window per inode. Keep complete files and
+//! window hits local even when every range worker is waiting for Graph.
+use super::{Cache, Contents, Drive, Index, Mount, WRITER, WriteBack, errno, error};
+use anyhow::Result;
+use fuser::{Errno, FileHandle, INodeNo, ReplyData, RequestId};
+use parking_lot::{Condvar, Mutex, RwLock};
+use std::{
+    collections::HashMap,
+    io,
+    os::unix::fs::FileExt,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    thread::{self, JoinHandle},
+};
+
+struct Request {
+    id: RequestId,
+    fh: FileHandle,
+    reply: Option<ReplyData>,
+}
+
+struct Job {
+    ino: INodeNo,
+    offset: u64,
+    size: usize,
+    request: Request,
+}
+
+#[derive(Default)]
+struct State {
+    pending: Vec<Job>,
+    running: HashMap<INodeNo, Request>,
+    cancelled: u64,
+    stopping: bool,
+}
+
+#[derive(Default)]
+struct Queue {
+    state: Mutex<State>,
+    ready: Condvar,
+}
+
+#[derive(Default)]
+pub(crate) struct Pool {
+    next: AtomicU64,
+    queue: Arc<Queue>,
+    workers: Vec<JoinHandle<()>>,
+}
+
+struct Reader {
+    namespace: Arc<RwLock<()>>,
+    index: Arc<Mutex<Index>>,
+    cache: Arc<Cache>,
+    drive: Arc<dyn Drive>,
+    uploads: Option<Arc<WriteBack>>,
+}
+
+impl Mount {
+    pub(super) fn start_reads(&mut self) -> io::Result<()> {
+        let reader = Arc::new(Reader {
+            namespace: self.namespace.clone(),
+            index: self.index.clone(),
+            cache: self.cache.clone(),
+            drive: self.drive.clone(),
+            uploads: self.uploads.clone(),
+        });
+        for _ in 0..6 {
+            let queue = self.reads.queue.clone();
+            let reader = reader.clone();
+            self.reads.workers.push(
+                thread::Builder::new()
+                    .name("onedrive-range".into())
+                    .spawn(move || queue.run(&reader))?,
+            );
+        }
+        Ok(())
+    }
+
+    fn local_read(&self, ino: INodeNo, offset: u64, size: usize) -> Result<Option<Vec<u8>>> {
+        let _names = self.namespace.read();
+        let n = self.node(ino)?;
+        let Some(guard) = n.live.try_lock() else {
+            return Ok(None);
+        };
+        let live = guard.as_ref().ok_or_else(|| error(libc::EBADF))?;
+        match &live.contents {
+            Contents::Complete(file) => {
+                let mut buf = vec![0; size];
+                let len = file.read_at(&mut buf, offset)?;
+                buf.truncate(len);
+                Ok(Some(buf))
+            }
+            Contents::Ranged(item, window) => window.read_cached(offset, size, item.size),
+        }
+    }
+
+    pub(super) fn read_file(
+        &self,
+        id: RequestId,
+        ino: INodeNo,
+        fh: FileHandle,
+        offset: u64,
+        size: u32,
+        reply: ReplyData,
+    ) {
+        let size = size as usize;
+        match self.local_read(ino, offset, size) {
+            Ok(Some(buf)) => return reply.data(&buf),
+            Err(e) => return reply.error(errno(e)),
+            Ok(None) => {}
+        }
+        let mut state = self.reads.queue.state.lock();
+        if state.pending.len() >= 128 {
+            drop(state);
+            return reply.error(Errno::EAGAIN);
+        }
+        state.pending.push(Job {
+            ino,
+            offset,
+            size,
+            request: Request {
+                id,
+                fh,
+                reply: Some(reply),
+            },
+        });
+        self.reads.queue.ready.notify_one();
+    }
+}
+
+impl Pool {
+    pub(super) fn handle(&self) -> FileHandle {
+        FileHandle(WRITER.0 + 1 + self.next.fetch_add(1, Ordering::Relaxed))
+    }
+
+    pub(crate) fn reporter(&self) -> impl Fn() -> String + use<> {
+        let queue = self.queue.clone();
+        move || {
+            let state = queue.state.lock();
+            format!(
+                "Range reads: {} active, {} queued, {} cancelled\n",
+                state.running.len(),
+                state.pending.len(),
+                state.cancelled
+            )
+        }
+    }
+
+    pub(super) fn interrupt(&self, id: RequestId) {
+        self.cancel(|_, req| req.id == id);
+    }
+
+    pub(super) fn release(&self, ino: INodeNo, fh: FileHandle) {
+        self.cancel(|node, req| node == ino && req.fh == fh);
+    }
+
+    fn cancel(&self, matches: impl Fn(INodeNo, &Request) -> bool) {
+        let mut state = self.queue.state.lock();
+        let mut replies: Vec<_> = state
+            .pending
+            .extract_if(.., |job| matches(job.ino, &job.request))
+            .filter_map(|job| job.request.reply)
+            .collect();
+        for (&ino, req) in &mut state.running {
+            if matches(ino, req)
+                && let Some(reply) = req.reply.take()
+            {
+                replies.push(reply);
+            }
+        }
+        state.cancelled += replies.len() as u64;
+        drop(state);
+        for reply in replies {
+            reply.error(Errno::EINTR);
+        }
+    }
+}
+
+impl Drop for Pool {
+    fn drop(&mut self) {
+        self.queue.state.lock().stopping = true;
+        self.queue.ready.notify_all();
+        self.cancel(|_, _| true);
+        for worker in self.workers.drain(..) {
+            let _ = worker.join();
+        }
+    }
+}
+
+impl Queue {
+    fn run(&self, reader: &Reader) {
+        loop {
+            let mut state = self.state.lock();
+            let i = loop {
+                if state.stopping {
+                    return;
+                }
+                if let Some(i) = state
+                    .pending
+                    .iter()
+                    .position(|j| !state.running.contains_key(&j.ino))
+                {
+                    break i;
+                }
+                self.ready.wait(&mut state);
+            };
+            let Job {
+                ino,
+                offset,
+                size,
+                request,
+            } = state.pending.remove(i);
+            state.running.insert(ino, request);
+            drop(state);
+            let mut buf = vec![0; size];
+            let result = reader.read_at(ino, offset, &mut buf, &|| {
+                if self.state.lock().running[&ino].reply.is_none() {
+                    return Err(error(libc::EINTR));
+                }
+                Ok(())
+            });
+            let request = self.state.lock().running.remove(&ino).unwrap();
+            self.ready.notify_one();
+            if let Some(reply) = request.reply {
+                match result {
+                    Ok(count) => reply.data(&buf[..count]),
+                    Err(e) => reply.error(errno(e)),
+                }
+            }
+        }
+    }
+}
+
+impl Reader {
+    fn read_at(
+        &self,
+        ino: INodeNo,
+        offset: u64,
+        buf: &mut [u8],
+        wanted: &dyn Fn() -> Result<()>,
+    ) -> Result<usize> {
+        let mut retry = self.uploads.as_ref();
+        loop {
+            let names = self.namespace.read();
+            let n = self.index.lock().node(ino)?;
+            let mut guard = n.live.lock();
+            // Relocation takes live too. Never hold the namespace over a GET.
+            drop(names);
+            wanted()?;
+            let live = guard.as_mut().ok_or_else(|| error(libc::EBADF))?;
+            let result = match &mut live.contents {
+                Contents::Complete(file) => return Ok(file.read_at(buf, offset)?),
+                Contents::Ranged(item, window) => self.cache.read_range_with(
+                    &n.path,
+                    item,
+                    window,
+                    offset,
+                    buf,
+                    |path, start, bytes| {
+                        self.drive
+                            .read_range_checked(path, item, start, bytes, wanted)?;
+                        wanted()
+                    },
+                ),
+            };
+            // The PATCH can land between a range GET and its verification.
+            // Release live so the worker can publish the new eTag, then
+            // retry once using the same open inode and confirmed metadata.
+            let Some(uploads) = retry.take() else {
+                return result;
+            };
+            if !matches!(
+                result
+                    .as_ref()
+                    .err()
+                    .and_then(|e| e.downcast_ref::<io::Error>())
+                    .and_then(io::Error::raw_os_error),
+                Some(libc::ENOENT | libc::ESTALE)
+            ) || self.cache.move_source(&n.path)?.is_none()
+            {
+                return result;
+            }
+            drop(guard);
+            wanted()?;
+            uploads.wait_for_move(&n.path);
+            if self.cache.move_source(&n.path)?.is_some() {
+                return result;
+            }
+        }
+    }
+}

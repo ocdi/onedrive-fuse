@@ -27,6 +27,28 @@ pub struct Window {
 }
 
 impl Window {
+    pub(crate) fn read_cached(
+        &self,
+        offset: u64,
+        len: usize,
+        size: u64,
+    ) -> Result<Option<Vec<u8>>> {
+        let len = size.saturating_sub(offset).min(len as u64);
+        if len == 0 {
+            return Ok(Some(Vec::new()));
+        }
+        let Some(e) = self
+            .current
+            .as_ref()
+            .filter(|e| offset >= e.start && offset + len <= e.end())
+        else {
+            return Ok(None);
+        };
+        let mut buf = vec![0; len as usize];
+        e.file.read_exact_at(&mut buf, offset - e.start)?;
+        Ok(Some(buf))
+    }
+
     /// Plan one miss. The cache will trim both ends to the actual gap.
     fn plan(&self, offset: u64, requested: u64, size: u64, limit: u64) -> std::ops::Range<u64> {
         // A PDF preview and a type probe can both start with 16 KiB.
@@ -777,7 +799,7 @@ impl Cache {
     /// an older mount or a seek may have left an unaligned boundary.
     fn extent(
         &self,
-        drive: &dyn Drive,
+        fetch: &impl Fn(&str, u64, &mut [u8]) -> Result<()>,
         path: &str,
         item: &Item,
         offset: u64,
@@ -846,9 +868,8 @@ impl Cache {
         event!("range miss offset={start} bytes={size}");
         activity::MISSES.fetch_add(1, Relaxed);
         let source = self.move_source(path)?;
-        drive.read_range(
+        fetch(
             self.relative(source.as_deref().unwrap_or(path))?,
-            item,
             start,
             &mut bytes,
         )?;
@@ -893,6 +914,20 @@ impl Cache {
         offset: u64,
         dest: &mut [u8],
     ) -> Result<usize> {
+        self.read_range_with(path, item, window, offset, dest, |source, start, bytes| {
+            drive.read_range(source, item, start, bytes)
+        })
+    }
+
+    pub(crate) fn read_range_with(
+        &self,
+        path: &str,
+        item: &Item,
+        window: &mut Window,
+        offset: u64,
+        dest: &mut [u8],
+        fetch: impl Fn(&str, u64, &mut [u8]) -> Result<()>,
+    ) -> Result<usize> {
         self.relative(path)?;
         let count = item.size.saturating_sub(offset).min(dest.len() as u64) as usize;
         let mut done = 0;
@@ -904,7 +939,7 @@ impl Cache {
                 .is_none_or(|e| pos < e.start || pos >= e.end())
             {
                 let planned = window.plan(pos, (count - done) as u64, item.size, self.limit);
-                window.current = Some(self.extent(drive, path, item, pos, planned)?);
+                window.current = Some(self.extent(&fetch, path, item, pos, planned)?);
             }
             let e = window.current.as_ref().unwrap();
             let len = (count - done).min((e.end() - pos) as usize);

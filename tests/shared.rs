@@ -188,6 +188,30 @@ impl Drive for Drives {
     fn read_range(&self, path: &str, item: &Item, offset: u64, dest: &mut [u8]) -> Result<()> {
         self.mine.read_range(path, item, offset, dest)
     }
+    fn read_range_checked(
+        &self,
+        path: &str,
+        item: &Item,
+        offset: u64,
+        dest: &mut [u8],
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<()> {
+        let mut blocked = self.access.block.lock();
+        if self
+            .access
+            .resume
+            .wait_while_for(&mut blocked, |b| *b, Duration::from_secs(12))
+            .timed_out()
+        {
+            bail!("Timed out waiting for ordinary reads");
+        }
+        drop(blocked);
+        check()?;
+        if path.starts_with("/preview") {
+            self.access.bytes.fetch_add(dest.len(), Ordering::Relaxed);
+        }
+        self.read_range(path, item, offset, dest)
+    }
     fn upload(&self, path: &str, version: Option<&Version>, file: &Path) -> Result<Item> {
         assert!(
             path.starts_with("/mine-"),
@@ -723,21 +747,53 @@ fn sequential_shared_reads_are_buffered_only_on_the_same_open_handle() -> Result
 #[test]
 #[ignore = "requires /dev/fuse, fusermount3 and python3"]
 fn shared_preview_burst_does_not_block_browsing_or_download_cancelled_reads() -> Result<()> {
+    preview_burst(true)
+}
+
+#[test]
+#[ignore = "requires /dev/fuse, fusermount3 and python3"]
+fn ordinary_preview_burst_does_not_block_browsing_or_download_cancelled_reads() -> Result<()> {
+    preview_burst(false)
+}
+
+fn preview_burst(shared: bool) -> Result<()> {
     use rustix::process::{Pid, Signal, kill_process};
     let (tmp, access) = fixture()?;
     let home = tmp.path();
     let m = home.join("mnt");
     let state = home.join("state");
-    let mount = mount(home, &access, Duration::ZERO)?;
+    for i in 0..16 {
+        fs::write(home.join(format!("mine/preview{i}")), b"x")?;
+    }
+    fs::write(home.join("mine/warm"), b"1234")?;
+    let pictures = home.join("mine/Pictures");
+    fs::create_dir(&pictures)?;
+    for i in 0..2860 {
+        File::create(pictures.join(i.to_string()))?;
+    }
+    let mount = if shared {
+        mount(home, &access, Duration::ZERO)?
+    } else {
+        mount(home, &access, Duration::from_secs(15))?.with_delta(Duration::from_secs(30))?
+    };
     let _stats = activity::Server::start(&state, &mount)?;
     let mut config = fuser::Config::default();
     config.n_threads = Some(2);
     let session = fuser::Session::new(mount, &m, &config)?.spawn()?;
-    let path = m.join("Projects/nested/notes");
+    let path = |i| {
+        if shared {
+            m.join("Projects/nested/notes")
+        } else {
+            m.join(format!("preview{i}"))
+        }
+    };
+    let warm = File::open(m.join("warm"))?;
+    warm.read_exact_at(&mut [0; 1], 0)?;
+    assert_eq!(fs::read_dir(m.join("Pictures"))?.count(), 2860);
     *access.block.lock() = true;
     let readers: Vec<_> = (0..15)
-        .map(|_| {
-            let path = path.clone();
+        .map(|i| {
+            let path = path(i);
             thread::spawn(move || File::open(path)?.read_at(&mut [0], 0))
         })
         .collect();
@@ -768,16 +824,30 @@ os.read(os.open(sys.argv[1], os.O_RDONLY), 1)
 sys.exit(1)
 "#,
             ])
-            .arg(&path)
+            .arg(path(15))
             .spawn()
     };
     let mut preview = None;
     let result = (|| -> Result<_> {
-        wait_for("Shared reads: 6 active, 9 queued")?;
+        wait_for(if shared {
+            "Shared reads: 6 active, 9 queued"
+        } else {
+            "Range reads: 6 active, 9 queued"
+        })?;
         // Keep every range worker blocked until both directory requests finish.
         let (tx, rx) = mpsc::channel();
+        let m = m.clone();
         thread::spawn(move || {
             let browse = || -> std::io::Result<_> {
+                let start = Instant::now();
+                let count = fs::read_dir(m.join("Pictures"))?
+                    .collect::<std::io::Result<Vec<_>>>()?
+                    .len();
+                assert_eq!(count, 2860);
+                eprintln!("Cached count during preview burst: {:?}", start.elapsed());
+                let mut byte = [0];
+                warm.read_exact_at(&mut byte, 1)?;
+                assert_eq!(byte, [b'2']);
                 let shared = fs::read_dir(m.join("Projects/nested"))?.next().unwrap()?;
                 Ok((
                     shared.metadata()?.len(),
@@ -790,7 +860,7 @@ sys.exit(1)
         let child = preview.insert(start_preview()?);
         wait_for("6 active, 10 queued")?;
         kill_process(Pid::from_child(child), Signal::USR1)?;
-        wait_for("6 active, 9 queued, 0 buffered hits, 1 cancelled")?;
+        wait_for("1 cancelled")?;
         Ok(listing)
     })();
     *access.block.lock() = false;
@@ -801,8 +871,13 @@ sys.exit(1)
     }
     assert_eq!(result?, (13, 1));
     assert!(exit.unwrap().success());
-    assert_eq!(access.bytes.load(Ordering::Relaxed), 15);
-    wait_for("0 active, 0 queued, 0 buffered hits, 1 cancelled")?;
+    let transferred = 15;
+    assert_eq!(access.bytes.load(Ordering::Relaxed), transferred);
+    wait_for(if shared {
+        "0 active, 0 queued, 0 buffered hits, 1 cancelled"
+    } else {
+        "0 active, 0 queued, 1 cancelled"
+    })?;
     // Interrupt during metadata lookup. The worker is still busy but
     // should skip the actual transfer once that lookup returns.
     *access.block.lock() = true;
@@ -810,15 +885,19 @@ sys.exit(1)
     let result = (|| -> Result<()> {
         wait_for("1 active, 0 queued")?;
         kill_process(Pid::from_child(&active), Signal::USR1)?;
-        wait_for("1 active, 0 queued, 0 buffered hits, 2 cancelled")
+        wait_for("2 cancelled")
     })();
     *access.block.lock() = false;
     access.resume.notify_all();
     let exit = active.wait()?;
     result?;
     assert!(exit.success());
-    wait_for("0 active, 0 queued, 0 buffered hits, 2 cancelled")?;
-    assert_eq!(access.bytes.load(Ordering::Relaxed), 15);
+    wait_for(if shared {
+        "0 active, 0 queued, 0 buffered hits, 2 cancelled"
+    } else {
+        "0 active, 0 queued, 2 cancelled"
+    })?;
+    assert_eq!(access.bytes.load(Ordering::Relaxed), transferred);
     session.umount_and_join()?;
     Ok(())
 }

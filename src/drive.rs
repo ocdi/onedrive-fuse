@@ -213,6 +213,18 @@ pub trait Drive: Send + Sync {
     fn download(&self, path: &str, version: &Version, dest: &mut File) -> Result<()>;
     /// Fill exactly `dest.len()` bytes from the specified version, or fail.
     fn read_range(&self, path: &str, item: &Item, offset: u64, dest: &mut [u8]) -> Result<()>;
+    /// A remote implementation can stop between metadata, transfer and verification.
+    fn read_range_checked(
+        &self,
+        path: &str,
+        item: &Item,
+        offset: u64,
+        dest: &mut [u8],
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<()> {
+        check()?;
+        self.read_range(path, item, offset, dest)
+    }
     /// None means create exclusively. Some means replace only this version.
     fn upload(&self, path: &str, version: Option<&Version>, source: &Path) -> Result<Item>;
     fn mkdir(&self, path: &str) -> Result<()>;

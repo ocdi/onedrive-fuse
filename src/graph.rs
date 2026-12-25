@@ -1197,10 +1197,24 @@ impl Drive for Graph {
     }
 
     fn read_range(&self, path: &str, remote: &Item, offset: u64, dest: &mut [u8]) -> Result<()> {
+        self.read_range_checked(path, remote, offset, dest, &|| Ok(()))
+    }
+
+    fn read_range_checked(
+        &self,
+        path: &str,
+        remote: &Item,
+        offset: u64,
+        dest: &mut [u8],
+        wanted: &dyn Fn() -> Result<()>,
+    ) -> Result<()> {
         let version = remote.version.as_ref().context("Missing range version")?;
+        wanted()?;
         let row = self.get("range_metadata", &self.by_id(&version.id))?;
         check(Some(&item(&row)?), Some(version))?;
+        wanted()?;
         self.fetch_range(&row, remote.size, offset, dest)?;
+        wanted()?;
         let after = self.get("verify_range", &endpoint(&self.root, path, ""))?;
         check(Some(&item(&after)?), Some(version))
     }

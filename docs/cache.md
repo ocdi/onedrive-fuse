@@ -219,6 +219,13 @@ the default page size. The mount publishes the listing after the last page.
 
 ## How reads use the cache
 
+Six workers handle ordinary range reads, leaving FUSE threads available for
+directory counts, lookups and interrupts. Complete files and bytes in the
+current open window bypass the queue. The queue holds up to 128 requests
+and returns `EAGAIN` if full. Interrupted requests are dropped from the
+queue. A worker checks for cancellation between network requests; closing
+a tab does not guarantee Linux interrupts a preview.
+
 The first read determines how much data the mount requests:
 
 - For files **under 512 KiB**, a read at byte zero normally fetches the

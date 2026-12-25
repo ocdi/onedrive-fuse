@@ -18,6 +18,7 @@ use std::time::{Duration, Instant, SystemTime};
 pub(crate) mod actions;
 mod browse;
 mod conflicts;
+mod reads;
 pub(crate) mod shared;
 
 const TTL: Duration = Duration::from_secs(1);
@@ -69,6 +70,13 @@ struct Index {
 }
 
 impl Index {
+    fn node(&self, ino: INodeNo) -> Result<Arc<Node>> {
+        self.nodes
+            .get(ino.0.wrapping_sub(1) as usize)
+            .cloned()
+            .ok_or_else(|| error(libc::ESTALE))
+    }
+
     // Match SQLite's subtree invalidation when a previously browsed
     // directory disappears or the same name acquires a different ID.
     fn forget(
@@ -177,7 +185,8 @@ pub struct Mount {
     pub(crate) notifier: Arc<std::sync::OnceLock<Notifier>>,
     // Stop accepting decisions before the write-back workers drain.
     conflicts: Option<conflicts::Server>,
-    uploads: Option<WriteBack>,
+    pub(crate) reads: reads::Pool,
+    uploads: Option<Arc<WriteBack>>,
     drive: Arc<dyn Drive>,
     pub(crate) cache: Arc<Cache>,
     pub(crate) shutdown: Option<std::sync::mpsc::Sender<crate::shutdown::Event>>,
@@ -224,6 +233,7 @@ impl Mount {
             directories: Mutex::default(),
             notifier: Arc::default(),
             conflicts: None,
+            reads: reads::Pool::default(),
             uploads: None,
             shutdown: None,
             drive: drive.into(),
@@ -314,12 +324,12 @@ impl Mount {
     pub fn with_write_back(mut self) -> Result<Self> {
         self.writable()?;
         if self.drive.offline() {
-            self.uploads = Some(WriteBack::default());
+            self.uploads = Some(Arc::default());
             return Ok(self);
         }
         let (drive, cache) = (self.drive.clone(), self.cache.clone());
         let (namespace, index) = (self.namespace.clone(), self.index.clone());
-        self.uploads = Some(WriteBack::start(move |job| {
+        self.uploads = Some(Arc::new(WriteBack::start(move |job| {
             let path = job.path.as_str();
             let names = namespace.read();
             let (dir, name) = split(path);
@@ -431,7 +441,7 @@ impl Mount {
             }
             drop(live);
             cache.evict()
-        })?);
+        })?));
         self.conflicts = Some(conflicts::Server::start(&self)?);
         event!("write-back enabled");
         Ok(self)
@@ -446,12 +456,7 @@ impl Mount {
     }
 
     fn node(&self, ino: INodeNo) -> Result<Arc<Node>> {
-        self.index
-            .lock()
-            .nodes
-            .get(ino.0.wrapping_sub(1) as usize)
-            .cloned()
-            .ok_or_else(|| error(libc::ESTALE))
+        self.index.lock().node(ino)
     }
 
     fn child(&self, parent: INodeNo, name: &OsStr) -> Result<Arc<Node>> {
@@ -828,7 +833,7 @@ impl Mount {
         }
         live.refs += 1;
         live.writer |= write;
-        Ok(if write { WRITER } else { FileHandle(0) })
+        Ok(if write { WRITER } else { self.reads.handle() })
     }
 
     fn modify(
@@ -1314,48 +1319,6 @@ impl Mount {
         }
         result
     }
-
-    fn read_at(&self, ino: INodeNo, offset: u64, buf: &mut [u8]) -> Result<usize> {
-        let mut retry = self.uploads.as_ref();
-        loop {
-            let names = self.namespace.read();
-            let n = self.node(ino)?;
-            let mut guard = n.live.lock();
-            // Relocation takes live too. A thumbnail download needn't
-            // delay namespace changes elsewhere in the mount.
-            drop(names);
-            let live = guard.as_mut().ok_or_else(|| error(libc::EBADF))?;
-            let result = match &mut live.contents {
-                Contents::Complete(file) => return Ok(file.read_at(buf, offset)?),
-                Contents::Ranged(item, window) => {
-                    self.cache
-                        .read_range(&*self.drive, &n.path, item, window, offset, buf)
-                }
-            };
-            // The PATCH can land between a range GET and its verification.
-            // Release live so the worker can publish the new eTag, then
-            // retry once using the same open inode and confirmed metadata.
-            let Some(uploads) = retry.take() else {
-                return result;
-            };
-            if !matches!(
-                result
-                    .as_ref()
-                    .err()
-                    .and_then(|e| e.downcast_ref::<io::Error>())
-                    .and_then(io::Error::raw_os_error),
-                Some(libc::ENOENT | libc::ESTALE)
-            ) || self.cache.move_source(&n.path)?.is_none()
-            {
-                return result;
-            }
-            drop(guard);
-            uploads.wait_for_move(&n.path);
-            if self.cache.move_source(&n.path)?.is_some() {
-                return result;
-            }
-        }
-    }
 }
 
 fn errno(err: anyhow::Error) -> Errno {
@@ -1382,12 +1345,11 @@ fn empty(reply: ReplyEmpty, result: Result<()>) {
 
 impl Filesystem for Mount {
     fn interrupt(&self, _: &Request, id: RequestId) -> Result<(), Errno> {
+        self.reads.interrupt(id);
         if let Some(reads) = &self.shared_reads {
             reads.interrupt(id);
-            Ok(())
-        } else {
-            Err(Errno::ENOSYS)
         }
+        Ok(())
     }
 
     fn statfs(&self, _: &Request, _: INodeNo, reply: ReplyStatfs) {
@@ -1471,6 +1433,7 @@ impl Filesystem for Mount {
 
     fn init(&mut self, _: &Request, config: &mut KernelConfig) -> io::Result<()> {
         let _ = config.add_capabilities(InitFlags::FUSE_ATOMIC_O_TRUNC);
+        self.start_reads()?;
         if let Some(uploads) = &self.uploads
             && !self.drive.offline()
         {
@@ -1947,11 +1910,7 @@ impl Filesystem for Mount {
             }
             return reads.submit(req.request_id(), ino, fh, offset, size, reply);
         }
-        let mut buf = vec![0; size as usize];
-        match self.read_at(ino, offset, &mut buf) {
-            Ok(count) => reply.data(&buf[..count]),
-            Err(e) => reply.error(errno(e)),
-        }
+        self.read_file(req.request_id(), ino, fh, offset, size, reply);
     }
 
     fn write(
@@ -1998,6 +1957,11 @@ impl Filesystem for Mount {
         {
             return empty(reply, shared.finish(self, ino, fh, false));
         }
+        // exec closes inherited descriptors even when another thread is
+        // reading them. Readers have nothing to commit; RELEASE owns refs.
+        if fh != WRITER {
+            return reply.ok();
+        }
         let _guard = self.namespace.read();
         empty(
             reply,
@@ -2038,6 +2002,7 @@ impl Filesystem for Mount {
             }
             return empty(reply, shared.finish(self, ino, fh, true));
         }
+        self.reads.release(ino, fh);
         let _guard = self.namespace.read();
         empty(
             reply,
