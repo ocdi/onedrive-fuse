@@ -90,8 +90,8 @@ enum Command {
         /// Allow desktop Trash even if the profile sets no_trash.
         #[arg(long, conflicts_with = "no_trash")]
         trash: bool,
-        /// Browse shared folder shortcuts (experimental, read-only; requests Files.Read.All).
-        #[arg(long, conflicts_with_all = ["write", "offline", "local"])]
+        /// Enable shared shortcuts. Writable mounts request Files.ReadWrite.All and save shared edits synchronously.
+        #[arg(long, conflicts_with_all = ["offline", "local"])]
         shared_folders: bool,
         /// Use only this profile's cached data. Offline edits require --write --write-back.
         #[arg(long,conflicts_with_all=["local","folder","remember","drive_id"])]
@@ -426,7 +426,8 @@ fn main() -> Result<()> {
                 );
                 print!("{}", Cache::stats(&state)?);
             }
-            let files = report.files.len() + report.moves.len();
+            let shared = Cache::shared_edits(&state)?;
+            let files = report.files.len() + report.moves.len() + shared.len();
             if report.folders.is_empty() {
                 println!("{files} unsynced file(s)");
             } else {
@@ -444,6 +445,9 @@ fn main() -> Result<()> {
             }
             for entry in report.files {
                 println!("{}\t{:?}", entry.state, entry.path);
+            }
+            for data in shared {
+                println!("shared-edit\t{data:?} (manual recovery; see adjacent info.json)");
             }
             if !watch {
                 return Ok(());
@@ -511,7 +515,8 @@ fn main() -> Result<()> {
             ensure!(
                 cache.pending()?.is_empty()
                     && cache.pending_folders()?.is_empty()
-                    && cache.pending_moves()?.is_empty(),
+                    && cache.pending_moves()?.is_empty()
+                    && Cache::shared_edits(&state)?.is_empty(),
                 "Unsynced edits remain; see status"
             );
         }
@@ -537,8 +542,8 @@ fn main() -> Result<()> {
             let write = write || (!offline && !read_only && settings.mode != Mode::ReadOnly);
             settings.shared_folders = (shared_folders || settings.shared_folders) && !offline;
             ensure!(
-                !settings.shared_folders || (!write && settings.local.is_none()),
-                "Shared folders require an online Microsoft mount with --read-only"
+                !settings.shared_folders || settings.local.is_none(),
+                "Shared folders require an online Microsoft mount"
             );
             let ttl = ttl.unwrap_or(settings.ttl);
             let mountpoint = mountpoint

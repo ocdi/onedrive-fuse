@@ -483,6 +483,14 @@ impl Mount {
         Ok(())
     }
 
+    fn ordinary_write(&self, n: &Node, tree: bool) -> Result<()> {
+        self.writable()?;
+        if let Some(shared) = &self.shared {
+            shared.guard_mutation(self.cache.relative(&n.path)?, tree)?;
+        }
+        Ok(())
+    }
+
     fn with_listing<T>(
         &self,
         dir: &Arc<Node>,
@@ -698,7 +706,7 @@ impl Mount {
         if let Some(shared) = &self.shared
             && shared::virtual_ino(ino)
         {
-            return shared.open(ino, flags);
+            return shared.open(self, ino, flags);
         }
         let write = flags.0 & (libc::O_ACCMODE | libc::O_TRUNC) != libc::O_RDONLY;
         let deadline = Instant::now() + Duration::from_millis(50);
@@ -732,7 +740,7 @@ impl Mount {
         let truncate = flags.0 & libc::O_TRUNC != 0;
         let write = create || truncate || flags.0 & libc::O_ACCMODE != libc::O_RDONLY;
         if write {
-            self.writable()?;
+            self.ordinary_write(n, false)?;
         }
         let mut guard = n.live.lock();
         let native = self.local.path(&n.path)?;
@@ -956,6 +964,7 @@ impl Mount {
             // Rename and unlink arrive by name, even for the virtual inode.
             // Check before a write-back move can claim an apparently free name.
             for n in std::iter::once(&dst).chain(src.as_ref().map(|(n, _)| n)) {
+                self.ordinary_write(n, true)?;
                 if self.trash_probe(n) && self.visible_attr(n, false)?.is_none() {
                     bail!(error(libc::EPERM));
                 }
@@ -1405,10 +1414,16 @@ impl Filesystem for Mount {
 
     fn rmdir(&self, _: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
         self.request_activity();
+        if let Some(shared) = &self.shared
+            && shared::virtual_ino(parent)
+        {
+            return empty(reply, shared.remove(self, parent, name, true));
+        }
         let _guard = self.namespace.write();
         let result = (|| -> Result<()> {
             self.writable()?;
             let n = self.child(parent, name)?;
+            self.ordinary_write(&n, true)?;
             if let Some(path) = self.local.path(&n.path)? {
                 self.local.rmdir(&self.cache, &n.path, &path)?;
                 self.index.lock().relocate(&n.path, None);
@@ -1566,9 +1581,17 @@ impl Filesystem for Mount {
         reply: ReplyAttr,
     ) {
         self.request_activity();
+        if let Some(shared) = &self.shared
+            && shared::virtual_ino(ino)
+        {
+            return match shared.setattr(self, ino, changes, fh) {
+                Ok(attr) => reply.attr(&Duration::ZERO, &attr),
+                Err(e) => reply.error(errno(e)),
+            };
+        }
         let _guard = self.namespace.read();
         let result = self.node(ino).and_then(|n| {
-            self.writable()?;
+            self.ordinary_write(&n, false)?;
             if changes.mode.is_some() || changes.uid.is_some() || changes.gid.is_some() {
                 // Editors commonly restore the original mode and owner on
                 // their temporary file. Accept only exact no-op requests.
@@ -1739,6 +1762,14 @@ impl Filesystem for Mount {
         reply: ReplyCreate,
     ) {
         self.request_activity();
+        if let Some(shared) = &self.shared
+            && shared::virtual_ino(parent)
+        {
+            return match shared.create(self, parent, name) {
+                Ok((attr, fh)) => reply.created(&Duration::ZERO, &attr, Generation(0), fh, DIRECT),
+                Err(e) => reply.error(errno(e)),
+            };
+        }
         let _guard = self.namespace.read();
         let result = self.child(parent, name).and_then(|n| {
             if self.trash_probe(&n) {
@@ -1765,9 +1796,17 @@ impl Filesystem for Mount {
         reply: ReplyEntry,
     ) {
         self.request_activity();
+        if let Some(shared) = &self.shared
+            && shared::virtual_ino(parent)
+        {
+            return match shared.mkdir(self, parent, name) {
+                Ok(attr) => reply.entry(&Duration::ZERO, &attr, Generation(0)),
+                Err(e) => reply.error(errno(e)),
+            };
+        }
         let _guard = self.namespace.read();
         let result = self.child(parent, name).and_then(|n| {
-            self.writable()?;
+            self.ordinary_write(&n, false)?;
             if self.trash_probe(&n) {
                 bail!(error(libc::EEXIST));
             }
@@ -1837,6 +1876,34 @@ impl Filesystem for Mount {
         reply: ReplyEmpty,
     ) {
         self.request_activity();
+        if let Some(shared) = &self.shared
+            && (shared::virtual_ino(parent) || shared::virtual_ino(newparent))
+        {
+            // EXDEV invites a recursive copy-and-delete fallback. A key
+            // under the catalog is the owner's root, never a movable folder.
+            if parent == shared::CATALOG || newparent == shared::CATALOG {
+                return reply.error(Errno::EPERM);
+            }
+            if !shared::virtual_ino(parent) || !shared::virtual_ino(newparent) {
+                let (ordinary, child) = if shared::virtual_ino(parent) {
+                    (newparent, newname)
+                } else {
+                    (parent, name)
+                };
+                let _guard = self.namespace.read();
+                if let Err(e) = self
+                    .child(ordinary, child)
+                    .and_then(|n| self.ordinary_write(&n, true))
+                {
+                    return reply.error(errno(e));
+                }
+                return reply.error(Errno::EXDEV);
+            }
+            return empty(
+                reply,
+                shared.rename(self, (parent, name), (newparent, newname), flags),
+            );
+        }
         empty(
             reply,
             self.change_name(Some((parent, name, flags)), newparent, newname),
@@ -1845,6 +1912,11 @@ impl Filesystem for Mount {
 
     fn unlink(&self, _: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
         self.request_activity();
+        if let Some(shared) = &self.shared
+            && shared::virtual_ino(parent)
+        {
+            return empty(reply, shared.remove(self, parent, name, false));
+        }
         empty(reply, self.change_name(None, parent, name));
     }
 
@@ -1863,6 +1935,16 @@ impl Filesystem for Mount {
         if let Some(reads) = &self.shared_reads
             && shared::virtual_ino(ino)
         {
+            if let Some(result) = self
+                .shared
+                .as_ref()
+                .and_then(|s| s.read_edit(ino, fh, offset, size))
+            {
+                return match result {
+                    Ok(buf) => reply.data(&buf),
+                    Err(e) => reply.error(errno(e)),
+                };
+            }
             return reads.submit(req.request_id(), ino, fh, offset, size, reply);
         }
         let mut buf = vec![0; size as usize];
@@ -1885,6 +1967,14 @@ impl Filesystem for Mount {
         reply: ReplyWrite,
     ) {
         self.request_activity();
+        if let Some(shared) = &self.shared
+            && shared::virtual_ino(ino)
+        {
+            return match shared.write(ino, fh, offset, data) {
+                Ok(()) => reply.written(data.len() as u32),
+                Err(e) => reply.error(errno(e)),
+            };
+        }
         let _guard = self.namespace.read();
         let result = self.node(ino).and_then(|n| {
             if fh != WRITER {
@@ -1903,8 +1993,10 @@ impl Filesystem for Mount {
 
     fn flush(&self, _: &Request, ino: INodeNo, fh: FileHandle, _: LockOwner, reply: ReplyEmpty) {
         self.request_activity();
-        if shared::virtual_ino(ino) {
-            return reply.ok();
+        if let Some(shared) = &self.shared
+            && shared::virtual_ino(ino)
+        {
+            return empty(reply, shared.finish(self, ino, fh, false));
         }
         let _guard = self.namespace.read();
         empty(
@@ -1915,8 +2007,10 @@ impl Filesystem for Mount {
 
     fn fsync(&self, _: &Request, ino: INodeNo, fh: FileHandle, _: bool, reply: ReplyEmpty) {
         self.request_activity();
-        if shared::virtual_ino(ino) {
-            return reply.ok();
+        if let Some(shared) = &self.shared
+            && shared::virtual_ino(ino)
+        {
+            return empty(reply, shared.finish(self, ino, fh, false));
         }
         let _guard = self.namespace.read();
         empty(
@@ -1936,11 +2030,13 @@ impl Filesystem for Mount {
         reply: ReplyEmpty,
     ) {
         self.request_activity();
-        if shared::virtual_ino(ino) {
+        if let Some(shared) = &self.shared
+            && shared::virtual_ino(ino)
+        {
             if let Some(reads) = &self.shared_reads {
                 reads.release(fh);
             }
-            return reply.ok();
+            return empty(reply, shared.finish(self, ino, fh, true));
         }
         let _guard = self.namespace.read();
         empty(

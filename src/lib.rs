@@ -17,5 +17,6 @@ pub mod moves;
 pub mod offline;
 mod online;
 mod scope;
+mod shared_edits;
 pub mod shutdown;
 mod writeback;

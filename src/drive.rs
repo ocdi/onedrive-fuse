@@ -190,6 +190,7 @@ pub trait Drive: Send + Sync {
     /// rooted at that exact folder ID. Never rebind the main drive cache.
     fn shared_parent(
         &self,
+        _alias: &str,
         _link: &Shortcut,
         _path: &str,
         _folder_id: &str,

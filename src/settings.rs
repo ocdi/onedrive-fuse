@@ -237,10 +237,6 @@ impl Settings {
             "write-back" => Mode::WriteBack,
             _ => bail!("Choose read-only, write or write-back"),
         };
-        ensure!(
-            !self.shared_folders || self.mode == Mode::ReadOnly,
-            "Disable shared_folders before selecting writable access"
-        );
         self.remember = confirm(
             "Remember sign-in in the desktop keyring",
             !path.exists() || self.remember,

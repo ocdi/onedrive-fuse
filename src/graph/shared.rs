@@ -17,10 +17,29 @@ fn same_drive(expected: &str, actual: &str) -> bool {
         || (super::personal_drive_id(expected) && expected.eq_ignore_ascii_case(actual))
 }
 
-pub(super) fn in_drive(row: &Value, drive: &str) -> bool {
+fn in_drive(row: &Value, drive: &str) -> bool {
     row["parentReference"]["driveId"]
         .as_str()
         .is_some_and(|id| same_drive(drive, id))
+}
+
+/// Retain both endpoints for a final check after a long upload session.
+pub(super) struct Binding {
+    pub source: String,
+    pub alias: String,
+    pub alias_url: String,
+    pub link: Shortcut,
+    pub folder_url: String,
+    pub folder_id: String,
+}
+
+impl Binding {
+    pub fn verify(&self, graph: &super::Graph) -> Result<()> {
+        let alias = graph.get("verify_shortcut", &self.alias_url)?;
+        verify(&alias, &self.source, &self.alias, &self.link)?;
+        let folder = graph.get("verify_shared_parent", &self.folder_url)?;
+        check_folder(&folder, &self.link.drive, &self.folder_id)
+    }
 }
 
 pub(super) fn address(drive: &str, id: &str) -> Result<String> {
@@ -38,6 +57,9 @@ pub(super) fn check_member(row: &Value, drive: &str, name: &str) -> Result<()> {
         || !row["deleted"].is_null()
         || !row["remoteItem"].is_null()
         || !row["id"].as_str().is_some_and(valid_id)
+        || row["eTag"]
+            .as_str()
+            .is_some_and(|tag| matches!(tag.trim(), "" | "*"))
     {
         bail!(error(libc::ESTALE));
     }

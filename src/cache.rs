@@ -326,15 +326,22 @@ impl Cache {
         Ok(blobs.len())
     }
 
+    /// Shared recovery copies never participate in ordinary cache eviction,
+    /// journal retries, or automatic conflict resolution.
+    pub fn shared_edits(root: &Path) -> Result<Vec<PathBuf>> {
+        Ok(crate::shared_edits::retained(root)?)
+    }
+
     /// Read a shutdown snapshot without waiting for the journal writer.
     pub(crate) fn shutdown_counts(&self) -> Result<(i64, i64, i64, i64)> {
+        let shared = Self::shared_edits(self.blobs.parent().unwrap())?.len() as i64;
         let db = self.lookup.try_lock().context("Lookup busy")?;
         Ok(db.query_row(
             "SELECT count(*), count(*) FILTER (WHERE state IN ('queued','locked')),
                     count(*) FILTER (WHERE state IN ('pending','moving')), (SELECT count(*) FROM pending_dirs)
              FROM (SELECT state FROM files WHERE state!='clean' UNION ALL SELECT state FROM pending_moves)",
             [],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            |row| Ok((row.get::<_,i64>(0)? + shared, row.get(1)?, row.get(2)?, row.get(3)?)),
         )?)
     }
     /// Inspect a live mount without acquiring the writer lock or running recovery.

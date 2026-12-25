@@ -1,4 +1,4 @@
-//! Read-only shortcut projection. Virtual inodes never enter the ordinary
+//! Shortcut projection. Virtual inodes never enter the ordinary
 //! path index, upload queue, pin traversal or cache of file contents.
 use super::{Mount, Node, error, split, valid_name};
 use crate::drive::{Drive, Item, Listing, Shortcut, Shortcuts};
@@ -15,10 +15,11 @@ use std::{
 };
 
 pub(crate) mod reads;
+mod writes;
 
 const BASE: &str = "/.shared-dest";
 const FIRST: u64 = 1 << 62;
-const CATALOG: INodeNo = INodeNo(FIRST);
+pub(super) const CATALOG: INodeNo = INodeNo(FIRST);
 
 pub(super) fn virtual_ino(ino: INodeNo) -> bool {
     (FIRST..super::TRASH_MARKER.0).contains(&ino.0)
@@ -122,6 +123,8 @@ impl Registry {
 #[derive(Default)]
 pub(crate) struct Shared {
     registry: RwLock<Registry>,
+    writable: bool,
+    writers: writes::Writers,
     next_handle: AtomicU64,
     // A failed access check invalidates read-ahead on other open handles,
     // including those reached through a different alias.
@@ -175,6 +178,24 @@ impl Shared {
                     .any(|p| p.to_str().is_some_and(|p| reg.aliases.contains_key(p))))
     }
 
+    // Ordinary operations arrive by name, even for virtual links. Never
+    // let a pending save, local-only rule or case alias shadow a shortcut.
+    pub(super) fn guard_mutation(&self, path: &str, tree: bool) -> Result<()> {
+        self.guard_real(path)?;
+        let reg = self.registry.read();
+        let path = path.to_lowercase();
+        let path = std::path::Path::new(&path);
+        if (!reg.disabled && path.starts_with(BASE))
+            || reg.aliases.keys().any(|alias| {
+                let alias = alias.to_lowercase();
+                path.starts_with(&alias) || (tree && std::path::Path::new(&alias).starts_with(path))
+            })
+        {
+            bail!(error(libc::EPERM));
+        }
+        Ok(())
+    }
+
     // Desktop requests only see the last published metadata. Never reveal
     // Graph IDs, credentials or transfer URLs, or fetch anything from here.
     pub(crate) fn hints(&self, dir: &str) -> serde_json::Value {
@@ -185,6 +206,7 @@ impl Shared {
         let info = |a: &Alias| {
             serde_json::json!({
                 "destination": a.link.destination, "owner": a.link.owner,
+                "writable": self.writable,
             })
         };
         let mut links = BTreeMap::new();
@@ -213,6 +235,10 @@ impl Shared {
     // Do not hold the registry across network operations. Multiple shortcuts
     // can authorize the same destination; one may have been removed remotely.
     fn verified(&self, drive: &dyn Drive, entry: &Entry) -> Result<Shortcut> {
+        self.verified_alias(drive, entry).map(|(_, link)| link)
+    }
+
+    fn verified_alias(&self, drive: &dyn Drive, entry: &Entry) -> Result<(String, Shortcut)> {
         let candidates: Vec<_> = self
             .registry
             .read()
@@ -224,7 +250,7 @@ impl Shared {
         let mut failure = error(libc::ESTALE);
         for (path, link) in candidates {
             match drive.verify_shortcut(&path, &link) {
-                Ok(()) if self.registry.read().current(entry) => return Ok(link),
+                Ok(()) if self.registry.read().current(entry) => return Ok((path, link)),
                 Ok(()) => break,
                 Err(e) => failure = e,
             }
@@ -398,10 +424,16 @@ impl Shared {
 
     pub(super) fn attr(&self, mount: &Mount, ino: INodeNo) -> Result<FileAttr> {
         if ino == CATALOG && self.catalog() {
-            return Ok(mount.item_attr(ino, Self::placeholder(mount.started, true)));
+            let mut attr = mount.item_attr(ino, Self::placeholder(mount.started, true));
+            attr.perm = 0o500;
+            return Ok(attr);
         }
         let entry = self.entry(ino)?;
         let mut attr = mount.item_attr(ino, entry.item.clone());
+        if let Some(size) = self.writers.size(ino) {
+            attr.size = size;
+            attr.blocks = size.div_ceil(512);
+        }
         if entry.link.is_some() {
             attr.kind = FileType::Symlink;
             attr.size = entry.link_text().len() as u64;
@@ -426,6 +458,11 @@ impl Shared {
     ) -> Result<(INodeNo, BTreeMap<String, Arc<Entry>>)> {
         let mut children = BTreeMap::new();
         if ino == CATALOG {
+            // A recursive cleanup of the mount must not descend into other
+            // people's drives. Generated symlinks resolve by exact key.
+            if self.writable && only.is_none() {
+                return Ok((INodeNo(1), children));
+            }
             let mut reg = self.registry.write();
             let keys: HashSet<_> = reg.aliases.values().map(|a| a.key.clone()).collect();
             for key in keys {
@@ -524,9 +561,9 @@ impl Shared {
         Ok(())
     }
 
-    pub(super) fn open(&self, ino: INodeNo, flags: OpenFlags) -> Result<FileHandle> {
+    pub(super) fn open(&self, mount: &Mount, ino: INodeNo, flags: OpenFlags) -> Result<FileHandle> {
         if flags.0 & (libc::O_ACCMODE | libc::O_TRUNC) != libc::O_RDONLY {
-            bail!(error(libc::EROFS));
+            return self.open_writer(mount, ino, flags.0 & libc::O_TRUNC != 0);
         }
         let entry = self.entry(ino)?;
         if entry.kind() != FileType::RegularFile {
@@ -540,8 +577,8 @@ impl Mount {
     pub fn with_shared_folders(mut self, enabled: bool) -> Result<Self> {
         if enabled {
             ensure!(
-                !self.write && !self.drive.offline(),
-                "Shared folders require an online read-only mount"
+                !self.drive.offline(),
+                "Shared folders require an online mount"
             );
             // Cache::bind has already checked the account and drive.
             self.cache.db.lock().execute_batch(
@@ -549,7 +586,10 @@ impl Mount {
                 drive TEXT NOT NULL, folder TEXT NOT NULL, key TEXT UNIQUE NOT NULL,
                 PRIMARY KEY(drive,folder))",
             )?;
-            let shared = Arc::new(Shared::default());
+            let shared = Arc::new(Shared {
+                writable: self.write,
+                ..Default::default()
+            });
             self.shared_reads = Some(reads::Pool::start(
                 shared.clone(),
                 self.drive.clone(),

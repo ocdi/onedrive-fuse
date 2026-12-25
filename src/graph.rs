@@ -396,6 +396,7 @@ pub struct Graph {
     auth: Arc<Mutex<Auth>>,
     sharepoint: Arc<Mutex<Option<transfer::SharePoint>>>,
     shared_writes: bool,
+    owner: Option<shared::Binding>,
     drive_id: String,
     library_user: Option<String>,
     drive_web_url: Option<String>,
@@ -732,7 +733,8 @@ impl Graph {
             http,
             auth: Arc::new(Mutex::new(auth)),
             sharepoint: Arc::new(Mutex::new(None)),
-            shared_writes: write && target.scope(write).contains("Files.ReadWrite.All"),
+            shared_writes: write && !matches!(target, Target::OneDrive),
+            owner: None,
             drive_id: String::new(),
             library_user: None,
             drive_web_url: None,
@@ -1105,11 +1107,12 @@ impl Drive for Graph {
 
     fn shared_parent(
         &self,
+        alias: &str,
         link: &crate::drive::Shortcut,
         path: &str,
         folder_id: &str,
     ) -> Result<Box<dyn Drive>> {
-        if !self.shared_writes {
+        if !self.shared_writes || self.owner.is_some() {
             bail!(error(libc::EROFS));
         }
         let target = shared::address(&link.drive, &link.folder)?;
@@ -1128,6 +1131,14 @@ impl Drive for Graph {
             auth: self.auth.clone(),
             sharepoint: self.sharepoint.clone(),
             shared_writes: true,
+            owner: Some(shared::Binding {
+                source: self.drive_id.clone(),
+                alias: alias.into(),
+                alias_url: endpoint(&self.root, alias, "") + "?$select=id,name,remoteItem,deleted",
+                link: link.clone(),
+                folder_url: url,
+                folder_id: folder_id.into(),
+            }),
             drive_id: link.drive.clone(),
             library_user: None,
             drive_web_url: None,
@@ -1249,7 +1260,10 @@ impl Drive for Graph {
                 .query(&[("@microsoft.graph.conflictBehavior", behavior)])
                 .header("Content-Type", "application/octet-stream")
                 .body(Vec::new());
-            return item(&send("upload_empty", put)?.json()?);
+            let row = send("upload_empty", put)?
+                .json()
+                .map_err(reqwest::Error::without_url)?;
+            return self.upload_result(&row, name, version);
         }
         let meta = file.metadata()?;
         let key = serde_json::to_string(&(
@@ -1310,6 +1324,17 @@ impl Drive for Graph {
             let end = (offset + CHUNK as u64).min(size);
             let mut bytes = vec![0; (end - offset) as usize];
             file.read_exact(&mut bytes)?;
+            // Graph accepts If-Match at session creation. Recheck before
+            // sending a committing chunk after a multi-part transfer.
+            if end == size
+                && (offset > 0 || failures > 0)
+                && let Some(binding) = &self.owner
+            {
+                binding.verify(self)?;
+                if let Some(version) = version {
+                    self.checked_file(path, version)?;
+                }
+            }
             let result = send(
                 "upload_chunk",
                 self.transfer(Method::PUT, &url)?.body(bytes).header(
@@ -1351,7 +1376,7 @@ impl Drive for Graph {
                 {
                     event!("could not forget completed upload session");
                 }
-                return item(&data);
+                return self.upload_result(&data, name, version);
             }
             ensure!(
                 status == StatusCode::ACCEPTED && text_range(&data) == Some(end),
@@ -1380,6 +1405,9 @@ impl Drive for Graph {
                 .json(&json!({"name":name,"folder":{},"@microsoft.graph.conflictBehavior":"fail"})),
         )?;
         let row = response.json().map_err(reqwest::Error::without_url)?;
+        if self.owner.is_some() {
+            shared::check_member(&row, &self.drive_id, name)?;
+        }
         matching_folder(&row, name)
     }
 
@@ -1453,6 +1481,9 @@ impl Drive for Graph {
             let row: Value = send("rename", patch)?
                 .json()
                 .map_err(reqwest::Error::without_url)?;
+            if self.owner.is_some() {
+                shared::check_member(&row, &self.drive_id, name)?;
+            }
             ensure!(
                 text(&row, "id")? == version.id && text(&row, "name")? == name,
                 "Unexpected OneDrive move result"
@@ -1488,6 +1519,16 @@ impl Drive for Graph {
 }
 
 impl Graph {
+    fn upload_result(&self, row: &Value, name: &str, version: Option<&Version>) -> Result<Item> {
+        if self.owner.is_some() {
+            shared::check_member(row, &self.drive_id, name)?;
+            if !row["file"].is_object() || version.is_some_and(|v| row["id"] != v.id) {
+                bail!(error(libc::ESTALE));
+            }
+        }
+        item(row)
+    }
+
     fn fetch_range(&self, row: &Value, size: u64, offset: u64, dest: &mut [u8]) -> Result<()> {
         ensure!(
             !dest.is_empty() && dest.len() as u64 <= size.saturating_sub(offset),

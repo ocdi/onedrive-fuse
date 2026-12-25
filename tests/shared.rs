@@ -1,4 +1,4 @@
-//! Two independent drives; only the shared read APIs can touch the owner.
+//! Two independent drives; only the shared APIs can touch the owner.
 use anyhow::{Result, bail};
 use onedrive_fuse::{
     activity,
@@ -27,6 +27,8 @@ use std::{
 #[derive(Default)]
 struct Access {
     revoked: AtomicBool,
+    view_only: AtomicBool,
+    locked: AtomicBool,
     bytes: AtomicUsize,
     aliases: Mutex<BTreeMap<String, Shortcut>>,
     listings: Mutex<BTreeMap<String, usize>>,
@@ -129,6 +131,33 @@ impl Drive for Drives {
         assert_eq!(link.drive, "other");
         self.owner.list(&format!("/{}{path}", link.folder))
     }
+    fn shared_parent(
+        &self,
+        alias: &str,
+        link: &Shortcut,
+        path: &str,
+        folder_id: &str,
+    ) -> Result<Box<dyn Drive>> {
+        assert_eq!(link.drive, "other");
+        self.verify_shortcut(alias, link)?;
+        if self.access.locked.load(Ordering::Acquire) {
+            bail!(error(libc::EBUSY));
+        }
+        if self.access.view_only.load(Ordering::Acquire)
+            || self.access.revoked.load(Ordering::Acquire)
+        {
+            bail!(error(libc::EACCES));
+        }
+        let root = Local(self.owner.0.join(&link.folder));
+        if path == "/" {
+            assert_eq!(folder_id, link.folder);
+            return Ok(Box::new(root));
+        }
+        if root.existing_folder(path)?.version.unwrap().id != folder_id {
+            bail!(error(libc::ESTALE));
+        }
+        Ok(Box::new(Local(root.0.join(&path[1..]))))
+    }
     fn shared_range(
         &self,
         link: &Shortcut,
@@ -159,8 +188,12 @@ impl Drive for Drives {
     fn read_range(&self, path: &str, item: &Item, offset: u64, dest: &mut [u8]) -> Result<()> {
         self.mine.read_range(path, item, offset, dest)
     }
-    fn upload(&self, _: &str, _: Option<&Version>, _: &Path) -> Result<Item> {
-        panic!("unexpected upload")
+    fn upload(&self, path: &str, version: Option<&Version>, file: &Path) -> Result<Item> {
+        assert!(
+            path.starts_with("/mine-"),
+            "owner upload sent to primary drive"
+        );
+        self.mine.upload(path, version, file)
     }
     fn mkdir(&self, _: &str) -> Result<()> {
         panic!("unexpected mkdir")
@@ -168,8 +201,12 @@ impl Drive for Drives {
     fn rename(&self, _: &str, _: &str, _: &Version, _: Option<Replacement<'_>>) -> Result<Item> {
         panic!("unexpected rename")
     }
-    fn remove_file(&self, _: &str, _: &Version) -> Result<()> {
-        panic!("unexpected deletion")
+    fn remove_file(&self, path: &str, version: &Version) -> Result<()> {
+        assert!(
+            path.starts_with("/mine-"),
+            "owner deletion sent to primary drive"
+        );
+        self.mine.remove_file(path, version)
     }
 }
 
@@ -202,17 +239,249 @@ fn fixture() -> Result<(tempfile::TempDir, Arc<Access>)> {
     Ok((tmp, access))
 }
 
-#[test]
-fn cannot_enable_on_a_writable_mount() -> Result<()> {
-    let (tmp, _) = fixture()?;
-    let cache = Cache::open(&tmp.path().join("state"), 1000)?;
-    let fs = Mount::new(
-        Box::new(Local(tmp.path().join("mine"))),
-        cache,
+fn writable(
+    home: &Path,
+    access: &Arc<Access>,
+    write_back: bool,
+) -> Result<fuser::BackgroundSession> {
+    let drive = Drives {
+        mine: Local(home.join("mine")),
+        owner: Local(home.join("owner")),
+        access: access.clone(),
+    };
+    let mount = Mount::new(
+        Box::new(drive),
+        Cache::open(&home.join("state"), 1 << 20)?,
         true,
-        Duration::ZERO,
-    )?;
-    assert!(fs.with_shared_folders(true).is_err());
+        Duration::from_secs(15),
+    )?
+    .with_shared_folders(true)?;
+    let mount = if write_back {
+        mount.with_write_back()?
+    } else {
+        mount
+    };
+    let mut config = fuser::Config::default();
+    config.n_threads = Some(8);
+    config
+        .mount_options
+        .push(fuser::MountOption::DefaultPermissions);
+    Ok(fuser::Session::new(mount, home.join("mnt"), &config)?.spawn()?)
+}
+
+#[test]
+#[ignore = "requires /dev/fuse and fusermount3"]
+fn writable_shortcuts_save_only_in_the_owner_and_protect_virtual_roots() -> Result<()> {
+    let (tmp, access) = fixture()?;
+    let home = tmp.path();
+    access.add("/Second", "ref3", "b");
+    let m = home.join("mnt");
+    let p = m.join("Projects");
+    let session = writable(home, &access, false)?;
+    let key = fs::read_link(&p)?;
+    assert_eq!(fs::read_dir(m.join(".shared-dest"))?.count(), 0);
+    assert!(fs::create_dir(m.join(".shared-dest/random")).is_err());
+    assert!(fs::remove_dir(m.join(&key)).is_err());
+    // DefaultPermissions can reject a change to the 0500 catalog before
+    // FUSE receives the request. Neither path may signal a copy fallback.
+    assert!(matches!(
+        fs::rename(m.join(&key), m.join("mine-redirect"))
+            .unwrap_err()
+            .raw_os_error(),
+        Some(libc::EPERM | libc::EACCES)
+    ));
+    fs::write(m.join(&key).join("direct"), "via key")?;
+    assert_eq!(fs::read(p.join("direct"))?, b"via key");
+    fs::remove_file(p.join("direct"))?;
+    assert!(fs::remove_dir_all(m.join(".shared-dest")).is_err());
+    assert!(fs::remove_file(&p).is_err());
+    assert!(fs::rename(&p, m.join("new-name")).is_err());
+    fs::read_link(m.join("Work/Reports"))?;
+    assert!(fs::rename(m.join("Work"), m.join("mine-work")).is_err());
+    assert!(fs::create_dir(m.join("PROJECTS")).is_err());
+    assert!(fs::write(m.join("mine-save"), "ordinary").is_ok());
+    assert!(fs::rename(m.join("mine-save"), &p).is_err());
+    assert!(fs::rename(m.join("mine-save"), p.join("other")).is_err());
+    assert!(fs::rename(p.join("nested/notes"), m.join("Second/other")).is_err());
+    assert_eq!(fs::read(home.join("mine/mine-save"))?, b"ordinary");
+    let file = p.join("nested/notes");
+    let f = File::options().read(true).write(true).open(&file)?;
+    f.write_all_at(b"HELLO", 0)?;
+    let mut contents = [0; 5];
+    f.read_exact_at(&mut contents, 0)?;
+    assert_eq!(&contents, b"HELLO");
+    f.sync_all()?;
+    assert_eq!(
+        fs::read(home.join("owner/a/nested/notes"))?,
+        b"HELLO's bytes"
+    );
+    f.set_len(5)?;
+    f.sync_all()?;
+    drop(f);
+    assert_eq!(fs::read(m.join(&key).join("nested/notes"))?, b"HELLO");
+    fs::write(&file, "truncated")?;
+    assert_eq!(fs::read(m.join("Work/Reports/nested/notes"))?, b"truncated");
+    let saved = Command::new("gio")
+        .env("GIO_USE_VFS", "local")
+        .arg("save")
+        .arg(&file)
+        .stdin(File::open(home.join("mine/mine-save"))?)
+        .output()?;
+    assert!(
+        saved.status.success(),
+        "{}",
+        String::from_utf8_lossy(&saved.stderr)
+    );
+    assert_eq!(fs::read(&file)?, b"ordinary");
+    let staged = p.join("nested/open-temp");
+    let handle = File::create(&staged)?;
+    handle.write_all_at(b"before", 0)?;
+    assert!(Cache::shared_edits(&home.join("state"))?.is_empty());
+    fs::rename(&staged, &file)?;
+    handle.write_all_at(b" and after", 6)?;
+    handle.sync_all()?;
+    drop(handle);
+    assert_eq!(fs::read(&file)?, b"before and after");
+    assert!(!staged.exists());
+    fs::create_dir(p.join("folder"))?;
+    fs::write(p.join("folder/temp"), "replacement")?;
+    fs::rename(p.join("folder/temp"), p.join("nested/temp"))?;
+    fs::rename(p.join("nested/temp"), &file)?;
+    assert_eq!(fs::read(home.join("owner/a/nested/notes"))?, b"replacement");
+    fs::rename(&file, p.join("nested/new"))?;
+    fs::remove_file(p.join("nested/new"))?;
+    fs::remove_dir(p.join("folder"))?;
+    assert!(!home.join("owner/a/nested/new").exists());
+    assert!(!home.join("owner/a/folder").exists());
+    assert!(!home.join("mine/.shared-dest").exists());
+    session.umount_and_join()?;
+    assert!(Cache::shared_edits(&home.join("state"))?.is_empty());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires /dev/fuse, fusermount3 and gio"]
+fn gio_moves_to_a_shared_folder_and_keeps_the_source_on_denial() -> Result<()> {
+    let (tmp, access) = fixture()?;
+    let home = tmp.path();
+    let source = home.join("mnt/mine-transfer");
+    let target = home.join("mnt/Projects/transfer");
+    let original = home.join("mine/mine-transfer");
+    let received = home.join("owner/a/transfer");
+    fs::write(&original, b"transfer me")?;
+    let session = writable(home, &access, true)?;
+    let transfer = || {
+        Command::new("gio")
+            .env("GIO_USE_VFS", "local")
+            .arg("move")
+            .arg(&source)
+            .arg(&target)
+            .output()
+    };
+    access.view_only.store(true, Ordering::Release);
+    assert!(!transfer()?.status.success());
+    assert_eq!(fs::read(&original)?, b"transfer me");
+    assert!(!received.exists());
+    access.view_only.store(false, Ordering::Release);
+    let out = transfer()?;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(fs::read(received)?, b"transfer me");
+    assert!(!original.exists());
+    session.umount_and_join()?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires /dev/fuse and fusermount3"]
+fn shared_write_back_checks_permissions_versions_and_recovery() -> Result<()> {
+    let (tmp, access) = fixture()?;
+    let home = tmp.path();
+    let m = home.join("mnt");
+    let p = m.join("Projects");
+    let session = writable(home, &access, true)?;
+    assert!(fs::read_link(&p).is_ok());
+    assert!(fs::create_dir(m.join("projects")).is_err());
+    assert!(fs::create_dir(m.join(".SHARED-DEST")).is_err());
+    access.view_only.store(true, Ordering::Release);
+    assert_eq!(fs::read(p.join("nested/notes"))?, b"owner's bytes");
+    assert!(fs::write(p.join("denied"), "cannot").is_err());
+    assert!(fs::remove_file(p.join("nested/notes")).is_err());
+    access.view_only.store(false, Ordering::Release);
+    fs::write(p.join("new"), "online")?;
+    assert_eq!(fs::read(home.join("owner/a/new"))?, b"online");
+    for (flag, bytes, code) in [
+        (&access.revoked, "revoked", libc::EACCES),
+        (&access.locked, "locked", libc::EBUSY),
+    ] {
+        let f = File::create(p.join("new"))?;
+        f.write_all_at(bytes.as_bytes(), 0)?;
+        flag.store(true, Ordering::Release);
+        assert_eq!(f.sync_all().unwrap_err().raw_os_error(), Some(code));
+        flag.store(false, Ordering::Release);
+        drop(f);
+        assert_eq!(fs::read(home.join("owner/a/new"))?, b"online");
+    }
+    let file = File::create(p.join("nested/notes"))?;
+    file.write_all_at(b"unsynced", 0)?;
+    fs::write(home.join("owner/a/nested/notes"), "newer remote")?;
+    assert!(file.sync_all().is_err());
+    drop(file);
+    assert_eq!(
+        fs::read(home.join("owner/a/nested/notes"))?,
+        b"newer remote"
+    );
+    let file = File::create(p.join("new"))?;
+    file.write_all_at(b"retargeted", 0)?;
+    access.add("/Projects", "ref1", "b");
+    assert!(file.sync_all().is_err());
+    drop(file);
+    assert_eq!(fs::read(home.join("owner/a/new"))?, b"online");
+    assert!(!home.join("owner/b/new").exists());
+    session.umount_and_join()?;
+    let state = home.join("state");
+    let cache = Cache::open(&state, 0)?;
+    cache.clear_clean()?;
+    assert!(cache.pending()?.is_empty());
+    let mut copies = Cache::shared_edits(&state)?
+        .into_iter()
+        .map(fs::read)
+        .collect::<std::io::Result<Vec<_>>>()?;
+    copies.sort();
+    assert_eq!(
+        copies,
+        ["locked", "retargeted", "revoked", "unsynced"].map(|s| s.as_bytes().to_vec())
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires /dev/fuse and fusermount3"]
+fn moved_parent_cannot_redirect_a_shared_save_even_with_the_same_file_id() -> Result<()> {
+    let (tmp, access) = fixture()?;
+    let home = tmp.path();
+    let owner = home.join("owner/a");
+    fs::create_dir(owner.join("replacement"))?;
+    fs::hard_link(owner.join("nested/notes"), owner.join("replacement/notes"))?;
+    let session = writable(home, &access, true)?;
+    let edit = File::create(home.join("mnt/Projects/nested/notes"))?;
+    edit.write_all_at(b"private", 0)?;
+    fs::rename(owner.join("nested"), owner.join("moved"))?;
+    fs::rename(owner.join("replacement"), owner.join("nested"))?;
+    assert_eq!(
+        edit.sync_all().unwrap_err().raw_os_error(),
+        Some(libc::ESTALE)
+    );
+    drop(edit);
+    session.umount_and_join()?;
+    assert_eq!(fs::read(owner.join("nested/notes"))?, b"owner's bytes");
+    assert_eq!(fs::read(owner.join("moved/notes"))?, b"owner's bytes");
+    let copies = Cache::shared_edits(&home.join("state"))?;
+    assert_eq!(copies.len(), 1);
+    assert_eq!(fs::read(&copies[0])?, b"private");
     Ok(())
 }
 
