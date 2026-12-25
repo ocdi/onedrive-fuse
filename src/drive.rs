@@ -46,7 +46,7 @@ pub struct Version {
     pub etag: String,
 }
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Item {
     pub version: Option<Version>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -105,6 +105,9 @@ pub struct Change {
     pub id: String,
     pub parent: Option<String>,
     pub name: Option<String>,
+    pub deleted: bool,
+    /// Only complete ordinary files can be merged without a new listing.
+    pub file: Option<Item>,
 }
 
 pub struct DeltaPage {

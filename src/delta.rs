@@ -1,8 +1,8 @@
-//! Track the part of the drive the user has browsed. A complete delta round
-//! expires affected snapshots; the next lookup reloads them through /children.
+//! Apply a complete delta round to previously browsed directories. Incomplete
+//! or ambiguous changes expire a snapshot for reconciliation via /children.
 use crate::{
     cache::Cache,
-    drive::{Change, DeltaPage, Drive, RetryAfter},
+    drive::{Change, DeltaPage, Drive, Listing, RetryAfter, valid_name},
 };
 use anyhow::{Result, ensure};
 use parking_lot::{Condvar, Mutex};
@@ -69,6 +69,100 @@ fn collect(
     }
 }
 
+// Only patch a complete snapshot, and only if *every* change affecting it
+// is unambiguous. Use the original index for identity checks throughout the
+// round. A rename, folder or partial row falls back to a full refresh.
+fn patch_files(tx: &rusqlite::Transaction<'_>, dir: &str, changes: &[&Change]) -> Result<bool> {
+    if changes.is_empty() || changes.iter().any(|c| !c.deleted && c.file.is_none()) {
+        return Ok(false);
+    }
+    let Some(bytes) = tx
+        .query_row(
+            "SELECT listing FROM directories WHERE path=? AND checked>=0",
+            [dir],
+            |row| row.get::<_, Vec<u8>>(0),
+        )
+        .optional()?
+    else {
+        return Ok(false);
+    };
+    let mut listing: Listing = serde_json::from_slice(&bytes)?;
+    let mut edits = Vec::new();
+    let mut names = HashSet::new();
+    for change in changes {
+        let existing = tx
+            .prepare_cached("SELECT parent,name,folder FROM members WHERE id=?")?
+            .query_map([&change.id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, bool>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let name = match existing.as_slice() {
+            [(parent, name, false)]
+                if parent == dir && (change.deleted || change.name.as_ref() == Some(name)) =>
+            {
+                if !listing.get(name).is_some_and(|i| {
+                    !i.folder && i.version.as_ref().is_some_and(|v| v.id == change.id)
+                }) {
+                    return Ok(false);
+                }
+                name.clone()
+            }
+            [] if !change.deleted => {
+                let Some(name) = change
+                    .name
+                    .as_ref()
+                    .filter(|n| valid_name(n) && !listing.contains_key(*n))
+                else {
+                    return Ok(false);
+                };
+                name.clone()
+            }
+            _ => return Ok(false),
+        };
+        if !names.insert(name.clone()) {
+            return Ok(false);
+        }
+        if change.deleted {
+            listing.remove(&name);
+        } else {
+            let item = change.file.as_ref().unwrap();
+            if item.folder
+                || !item
+                    .version
+                    .as_ref()
+                    .is_some_and(|v| v.id == change.id && !v.etag.is_empty())
+            {
+                return Ok(false);
+            }
+            listing.insert(name.clone(), item.clone());
+        }
+        edits.push((name, change));
+    }
+    // Don't advance the full listing's age on a single member update.
+    tx.execute(
+        "UPDATE directories SET listing=? WHERE path=?",
+        params![serde_json::to_vec(&listing)?, dir],
+    )?;
+    for (name, change) in edits {
+        if change.deleted {
+            tx.execute(
+                "DELETE FROM members WHERE parent=? AND name=?",
+                params![dir, name],
+            )?;
+        } else {
+            tx.execute(
+                "INSERT OR REPLACE INTO members VALUES(?,?,?,0)",
+                params![dir, name, change.id],
+            )?;
+        }
+    }
+    Ok(true)
+}
+
 impl Cache {
     fn cursor(&self) -> Result<Option<String>> {
         Ok(self
@@ -82,6 +176,9 @@ impl Cache {
         let mut db = self.db.lock();
         let tx = db.transaction()?;
         let mut dirty = HashSet::new();
+        let mut edits = HashMap::<String, Vec<&Change>>::new();
+        let mut ambiguous = HashSet::new();
+        let mut detached = HashSet::new();
         if batch.reset || batch.changes.contains_key(root) {
             // A new baseline or a change to the drive root affects all views.
             dirty = tx
@@ -112,6 +209,7 @@ impl Cache {
                         parents.insert(format!("{}/{name}", parent.trim_end_matches('/')));
                     }
                 }
+                let mut affected = parents.clone();
                 let direct = roots
                     .query_map([&change.id], |r| r.get::<_, String>(0))?
                     .map(|row| {
@@ -134,20 +232,44 @@ impl Cache {
                     if folder {
                         let path = format!("{}/{name}", parent.trim_end_matches('/'));
                         if !parents.contains(&parent) || change.name.as_ref() != Some(&name) {
+                            detached.insert(path.clone());
                             for child in
                                 descendants.query_map([&path], |r| r.get::<_, String>(0))?
                             {
-                                dirty.insert(child?);
+                                let child = child?;
+                                detached.insert(child.clone());
+                                dirty.insert(child);
                             }
                         }
-                        dirty.insert(path);
+                        affected.insert(path);
                     }
-                    dirty.insert(parent);
+                    affected.insert(parent);
                 }
-                dirty.extend(parents);
+                let simple = change.deleted || (parents.len() == 1 && affected == parents);
+                for path in affected {
+                    dirty.insert(path.clone());
+                    if simple {
+                        edits.entry(path).or_default().push(change);
+                    } else {
+                        // Block the entire parent, including other file edits.
+                        ambiguous.insert(path);
+                    }
+                }
             }
         }
+        let mut patched = 0;
         for path in &dirty {
+            if detached.contains(path) {
+                tx.execute("UPDATE directories SET checked=-2 WHERE path=?", [path])?;
+                continue;
+            }
+            if !ambiguous.contains(path)
+                && let Some(changes) = edits.get(path)
+                && patch_files(&tx, path, changes)?
+            {
+                patched += 1;
+                continue;
+            }
             tx.execute(
                 "UPDATE directories SET checked=-1 WHERE path=? AND checked>=0",
                 [path],
@@ -159,7 +281,7 @@ impl Cache {
         )?;
         tx.commit()?;
         event!(
-            "delta complete changes={} invalidated={} reset={}",
+            "delta complete changes={} invalidated={} reset={} patched={patched}",
             batch.changes.len(),
             dirty.len(),
             batch.reset
@@ -489,12 +611,73 @@ mod tests {
         DeltaPage {
             changes: vec![Change {
                 id: id.into(),
+                deleted: parent.is_none(),
+                file: None,
                 name: None,
                 parent: parent.map(String::from),
             }],
             link: if more { "next" } else { "done" }.into(),
             more,
         }
+    }
+
+    #[test]
+    fn complete_file_changes_patch_together_and_partial_rounds_expire() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let drive = Local(tmp.path().join("remote"));
+        fs::create_dir(&drive.0)?;
+        for name in ["old", "edit"] {
+            fs::write(drive.0.join(name), "v1")?;
+        }
+        let cache = Cache::open(&tmp.path().join("state"), 0)?;
+        let before = drive.list("/")?;
+        cache.store_directory("/", &before)?;
+        let stamp = cache.snapshot("/")?.unwrap().0;
+        fs::write(drive.0.join("edit"), "new contents")?;
+        fs::write(drive.0.join("add"), "created")?;
+        fs::remove_file(drive.0.join("old"))?;
+        let after = drive.list("/")?;
+        let change = |name: &str| {
+            let item = after.get(name).or_else(|| before.get(name)).unwrap();
+            let mut change = page(&item.version.as_ref().unwrap().id, Some("root"), false)
+                .changes
+                .remove(0);
+            change.name = Some(name.into());
+            change.file = after.get(name).cloned();
+            change.deleted = change.file.is_none();
+            change
+        };
+        let apply = |rows: Vec<Change>| {
+            cache.apply_delta(
+                "root",
+                Batch {
+                    changes: rows.into_iter().map(|c| (c.id.clone(), c)).collect(),
+                    cursor: "next".into(),
+                    reset: false,
+                },
+            )
+        };
+        assert!(apply(vec![change("edit"), change("old"), change("add")])?.contains("/"));
+        assert_eq!(cache.snapshot("/")?.unwrap().0, stamp);
+        assert_eq!(cache.directory("/", Duration::MAX)?.unwrap().1, after);
+        assert_eq!(
+            cache.db.lock().query_row(
+                "SELECT count(*) FROM members WHERE name IN ('add','edit')",
+                [],
+                |r| r.get::<_, i64>(0)
+            )?,
+            2
+        );
+        let mut partial = change("add");
+        partial.file = None;
+        let mut edit = change("edit");
+        edit.file.as_mut().unwrap().size += 1;
+        apply(vec![partial, edit])?;
+        assert_eq!(cache.snapshot("/")?.unwrap().0, -1);
+        assert_eq!(cache.directory("/", Duration::MAX)?.unwrap().1, after);
+        apply(vec![change("edit")])?;
+        assert_eq!(cache.snapshot("/")?.unwrap().0, -1);
+        Ok(())
     }
 
     #[test]
@@ -548,6 +731,7 @@ mod tests {
         )?;
         let dirty = cache.apply_delta("root", deleted)?;
         assert!(dirty.contains("/a/sub") && dirty.contains("/"));
+        assert!(cache.directory("/a/sub", Duration::MAX)?.is_none());
         assert!(cache.directory("/untouched", Duration::MAX)?.is_some());
         assert!(cache.queued("/a/new")?.is_some());
         assert!(cache.unsynced("/a/copy")?.unwrap().folder);

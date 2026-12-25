@@ -881,6 +881,18 @@ fn parse_delta(page: &Value) -> Result<DeltaPage> {
             let deleted = !row["deleted"].is_null();
             Ok(Change {
                 id: text(row, "id")?.into(),
+                deleted,
+                // Older cursors have a smaller $select. Partial changes
+                // still invalidate their parents, even if parsing fails.
+                file: if !deleted
+                    && row["file"].is_object()
+                    && row["folder"].is_null()
+                    && row["remoteItem"].is_null()
+                {
+                    item(row).ok()
+                } else {
+                    None
+                },
                 parent: if deleted {
                     None
                 } else {
@@ -1000,7 +1012,7 @@ impl Drive for Graph {
     fn delta_page(&self, link: Option<&str>) -> Result<DeltaPage> {
         // A single drive-wide cursor covers every cached view of the drive.
         let initial = format!(
-            "{}/root/delta?token=latest&$select=id,name,parentReference,deleted",
+            "{}/root/delta?token=latest&$select=id,name,parentReference,deleted,size,eTag,lastModifiedDateTime,file,folder,remoteItem,shared",
             self.base
         );
         let request = self
@@ -1582,10 +1594,28 @@ mod tests {
         let page = parse_delta(&json!({"value":[{"id":"gone","deleted":{}}],
             "@odata.deltaLink":"https://graph.microsoft.com/v1.0/drives/id/root/delta?token=x"}))
         .unwrap();
-        assert!(page.changes[0].name.is_none() && !page.more);
+        assert!(page.changes[0].deleted && page.changes[0].name.is_none() && !page.more);
         assert!(
             parse_delta(&json!({"value":[],"@odata.nextLink":"https://example.com/"})).is_err()
         );
+    }
+    #[test]
+    fn delta_only_supplies_complete_ordinary_files() -> Result<()> {
+        let full = json!({"id":"id","name":"note","parentReference":{"id":"parent"},
+            "file":{},"size":7,"eTag":"tag","lastModifiedDateTime":"2026-01-02T03:04:05Z","shared":{}});
+        let mut alias = full.clone();
+        alias["remoteItem"] = json!({});
+        let mut partial = full.clone();
+        partial["size"] = Value::Null;
+        let page = parse_delta(&json!({"value":[full,alias,partial],
+            "@odata.deltaLink":"https://graph.microsoft.com/v1.0/drives/id/root/delta?token=x"}))?;
+        assert!(page.changes[0].file.as_ref().unwrap().shared);
+        assert!(
+            page.changes[1..]
+                .iter()
+                .all(|c| c.file.is_none() && !c.deleted)
+        );
+        Ok(())
     }
     use super::*;
 

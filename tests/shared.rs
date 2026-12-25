@@ -233,6 +233,8 @@ fn delta_reuses_ordinary_listings_but_rechecks_shortcut_parents() -> Result<()> 
     access.add("/ordinary/Incoming", "ref3", "b");
     access.changes.lock().unwrap().push(Change {
         id: "ref3".into(),
+        deleted: false,
+        file: None,
         parent: Some(id),
         name: Some("Incoming".into()),
     });
