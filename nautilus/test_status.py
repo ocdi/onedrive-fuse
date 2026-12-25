@@ -39,8 +39,9 @@ class File(GObject.GObject):
 
 
 class StatusTests(unittest.TestCase):
-    def test_shortcut_and_contents_have_online_and_people_icons_and_properties(self):
+    def test_shortcut_and_contents_have_online_and_incoming_icons_and_properties(self):
         provider = status.OneDriveStatus()
+        self.assertNotEqual(status.INCOMING, status.PEOPLE)
         info = {"destination": "Research", "owner": "Alex"}
         for directory, name, shortcuts in [
             ("/Work", "Reports", {"links": {"Reports": info}}),
@@ -52,12 +53,12 @@ class StatusTests(unittest.TestCase):
             provider.cache[directory] = (("1", "0:1"), 1, {}, hints)
             with patch.object(GLib, "timeout_add", return_value=1):
                 provider.update_file_info(file)
-            self.assertEqual(file.emblems, ["onedrive-fuse-cloud", status.PEOPLE])
-            self.assertIn("Shared · Read-only", file.attributes[status.ATTRIBUTE])
+            self.assertEqual(file.emblems, ["onedrive-fuse-cloud", status.INCOMING])
+            self.assertIn("Shared with me · Read-only", file.attributes[status.ATTRIBUTE])
             self.assertFalse(provider.get_file_items([file]))
             rows = provider.get_models([file])[0].props.model
             self.assertEqual([r.props.value for r in rows],
-                             ["Shared · Read-only", "Research", "Alex", "Online only"])
+                             ["Shared with me · Read-only", "Research", "Alex", "Online only"])
 
     def test_people_emblem_supplements_availability_and_conflicts(self):
         provider = status.OneDriveStatus()
@@ -85,7 +86,8 @@ class StatusTests(unittest.TestCase):
         provider.cache["/Work"] = (("1", "0:1"), 1, {}, hints)
         with patch.object(GLib, "timeout_add", return_value=1):
             provider.update_file_info(file)
-        self.assertIn("Shared · Online only", file.attributes[status.ATTRIBUTE])
+        self.assertEqual(file.emblems, ["onedrive-fuse-cloud", status.INCOMING])
+        self.assertIn("Shared with me · Online only", file.attributes[status.ATTRIBUTE])
         rows = provider.get_models([file])[0].props.model
         self.assertIn("Subject to owner permissions", [r.props.value for r in rows])
         self.assertFalse(provider.get_file_items([file]))
@@ -267,7 +269,8 @@ class StatusTests(unittest.TestCase):
 
     def test_matching_emblems_are_available_for_installation(self):
         icons = Path(__file__).parent / "icons"
-        for name, _ in [*status.STATES.values(), (status.PEOPLE, "Shared")]:
+        for name, _ in [*status.STATES.values(), (status.PEOPLE, "Shared"),
+                        (status.INCOMING, "Shared with me")]:
             if name.startswith("onedrive-fuse-"):
                 svg = ET.parse(icons / f"{name}.svg").getroot()
                 self.assertEqual(svg.get("viewBox"), "0 0 16 16")

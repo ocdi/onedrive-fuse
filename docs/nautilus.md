@@ -99,13 +99,14 @@ If the new name after **Keep both** hasn't appeared, press **F5**.
 | Orange padlock | Locked online | OneDrive refused an upload. Close the online document to release the lock. [Write-back retries automatically](filesystem.md#background-uploads). |
 | Red exclamation mark | Conflict / Interrupted edit | Check [recovery options](recovery.md) before editing further. |
 | Disk | Local only | This directory is excluded from OneDrive. |
-| Purple people | Shared | Graph reports sharing on this file or folder. The availability or sync emblem stays visible alongside it. |
+| Purple people | Shared | Graph reports sharing on an item in this drive. This flag alone doesn't identify who shared it. |
+| Teal person with inward arrow | Shared with me | A [shortcut to another drive](sharing.md) or an item inside it. Files may add its own symlink arrow to the shortcut. |
 
 Sharing also appears in **Properties → OneDrive** for a single item.
 The absence of an emblem does not establish that a file is private.
-For a [shared shortcut](sharing.md) or a file inside it, the blue cloud
-and purple people appear together. The column includes **Shared · Read-only**
-on read-only mounts and **Shared · Online only** on writable mounts.
+The availability or sync emblem stays visible alongside the sharing emblem.
+Incoming items show a blue cloud and **Shared with me · Read-only**
+on read-only mounts or **Shared with me · Online only** on writable mounts.
 Properties shows the shared folder name and owner when known. Microsoft
 checks your permission to edit each item when you save. Cache
 actions are unavailable on these online-only items.

@@ -16,6 +16,7 @@ from gi.repository import Gio, GLib, GObject, Nautilus
 
 ATTRIBUTE = "onedrive_fuse_status"
 PEOPLE = "onedrive-fuse-shared"
+INCOMING = "onedrive-fuse-incoming"
 BATCH_MS = 16
 REFRESH_MS = 750
 STATES = {
@@ -332,8 +333,8 @@ def sharing(current, name):
     info = shortcut(current, name)
     if info:
         if info.get("writable"):
-            return "Shared · Online only"
-        return "Shared · Read-only"
+            return "Shared with me · Online only"
+        return "Shared with me · Read-only"
     if current and len(current) == 4:
         hints = current[3]
         if name in hints.get("shared", ()):
@@ -457,7 +458,8 @@ class OneDriveStatus(GObject.GObject, Nautilus.InfoProvider, Nautilus.ColumnProv
         files[name] = file.weak_ref()
         current = self.cache.get(directory)
         status = current and current[2].get(name)
-        if shortcut(current, name):
+        incoming = shortcut(current, name)
+        if incoming:
             status = "online"
         shared = sharing(current, name)
         labels = []
@@ -466,7 +468,7 @@ class OneDriveStatus(GObject.GObject, Nautilus.InfoProvider, Nautilus.ColumnProv
             file.add_emblem(emblem)
             labels.append(label)
         if shared:
-            file.add_emblem(PEOPLE)
+            file.add_emblem(INCOMING if incoming else PEOPLE)
             labels.append(shared)
         if labels:
             file.add_string_attribute(ATTRIBUTE, " · ".join(labels))

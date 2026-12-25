@@ -73,7 +73,8 @@ conflict review leave these copies alone. See [ADR 0013](adr/0013-shared-writes.
 ## What to expect
 
 - In [GNOME Files](nautilus.md#read-the-emblems), purple people indicate
-  sharing. A shared shortcut and its contents also have a blue cloud.
+  sharing on this drive. Shortcuts to other drives and their contents
+  show a teal person with an inward arrow and a blue cloud.
   **Properties → OneDrive** shows the destination folder, owner when
   supplied by Graph and the access provided by this mount.
 - The client checks the shortcut and file version for each range it
