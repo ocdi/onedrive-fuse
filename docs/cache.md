@@ -191,6 +191,18 @@ If polling fails, is disabled (`delta_interval = 0`), or you use `--local`,
 bypasses listing reuse and disables polling. Linux can cache attributes
 for another second.
 
+With [shared shortcuts](sharing.md) enabled, ordinary subfolders also
+benefit from delta tracking. The mount root and folders containing shortcuts
+use the configured TTL capped at 30 seconds. This keeps checking for name
+collisions and removed links. Listings inside another owner's folder have
+a 15-second cap. The first visit after mounting with shortcuts enabled
+still fetches a complete listing, since the disk snapshot omits shortcuts.
+
+For large directories the client asks Graph for up to 999 items per page
+and follows Microsoft's continuation links. A server can return fewer
+items or reject the larger page size, in which case the client can use
+the default page size. The mount publishes the listing after the last page.
+
 ## How reads use the cache
 
 The first read determines how much data the mount requests:

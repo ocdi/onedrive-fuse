@@ -21,6 +21,12 @@ pub(crate) struct Batch {
     reset: bool,
 }
 
+impl Batch {
+    pub(crate) fn may_invalidate(&self) -> bool {
+        self.reset || !self.changes.is_empty()
+    }
+}
+
 fn collect(
     mut fetch: impl FnMut(Option<&str>) -> Result<DeltaPage>,
     mut cursor: Option<String>,

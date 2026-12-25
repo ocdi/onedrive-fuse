@@ -143,6 +143,18 @@ impl Shared {
         !self.registry.read().aliases.is_empty()
     }
 
+    // The root needs frequent collision checks. A shortcut's own ID
+    // is absent from the ordinary member index used by delta deletions.
+    pub(super) fn needs_short_ttl(&self, dir: &str) -> bool {
+        dir == "/"
+            || self
+                .registry
+                .read()
+                .aliases
+                .keys()
+                .any(|path| split(path).0 == dir)
+    }
+
     pub(crate) fn protected(&self, path: &str) -> bool {
         let reg = self.registry.read();
         !reg.aliases.is_empty()

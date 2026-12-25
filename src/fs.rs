@@ -217,9 +217,9 @@ impl Mount {
             cache.clone(),
             interval,
             move |root, batch| {
-                // The HTTP round is complete. Serialize publication against listing
-                // refreshes, then release all locks before calling into the kernel.
-                let guard = namespace.write();
+                // An unchanged poll only advances the cursor. Waiting for a
+                // write lock behind a paged listing would stall other readers.
+                let guard = batch.may_invalidate().then(|| namespace.write());
                 let dirty = cache.apply_delta(root, batch)?;
                 pins.schedule(&dirty);
                 if dirty.is_empty() {
@@ -440,9 +440,12 @@ impl Mount {
             // the file and folder journals, and lookup checks them first.
             return Ok(f(&Listing::new()));
         }
-        let ttl = if self.shared.is_some() {
+        let tracked = self.delta.as_ref().is_some_and(|w| w.healthy());
+        let ttl = if let Some(shared) = &self.shared
+            && (!tracked || shared.needs_short_ttl(self.cache.relative(&dir.path)?))
+        {
             self.ttl.min(Duration::from_secs(30))
-        } else if self.delta.as_ref().is_some_and(|w| w.healthy()) {
+        } else if tracked {
             self.ttl.max(Duration::from_secs(3600))
         } else {
             self.ttl

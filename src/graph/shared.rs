@@ -109,17 +109,32 @@ pub(super) fn children(
     aliases: bool,
     mut get: impl FnMut(&str) -> Result<Value>,
 ) -> Result<(Listing, Shortcuts)> {
-    let mut url = endpoint(
+    let default_page = endpoint(
         root,
         path,
         "/children?$select=id,name,size,eTag,lastModifiedDateTime,file,folder,remoteItem,deleted,shared,parentReference",
     );
+    // Graph normally returns 200 children. Ask for more on the first
+    // request only; subsequent pages must use the exact continuation URL.
+    let mut url = format!("{default_page}&$top=999");
     let mut seen = HashSet::new();
     let mut entries = Listing::new();
     let mut links = Shortcuts::new();
     loop {
         ensure!(seen.insert(url.clone()), "Repeated folder listing page");
-        let page = get(&url)?;
+        let page = match get(&url) {
+            // Some backends reject large page sizes with HTTP 400.
+            Err(e)
+                if seen.len() == 1
+                    && e.downcast_ref::<std::io::Error>()
+                        .and_then(std::io::Error::raw_os_error)
+                        == Some(libc::EINVAL) =>
+            {
+                url = default_page.clone();
+                continue;
+            }
+            other => other?,
+        };
         for row in page["value"].as_array().context("Missing Graph children")? {
             let name = text(row, "name")?;
             if !valid_name(name) || !row["deleted"].is_null() {
@@ -143,6 +158,13 @@ pub(super) fn children(
             Value::String(link) if graph_url(link) => url = link.clone(),
             _ => bail!("Unexpected folder listing URL"),
         }
+    }
+    if seen.len() > 1 {
+        event!(
+            "directory listing requests={} entries={}",
+            seen.len(),
+            entries.len() + links.len()
+        );
     }
     Ok((entries, links))
 }
@@ -238,6 +260,30 @@ mod tests {
     }
 
     #[test]
+    fn large_page_falls_back_only_on_an_invalid_initial_query() -> Result<()> {
+        let mut requests = Vec::new();
+        children("root", "/", "mine", true, |url| {
+            requests.push(url.to_owned());
+            if requests.len() == 1 {
+                bail!(error(libc::EINVAL));
+            }
+            Ok(json!({"value":[]}))
+        })?;
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0], format!("{}&$top=999", requests[1]));
+        let mut calls = 0;
+        assert!(
+            children("root", "/", "mine", true, |_| {
+                calls += 1;
+                bail!(error(libc::EACCES))
+            })
+            .is_err()
+        );
+        assert_eq!(calls, 1);
+        Ok(())
+    }
+
+    #[test]
     fn pages_separate_links_and_skip_cycles_inside_shares() -> Result<()> {
         let alias = json!({"name":"alias","id":"a","remoteItem":{"id":"b",
             "parentReference":{"driveId":"owner"},"folder":{}}});
@@ -248,6 +294,7 @@ mod tests {
             Ok(if url == next {
                 json!({"value":[alias]})
             } else {
+                assert!(url.ends_with("&$top=999"));
                 json!({"value":[file],"@odata.nextLink":next})
             })
         })?;

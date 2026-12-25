@@ -3,7 +3,10 @@ use anyhow::{Result, bail};
 use onedrive_fuse::{
     activity,
     cache::Cache,
-    drive::{Drive, Item, Listing, Local, Replacement, Shortcut, Shortcuts, Version, error, split},
+    drive::{
+        Change, DeltaPage, Drive, Item, Listing, Local, Replacement, Shortcut, Shortcuts, Version,
+        error, split,
+    },
     fs::Mount,
 };
 use std::{
@@ -26,6 +29,8 @@ struct Access {
     revoked: AtomicBool,
     bytes: AtomicUsize,
     aliases: Mutex<BTreeMap<String, Shortcut>>,
+    listings: Mutex<BTreeMap<String, usize>>,
+    changes: Mutex<Vec<Change>>,
     block: parking_lot::Mutex<bool>,
     resume: parking_lot::Condvar,
 }
@@ -58,7 +63,24 @@ impl Drive for Drives {
     fn list(&self, path: &str) -> Result<Listing> {
         self.mine.list(path)
     }
+    fn delta_root(&self) -> Result<Option<String>> {
+        Ok(Some("root".into()))
+    }
+    fn delta_page(&self, _: Option<&str>) -> Result<DeltaPage> {
+        Ok(DeltaPage {
+            changes: std::mem::take(&mut *self.access.changes.lock().unwrap()),
+            link: "cursor".into(),
+            more: false,
+        })
+    }
     fn list_with_shortcuts(&self, path: &str) -> Result<(Listing, Shortcuts)> {
+        *self
+            .access
+            .listings
+            .lock()
+            .unwrap()
+            .entry(path.into())
+            .or_default() += 1;
         let mut links = Shortcuts::new();
         for (p, link) in self.access.aliases.lock().unwrap().iter() {
             let (dir, name) = split(p);
@@ -165,6 +187,63 @@ fn cannot_enable_on_a_writable_mount() -> Result<()> {
         Duration::ZERO,
     )?;
     assert!(fs.with_shared_folders(true).is_err());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires /dev/fuse and fusermount3"]
+fn delta_reuses_ordinary_listings_but_rechecks_shortcut_parents() -> Result<()> {
+    let (tmp, access) = fixture()?;
+    let home = tmp.path();
+    let m = home.join("mnt");
+    let state = home.join("state");
+    fs::create_dir(home.join("mine/ordinary"))?;
+    let mount =
+        mount(home, &access, Duration::from_nanos(1))?.with_delta(Duration::from_secs(1))?;
+    let _stats = activity::Server::start(&state, &mount)?;
+    let session = fuser::Session::new(mount, &m, &fuser::Config::default())?.spawn()?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !activity::read(&state)?
+        .lines()
+        .any(|s| s.starts_with("Delta: last success 2"))
+    {
+        assert!(Instant::now() < deadline, "no successful baseline");
+    }
+    let count = |path: &str| -> Result<usize> {
+        Ok(fs::read_dir(m.join(path))?
+            .collect::<std::io::Result<Vec<_>>>()?
+            .len())
+    };
+    for _ in 0..2 {
+        assert_eq!(count("ordinary")?, 0);
+        assert_eq!(count("Work")?, 1);
+        assert_eq!(count("")?, 4); // two directories, shortcut and catalog
+    }
+    {
+        let listings = access.listings.lock().unwrap();
+        assert_eq!(listings["/ordinary"], 1);
+        assert!(listings["/Work"] >= 2 && listings["/"] >= 2);
+    }
+    // A new shortcut invalidates its previously ordinary parent by ID.
+    let id = Local(home.join("mine")).list("/")?["ordinary"]
+        .version
+        .clone()
+        .unwrap()
+        .id;
+    access.add("/ordinary/Incoming", "ref3", "b");
+    access.changes.lock().unwrap().push(Change {
+        id: "ref3".into(),
+        parent: Some(id),
+        name: Some("Incoming".into()),
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while count("ordinary")? == 0 {
+        assert!(Instant::now() < deadline, "new shortcut was not discovered");
+        thread::sleep(Duration::from_millis(50));
+    }
+    access.aliases.lock().unwrap().remove("/ordinary/Incoming");
+    assert_eq!(count("ordinary")?, 0);
+    session.umount_and_join()?;
     Ok(())
 }
 
