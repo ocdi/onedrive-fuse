@@ -132,3 +132,40 @@ impl Drop for Refresh {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::SystemTime;
+
+    #[test]
+    fn repeat_counts_cannot_extend_expiry_or_claim_a_full_queue() {
+        let (sender, jobs) = sync_channel(1);
+        let refresh = Refresh {
+            sender: Some(sender),
+            stop: Arc::default(),
+            worker: Some(thread::spawn(|| {})),
+        };
+        let entry = Shared::default().registry.write().register(
+            super::super::CATALOG,
+            "owner",
+            "/",
+            None,
+            Shared::placeholder(SystemTime::UNIX_EPOCH, true),
+        );
+        let mut snapshot = Snapshot::new(Listing::new(), 1);
+        assert!(refresh.schedule(&entry, &mut snapshot));
+        assert!(refresh.schedule(&entry, &mut snapshot));
+        let mut replacement = Snapshot::new(Listing::new(), 2);
+        assert!(!refresh.schedule(&entry, &mut replacement));
+        assert_eq!(jobs.try_recv().unwrap().revision, 1);
+        assert!(refresh.schedule(&entry, &mut replacement));
+        assert_eq!(jobs.try_recv().unwrap().revision, 2);
+
+        replacement.checked = Instant::now() - Duration::from_secs(300);
+        assert!(!refresh.schedule(&entry, &mut replacement));
+        replacement.queued = false;
+        assert!(!refresh.schedule(&entry, &mut replacement));
+        assert!(jobs.try_recv().is_err());
+    }
+}
