@@ -125,10 +125,16 @@ From a source checkout, run one of these commands as your regular user:
 ./update.sh                  # default service, debug build
 ./update.sh --profile work   # just the work service
 ./update.sh --release        # optimized build for the default service
+./update.sh --service-only   # skip the Nautilus extension
+./update.sh --nautilus-only  # install or refresh the extension without remounting
 ```
 
-The script builds the current checkout first. It leaves Git, OneDrive
-Activity and the Nautilus extension alone. After a package upgrade, use
+The script builds the current checkout first. If you have a user-installed
+[Nautilus extension](nautilus.md#enable-the-extension), it also refreshes
+the provider, icons and GTK conflict dialog. This requires the
+[GTK build dependencies](../gui/README.md#run-from-the-checkout).
+It leaves Git, running desktop applications and system packages alone.
+After a package upgrade, use
 `/usr/bin/onedrive-fuse service update` instead. For a named service, add
 `--profile NAME` before `service`.
 

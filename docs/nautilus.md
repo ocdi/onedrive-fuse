@@ -24,14 +24,16 @@ emblems system-wide. From a source checkout, run this in the repository
 root as your desktop user:
 
 ```sh
-cargo build --locked
-cargo build --locked --manifest-path gui/Cargo.toml
-sh nautilus/install.sh
+./update.sh --nautilus-only
 ```
 
-The second build provides the [GTK conflict dialog](../gui/README.md).
-The installer copies the debug tray executable to the user's
-`nautilus-python` directory when available. The other actions work without it.
+This builds the [GTK conflict dialog](../gui/README.md#run-from-the-checkout)
+and installs it alongside the provider and emblems for your user. Add
+`--release` for an optimized build. The extension applies to all profiles.
+Subsequent `./update.sh` runs refresh this user copy with the selected
+mount service. Use `--service-only` to skip the desktop build, or run
+`sh nautilus/install.sh` to install just the provider, emblems and any
+existing debug helper without building GTK.
 
 For a tar archive, run these commands from the extracted directory instead:
 
