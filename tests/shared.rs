@@ -35,6 +35,8 @@ struct Access {
     changes: Mutex<Vec<Change>>,
     hold_listings: parking_lot::Mutex<bool>,
     held_root: AtomicBool,
+    owner_lists: AtomicUsize,
+    owner_gate: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
     block: parking_lot::Mutex<bool>,
     resume: parking_lot::Condvar,
 }
@@ -129,7 +131,14 @@ impl Drive for Drives {
     }
     fn shared_children(&self, link: &Shortcut, path: &str, _folder_id: &str) -> Result<Listing> {
         assert_eq!(link.drive, "other");
-        self.owner.list(&format!("/{}{path}", link.folder))
+        self.access.owner_lists.fetch_add(1, Ordering::Relaxed);
+        let listing = self.owner.list(&format!("/{}{path}", link.folder))?;
+        let gate = self.access.owner_gate.lock().unwrap().take();
+        if let Some((started, wait)) = gate {
+            started.send(())?;
+            wait.recv_timeout(Duration::from_secs(5))?;
+        }
+        Ok(listing)
     }
     fn shared_parent(
         &self,
@@ -574,6 +583,71 @@ fn delta_reuses_ordinary_listings_but_rechecks_shortcut_parents() -> Result<()> 
         assert!(Instant::now() < deadline, "removed shortcut still listed");
         thread::sleep(Duration::from_millis(20));
     }
+    session.umount_and_join()?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires /dev/fuse and fusermount3"]
+fn cached_shortcut_counts_do_not_wait_for_graph_or_override_revocation() -> Result<()> {
+    let (tmp, access) = fixture()?;
+    let home = tmp.path();
+    let m = home.join("mnt");
+    for i in 0..1200 {
+        File::create(home.join(format!("owner/a/{i}")))?;
+    }
+    fs::write(home.join("owner/a/data"), "bytes")?;
+    let ttl = Duration::from_millis(250);
+    let mount = mount(home, &access, ttl)?.with_delta(Duration::from_secs(30))?;
+    let session = fuser::Session::new(mount, &m, &fuser::Config::default())?.spawn()?;
+    let count = |path: &str| -> std::io::Result<usize> {
+        Ok(fs::read_dir(m.join(path))?
+            .collect::<std::io::Result<Vec<_>>>()?
+            .len())
+    };
+    assert_eq!(count("Projects")?, 1202);
+    File::create(home.join("owner/a/added"))?;
+    let block = || {
+        let (started, ready) = mpsc::channel();
+        let (resume, wait) = mpsc::channel();
+        *access.owner_gate.lock().unwrap() = Some((started, wait));
+        (ready, resume)
+    };
+    let (ready, resume) = block();
+    thread::sleep(ttl);
+    let mut scan = fs::read_dir(m.join("Projects"))?;
+    scan.next().unwrap()?;
+    ready.recv_timeout(Duration::from_secs(2))?;
+    // A second alias, child attributes and the hidden-file probe all use
+    // the same snapshot while its owner is still blocked.
+    assert_eq!(count("Work/Reports")?, 1202);
+    assert_eq!(m.join("Projects/data").metadata()?.len(), 5);
+    assert!(!m.join("Projects/.hidden").try_exists()?);
+    assert_eq!(access.owner_lists.load(Ordering::Relaxed), 2);
+    resume.send(())?;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while count("Projects")? != 1203 {
+        assert!(Instant::now() < deadline, "owner refresh did not publish");
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(scan.collect::<std::io::Result<Vec<_>>>()?.len(), 1201);
+
+    let (ready, resume) = block();
+    thread::sleep(ttl);
+    assert_eq!(count("Projects")?, 1203);
+    ready.recv_timeout(Duration::from_secs(2))?;
+    access.revoked.store(true, Ordering::Release);
+    assert_eq!(
+        fs::read(m.join("Projects/data"))
+            .unwrap_err()
+            .raw_os_error(),
+        Some(libc::EACCES)
+    );
+    assert_eq!(access.bytes.load(Ordering::Relaxed), 0);
+    resume.send(())?;
+    // A late pre-revocation result must not make cached names visible again.
+    assert!(count("Work/Reports").is_err());
+    assert!(count("Projects").is_err());
     session.umount_and_join()?;
     Ok(())
 }

@@ -1,9 +1,9 @@
 //! Shortcut projection. Virtual inodes never enter the ordinary
 //! path index, upload queue, pin traversal or cache of file contents.
-use super::{Mount, Node, error, split, valid_name};
+use super::{DirectoryPage, Mount, Node, error, split, valid_name};
 use crate::drive::{Drive, Item, Listing, Shortcut, Shortcuts};
 use anyhow::{Result, bail, ensure};
-use fuser::{FileAttr, FileHandle, FileType, INodeNo, OpenFlags, ReplyDirectory};
+use fuser::{FileAttr, FileHandle, FileType, INodeNo, OpenFlags};
 use parking_lot::{Mutex, RwLock};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -11,14 +11,18 @@ use std::{
         Arc,
         atomic::{AtomicI64, AtomicU64, Ordering},
     },
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, SystemTime},
 };
 
+pub(super) mod browse;
 pub(crate) mod reads;
 mod writes;
 
 const BASE: &str = "/.shared-dest";
-const FIRST: u64 = 1 << 62;
+// GIO sorts directory batches by inode using a signed 32-bit difference.
+// Keep the low bits apart too: Files processes the batch in reverse order,
+// so ordinary folder counts generally run before cold owner listings.
+const FIRST: u64 = (1 << 62) - (1 << 30);
 pub(super) const CATALOG: INodeNo = INodeNo(FIRST);
 
 pub(super) fn virtual_ino(ino: INodeNo) -> bool {
@@ -43,7 +47,7 @@ struct Entry {
     path: String,
     link: Option<String>,
     item: Item,
-    children: Mutex<Option<(Instant, Listing)>>,
+    children: Mutex<Option<browse::Snapshot>>,
 }
 
 impl Entry {
@@ -68,11 +72,18 @@ struct Registry {
     disabled: bool,
     aliases: BTreeMap<String, Alias>,
     issued: HashSet<String>,
+    // A removed alias or refused request affects only its owner folder.
+    // Discovering an unrelated shortcut must not evict every cached count.
+    revisions: HashMap<String, u64>,
     index: HashMap<(INodeNo, String), INodeNo>,
     entries: Vec<Arc<Entry>>,
 }
 
 impl Registry {
+    fn revision(&self, key: &str) -> u64 {
+        self.revisions.get(key).copied().unwrap_or_default()
+    }
+
     fn register(
         &mut self,
         parent: INodeNo,
@@ -149,8 +160,16 @@ impl Shared {
     pub(super) fn forget(&self, dir: &str) {
         let mut reg = self.registry.write();
         let before = reg.aliases.len();
-        reg.aliases
-            .retain(|path, _| !std::path::Path::new(path).starts_with(dir));
+        let Registry {
+            aliases, revisions, ..
+        } = &mut *reg;
+        aliases.retain(|path, alias| {
+            if std::path::Path::new(path).starts_with(dir) {
+                *revisions.entry(alias.key.clone()).or_default() += 1;
+                return false;
+            }
+            true
+        });
         if reg.aliases.len() != before {
             self.revision.fetch_add(1, Ordering::Release);
         }
@@ -238,6 +257,16 @@ impl Shared {
         self.verified_alias(drive, entry).map(|(_, link)| link)
     }
 
+    fn invalidate_access(&self, key: &str) {
+        *self
+            .registry
+            .write()
+            .revisions
+            .entry(key.into())
+            .or_default() += 1;
+        self.read_epoch.fetch_add(1, Ordering::Release);
+    }
+
     fn verified_alias(&self, drive: &dyn Drive, entry: &Entry) -> Result<(String, Shortcut)> {
         let candidates: Vec<_> = self
             .registry
@@ -255,6 +284,7 @@ impl Shared {
                 Err(e) => failure = e,
             }
         }
+        self.invalidate_access(&entry.key);
         Err(failure)
     }
 
@@ -344,13 +374,19 @@ impl Shared {
         // Drop descendants of a folder that has disappeared or changed type.
         let prefix = join(path, "");
         let mut changed = false;
-        reg.aliases.retain(|p, old| match p.strip_prefix(&prefix) {
+        let Registry {
+            aliases, revisions, ..
+        } = &mut *reg;
+        aliases.retain(|p, old| match p.strip_prefix(&prefix) {
             Some(tail) => {
                 let keep = match tail.split_once('/') {
                     Some((first, _)) => items.get(first).is_some_and(|i| i.folder),
                     None => fresh.get(p) == Some(old),
                 };
-                changed |= !keep;
+                if !keep {
+                    *revisions.entry(old.key.clone()).or_default() += 1;
+                    changed = true;
+                }
                 keep
             }
             None => true,
@@ -450,11 +486,24 @@ impl Shared {
         Ok(entry.link_text())
     }
 
+    fn fetch_children(&self, drive: &dyn Drive, entry: &Entry) -> Result<Listing> {
+        let link = self.verified(drive, entry)?;
+        let folder_id = entry
+            .item
+            .version
+            .as_ref()
+            .map_or(link.folder.as_str(), |v| v.id.as_str());
+        drive
+            .shared_children(&link, &entry.path, folder_id)
+            .inspect_err(|_| self.invalidate_access(&entry.key))
+    }
+
     fn children(
         &self,
         mount: &Mount,
         ino: INodeNo,
         only: Option<&str>,
+        browse: bool,
     ) -> Result<(INodeNo, BTreeMap<String, Arc<Entry>>)> {
         let mut children = BTreeMap::new();
         if ino == CATALOG {
@@ -479,30 +528,26 @@ impl Shared {
             bail!(error(libc::ENOTDIR));
         }
         let mut cached = entry.children.lock();
-        if cached
-            .as_ref()
-            .is_none_or(|(t, _)| t.elapsed() >= mount.ttl.min(Duration::from_secs(15)))
-        {
-            let invalidate = |_: &anyhow::Error| {
-                self.read_epoch.fetch_add(1, Ordering::Release);
-            };
-            let link = self
-                .verified(&*mount.drive, &entry)
-                .inspect_err(invalidate)?;
-            let folder_id = entry
-                .item
-                .version
-                .as_ref()
-                .map_or(link.folder.as_str(), |v| v.id.as_str());
-            let listing = mount
-                .drive
-                .shared_children(&link, &entry.path, folder_id)
-                .inspect_err(invalidate)?;
-            *cached = Some((Instant::now(), listing));
+        let revision = self.registry.read().revision(&entry.key);
+        let ttl = mount.ttl.min(Duration::from_secs(15));
+        let reuse = cached.as_mut().is_some_and(|snapshot| {
+            snapshot.revision == revision
+                && (snapshot.checked.elapsed() < ttl
+                    || (browse
+                        && entry.path == "/"
+                        && mount
+                            .shared_refresh
+                            .as_ref()
+                            .is_some_and(|worker| worker.schedule(&entry, snapshot))))
+        });
+        if !reuse {
+            *cached = None;
+            let listing = self.fetch_children(&*mount.drive, &entry)?;
+            *cached = Some(browse::Snapshot::new(listing, revision));
         }
-        let listing = &cached.as_ref().unwrap().1;
+        let listing = &cached.as_ref().unwrap().listing;
         let mut reg = self.registry.write();
-        if !reg.current(&entry) {
+        if !reg.current(&entry) || reg.revision(&entry.key) != revision {
             bail!(error(libc::ESTALE));
         }
         let mut add = |name: &str, item: &Item| {
@@ -530,35 +575,42 @@ impl Shared {
     }
 
     pub(super) fn lookup(&self, mount: &Mount, parent: INodeNo, name: &str) -> Result<FileAttr> {
-        let (_, entries) = self.children(mount, parent, Some(name))?;
+        let (_, entries) = self.children(mount, parent, Some(name), true)?;
         let child = entries.get(name).ok_or_else(|| error(libc::ENOENT))?;
         self.attr(mount, child.ino)
     }
 
-    pub(super) fn readdir(
+    pub(super) fn page(
         &self,
         mount: &Mount,
         ino: INodeNo,
-        offset: u64,
-        reply: &mut ReplyDirectory,
-    ) -> Result<()> {
-        let (parent, children) = self.children(mount, ino, None)?;
-        if offset == 0 && reply.add(ino, 1, FileType::Directory, ".") {
-            return Ok(());
-        }
-        if offset < 2 && reply.add(parent, 2, FileType::Directory, "..") {
-            return Ok(());
-        }
-        for (i, (name, child)) in children
-            .iter()
-            .enumerate()
-            .skip(offset.saturating_sub(2) as usize)
-        {
-            if reply.add(child.ino, i as u64 + 3, child.kind(), name) {
-                break;
+        page: Option<Arc<DirectoryPage>>,
+    ) -> Result<Arc<DirectoryPage>> {
+        let owner_revision = if ino == CATALOG {
+            None
+        } else {
+            let entry = self.entry(ino)?;
+            Some(self.registry.read().revision(&entry.key))
+        };
+        if let Some(page) = page {
+            if owner_revision != page.owner_revision {
+                bail!(error(libc::ESTALE));
             }
+            return Ok(page);
         }
-        Ok(())
+        let (parent, children) = self.children(mount, ino, None, true)?;
+        let mut entries = Vec::with_capacity(children.len() + 2);
+        entries.push((".".into(), ino, FileType::Directory));
+        entries.push(("..".into(), parent, FileType::Directory));
+        entries.extend(
+            children
+                .into_iter()
+                .map(|(name, child)| (name, child.ino, child.kind())),
+        );
+        Ok(Arc::new(DirectoryPage {
+            entries,
+            owner_revision,
+        }))
     }
 
     pub(super) fn open(&self, mount: &Mount, ino: INodeNo, flags: OpenFlags) -> Result<FileHandle> {

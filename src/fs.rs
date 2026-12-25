@@ -26,7 +26,10 @@ const DIRECT: FopenFlags = FopenFlags::FOPEN_DIRECT_IO;
 const WRITER: FileHandle = FileHandle(1);
 // Outside the index so a later real file or directory gets its own inode.
 const TRASH_MARKER: INodeNo = INodeNo(u64::MAX - 1);
-type DirectoryPage = Arc<Vec<(String, INodeNo, FileType)>>;
+struct DirectoryPage {
+    entries: Vec<(String, INodeNo, FileType)>,
+    owner_revision: Option<u64>,
+}
 
 enum Contents {
     Ranged(Item, Window),
@@ -181,7 +184,7 @@ pub struct Mount {
     pub(crate) delta: Option<crate::delta::Worker>,
     refresh: Option<browse::Refresh>,
     next_directory: AtomicU64,
-    directories: Mutex<HashMap<FileHandle, DirectoryPage>>,
+    directories: Mutex<HashMap<FileHandle, Arc<DirectoryPage>>>,
     pub(crate) notifier: Arc<std::sync::OnceLock<Notifier>>,
     // Stop accepting decisions before the write-back workers drain.
     conflicts: Option<conflicts::Server>,
@@ -196,6 +199,7 @@ pub struct Mount {
     index: Arc<Mutex<Index>>,
     trash_probe: Option<String>,
     shared: Option<Arc<shared::Shared>>,
+    shared_refresh: Option<shared::browse::Refresh>,
     pub(crate) shared_reads: Option<shared::reads::Pool>,
     write: bool,
     ttl: Duration,
@@ -242,6 +246,7 @@ impl Mount {
             index: Arc::new(Mutex::new(index)),
             trash_probe: None,
             shared: None,
+            shared_refresh: None,
             shared_reads: None,
             write,
             ttl,
@@ -1434,6 +1439,11 @@ impl Filesystem for Mount {
     fn init(&mut self, _: &Request, config: &mut KernelConfig) -> io::Result<()> {
         let _ = config.add_capabilities(InitFlags::FUSE_ATOMIC_O_TRUNC);
         self.start_reads()?;
+        if let Some(shared) = &self.shared
+            && self.refresh.is_some()
+        {
+            self.shared_refresh = Some(shared::browse::Refresh::start(shared.clone(), self)?);
+        }
         if let Some(uploads) = &self.uploads
             && !self.drive.offline()
         {
@@ -1630,14 +1640,6 @@ impl Filesystem for Mount {
         mut reply: ReplyDirectory,
     ) {
         self.request_activity();
-        if let Some(shared) = &self.shared
-            && shared::virtual_ino(ino)
-        {
-            return match shared.readdir(self, ino, offset, &mut reply) {
-                Ok(()) => reply.ok(),
-                Err(e) => reply.error(errno(e)),
-            };
-        }
         // A refresh or rename between FUSE pages must not shift the
         // offsets in an already open enumeration. Rewinding reads anew.
         let page = if offset == 0 {
@@ -1647,7 +1649,16 @@ impl Filesystem for Mount {
             self.directories.lock().get(&fh).cloned()
         };
         let result = (|| -> Result<()> {
-            let entries = if let Some(page) = page {
+            let stream = if let Some(shared) = &self.shared
+                && shared::virtual_ino(ino)
+            {
+                let first = page.is_none();
+                let page = shared.page(self, ino, page)?;
+                if first && !self.ttl.is_zero() {
+                    self.directories.lock().insert(fh, page.clone());
+                }
+                page
+            } else if let Some(page) = page {
                 page
             } else {
                 let _guard = self.namespace.read();
@@ -1686,11 +1697,15 @@ impl Filesystem for Mount {
                         entries.push((name, child, kind));
                     }
                 }
-                let page = Arc::new(entries);
+                let page = Arc::new(DirectoryPage {
+                    entries,
+                    owner_revision: None,
+                });
                 self.directories.lock().insert(fh, page.clone());
                 page
             };
-            for (i, (name, child, kind)) in entries.iter().enumerate().skip(offset as usize) {
+            for (i, (name, child, kind)) in stream.entries.iter().enumerate().skip(offset as usize)
+            {
                 if reply.add(*child, i as u64 + 1, *kind, name) {
                     break;
                 }

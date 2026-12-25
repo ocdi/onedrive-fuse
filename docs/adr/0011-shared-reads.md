@@ -2,6 +2,8 @@
 
 **Accepted · 2026-12-24**
 
+**Superseded by** [0014](0014-preview-navigation.md) for ordinary read scheduling.
+
 ## Context
 
 On a [read-only shared mount](0002-shared-shortcuts.md), 15 video

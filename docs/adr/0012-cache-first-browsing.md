@@ -2,6 +2,8 @@
 
 **Accepted · 2026-12-25**
 
+**Superseded by** [0014](0014-preview-navigation.md) for repeat visits to shortcut roots.
+
 ## Context
 
 A 2,860-entry folder took nine seconds to list even with larger Graph pages.

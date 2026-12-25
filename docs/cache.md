@@ -207,8 +207,10 @@ can cache attributes for another second.
 With [shared shortcuts](sharing.md) enabled, ordinary subfolders also
 benefit from delta tracking. The mount root and folders containing shortcuts
 use the configured TTL capped at 30 seconds. This keeps checking for name
-collisions and removed links. Listings inside another owner's folder have
-a 15-second cap and stay in memory. Older snapshots without shortcut
+collisions and removed links. Listings inside another owner's folder stay
+in memory. They are due for a check after at most 15 seconds. A [recent
+shortcut root listing](sharing.md#browsing-during-previews) can be shown
+while that check runs. Older ordinary snapshots without shortcut
 information show ordinary entries while the mount checks for shortcuts.
 See [the caching decision](adr/0012-cache-first-browsing.md).
 

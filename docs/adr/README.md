@@ -19,6 +19,7 @@ An accepted design can still have unfinished work.
 | [0011](0011-shared-reads.md) | Keep shared file downloads off the FUSE dispatch threads | Accepted |
 | [0012](0012-cache-first-browsing.md) | Serve cached directory listings while checking for changes | Accepted |
 | [0013](0013-shared-writes.md) | Save shared edits synchronously against the verified owner | Accepted |
+| [0014](0014-preview-navigation.md) | Keep preview downloads and repeated shortcut counts off the navigation path | Accepted |
 
 ## Adding a decision
 

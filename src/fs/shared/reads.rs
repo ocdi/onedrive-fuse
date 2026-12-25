@@ -317,14 +317,23 @@ impl Queue {
         let link = shared.verified(drive, entry)?;
         check()?;
         let mut bytes = vec![0; span];
-        drive.shared_range(
-            &link,
-            &entry.path,
-            &entry.item,
-            read.offset,
-            &mut bytes,
-            &check,
-        )?;
+        drive
+            .shared_range(
+                &link,
+                &entry.path,
+                &entry.item,
+                read.offset,
+                &mut bytes,
+                &check,
+            )
+            .inspect_err(|e| {
+                if e.downcast_ref::<std::io::Error>()
+                    .and_then(std::io::Error::raw_os_error)
+                    .is_some_and(|code| matches!(code, libc::EACCES | libc::EPERM | libc::ESTALE))
+                {
+                    shared.invalidate_access(&entry.key);
+                }
+            })?;
         check()?;
         Ok(Arc::new(bytes))
     }

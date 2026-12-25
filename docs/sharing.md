@@ -78,7 +78,9 @@ conflict review leave these copies alone. See [ADR 0013](adr/0013-shared-writes.
   **Properties → OneDrive** shows the destination folder, owner when
   supplied by Graph and the access provided by this mount.
 - The client checks the shortcut and file version for each range it
-  downloads. It keeps shared directory names in memory for up to 15 seconds.
+  downloads. Shared listings stay in memory and are due for a check after
+  15 seconds or a shorter `ttl`. [Repeat visits](#browsing-during-previews)
+  can show the previous names and counts during the check.
   A file can use [verified read-ahead](adr/0011-shared-reads.md) for up to
   five seconds while the same handle continues reading in order. Set
   `ttl = 0` to disable this buffering and directory reuse. The owner's
@@ -106,14 +108,20 @@ conflict review leave these copies alone. See [ADR 0013](adr/0013-shared-writes.
 
 ## Browsing during previews
 
-Thumbnailers may keep reading files after you leave the folder. Shared file
-downloads run separately from directory listings and lookups. Use
-`onedrive-fuse status --watch` to see active and queued shared reads. A
+Thumbnailers may keep reading files after you leave the folder. Ordinary
+and shared range downloads have separate workers. Use
+`onedrive-fuse status --watch` to see active and queued reads. A
 request interrupted while queued skips the download. Linux can delay the
 final close until a read finishes, and a network request already in progress
-can still complete. [Cached ordinary folders](cache.md#directory-refresh)
-can display while the mount checks for changes. Uncached folders and expired
-listings in a shared destination still wait for Microsoft.
+can still complete.
+
+Files counts sibling folders one at a time. With [background refresh](cache.md#directory-refresh)
+enabled, the mount can show a shortcut's last verified top-level names,
+metadata and count while it rechecks access. The listing must be less than
+five minutes old and from this mount. This means you might briefly see names
+after the owner changes a folder or revokes access. A failed check discards
+the snapshot. Downloads and saves still require verification. First visits,
+older listings and expired subfolders inside a shortcut wait for Microsoft.
 
 ## Compatibility
 

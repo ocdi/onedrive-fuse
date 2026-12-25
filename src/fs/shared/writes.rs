@@ -135,6 +135,7 @@ impl Shared {
         mount
             .drive
             .shared_parent(alias, link, &parent.path, folder_id(parent, link)?)
+            .inspect_err(|_| self.invalidate_access(&parent.key))
     }
 
     // Include any earlier incarnation of this directory or duplicate alias.
@@ -317,7 +318,10 @@ impl Shared {
         {
             bail!(error(libc::ESTALE));
         }
-        mount.drive.verify_shortcut(&writer.alias, &writer.link)?;
+        mount
+            .drive
+            .verify_shortcut(&writer.alias, &writer.link)
+            .inspect_err(|_| self.invalidate_access(&writer.parent.key))?;
         self.owner(mount, &writer.parent, &writer.alias, &writer.link)
     }
 
@@ -478,7 +482,7 @@ impl Shared {
         let _mutation = self.writers.mutation.lock();
         let parent = self.parent_for_write(mount, ino)?;
         let child = name(child)?;
-        let (_, children) = self.children(mount, ino, Some(child))?;
+        let (_, children) = self.children(mount, ino, Some(child), false)?;
         let entry = children.get(child).ok_or_else(|| error(libc::ENOENT))?;
         self.writers.available(&parent.key, &entry.path)?;
         if entry.item.folder != folder {
@@ -526,10 +530,10 @@ impl Shared {
             self.writers.available(&src.key, &source)?;
         }
         self.writers.available(&dst.key, &target)?;
-        let (_, children) = self.children(mount, from.0, Some(old))?;
+        let (_, children) = self.children(mount, from.0, Some(old), false)?;
         let file = children.get(old).ok_or_else(|| error(libc::ENOENT))?;
         let expected = version(&file.item)?;
-        let (_, others) = self.children(mount, to.0, Some(new))?;
+        let (_, others) = self.children(mount, to.0, Some(new), false)?;
         let existing = others.get(new);
         if existing.is_some() && flags.contains(RenameFlags::RENAME_NOREPLACE) {
             bail!(error(libc::EEXIST));
