@@ -28,6 +28,14 @@ fn notification_id(p: &Profile) -> String {
 
 pub fn notify(app: &gtk::Application, old: &Snapshot, new: &Snapshot) {
     for p in &old.profiles {
+        if p.shared_recovery > 0
+            && !new
+                .profiles
+                .iter()
+                .any(|n| n.name == p.name && n.shared_recovery > 0)
+        {
+            app.withdraw_notification(&format!("shared:{}", p.label()));
+        }
         if p.conflicts > 0
             && !new
                 .profiles
@@ -39,6 +47,11 @@ pub fn notify(app: &gtk::Application, old: &Snapshot, new: &Snapshot) {
     }
     for p in &new.profiles {
         let before = old.profiles.iter().find(|o| o.name == p.name);
+        if p.shared_recovery > before.map_or(0, |o| o.shared_recovery) {
+            let notification = gio::Notification::new("Check a shared OneDrive edit");
+            notification.set_body(Some(&format!("{} · Run onedrive-fuse status to locate the recovery copy. Check the online file before retrying.",p.label())));
+            app.send_notification(Some(&format!("shared:{}", p.label())), &notification);
+        }
         if p.conflicts == 0 || before.is_some_and(|o| o.conflicts >= p.conflicts) {
             continue;
         }

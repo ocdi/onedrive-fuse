@@ -92,6 +92,7 @@ pub struct Profile {
     pub live: Option<Activity>,
     pub unsynced: i64,
     pub conflicts: i64,
+    pub shared_recovery: usize,
     pub problem: Option<String>,
 }
 
@@ -107,7 +108,7 @@ impl Profile {
     }
 
     pub fn status(&self) -> Status {
-        if self.problem.is_some() || self.conflicts > 0 {
+        if self.problem.is_some() || self.conflicts > 0 || self.shared_recovery > 0 {
             return Status::Error;
         }
         if self.stopping {
@@ -128,6 +129,9 @@ impl Profile {
         }
         if let Some(problem) = &self.problem {
             return problem.clone();
+        }
+        if self.shared_recovery > 0 {
+            return "Shared file recovery · run onedrive-fuse status".into();
         }
         if self.conflicts == 1 {
             return "1 edit to review".into();
@@ -525,7 +529,10 @@ impl Paths {
             );
             p.live = Activity::read(&dir).context("Activity unavailable")?;
             let journal = self.journal(&state).context("Journal unavailable")?;
-            p.unsynced = journal.unsynced;
+            p.shared_recovery = crate::shared_edits::retained(&state)
+                .context("Shared edits unavailable")?
+                .len();
+            p.unsynced = journal.unsynced + p.shared_recovery as i64;
             p.conflicts = journal.conflicts;
             if cfg.local.is_none() && journal.web_url.is_some() {
                 p.web_url = journal.web_url;

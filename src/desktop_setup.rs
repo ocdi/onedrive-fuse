@@ -53,8 +53,8 @@ fn sign_in(settings: &mut Settings, state: &Path, account: Account) -> Result<Op
     settings.mode = account.mode;
     settings.shared_folders = account.shared_folders.unwrap_or(settings.shared_folders);
     ensure!(
-        !settings.shared_folders || (settings.mode == Mode::ReadOnly && settings.local.is_none()),
-        "Shared folders require a read-only Microsoft profile"
+        !settings.shared_folders || settings.local.is_none(),
+        "Shared folders require a Microsoft profile"
     );
     if settings.local.is_some() {
         ensure!(

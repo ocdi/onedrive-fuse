@@ -329,7 +329,10 @@ def shortcut(current, name):
 
 
 def sharing(current, name):
-    if shortcut(current, name):
+    info = shortcut(current, name)
+    if info:
+        if info.get("writable"):
+            return "Shared · Online only"
         return "Shared · Read-only"
     if current and len(current) == 4:
         hints = current[3]
@@ -371,6 +374,8 @@ class OneDriveStatus(GObject.GObject, Nautilus.InfoProvider, Nautilus.ColumnProv
                 value = info.get(key)
                 if isinstance(value, str) and value:
                     rows.append(Nautilus.PropertiesItem.new(label, value))
+            if info.get("writable"):
+                rows.append(Nautilus.PropertiesItem.new("Editing", "Subject to owner permissions"))
             rows.append(Nautilus.PropertiesItem.new("Availability", "Online only"))
         return [Nautilus.PropertiesModel.new("OneDrive", rows)]
 

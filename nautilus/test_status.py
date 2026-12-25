@@ -78,6 +78,18 @@ class StatusTests(unittest.TestCase):
             self.assertEqual(doc.invalidations, 1)
             self.assertFalse(provider.get_models([doc]))
 
+    def test_writable_mount_does_not_promise_owner_permission(self):
+        provider = status.OneDriveStatus()
+        file = File("/Work/note")
+        hints = dict(directory="/", shortcuts={"inside": {"writable": True}})
+        provider.cache["/Work"] = (("1", "0:1"), 1, {}, hints)
+        with patch.object(GLib, "timeout_add", return_value=1):
+            provider.update_file_info(file)
+        self.assertIn("Shared · Online only", file.attributes[status.ATTRIBUTE])
+        rows = provider.get_models([file])[0].props.model
+        self.assertIn("Subject to owner permissions", [r.props.value for r in rows])
+        self.assertFalse(provider.get_file_items([file]))
+
     def test_mount_boundaries_and_owner(self):
         uid = os.getuid()
         driver = f" - fuse onedrive-fuse rw,user_id={uid},default_permissions"

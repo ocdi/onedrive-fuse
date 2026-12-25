@@ -112,19 +112,17 @@ impl Form {
         let mode = DropDown::from_strings(&ACCESS);
         account.append(&field("File access", &mode));
         let shared_folders =
-            CheckButton::with_label("Browse shared folder shortcuts (experimental)");
-        let shared_note = note(
-            "Shared folders need an internet connection and Files.Read.All permission to read files you can access in other people’s drives.",
-        );
+            CheckButton::with_label("Enable shared folder shortcuts (experimental)");
+        let shared_note =
+            note("Shared folders require an internet connection and Files.Read.All permission.");
         account.append(&shared_folders);
         account.append(&shared_note);
-        let checkbox = shared_folders.clone();
         mode.connect_selected_notify(move |m| {
-            checkbox.set_sensitive(m.selected() == 0);
-            shared_note.set_visible(m.selected() == 0);
-            if m.selected() != 0 {
-                checkbox.set_active(false);
-            }
+            shared_note.set_text(if m.selected() == 0 {
+                "Shared folders require an internet connection and Files.Read.All permission."
+            } else {
+                "Shared folders request Files.ReadWrite.All. Where you have edit access, saves and deletions affect the owner’s files immediately."
+            });
         });
         let remember = CheckButton::with_label("Remember sign-in in the desktop keyring");
         remember.set_active(defaults.remember);
@@ -445,9 +443,10 @@ impl Form {
             warning.push_str("All files under the selected folder will be downloaded. This may take a long time and use significant disk space.\n");
         }
         if self.shared_folders.is_active() {
-            warning.push_str(
-                "Shared folder shortcuts are read-only and excluded from offline downloads.\n",
-            );
+            warning.push_str("Shared folders are excluded from offline downloads.\n");
+            if self.mode.selected() != 0 {
+                warning.push_str("Shared files save online on close, even with background uploads. Deleting a shared file also removes it for other people.\n");
+            }
         }
         if self.mode.selected() != 0 {
             warning.push_str("Changes and deletions in this folder also affect the cloud.\n");
@@ -547,8 +546,8 @@ mod tests {
             .set_text("https://company.sharepoint.com/sites/Research");
         form.mode.set_selected(2);
         let account = form.account(false).unwrap();
-        assert_eq!(account.shared_folders, Some(false));
-        assert!(!form.shared_folders.is_sensitive());
+        assert_eq!(account.shared_folders, Some(true));
+        assert!(form.shared_folders.is_sensitive());
         assert_eq!(account.tenant, "organizations");
         assert!(account.mode == Mode::WriteBack);
         assert!(account.site.is_some());

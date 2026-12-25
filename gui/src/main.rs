@@ -9,6 +9,8 @@ mod preferences;
 mod profiles;
 #[path = "../../src/setup_protocol.rs"]
 mod setup_protocol;
+#[path = "../../src/shared_edits.rs"]
+mod shared_edits;
 mod stopping;
 mod tray;
 mod window;

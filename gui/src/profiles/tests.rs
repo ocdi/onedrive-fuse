@@ -116,6 +116,18 @@ fn existing_journal_reports_conflicts_without_running_recovery() {
     assert_eq!((p.unsynced, p.conflicts), (3, 0));
     assert_eq!(p.status(), Status::Waiting);
     assert!(paths.scan().profiles == first.profiles);
+    let copy = dir.join("shared-edits/edit-private");
+    fs::create_dir_all(&copy).unwrap();
+    let active = File::create(copy.join("data")).unwrap();
+    active.try_lock().unwrap();
+    assert!(paths.scan().profiles == first.profiles);
+    drop(active);
+    let recovered = paths.scan();
+    let p = &recovered.profiles[0];
+    assert_eq!((p.unsynced, p.conflicts, p.shared_recovery), (4, 0, 1));
+    assert_eq!(p.status(), Status::Error);
+    fs::remove_dir_all(copy).unwrap();
+    assert!(paths.scan().profiles == first.profiles);
     db.execute_batch("INSERT INTO files VALUES ('conflict'), ('interrupted');")
         .unwrap();
     let next = paths.scan();
