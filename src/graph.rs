@@ -21,6 +21,7 @@ use url::Url;
 
 mod browser;
 mod folders;
+mod integrity;
 mod move_parents;
 #[cfg(test)]
 mod renewal_tests;
@@ -703,13 +704,35 @@ fn expected_absence(operation: &str, status: StatusCode, body: &Value) -> bool {
         && body["error"]["code"] == "itemNotFound"
 }
 
+#[derive(Debug)]
+struct CommitCheckFailed;
+
+impl std::fmt::Display for CommitCheckFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Could not verify upload destination before retry")
+    }
+}
+
+#[cfg(test)]
 fn send(
+    operation: &'static str,
+    request: RequestBuilder,
+    authorize: impl FnMut(
+        RequestBuilder,
+        Option<Duration>,
+    ) -> Result<(RequestBuilder, Option<Duration>)>,
+) -> Result<Response> {
+    send_checked(operation, request, authorize, || Ok(()))
+}
+
+fn send_checked(
     operation: &'static str,
     mut request: RequestBuilder,
     mut authorize: impl FnMut(
         RequestBuilder,
         Option<Duration>,
     ) -> Result<(RequestBuilder, Option<Duration>)>,
+    before_replay: impl Fn() -> Result<()>,
 ) -> Result<Response> {
     event!("graph operation={operation} started");
     let start = Instant::now();
@@ -725,6 +748,13 @@ fn send(
         // and preconditions, but never carry a second or expired bearer.
         let next = request.try_clone();
         let (authorized, issued) = authorize(request, rejected.take())?;
+        // A wait or token renewal can outlive the destination precondition.
+        // Run after authorization releases its locks: verification uses Graph.
+        if attempt > 0 || retried_auth {
+            before_replay()?;
+        }
+        #[cfg(test)]
+        let authorized = renewal_tests::route(authorized)?;
         let result = authorized.send().map_err(reqwest::Error::without_url);
         activity::network(result.is_ok());
         // An explicit 401 means the server refused the request. Never infer
@@ -1006,11 +1036,43 @@ impl Graph {
     }
 
     fn send(&self, operation: &'static str, request: RequestBuilder) -> Result<Response> {
+        self.send_checked(operation, request, || Ok(()))
+    }
+
+    fn send_checked(
+        &self,
+        operation: &'static str,
+        request: RequestBuilder,
+        before_replay: impl Fn() -> Result<()>,
+    ) -> Result<Response> {
         self.health.graph.track(|| {
-            send(operation, request, |request, rejected| {
-                self.auth.lock().authorize(&self.http, request, rejected)
-            })
+            send_checked(
+                operation,
+                request,
+                |request, rejected| self.auth.lock().authorize(&self.http, request, rejected),
+                before_replay,
+            )
         })
+    }
+
+    fn check_commit(&self, path: &str, version: Option<&Version>) -> Result<()> {
+        if let Some(binding) = &self.owner {
+            binding.verify(self)?;
+        }
+        if let Some(version) = version
+            && let Err(e) = self.checked_file(path, version)
+        {
+            // Only absence at the expected path is a conflict. A missing
+            // upload session or shortcut has its own recovery semantics.
+            if e.downcast_ref::<io::Error>()
+                .and_then(io::Error::raw_os_error)
+                == Some(libc::ENOENT)
+            {
+                return Err(error(libc::ESTALE));
+            }
+            return Err(e);
+        }
+        Ok(())
     }
 
     fn get(&self, operation: &'static str, url: &str) -> Result<Value> {
@@ -1529,23 +1591,17 @@ impl Drive for Graph {
 
     fn download(&self, path: &str, version: &Version, dest: &mut File) -> Result<()> {
         let row = self.get("download_metadata", &self.by_id(&version.id))?;
-        check(Some(&item(&row)?), Some(version))?;
-        let mut response = self.transfer(
+        let remote = item(&row)?;
+        check(Some(&remote), Some(version))?;
+        let response = self.transfer(
             "download",
             Method::GET,
             text(&row, "@microsoft.graph.downloadUrl")?,
             |r| r,
         )?;
-        let mut progress = activity::DOWNLOAD.start(item(&row)?.size);
-        let mut buf = vec![0; 256 * 1024];
-        loop {
-            let n = response.read(&mut buf).context("Download interrupted")?;
-            if n == 0 {
-                break;
-            }
-            std::io::Write::write_all(dest, &buf[..n])?;
-            progress.advance(n as u64);
-        }
+        let mut progress = activity::DOWNLOAD.start(remote.size);
+        integrity::copy_checked(response, dest, remote.size, &row, |n| progress.advance(n))
+            .context("Download verification failed")?;
         let after = self.get("verify_download", &endpoint(&self.root, path, ""))?;
         check(Some(&item(&after)?), Some(version))
     }
@@ -1660,10 +1716,11 @@ impl Drive for Graph {
                 .header("Content-Type", "application/octet-stream")
                 .body(Vec::new());
             let row = self
-                .send("upload_empty", put)?
+                .send_checked("upload_empty", put, || self.check_commit(path, version))?
                 .json()
                 .map_err(reqwest::Error::without_url)?;
             let saved = self.upload_result(&row, name, version)?;
+            integrity::check_upload(&mut file, size, &row)?;
             let modified = file.metadata()?.modified()?;
             // Empty PUTs cannot carry metadata. Never classify a failure
             // after the PUT as a refused upload eligible for automatic retry.
@@ -1747,23 +1804,32 @@ impl Drive for Graph {
             file.read_exact(&mut bytes)?;
             // Graph accepts If-Match at session creation. Recheck before
             // sending a committing chunk after a multi-part transfer.
-            if end == size
-                && (offset > 0 || failures > 0)
-                && let Some(binding) = &self.owner
-            {
-                binding.verify(self)?;
-                if let Some(version) = version {
-                    self.checked_file(path, version)?;
-                }
+            if end == size && (offset > 0 || failures > 0) {
+                self.check_commit(path, version)?;
             }
-            let result = self.transfer("upload_chunk", Method::PUT, &url, |r| {
-                r.body(bytes).header(
-                    "Content-Range",
-                    format!("bytes {offset}-{}/{size}", end - 1),
-                )
-            });
+            let result = self.transfer_checked(
+                "upload_chunk",
+                Method::PUT,
+                &url,
+                |r| {
+                    r.body(bytes).header(
+                        "Content-Range",
+                        format!("bytes {offset}-{}/{size}", end - 1),
+                    )
+                },
+                || {
+                    if end == size {
+                        self.check_commit(path, version)
+                            .context(CommitCheckFailed)?;
+                    }
+                    Ok(())
+                },
+            );
             let response = match result {
                 Ok(response) => response,
+                // A failed lookup did not send a PUT. Do not probe or retry
+                // the upload session as if its response had been lost.
+                Err(e) if e.is::<CommitCheckFailed>() => return Err(e),
                 Err(e)
                     if failures < 3
                         && (e.is::<reqwest::Error>()
@@ -1796,7 +1862,9 @@ impl Drive for Graph {
                 {
                     event!("could not forget completed upload session");
                 }
-                return self.upload_result(&data, name, version);
+                let saved = self.upload_result(&data, name, version)?;
+                integrity::check_upload(&mut file, size, &data)?;
+                return Ok(saved);
             }
             ensure!(
                 status == StatusCode::ACCEPTED && text_range(&data) == Some(end),
@@ -1987,6 +2055,9 @@ impl Graph {
             .read_exact(dest)
             .context("Incomplete OneDrive range")?;
         ensure!(response.read(&mut [0])? == 0, "Oversized OneDrive range");
+        if offset == 0 && dest.len() as u64 == size {
+            integrity::check_full_range(dest, row)?;
+        }
         progress.advance(dest.len() as u64);
         Ok(())
     }
