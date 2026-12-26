@@ -1214,6 +1214,15 @@ impl Drive for Graph {
     ) -> Result<crate::sharing::Reply> {
         self.add_access(path, version, grant)
     }
+    fn revoke(
+        &self,
+        path: &str,
+        version: &Version,
+        permission: &crate::sharing::Permission,
+        action: crate::sharing::Removal,
+    ) -> Result<()> {
+        self.revoke_access(path, version, permission, action)
+    }
     fn auth_issue(&self) -> Option<Issue> {
         self.health.issue()
     }

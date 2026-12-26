@@ -2,13 +2,14 @@
 use super::*;
 use crate::{
     drive::Version,
-    sharing::{Access, Reply, Request},
+    sharing::{Access, Permission, Removal, Reply, Request},
 };
 
 struct Ticket {
     path: String,
     version: Version,
     issued: Instant,
+    links: BTreeMap<usize, Permission>,
 }
 
 type Tickets = BTreeMap<String, Ticket>;
@@ -41,7 +42,7 @@ impl Actions {
         let mut pending = Tickets::new();
         desktop::listen("share", device, move |data, stop| {
             let request: Request = serde_json::from_slice(data)?;
-            let changing = matches!(request, Request::Add { .. });
+            let changing = !matches!(request, Request::Inspect(_));
             let reply = self
                 .share(request, &mut pending, stop)
                 .unwrap_or_else(|error| failure(error, changing));
@@ -112,6 +113,12 @@ impl Actions {
                             path,
                             version,
                             issued: Instant::now(),
+                            links: permissions
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, p)| p.removable)
+                                .map(|(i, p)| (i, p.clone()))
+                                .collect(),
                         },
                     );
                     Some(key)
@@ -125,18 +132,38 @@ impl Actions {
                     work,
                 }))
             }
-            Request::Add { ticket, grant } => {
+            Request::Add { ref ticket, .. } | Request::Revoke { ref ticket, .. } => {
                 ensure!(self.write, "Read only");
-                grant.validate(work)?;
-                let Ticket { path, version, .. } =
-                    pending.remove(&ticket).context("Review expired")?;
+                let Ticket {
+                    path,
+                    version,
+                    links,
+                    ..
+                } = pending.remove(ticket).context("Review expired")?;
                 ensure!(
                     self.selection(&path)?.0 == version && !stop.load(Ordering::Acquire),
                     "Selection changed"
                 );
-                let result = self
-                    .drive
-                    .grant(self.cache.relative(&path)?, &version, &grant);
+                let relative = self.cache.relative(&path)?;
+                let result = match request {
+                    Request::Add { grant, .. } => {
+                        grant.validate(work)?;
+                        self.drive.grant(relative, &version, &grant)
+                    }
+                    Request::Revoke { index, action, .. } => {
+                        let permission = links.get(&index).context("Link unavailable")?;
+                        if let Removal::Recipient(i) = action {
+                            ensure!(
+                                work && i < permission.recipients.len(),
+                                "Recipient unavailable"
+                            );
+                        }
+                        self.drive
+                            .revoke(relative, &version, permission, action)
+                            .map(|()| Reply::Revoked)
+                    }
+                    _ => unreachable!(),
+                };
                 // A failed response can still mean that access changed.
                 // Refresh independently of the outcome; never repeat the grant.
                 let _ = self.list(split(&path).0, Instant::now(), stop);
@@ -151,7 +178,7 @@ mod tests {
     use super::*;
     use crate::{
         drive::{Local, Replacement},
-        sharing::{Grant, Permission, send},
+        sharing::{Grant, send},
     };
     use std::{
         fs::{self, File},
@@ -173,9 +200,18 @@ mod tests {
         fn permissions(&self, path: &str, _: &Version) -> Result<Vec<Permission>> {
             assert_eq!(path, "/docs");
             Ok(vec![Permission {
-                description: "Test · read".into(),
-                link: None,
+                description: "Anyone with the link · read".into(),
+                id: Some("reviewed".into()),
+                removable: true,
+                ..Default::default()
             }])
+        }
+        fn revoke(&self, path: &str, _: &Version, p: &Permission, action: Removal) -> Result<()> {
+            assert_eq!(path, "/docs");
+            assert_eq!(p.id.as_deref(), Some("reviewed"));
+            assert!(matches!(action, Removal::DisableLink));
+            self.1.fetch_add(1, Ordering::Relaxed);
+            Ok(())
         }
         fn grant(&self, path: &str, version: &Version, _: &Grant) -> Result<Reply> {
             ensure!(
@@ -251,19 +287,37 @@ mod tests {
                 ));
             }
             assert!(matches!(ask(&add("invalid".into()))?, Reply::Failed(_)));
+            let revoke = |ticket, index, action| Request::Revoke {
+                ticket,
+                index,
+                action,
+            };
+            assert!(matches!(
+                ask(&revoke("invalid".into(), 0, Removal::DisableLink))?,
+                Reply::Failed(_)
+            ));
             let ticket = inspect()?;
             assert_eq!(ticket.is_some(), write);
             if let Some(ticket) = ticket {
                 let request = add(ticket);
                 assert!(matches!(ask(&request)?, Reply::Invited));
                 assert!(matches!(ask(&request)?, Reply::Failed(_)));
+                for (index, action) in [(1, Removal::DisableLink), (0, Removal::Recipient(0))] {
+                    assert!(matches!(
+                        ask(&revoke(inspect()?.unwrap(), index, action))?,
+                        Reply::Failed(_)
+                    ));
+                }
+                let remove = revoke(inspect()?.unwrap(), 0, Removal::DisableLink);
+                assert!(matches!(ask(&remove)?, Reply::Revoked));
+                assert!(matches!(ask(&remove)?, Reply::Failed(_)));
                 let stale = add(inspect()?.unwrap());
                 fs::rename(remote.join("docs"), remote.join("old"))?;
                 fs::create_dir(remote.join("docs"))?;
                 assert!(matches!(ask(&stale)?, Reply::Failed(_)));
             }
         }
-        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
         Ok(())
     }
 }

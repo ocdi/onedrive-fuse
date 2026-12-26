@@ -1,5 +1,5 @@
 use super::*;
-use crate::sharing::{Grant, Permission, Reply};
+use crate::sharing::{Grant, Permission, Removal, Reply};
 
 fn sharing_url(value: &Value) -> Option<String> {
     let raw = value.as_str()?;
@@ -49,7 +49,22 @@ fn identity(row: &Value) -> Option<String> {
     None
 }
 
-fn permission(row: &Value) -> Permission {
+fn recipient(user: &Value) -> Option<&str> {
+    let email = user["user"]["email"]
+        .as_str()
+        .or_else(|| user["siteUser"]["email"].as_str())?;
+    let (local, domain) = email.split_once('@')?;
+    (!local.is_empty()
+        && !domain.is_empty()
+        && !domain.contains('@')
+        && email.len() <= 254
+        && email
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"@.-_+'%".contains(&c)))
+    .then_some(email)
+}
+
+fn permission(row: &Value, work: bool) -> Permission {
     let link = &row["link"];
     let mut parts = Vec::new();
     if link.is_object() {
@@ -70,10 +85,12 @@ fn permission(row: &Value) -> Permission {
     {
         parts.push(user);
     }
-    if let Some(users) = row["grantedToIdentitiesV2"]
+    let users = row["grantedToIdentitiesV2"]
         .as_array()
         .or_else(|| row["grantedToIdentities"].as_array())
-    {
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    if !users.is_empty() {
         parts.extend(users.iter().filter_map(identity));
     }
     if parts.is_empty() {
@@ -96,9 +113,40 @@ fn permission(row: &Value) -> Permission {
     if let Some(date) = display(&row["expirationDateTime"]) {
         parts.push(format!("Expires {date}"))
     }
+    let id = row["id"]
+        .as_str()
+        .filter(|s| valid_name(s) && s.len() <= 1024 && !s.contains(char::is_control))
+        .map(String::from);
+    let url = sharing_url(&link["webUrl"]);
+    let removable = id.is_some()
+        && url.is_some()
+        && row["inheritedFrom"].is_null()
+        && matches!(
+            link["scope"].as_str(),
+            Some("anonymous" | "organization" | "users")
+        )
+        && matches!(link["type"].as_str(), Some("view" | "edit"))
+        && row["roles"].as_array().is_some_and(|values| {
+            !values.is_empty()
+                && values
+                    .iter()
+                    .all(|v| matches!(v.as_str(), Some("read" | "write")))
+        });
+    let recipients = if removable && work && link["scope"] == "users" {
+        users
+            .iter()
+            .filter_map(recipient)
+            .map(String::from)
+            .collect()
+    } else {
+        Vec::new()
+    };
     Permission {
         description: parts.join(" · "),
-        link: sharing_url(&link["webUrl"]),
+        link: url,
+        id,
+        removable,
+        recipients,
     }
 }
 
@@ -194,7 +242,7 @@ impl Graph {
         for _ in 0..100 {
             let page = self.get("list_permissions", &url)?;
             let rows = page["value"].as_array().context("Invalid permissions")?;
-            result.extend(rows.iter().map(permission));
+            result.extend(rows.iter().map(|row| permission(row, self.work_drive)));
             ensure!(result.len() <= 5000, "Too many permissions");
             if page["@odata.nextLink"].is_null() {
                 return Ok(result);
@@ -203,6 +251,64 @@ impl Graph {
             ensure!(graph_url(&url), "Unexpected permission page");
         }
         bail!("Too many permission pages")
+    }
+
+    pub(super) fn revoke_access(
+        &self,
+        path: &str,
+        version: &Version,
+        reviewed: &Permission,
+        action: Removal,
+    ) -> Result<()> {
+        let id = reviewed.id.as_deref().context("Missing permission")?;
+        ensure!(reviewed.removable && valid_name(id), "Protected permission");
+        let item = self.share_target(path, version)?;
+        // Only address the reviewed item. Never follow inheritedFrom to a
+        // parent, even when Graph omits inheritance on a work account.
+        let url = format!("{item}/permissions/{}", encode(id));
+        let current = self.get("check_permission", &url)?;
+        ensure!(
+            permission(&current, self.work_drive) == *reviewed,
+            "Link changed"
+        );
+        match action {
+            Removal::DisableLink => {
+                let request = self
+                    .request(Method::DELETE, &url)?
+                    .header("If-Match", &version.etag);
+                ensure!(
+                    self.send("disable_link", request)?.status() == StatusCode::NO_CONTENT,
+                    "Unconfirmed removal"
+                );
+            }
+            Removal::Recipient(index) => {
+                let email = reviewed
+                    .recipients
+                    .get(index)
+                    .context("Recipient changed")?;
+                ensure!(
+                    self.work_drive && current["link"]["scope"] == "users",
+                    "Unsupported link"
+                );
+                let request = self
+                    .request(Method::POST, &format!("{url}/revokeGrants"))?
+                    .json(&json!({"grantees":[{"email":email}]}));
+                let response = self.send("remove_link_recipient", request)?;
+                ensure!(response.status() == StatusCode::OK, "Unconfirmed removal");
+                let updated: Value = response.json().map_err(reqwest::Error::without_url)?;
+                ensure!(
+                    updated["id"] == id
+                        && updated["grantedToIdentitiesV2"]
+                            .as_array()
+                            .is_some_and(|rows| rows
+                                .iter()
+                                .all(|r| !recipient(r)
+                                    .is_some_and(|e| e.eq_ignore_ascii_case(email)))),
+                    "Unconfirmed removal"
+                );
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn add_access(&self, path: &str, version: &Version, grant: &Grant) -> Result<Reply> {
@@ -257,14 +363,52 @@ mod tests {
     }
 
     #[test]
+    fn revocation_is_limited_to_reviewed_links_and_specific_work_recipients() {
+        let mut link = json!({"id":"private-id","roles":["read"],
+            "link":{"scope":"users","type":"view","webUrl":"https://tenant.sharepoint.com/:f:/x"},
+            "grantedToIdentitiesV2":[{"user":{"email":"jo@example.org"}},{"group":{"displayName":"Staff"}}]});
+        let reviewed = permission(&link, true);
+        assert!(reviewed.removable);
+        assert_eq!(reviewed.recipients, ["jo@example.org"]);
+        assert!(
+            !serde_json::to_string(&reviewed)
+                .unwrap()
+                .contains("private-id")
+        );
+        assert!(permission(&link, false).recipients.is_empty());
+        for (field, value) in [
+            ("id", json!("..")),
+            ("roles", json!(["owner"])),
+            ("inheritedFrom", json!({})),
+            ("link", Value::Null),
+        ] {
+            let mut changed = link.clone();
+            changed[field] = value;
+            assert!(!permission(&changed, true).removable);
+        }
+        for scope in ["anonymous", "organization"] {
+            link["link"]["scope"] = json!(scope);
+            let broad = permission(&link, true);
+            assert!(broad.removable && broad.recipients.is_empty() && broad != reviewed);
+            assert!(
+                Removal::DisableLink
+                    .confirmation("/example", &broad)
+                    .contains("everyone")
+            );
+        }
+    }
+
+    #[test]
     fn access_includes_identity_role_inheritance_and_copyable_links_only() {
         let p = permission(
             &json!({"roles":["write"],"grantedToV2":{"user":{"displayName":"Sam","email":"sam@example.org"}},"inheritedFrom":{"id":"123"}}),
+            true,
         );
         assert_eq!(p.description, "Sam <sam@example.org> · write · Inherited");
         assert!(p.link.is_none());
         let p = permission(
             &json!({"link":{"scope":"users","type":"view","webUrl":"https://tenant.sharepoint.com/:f:/x?e=demo"},"grantedToIdentities":[{"user":{"displayName":"Jo"}}]}),
+            true,
         );
         assert_eq!(p.description, "Specific people link · Jo · view");
         assert!(p.link.is_some());

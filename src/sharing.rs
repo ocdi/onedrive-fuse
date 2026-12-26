@@ -16,7 +16,40 @@ use std::{
 #[derive(Serialize, Deserialize)]
 pub enum Request {
     Inspect(String),
-    Add { ticket: String, grant: Grant },
+    Add {
+        ticket: String,
+        grant: Grant,
+    },
+    Revoke {
+        ticket: String,
+        index: usize,
+        action: Removal,
+    },
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub enum Removal {
+    DisableLink,
+    Recipient(usize),
+}
+
+impl Removal {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::DisableLink => "Disable link",
+            Self::Recipient(_) => "Remove person",
+        }
+    }
+    pub fn confirmation(self, path: &str, p: &Permission) -> String {
+        let effect = match self {
+            Self::DisableLink => "This link will stop working for everyone who has it.".to_owned(),
+            Self::Recipient(i) => format!("Remove {} from this link only?", p.recipients[i]),
+        };
+        format!(
+            "{path:?}\n{}\n\n{effect}\nOther links, direct permissions and group access remain unchanged.",
+            p.description
+        )
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -119,10 +152,17 @@ impl Grant {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Permission {
     pub description: String,
     pub link: Option<String>,
+    // Keep the permission ID on the mount, bound to the original review.
+    #[serde(skip)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub removable: bool,
+    #[serde(default)]
+    pub recipients: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -137,6 +177,7 @@ pub struct Access {
 pub enum Reply {
     Access(Access),
     Invited,
+    Revoked,
     Link { url: String, created: bool },
     Partial,
     Failed(String),

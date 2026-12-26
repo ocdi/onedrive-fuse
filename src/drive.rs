@@ -175,6 +175,15 @@ pub trait Drive: Send + Sync {
     ) -> Result<crate::sharing::Reply> {
         bail!(error(libc::EOPNOTSUPP))
     }
+    fn revoke(
+        &self,
+        _path: &str,
+        _version: &Version,
+        _permission: &crate::sharing::Permission,
+        _action: crate::sharing::Removal,
+    ) -> Result<()> {
+        bail!(error(libc::EOPNOTSUPP))
+    }
     /// Resolve a current or legacy subfolder binding. Reject foreign
     /// identities before sending any request.
     fn folder_chain(&self, _identity: &str) -> Result<Vec<Folder>> {
