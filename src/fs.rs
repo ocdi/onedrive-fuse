@@ -1552,12 +1552,13 @@ impl Filesystem for Mount {
                     && n.listing.lock().is_none()
                     && self.cache.browse_snapshot(&n.path)?.is_none()
                 {
+                    let generation = n.invalidations.load(Ordering::Relaxed);
                     drop(names);
                     actions::Actions::new(self).fetch(
                         &n.path,
                         Instant::now(),
                         &false.into(),
-                        None,
+                        actions::Fetch::Rmdir(&n, generation),
                     )?;
                 }
                 Ok(())

@@ -24,6 +24,12 @@ mod recycle;
 mod refresh;
 pub(super) use refresh::Refresh;
 
+pub(super) enum Fetch<'a> {
+    Desktop,
+    Background(&'a Arc<super::Node>, u64),
+    Rmdir(&'a Arc<super::Node>, u64),
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum Action {
@@ -163,7 +169,7 @@ impl Actions {
     // Never hold the namespace, listing, inode or SQLite lock across Graph.
     // A concurrent listing refresh or rename wins over a late pin response.
     fn list(&self, dir: &str, start: Instant, stop: &AtomicBool) -> Result<Listing> {
-        self.fetch(dir, start, stop, None)
+        self.fetch(dir, start, stop, Fetch::Desktop)
     }
 
     pub(super) fn fetch(
@@ -171,7 +177,7 @@ impl Actions {
         dir: &str,
         start: Instant,
         stop: &AtomicBool,
-        expected: Option<(&Arc<super::Node>, u64)>,
+        source: Fetch<'_>,
     ) -> Result<Listing> {
         ensure!(!stop.load(Ordering::Acquire), "Stopping");
         let (node, stamp, generation, previous) = {
@@ -185,7 +191,7 @@ impl Actions {
             );
             let node = self.index.lock().register(dir.into());
             let generation = node.invalidations.load(Ordering::Relaxed);
-            if let Some((old, version)) = expected {
+            if let Fetch::Background(old, version) | Fetch::Rmdir(old, version) = source {
                 ensure!(
                     Arc::ptr_eq(old, &node) && generation == version,
                     "Folder changed"
@@ -202,7 +208,7 @@ impl Actions {
             }
             let stamp = cached.as_ref().and_then(|p| p.0);
             let previous = self.cache.snapshot(dir)?;
-            if expected.is_some() {
+            if matches!(source, Fetch::Background(..)) {
                 ensure!(
                     previous.as_ref().is_some_and(|(checked, _)| *checked >= -1),
                     "No reusable listing"
@@ -252,7 +258,14 @@ impl Actions {
         *cached = Some((Some(Instant::now()), listing.clone()));
         drop(cached);
         drop(names);
-        if changed && let Some(notify) = self.notifier.get() {
+        // Linux holds the victim directory's inode lock until rmdir replies.
+        // An INVAL_ENTRY for a child would wait on our own request and also
+        // stall unrelated delta and listing workers behind that lock. Let
+        // the syscall and normal short entry TTL handle this foreground probe.
+        if changed
+            && !matches!(source, Fetch::Rmdir(..))
+            && let Some(notify) = self.notifier.get()
+        {
             let children: Vec<_> = self
                 .index
                 .lock()

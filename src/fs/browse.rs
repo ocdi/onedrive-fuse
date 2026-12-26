@@ -102,7 +102,7 @@ impl Refresh {
                         &job.node.path,
                         job.queued,
                         &jobs.stop,
-                        Some((&job.node, job.generation)),
+                        super::actions::Fetch::Background(&job.node, job.generation),
                     );
                     let mut state = jobs.state.lock();
                     state.active = None;

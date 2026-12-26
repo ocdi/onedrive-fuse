@@ -478,6 +478,58 @@ fn offline_deletes_survive_remount_and_sync_checks_for_new_children() -> Result<
 
 #[test]
 #[ignore = "requires /dev/fuse and fusermount3"]
+fn rmdir_rechecks_a_replaced_folder_without_invalidating_its_children_inline() -> Result<()> {
+    let tmp = write_back_fixture()?;
+    let root = tmp.path();
+    let remote = root.join("remote");
+    let mount = root.join("mnt");
+    fs::create_dir(remote.join("tree"))?;
+    fs::write(remote.join("tree/old"), "old")?;
+    let mut cmd = client(root);
+    cmd.arg("--state")
+        .arg(root.join("state"))
+        .arg("mount")
+        .arg(&mount)
+        .arg("--local")
+        .arg(&remote)
+        .args([
+            "--write",
+            "--write-back",
+            "--ttl",
+            "1",
+            "--delta-interval",
+            "0",
+        ]);
+    let _session = start_command(cmd, mount.clone())?;
+    let tree = mount.join("tree");
+    assert!(tree.join("old").try_exists()?);
+    // Keep a registered child inode, but detach this directory's snapshot
+    // by observing a different folder ID at the same path from the parent.
+    fs::rename(remote.join("tree"), root.join("prior"))?;
+    fs::create_dir(remote.join("tree"))?;
+    fs::write(remote.join("tree/new"), "new")?;
+    fs::write(remote.join("fresh"), "trigger")?;
+    std::thread::sleep(Duration::from_millis(1100));
+    assert!(mount.join("fresh").try_exists()?);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let target = tree.clone();
+    std::thread::spawn(move || {
+        let _ = tx.send(fs::remove_dir(target));
+    });
+    assert_eq!(
+        rx.recv_timeout(Duration::from_secs(5))?
+            .unwrap_err()
+            .raw_os_error(),
+        Some(libc::ENOTEMPTY)
+    );
+    assert_eq!(fs::read(tree.join("new"))?, b"new");
+    assert!(!tree.join("old").try_exists()?);
+    assert_eq!(fs::read(mount.join("notes"))?, b"before");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires /dev/fuse and fusermount3"]
 fn queued_tree_removal_is_immediate_child_first_and_restores_conflicts() -> Result<()> {
     let tmp = write_back_fixture()?;
     let root = tmp.path();
