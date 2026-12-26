@@ -398,10 +398,22 @@ def activate(_item, action, mount, selection):
                         message += (f" Kept {skipped} open, pinned, unsynced or unverified item(s)."
                                     " Check sync and connectivity before retrying.")
                 elif action == "pin":
-                    message = f"Pinned {done} selected item(s) for offline use."
+                    running, busy = reply.get("running", 0), reply.get("busy", 0)
+                    if not all(type(n) is int and 0 <= n <= 256 for n in (running, busy)):
+                        raise ValueError()
+                    parts = []
+                    if done:
+                        parts.append(f"Pinned {done} selected item(s) for offline use.")
+                    if running:
+                        parts.append("Already downloading for offline use. See Activity → Sync queue.")
+                    if busy:
+                        parts.append(f"{busy} item(s) not started. Retry when the current download finishes.")
                     if skipped:
-                        message += (f" {skipped} selected item(s) incomplete."
-                                    " A folder counts as one item. Check Activity → Sync queue.")
+                        parts.append(f"{skipped} selected item(s) incomplete."
+                                     " A folder counts as one item. Check Activity → Sync queue.")
+                    if not parts:
+                        raise ValueError()
+                    message = " ".join(parts)
                 else:
                     message = f"Removed {done} pin(s)."
                     if skipped:

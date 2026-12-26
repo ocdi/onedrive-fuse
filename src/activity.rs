@@ -21,6 +21,8 @@ static START: LazyLock<Instant> = LazyLock::new(Instant::now);
 // exposing paths in the activity report or writing progress to disk.
 #[derive(Default)]
 pub(crate) struct PinProgress {
+    // Used only for matching duplicate requests; never sent over the socket.
+    pub path: String,
     pub row: i64,
     pub total: usize,
     pub ready: usize,

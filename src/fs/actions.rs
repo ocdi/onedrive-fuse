@@ -46,10 +46,18 @@ enum Action {
 struct Report {
     done: usize,
     skipped: usize,
+    #[serde(skip_serializing_if = "is_zero")]
+    running: usize,
+    #[serde(skip_serializing_if = "is_zero")]
+    busy: usize,
     bytes: u64,
     url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     ticket: Option<String>,
+}
+
+fn is_zero(count: &usize) -> bool {
+    *count == 0
 }
 
 pub(crate) struct Actions {
@@ -145,7 +153,18 @@ impl Actions {
                 let _names = self.namespace.write();
                 self.cache.remove_pin(&path).is_ok()
             } else {
-                self.pin(&path, None, stop).is_ok()
+                match self.pin(&path, None, stop) {
+                    Ok(pin::Outcome::Complete) => true,
+                    Ok(pin::Outcome::Running) => {
+                        report.running += 1;
+                        continue;
+                    }
+                    Ok(pin::Outcome::Busy) => {
+                        report.busy += 1;
+                        continue;
+                    }
+                    Err(_) => false,
+                }
             };
             if applied {
                 report.done += 1;

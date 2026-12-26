@@ -39,6 +39,25 @@ class File(GObject.GObject):
 
 
 class StatusTests(unittest.TestCase):
+    def test_repin_distinguishes_running_from_incomplete(self):
+        mount = ("1", "0:1")
+        reply = dict(done=0, skipped=0, bytes=0, running=1)
+        with patch.object(status, "read_mounts", side_effect=lambda done: done({"/Work": mount})), \
+                patch.object(status, "exchange", side_effect=lambda *a: a[3](json.dumps(reply))), \
+                patch.object(status, "notify") as note:
+            def message():
+                status.activate(None, "pin", mount, [("/Work/tree", "/tree")])
+                return note.call_args.args[1]
+
+            text = message()
+            self.assertIn("Already downloading", text)
+            self.assertNotIn("incomplete", text)
+            self.assertNotIn("Pinned 0", text)
+            reply.update(running=0, busy=1)
+            self.assertIn("not started", message())
+            reply.update(busy=0, skipped=1)
+            self.assertIn("incomplete", message())
+
     def test_bin_shortcut_works_in_an_empty_folder_and_rechecks_the_mount(self):
         provider = status.OneDriveStatus()
         folder = File("/Work")

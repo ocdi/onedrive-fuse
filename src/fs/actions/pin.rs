@@ -22,8 +22,56 @@ fn reason(err: &anyhow::Error) -> &'static str {
     }
 }
 
+pub(super) enum Outcome {
+    Complete,
+    Running,
+    Busy,
+}
+
+#[test]
+fn repinning_during_resume_reports_progress_without_restarting() -> Result<()> {
+    use crate::{activity::PinProgress, cache::Cache, drive::Local, fs::Mount};
+    use std::time::Duration;
+
+    let tmp = tempfile::tempdir()?;
+    let drive = Local(tmp.path().join("remote"));
+    std::fs::create_dir(&drive.0)?;
+    let mount = Mount::new(
+        Box::new(drive),
+        Cache::open(&tmp.path().join("state"), 0)?,
+        false,
+        Duration::from_secs(1),
+    )?;
+    let actions = Actions::new(&mount);
+    *mount.cache.pin_progress.lock() = Some(PinProgress {
+        path: "/tree".into(),
+        row: 7,
+        ready: 38,
+        total: 100,
+        failed: 0,
+    });
+    let reply = actions.run(
+        super::Action::Pin,
+        vec!["/tree".into(), "/tree/sub".into()],
+        &AtomicBool::new(false),
+    )?;
+    assert_eq!(
+        (reply.running, reply.busy, reply.done, reply.skipped),
+        (1, 1, 0, 0)
+    );
+    assert!(!serde_json::to_string(&reply)?.contains("tree"));
+    let active = mount.cache.pin_progress.lock();
+    let p = active.as_ref().unwrap();
+    assert_eq!((p.row, p.ready, p.total, p.failed), (7, 38, 100, 0));
+    Ok(())
+}
 impl Actions {
-    pub(super) fn pin(&self, path: &str, resume: Option<i64>, stop: &AtomicBool) -> Result<()> {
+    pub(super) fn pin(
+        &self,
+        path: &str,
+        resume: Option<i64>,
+        stop: &AtomicBool,
+    ) -> Result<Outcome> {
         let relative = self.cache.relative(path)?;
         ensure!(
             !self.drive.offline()
@@ -31,22 +79,30 @@ impl Actions {
                 && !self.shared.as_ref().is_some_and(|s| s.protected(relative)),
             "Unavailable"
         );
-        self.cache.require_clean(path)?;
         {
             let mut active = self.cache.pin_progress.lock();
-            ensure!(active.is_none(), "Another pin is running");
+            if let Some(current) = active.as_ref() {
+                return Ok(if current.path == path {
+                    Outcome::Running
+                } else {
+                    Outcome::Busy
+                });
+            }
             *active = Some(PinProgress {
+                path: path.to_owned(),
                 row: resume.unwrap_or_default(),
                 ..Default::default()
             });
         }
         let start = Instant::now();
-        let result = self.cache.pin_tree(
-            relative,
-            |dir| self.list(dir, start, stop),
-            resume,
-            |files| self.download_pin(files, stop),
-        );
+        let result = self.cache.require_clean(path).and_then(|_| {
+            self.cache.pin_tree(
+                relative,
+                |dir| self.list(dir, start, stop),
+                resume,
+                |files| self.download_pin(files, stop),
+            )
+        });
         let progress = self.cache.pin_progress.lock().take().unwrap();
         if let Err(err) = &result {
             let category = reason(err);
@@ -63,7 +119,7 @@ impl Actions {
                 self.cache.retry_pin.store(true, Ordering::Release);
             }
         }
-        result.map(|_| ())
+        result.map(|_| Outcome::Complete)
     }
 
     fn download_pin(&self, files: &[(String, Item)], stop: &AtomicBool) -> Result<()> {
@@ -134,11 +190,12 @@ impl Actions {
             if self.cache.relative(&path).is_err() {
                 continue;
             }
-            if let Err(err) = self.pin(&path, Some(row), stop) {
-                if err.is::<RetryAfter>() || err.is::<reqwest::Error>() {
+            match self.pin(&path, Some(row), stop) {
+                Ok(Outcome::Complete) => {}
+                Err(err) if err.is::<RetryAfter>() || err.is::<reqwest::Error>() => {
                     return Err(err);
                 }
-                deferred = true;
+                _ => deferred = true,
             }
         }
         Ok(deferred)
