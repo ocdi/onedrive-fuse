@@ -274,13 +274,8 @@ impl Snapshot {
                 snapshot.jobs.insert((relative(key)?, row.get(1)?));
             }
         }
-        for (key, reason) in crate::delete_status::notices(&tx)? {
-            if under(&key, &target) {
-                snapshot
-                    .jobs
-                    .insert((relative(key)?, format!("delete-cancelled: {reason}")));
-            }
-        }
+        // Cancelled deletes are historical notices in status and Activity.
+        // Only pending_deletes represents outstanding work.
         Ok(snapshot)
     }
 

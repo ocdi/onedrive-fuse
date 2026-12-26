@@ -56,6 +56,8 @@ leave that private copy behind.
 
 The command exits nonzero for attention items or an incomplete scan. An
 exit status of zero can include metadata-only, online-only and range entries.
+Pending deletions require attention. Cancelled deletion notices remain in
+`status` for up to 24 hours and do not affect verification.
 This checks ordinary files on the selected drive; it skips incoming shortcuts,
 local-only contents and separate shared working copies. It does not cover
 unsaved application buffers. Online listings reflect each request's time,

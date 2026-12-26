@@ -26,6 +26,41 @@ fn verify(root: &Path, target: &str, success: bool) -> Result<String> {
 }
 
 #[test]
+fn cancelled_delete_is_history_but_pending_delete_needs_attention() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let state = root.join("state");
+    let drive = Local(root.join("remote"));
+    fs::create_dir_all(drive.0.join("docs/sub"))?;
+    fs::write(drive.0.join("docs/file"), b"saved")?;
+    let cache = Cache::open(&state, 1024)?;
+    cache.bind(&drive)?;
+    let item = &drive.list("/docs")?["file"];
+    cache.acquire(&drive, "/docs/file", Some(item), false, false)?;
+    let db = rusqlite::Connection::open(state.join("index.sqlite"))?;
+    db.execute(
+        "INSERT INTO delete_notices VALUES('/docs/sub','unsupported',unixepoch())",
+        [],
+    )?;
+    let report = verify(root, "/docs", true)?;
+    assert!(report.contains("Metadata only\t\"/docs/file\""));
+    assert!(!report.contains("Journal:") && !report.contains("Keep the cache"));
+    assert_eq!(Cache::live_report(&state)?.delete_notices.len(), 1);
+
+    db.execute(
+        "INSERT INTO pending_deletes VALUES('/docs/file','/docs',0,'id','etag','queued')",
+        [],
+    )?;
+    let report = verify(root, "/docs", false)?;
+    assert!(report.contains("Journal: delete-queued\t\"/docs/file\""));
+    assert!(!report.contains("delete-cancelled"));
+    let status = Cache::live_report(&state)?;
+    assert_eq!(status.deletes.len(), 1);
+    assert_eq!(status.delete_notices.len(), 1);
+    Ok(())
+}
+
+#[test]
 fn verifies_scoped_live_and_unmounted_cache_without_recovery() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let root = tmp.path();
