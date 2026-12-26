@@ -237,6 +237,7 @@ impl Form {
         preferences.append(&pin);
         preferences.append(&note("This pins all files and subfolders now. Pinned files can exceed the cache limit. Existing pins are kept."));
         let no_trash = CheckButton::with_label("Skip Trash in GNOME Files");
+        no_trash.set_active(defaults.no_trash);
         preferences.append(&no_trash);
         preferences.append(&note(
             "Delete Permanently sends synced files to the OneDrive Recycle Bin. Local-only files and new files awaiting upload have no cloud copy to restore. Existing Trash folders take precedence.",
@@ -524,6 +525,7 @@ mod tests {
                 client_id: Some(id.into()),
                 cache_mib: 384,
                 remember: false,
+                no_trash: true,
             }),
         );
         assert!(!form.advanced.is_expanded());
@@ -559,7 +561,9 @@ mod tests {
         let options = form.options().unwrap();
         assert!(!options.login && !form.login.is_sensitive());
         assert!(options.mount && !options.pin);
-        assert_eq!(options.no_trash, Some(false));
+        assert_eq!(options.no_trash, Some(true));
+        form.no_trash.set_active(false);
+        assert_eq!(form.options().unwrap().no_trash, Some(false));
         form.no_trash.set_active(true);
         assert_eq!(form.options().unwrap().no_trash, Some(true));
         form.review(Some("Documents".into())).unwrap();

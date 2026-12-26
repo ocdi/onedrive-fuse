@@ -34,9 +34,11 @@ if you want the panel icon.
 ## General settings
 
 Use the gear in Activity or choose **General settings** in the tray. Set
-the public Microsoft application ID, cache limit per profile and whether
-to remember sign-in. These defaults apply to new profiles created from the
-desktop. Existing profiles and the CLI retain their own settings.
+the public Microsoft application ID, cache limit per profile, whether
+to remember sign-in and **Skip Trash in GNOME Files** (`no_trash`).
+These defaults apply to new profiles created from the desktop. For an
+existing profile, stop the mount and use **Configure profile → Options**
+to change [Trash behavior](../docs/filesystem.md#skip-gnome-trash).
 
 Leave the application ID blank for automatic detection. The wizard checks
 `ONEDRIVE_CLIENT_ID`, then `client_id` in the default profile (`config.toml`).

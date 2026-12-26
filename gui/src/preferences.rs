@@ -18,6 +18,7 @@ pub struct Defaults {
     pub client_id: Option<String>,
     pub cache_mib: u32,
     pub remember: bool,
+    pub no_trash: bool,
 }
 
 impl Default for Defaults {
@@ -26,6 +27,7 @@ impl Default for Defaults {
             client_id: None,
             cache_mib: 1024,
             remember: true,
+            no_trash: false,
         }
     }
 }
@@ -198,6 +200,16 @@ impl Preferences {
         let remember = gtk::CheckButton::with_label("Remember sign-in in the desktop keyring");
         remember.set_active(self.saved.remember);
         body.append(&remember);
+        let no_trash = gtk::CheckButton::with_label("Skip Trash in GNOME Files");
+        no_trash.set_active(self.saved.no_trash);
+        body.append(&no_trash);
+        let warning = label(
+            "Synced files go to the OneDrive Recycle Bin. Deleting local-only files or new files awaiting upload is permanent. Existing Trash folders take precedence.",
+            "dim-label",
+        );
+        warning.set_wrap(true);
+        warning.set_max_width_chars(48);
+        body.append(&warning);
         let error = label("", "error");
         error.set_visible(false);
         error.set_wrap(true);
@@ -214,6 +226,7 @@ impl Preferences {
                     client_id: (!id.is_empty()).then_some(id),
                     cache_mib: cache.value() as u32,
                     remember: remember.is_active(),
+                    no_trash: no_trash.is_active(),
                 };
                 dialog.set_sensitive(false);
                 dialog.set_deletable(false);
@@ -262,6 +275,7 @@ mod tests {
         let automatic = prefs.defaults();
         assert_eq!(automatic.client_id.as_deref(), Some(PERSONAL));
         assert!(automatic.remember);
+        assert!(!automatic.no_trash);
         assert_eq!(automatic.cache_mib, 1024);
         assert!(!prefs.path.exists());
         assert_eq!(
@@ -275,12 +289,14 @@ mod tests {
             client_id: Some(WORK.into()),
             cache_mib: 512,
             remember: false,
+            no_trash: true,
         };
         prefs.save(&custom)?;
         assert_eq!(prefs.path.metadata()?.permissions().mode() & 0o777, 0o600);
         let edited = Preferences::load(root, Some(PERSONAL.into()))?;
         assert_eq!(edited.defaults().client_id.as_deref(), Some(WORK));
         assert!(!edited.defaults().remember);
+        assert!(edited.defaults().no_trash);
         assert_eq!(edited.defaults().cache_mib, 512);
         assert!(prefs.save(&custom).is_err());
         edited.save(&Defaults::default())?;
