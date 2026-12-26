@@ -6,6 +6,22 @@ use std::net::{TcpListener, TcpStream};
 
 const RENEWED: &str = r#"{"access_token":"new","refresh_token":"rotated","expires_in":3600}"#;
 
+// Redirect only the mock upload worker, after URL validation and authorization.
+thread_local! {
+    static LOOPBACK: std::cell::Cell<Option<std::net::SocketAddr>> = const { std::cell::Cell::new(None) };
+}
+
+pub(super) fn route(builder: RequestBuilder) -> Result<RequestBuilder> {
+    let Some(addr) = LOOPBACK.get() else {
+        return Ok(builder);
+    };
+    let (client, request) = builder.build_split();
+    let mut request = request?;
+    let url = request.url_mut();
+    *url = Url::parse(&format!("http://{addr}{}", url.path()))?;
+    Ok(RequestBuilder::from_parts(client, request))
+}
+
 fn setup() -> Result<(TcpListener, Client, Mutex<Auth>)> {
     let server = TcpListener::bind("127.0.0.1:0")?;
     let http = Client::builder()
@@ -123,6 +139,126 @@ fn reply(mut stream: TcpStream, code: u16, body: &str) -> Result<()> {
         "HTTP/1.1 {code} Test\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
         body.len()
     )?;
+    Ok(())
+}
+
+#[test]
+fn final_put_checks_destination_after_throttle_renewal_and_before_multipart_commit() -> Result<()> {
+    for status in [429, 401, 404, 403] {
+        let (server, http, auth) = setup()?;
+        let addr = server.local_addr()?;
+        let base = format!("{GRAPH}/drives/test");
+        let graph = Graph {
+            http,
+            auth: Arc::new(auth),
+            health: Arc::default(),
+            sharepoint: Arc::default(),
+            shared_writes: false,
+            owner: None,
+            drive_id: "test".into(),
+            library_user: None,
+            drive_web_url: None,
+            recycle_bin: None,
+            folder_web_url: None,
+            root: format!("{base}/root"),
+            base,
+            sessions: None,
+            move_parents: Default::default(),
+            quota: Mutex::new((Instant::now(), None)),
+        };
+        let row = json!({"id":"abc","eTag":"original","size":3,"file":{},
+            "lastModifiedDateTime":"2026-01-01T00:00:00Z"});
+        let tmp = tempfile::tempdir()?;
+        let cache = crate::cache::Cache::open(&tmp.path().join("state"), 0)?;
+        cache.bind(&graph)?;
+        let multipart = matches!(status, 404 | 403);
+        let bytes = vec![42; if multipart { CHUNK + 1 } else { 7 }];
+        cache
+            .acquire(&graph, "/file", Some(&item(&row)?), true, true)?
+            .write_all(&bytes)?;
+        std::thread::scope(|s| -> Result<()> {
+            let result = s.spawn(|| {
+                LOOPBACK.set(Some(addr));
+                cache.upload(&graph, "/file")
+            });
+            let get = "GET /v1.0/drives/test/root:/file";
+            reply(receive(&server, get, Some("old"))?, 200, &row.to_string())?;
+            let create = receive(
+                &server,
+                "POST /v1.0/drives/test/items/abc/createUploadSession",
+                Some("old"),
+            )?;
+            let (suffix, bearer) = if status == 429 {
+                ("?sig=test", None)
+            } else {
+                ("", Some("old"))
+            };
+            reply(
+                create,
+                200,
+                &json!({"uploadUrl":format!("{GRAPH}/session{suffix}")}).to_string(),
+            )?;
+            let put = receive(&server, "PUT /v1.0/session", bearer)?;
+            if multipart {
+                reply(
+                    put,
+                    202,
+                    &json!({"nextExpectedRanges":[format!("{CHUNK}-")]}).to_string(),
+                )?;
+                reply(receive(&server, get, Some("old"))?, status, "{}")?;
+            } else {
+                if status == 401 {
+                    reply(put, 401, "")?;
+                    reply(receive(&server, "POST /token", None)?, 200, RENEWED)?;
+                } else {
+                    write!(
+                        &put,
+                        "HTTP/1.1 429 Test\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    )?;
+                    drop(put);
+                }
+                let token = if status == 401 { "new" } else { "old" };
+                let mut changed = row.clone();
+                changed["eTag"] = json!("competing");
+                reply(
+                    receive(&server, get, Some(token))?,
+                    200,
+                    &changed.to_string(),
+                )?;
+            }
+            let err = result
+                .join()
+                .unwrap()
+                .err()
+                .context("Unexpected upload success")?;
+            let expected = if status == 403 {
+                libc::EACCES
+            } else {
+                libc::ESTALE
+            };
+            assert_eq!(
+                err.downcast_ref::<io::Error>()
+                    .and_then(io::Error::raw_os_error),
+                Some(expected),
+                "{err:#}"
+            );
+            server.set_nonblocking(true)?;
+            assert_eq!(
+                server.accept().unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+            Ok(())
+        })?;
+        let entries = cache.pending()?;
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            entries[0].state,
+            if status == 403 { "pending" } else { "conflict" }
+        );
+        let saved = tmp.path().join("rescued");
+        cache.rescue("/file", &saved)?;
+        assert_eq!(std::fs::read(saved)?, bytes);
+    }
     Ok(())
 }
 

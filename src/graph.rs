@@ -679,13 +679,35 @@ fn expected_absence(operation: &str, status: StatusCode, body: &Value) -> bool {
         && body["error"]["code"] == "itemNotFound"
 }
 
+#[derive(Debug)]
+struct CommitCheckFailed;
+
+impl std::fmt::Display for CommitCheckFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Could not verify upload destination before retry")
+    }
+}
+
+#[cfg(test)]
 fn send(
+    operation: &'static str,
+    request: RequestBuilder,
+    authorize: impl FnMut(
+        RequestBuilder,
+        Option<Duration>,
+    ) -> Result<(RequestBuilder, Option<Duration>)>,
+) -> Result<Response> {
+    send_checked(operation, request, authorize, || Ok(()))
+}
+
+fn send_checked(
     operation: &'static str,
     mut request: RequestBuilder,
     mut authorize: impl FnMut(
         RequestBuilder,
         Option<Duration>,
     ) -> Result<(RequestBuilder, Option<Duration>)>,
+    before_replay: impl Fn() -> Result<()>,
 ) -> Result<Response> {
     event!("graph operation={operation} started");
     let start = Instant::now();
@@ -701,6 +723,13 @@ fn send(
         // and preconditions, but never carry a second or expired bearer.
         let next = request.try_clone();
         let (authorized, issued) = authorize(request, rejected.take())?;
+        // A wait or token renewal can outlive the destination precondition.
+        // Run after authorization releases its locks: verification uses Graph.
+        if attempt > 0 || retried_auth {
+            before_replay()?;
+        }
+        #[cfg(test)]
+        let authorized = renewal_tests::route(authorized)?;
         let result = authorized.send().map_err(reqwest::Error::without_url);
         activity::network(result.is_ok());
         // An explicit 401 means the server refused the request. Never infer
@@ -977,11 +1006,43 @@ impl Graph {
     }
 
     fn send(&self, operation: &'static str, request: RequestBuilder) -> Result<Response> {
+        self.send_checked(operation, request, || Ok(()))
+    }
+
+    fn send_checked(
+        &self,
+        operation: &'static str,
+        request: RequestBuilder,
+        before_replay: impl Fn() -> Result<()>,
+    ) -> Result<Response> {
         self.health.graph.track(|| {
-            send(operation, request, |request, rejected| {
-                self.auth.lock().authorize(&self.http, request, rejected)
-            })
+            send_checked(
+                operation,
+                request,
+                |request, rejected| self.auth.lock().authorize(&self.http, request, rejected),
+                before_replay,
+            )
         })
+    }
+
+    fn check_commit(&self, path: &str, version: Option<&Version>) -> Result<()> {
+        if let Some(binding) = &self.owner {
+            binding.verify(self)?;
+        }
+        if let Some(version) = version
+            && let Err(e) = self.checked_file(path, version)
+        {
+            // Only absence at the expected path is a conflict. A missing
+            // upload session or shortcut has its own recovery semantics.
+            if e.downcast_ref::<io::Error>()
+                .and_then(io::Error::raw_os_error)
+                == Some(libc::ENOENT)
+            {
+                return Err(error(libc::ESTALE));
+            }
+            return Err(e);
+        }
+        Ok(())
     }
 
     fn get(&self, operation: &'static str, url: &str) -> Result<Value> {
@@ -1554,7 +1615,7 @@ impl Drive for Graph {
                 .header("Content-Type", "application/octet-stream")
                 .body(Vec::new());
             let row = self
-                .send("upload_empty", put)?
+                .send_checked("upload_empty", put, || self.check_commit(path, version))?
                 .json()
                 .map_err(reqwest::Error::without_url)?;
             let saved = self.upload_result(&row, name, version)?;
@@ -1624,21 +1685,31 @@ impl Drive for Graph {
             // Graph accepts If-Match at session creation. Recheck before
             // sending a committing chunk after a multi-part transfer.
             if end == size && (offset > 0 || failures > 0) {
-                if let Some(binding) = &self.owner {
-                    binding.verify(self)?;
-                }
-                if let Some(version) = version {
-                    self.checked_file(path, version)?;
-                }
+                self.check_commit(path, version)?;
             }
-            let result = self.transfer("upload_chunk", Method::PUT, &url, |r| {
-                r.body(bytes).header(
-                    "Content-Range",
-                    format!("bytes {offset}-{}/{size}", end - 1),
-                )
-            });
+            let result = self.transfer_checked(
+                "upload_chunk",
+                Method::PUT,
+                &url,
+                |r| {
+                    r.body(bytes).header(
+                        "Content-Range",
+                        format!("bytes {offset}-{}/{size}", end - 1),
+                    )
+                },
+                || {
+                    if end == size {
+                        self.check_commit(path, version)
+                            .context(CommitCheckFailed)?;
+                    }
+                    Ok(())
+                },
+            );
             let response = match result {
                 Ok(response) => response,
+                // A failed lookup did not send a PUT. Do not probe or retry
+                // the upload session as if its response had been lost.
+                Err(e) if e.is::<CommitCheckFailed>() => return Err(e),
                 Err(e)
                     if failures < 3
                         && (e.is::<reqwest::Error>()

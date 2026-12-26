@@ -1,6 +1,6 @@
 //! Graph can return a signed link, a Graph URL, or a SharePoint URL that
 //! requires a separate Entra access token. Never forward tokens on redirects.
-use super::{Auth, Graph, boottime, graph_url, renew_token, send, target::sharepoint_host};
+use super::{Auth, Graph, boottime, graph_url, renew_token, send_checked, target::sharepoint_host};
 use anyhow::{Context, Result, ensure};
 use reqwest::{
     Method,
@@ -65,16 +65,32 @@ impl Graph {
         raw: &str,
         prepare: impl FnOnce(RequestBuilder) -> RequestBuilder,
     ) -> Result<Response> {
+        self.transfer_checked(operation, method, raw, prepare, || Ok(()))
+    }
+
+    pub(super) fn transfer_checked(
+        &self,
+        operation: &'static str,
+        method: Method,
+        raw: &str,
+        prepare: impl FnOnce(RequestBuilder) -> RequestBuilder,
+        before_replay: impl Fn() -> Result<()>,
+    ) -> Result<Response> {
         let url = Url::parse(raw).context("Invalid Microsoft file transfer URL")?;
         let target = audience(&url, self.sharepoint.lock().as_ref())?;
         let request = prepare(self.http.request(method, url));
         match target {
-            Audience::Anonymous => send(operation, request, |r, _| Ok((r, None))),
-            Audience::Graph => self.send(operation, request),
+            Audience::Anonymous => {
+                send_checked(operation, request, |r, _| Ok((r, None)), before_replay)
+            }
+            Audience::Graph => self.send_checked(operation, request, before_replay),
             Audience::SharePoint => self.health.sharepoint.track(|| {
-                send(operation, request, |r, rejected| {
-                    self.authorize_sharepoint(r, rejected)
-                })
+                send_checked(
+                    operation,
+                    request,
+                    |r, rejected| self.authorize_sharepoint(r, rejected),
+                    before_replay,
+                )
             }),
         }
     }

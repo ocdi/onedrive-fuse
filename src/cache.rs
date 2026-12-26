@@ -1221,9 +1221,18 @@ mod tests {
         fs::write(drive.0.join("existing"), b"another edit")?;
         let cache = Cache::open(&state, 0)?;
         cache.bind(&drive)?;
+        let entries = cache.pending()?;
+        assert_eq!(entries.len(), 2);
+        assert!(entries.iter().all(|entry| entry.state == "pending"));
         for name in ["new", "existing"] {
             let path = format!("/{name}");
             assert!(cache.upload(&drive, &path).is_err());
+            let entries = cache.pending()?;
+            assert!(
+                entries
+                    .iter()
+                    .any(|entry| entry.path == path && entry.state == "conflict")
+            );
             cache.evict()?;
             let saved = tmp.path().join(name);
             cache.rescue(&path, &saved)?;
