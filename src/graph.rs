@@ -1428,7 +1428,22 @@ impl Drive for Graph {
             )?
             .header("Content-Type", "application/json")
             .timeout(Duration::from_secs(5));
-        match self.send("socket_io", request) {
+        // Discovery is optional. Leave token renewal and credential writes to
+        // normal Graph requests so shutdown never waits for a refresh here.
+        let response = send_checked(
+            "socket_io",
+            request,
+            |request, _| {
+                let auth = self.auth.try_lock().context("Authorization in progress")?;
+                ensure!(
+                    !renew_token(auth.issued, auth.tokens.expires_in, None, boottime()),
+                    "Waiting for token renewal"
+                );
+                Ok((request.bearer_auth(&auth.tokens.access_token), None))
+            },
+            || Ok(()),
+        );
+        match response {
             Ok(response) => {
                 let row = response.json().map_err(reqwest::Error::without_url)?;
                 Ok(Some(text(&row, "notificationUrl")?.into()))

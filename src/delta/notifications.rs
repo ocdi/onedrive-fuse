@@ -56,14 +56,32 @@ impl Wake {
     }
 }
 
-pub(super) fn start(drive: Arc<dyn Drive>, wake: Arc<Wake>) -> Option<JoinHandle<()>> {
+pub(super) struct Listener {
+    worker: JoinHandle<()>,
+    done: std::sync::mpsc::Receiver<()>,
+}
+
+impl Listener {
+    pub(super) fn finish(self) {
+        // A blocking discovery GET can outlive the mount by up to its five
+        // second timeout. It cannot renew credentials or open a socket after stop.
+        if self.done.recv_timeout(Duration::from_secs(1)).is_ok() {
+            let _ = self.worker.join();
+        }
+    }
+}
+
+pub(super) fn start(drive: Arc<dyn Drive>, wake: Arc<Wake>) -> Option<Listener> {
     let signal = wake.clone();
+    let (tx, done) = std::sync::mpsc::channel();
     thread::Builder::new()
         .name("onedrive-notifications".into())
         .spawn(move || {
             listen(&*drive, &signal);
             signal.connection(Connection::Unsupported);
+            let _ = tx.send(());
         })
+        .map(|worker| Listener { worker, done })
         .map_err(|_| wake.connection(Connection::Unsupported))
         .ok()
 }
@@ -300,6 +318,20 @@ mod tests {
             secs(300)
         );
         assert!(wake.report().unwrap().contains("disconnected; polling"));
+    }
+
+    #[test]
+    fn shutdown_does_not_wait_for_stalled_discovery() {
+        let (tx, done) = std::sync::mpsc::channel();
+        let (release, stall) = std::sync::mpsc::channel();
+        let worker = thread::spawn(move || {
+            let _ = stall.recv_timeout(D::from_secs(5));
+            let _ = tx.send(());
+        });
+        let before = now();
+        Listener { worker, done }.finish();
+        release.send(()).unwrap();
+        assert!(now() - before < D::from_secs(2));
     }
 
     #[test]

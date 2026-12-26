@@ -49,7 +49,16 @@ fn collect(
     let mut changes = HashMap::new();
     let mut seen = HashSet::new();
     loop {
-        ensure!(!wake.state.lock().stopping, "Stopping");
+        {
+            let state = wake.state.lock();
+            ensure!(!state.stopping, "Stopping");
+            // Discovery can be throttled while a page is in flight. Discard
+            // the incomplete batch and retry from the last committed cursor.
+            let left = state.throttled_until.saturating_sub(now());
+            if !left.is_zero() {
+                anyhow::bail!(RetryAfter(left));
+            }
+        }
         let page = match fetch(cursor.as_deref()) {
             Err(e)
                 if !reset
@@ -347,6 +356,12 @@ struct State {
 }
 
 impl State {
+    fn resumed(&mut self, boot_elapsed: Duration, awake_elapsed: Duration) -> bool {
+        let resumed = boot_elapsed > awake_elapsed + Duration::from_secs(1);
+        self.pending |= resumed;
+        resumed
+    }
+
     fn schedule(
         &mut self,
         base: Duration,
@@ -456,9 +471,10 @@ impl Wake {
                 .changed
                 .wait_for(&mut state, left.min(Duration::from_secs(5)));
             let t = now();
-            if t - before > started.elapsed() + Duration::from_secs(1) {
-                state.pending = true;
-            } else if timeout.timed_out() && state.throttled_until <= t {
+            if !state.resumed(t - before, started.elapsed())
+                && timeout.timed_out()
+                && state.throttled_until <= t
+            {
                 // Heartbeat wakeups must not move an adaptive deadline into
                 // the next inactivity tier before the scheduled check runs.
                 left = left.saturating_sub(t - before);
@@ -550,8 +566,8 @@ impl Worker {
                         None
                     };
                     if !signal.wait(interval, now(), retry) {
-                        if let Some(thread) = listener {
-                            let _ = thread.join();
+                        if let Some(listener) = listener {
+                            listener.finish();
                         }
                         return;
                     }
@@ -682,6 +698,39 @@ mod tests {
             assert!(polled.unwrap());
             assert!(!worker.join().unwrap());
         });
+    }
+
+    #[test]
+    fn resume_catches_up_without_overriding_throttling() {
+        let secs = Duration::from_secs;
+        let mut state = State {
+            connection: Connection::Connected,
+            ..State::default()
+        };
+        assert!(!state.resumed(secs(5), secs(5)));
+        assert_eq!(state.schedule(secs(30), secs(0), None, secs(5)), secs(895));
+        assert!(state.resumed(secs(120), secs(5)));
+        assert_eq!(state.schedule(secs(30), secs(0), None, secs(125)), secs(0));
+        state.throttled_until = secs(600);
+        assert_eq!(
+            state.schedule(secs(30), secs(0), None, secs(125)),
+            secs(475)
+        );
+    }
+
+    #[test]
+    fn discovery_throttle_stops_a_partial_delta_round() {
+        let wake = Wake::default();
+        let result = collect(
+            |link| {
+                assert_eq!(link, Some("old"));
+                wake.throttle(Duration::from_secs(600));
+                Ok(page("a", None, true))
+            },
+            Some("old".into()),
+            &wake,
+        );
+        assert!(result.err().unwrap().is::<RetryAfter>());
     }
 
     fn page(id: &str, parent: Option<&str>, more: bool) -> DeltaPage {

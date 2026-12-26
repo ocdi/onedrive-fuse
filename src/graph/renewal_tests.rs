@@ -180,6 +180,19 @@ fn upload_fixture() -> Result<(TcpListener, Graph, Value)> {
 }
 
 #[test]
+fn discovery_leaves_expired_token_renewal_to_delta() -> Result<()> {
+    let (server, graph, _) = upload_fixture()?;
+    graph.auth.lock().tokens.expires_in = 0;
+    assert!(graph.notification_url().is_err());
+    server.set_nonblocking(true)?;
+    assert_eq!(
+        server.accept().unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    Ok(())
+}
+
+#[test]
 fn notifications_use_selected_drive_and_existing_token() -> Result<()> {
     for status in [200, 403, 404, 501] {
         let (server, graph, _) = upload_fixture()?;
