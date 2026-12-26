@@ -248,6 +248,8 @@ impl Actions {
                             != Some(libc::ENOENT)
                         {
                             retry.dirs.insert(dir);
+                        } else {
+                            self.cache.deferred_space.lock().remove(&dir);
                         }
                         continue;
                     }
@@ -276,13 +278,15 @@ impl Actions {
                             return Err(e);
                         }
                         Err(e)
-                            if e.downcast_ref::<std::io::Error>()
-                                .and_then(|e| e.raw_os_error())
-                                == Some(libc::ENOSPC) =>
+                            if matches!(
+                                e.downcast_ref::<std::io::Error>()
+                                    .and_then(|e| e.raw_os_error()),
+                                Some(libc::ENOSPC | libc::EDQUOT)
+                            ) =>
                         {
                             self.cache.deferred_space.lock().insert(dir.clone());
                             blocked = true;
-                            if !self.cache.download_room()? {
+                            if super::pin::quota_exhausted(&e) || !self.cache.download_room()? {
                                 return Err(e);
                             }
                             retry.dirs.insert(dir.clone());
