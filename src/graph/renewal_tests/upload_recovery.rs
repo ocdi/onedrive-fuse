@@ -1,0 +1,200 @@
+//! Drive the real upload and journal through ambiguous HTTP outcomes.
+use super::*;
+use crate::cache::Cache;
+use sha1::{Digest, Sha1};
+
+fn destination(server: &TcpListener, row: &Value) -> Result<()> {
+    let get = receive(server, "GET /v1.0/drives/test/root:/file", Some("old"))?;
+    reply(get, 200, &row.to_string())
+}
+
+fn session(server: &TcpListener, name: &str) -> Result<()> {
+    let (post, headers, _) = read_request(
+        server,
+        "POST /v1.0/drives/test/items/abc/createUploadSession",
+        Some("old"),
+    )?;
+    assert!(headers.contains("\r\nif-match: original\r\n"));
+    reply(
+        post,
+        200,
+        &json!({"uploadUrl":format!("{GRAPH}/{name}?sig=test")}).to_string(),
+    )
+}
+
+fn chunk(
+    server: &TcpListener,
+    name: &str,
+    uploaded: &mut Vec<u8>,
+    total: usize,
+) -> Result<TcpStream> {
+    let (put, headers, bytes) = read_request(server, &format!("PUT /v1.0/{name}"), None)?;
+    let start = uploaded.len();
+    let end = (start + CHUNK).min(total);
+    assert_eq!(bytes.len(), end - start);
+    assert!(headers.contains(&format!(
+        "\r\ncontent-range: bytes {start}-{}/{total}\r\n",
+        end - 1
+    )));
+    uploaded.extend(bytes);
+    Ok(put)
+}
+
+fn committed(original: &Value, bytes: &[u8]) -> Value {
+    let mut row = original.clone();
+    row["size"] = json!(bytes.len());
+    row["eTag"] = json!("saved");
+    row["file"]["hashes"]["sha1Hash"] = json!(format!("{:x}", Sha1::digest(bytes)));
+    row
+}
+
+fn run_upload(
+    cache: &Cache,
+    graph: &Graph,
+    server: &TcpListener,
+    respond: impl FnOnce() -> Result<()>,
+) -> Result<Result<Item>> {
+    let addr = server.local_addr()?;
+    std::thread::scope(|s| {
+        let worker = s.spawn(|| {
+            LOOPBACK.set(Some(addr));
+            cache.upload(graph, "/file")
+        });
+        respond()?;
+        let result = worker.join().unwrap();
+        // Even a failed extra PUT or session creation must fail the test.
+        server.set_nonblocking(true)?;
+        assert_eq!(
+            server.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        server.set_nonblocking(false)?;
+        Ok(result)
+    })
+}
+
+#[test]
+fn lost_chunk_response_resumes_at_confirmed_offset_without_duplicate_bytes() -> Result<()> {
+    let (server, graph, row) = upload_fixture()?;
+    let tmp = tempfile::tempdir()?;
+    let cache = Cache::open(&tmp.path().join("state"), 0)?;
+    cache.bind(&graph)?;
+    let mut bytes = vec![42; CHUNK];
+    bytes.extend_from_slice(b"distinct final bytes");
+    cache
+        .acquire(&graph, "/file", Some(&item(&row)?), true, true)?
+        .write_all(&bytes)?;
+    let mut uploaded = Vec::new();
+    let saved = run_upload(&cache, &graph, &server, || {
+        destination(&server, &row)?;
+        session(&server, "first")?;
+        drop(chunk(&server, "first", &mut uploaded, bytes.len())?);
+        let probe = receive(&server, "GET /v1.0/first", None)?;
+        reply(
+            probe,
+            200,
+            &json!({"nextExpectedRanges":[format!("{CHUNK}-")]}).to_string(),
+        )?;
+        destination(&server, &row)?;
+        let put = chunk(&server, "first", &mut uploaded, bytes.len())?;
+        reply(put, 200, &committed(&row, &uploaded).to_string())
+    })??;
+    assert!(uploaded == bytes);
+    assert_eq!(saved.version.unwrap().etag, "saved");
+    assert!(cache.pending()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn vanished_session_after_lost_final_response_rechecks_destination_on_restart() -> Result<()> {
+    enum Outcome {
+        Committed,
+        Expired,
+        CompetingEdit,
+    }
+    use Outcome::*;
+    for outcome in [Committed, Expired, CompetingEdit] {
+        let (server, graph, row) = upload_fixture()?;
+        let tmp = tempfile::tempdir()?;
+        let state = tmp.path().join("state");
+        let cache = Cache::open(&state, 0)?;
+        cache.bind(&graph)?;
+        let bytes = b"acknowledged edit";
+        cache
+            .acquire(&graph, "/file", Some(&item(&row)?), true, true)?
+            .write_all(bytes)?;
+        let mut remote = b"old".to_vec();
+        let mut version = row.clone();
+        let failure = run_upload(&cache, &graph, &server, || {
+            destination(&server, &row)?;
+            session(&server, "first")?;
+            let mut staged = Vec::new();
+            let put = chunk(&server, "first", &mut staged, bytes.len())?;
+            assert_eq!(staged, bytes);
+            match outcome {
+                Committed => {
+                    remote = staged;
+                    version = committed(&row, &remote);
+                }
+                Expired => {}
+                CompetingEdit => {
+                    remote = b"another writer".to_vec();
+                    version = committed(&row, &remote);
+                    version["eTag"] = json!("competing");
+                }
+            }
+            drop(put);
+            reply(receive(&server, "GET /v1.0/first", None)?, 404, "{}")
+        })?;
+        assert_eq!(
+            failure
+                .err()
+                .context("Unconfirmed upload marked successful")?
+                .downcast_ref::<io::Error>()
+                .and_then(io::Error::raw_os_error),
+            Some(libc::ENOENT)
+        );
+        assert_eq!(cache.pending()?[0].state, "pending");
+        drop(cache);
+        let cache = Cache::open(&state, 0)?;
+        cache.bind(&graph)?;
+        let entries = cache.pending()?;
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].state, "pending");
+        let retry = run_upload(&cache, &graph, &server, || {
+            destination(&server, &version)?;
+            if matches!(outcome, Expired) {
+                session(&server, "replacement")?;
+                let mut staged = Vec::new();
+                let put = chunk(&server, "replacement", &mut staged, bytes.len())?;
+                remote = staged;
+                reply(put, 200, &committed(&row, &remote).to_string())?;
+            }
+            Ok(())
+        })?;
+        if matches!(outcome, CompetingEdit) {
+            assert_eq!(remote, b"another writer");
+        } else {
+            assert_eq!(remote, bytes);
+        }
+        if !matches!(outcome, Expired) {
+            assert_eq!(
+                retry
+                    .err()
+                    .context("Changed version was overwritten")?
+                    .downcast_ref::<io::Error>()
+                    .and_then(io::Error::raw_os_error),
+                Some(libc::ESTALE)
+            );
+            assert_eq!(cache.pending()?[0].state, "conflict");
+            let rescued = tmp.path().join("rescued");
+            cache.rescue("/file", &rescued)?;
+            assert_eq!(std::fs::read(rescued)?, bytes);
+            assert!(cache.pending()?.is_empty());
+        } else {
+            assert_eq!(retry?.version.unwrap().etag, "saved");
+            assert!(cache.pending()?.is_empty());
+        }
+    }
+    Ok(())
+}

@@ -4,6 +4,8 @@ use rustix::event::{PollFd, PollFlags, poll};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 
+mod upload_recovery;
+
 const RENEWED: &str = r#"{"access_token":"new","refresh_token":"rotated","expires_in":3600}"#;
 
 // Redirect only the mock upload worker, after URL validation and authorization.
@@ -45,6 +47,14 @@ fn setup() -> Result<(TcpListener, Client, Mutex<Auth>)> {
 }
 
 fn receive(server: &TcpListener, method_path: &str, token: Option<&str>) -> Result<TcpStream> {
+    Ok(read_request(server, method_path, token)?.0)
+}
+
+fn read_request(
+    server: &TcpListener,
+    method_path: &str,
+    token: Option<&str>,
+) -> Result<(TcpStream, String, Vec<u8>)> {
     let mut fds = [PollFd::new(server, PollFlags::IN)];
     ensure!(
         poll(&mut fds, Some(&Duration::from_secs(5).try_into()?))? == 1,
@@ -88,7 +98,7 @@ fn receive(server: &TcpListener, method_path: &str, token: Option<&str>) -> Resu
         assert_eq!(headers.matches("if-match:").count(), 1);
         assert!(headers.contains("\r\nif-match: \"c:contents,1\"\r\n"));
     }
-    Ok(stream)
+    Ok((stream, headers, body))
 }
 
 #[test]
@@ -142,33 +152,38 @@ fn reply(mut stream: TcpStream, code: u16, body: &str) -> Result<()> {
     Ok(())
 }
 
+fn upload_fixture() -> Result<(TcpListener, Graph, Value)> {
+    let (server, http, auth) = setup()?;
+    let base = format!("{GRAPH}/drives/test");
+    let graph = Graph {
+        http,
+        auth: Arc::new(auth),
+        health: Arc::default(),
+        sharepoint: Arc::default(),
+        shared_writes: false,
+        owner: None,
+        drive_id: "test".into(),
+        work_drive: false,
+        library_user: None,
+        drive_web_url: None,
+        recycle_bin: None,
+        folder_web_url: None,
+        root: format!("{base}/root"),
+        base,
+        sessions: None,
+        move_parents: Default::default(),
+        quota: Mutex::new((Instant::now(), None)),
+    };
+    let row = json!({"id":"abc","eTag":"original","size":3,"file":{},
+            "lastModifiedDateTime":"2026-01-01T00:00:00Z"});
+    Ok((server, graph, row))
+}
+
 #[test]
 fn final_put_checks_destination_after_throttle_renewal_and_before_multipart_commit() -> Result<()> {
     for status in [429, 401, 404, 403] {
-        let (server, http, auth) = setup()?;
+        let (server, graph, row) = upload_fixture()?;
         let addr = server.local_addr()?;
-        let base = format!("{GRAPH}/drives/test");
-        let graph = Graph {
-            http,
-            auth: Arc::new(auth),
-            health: Arc::default(),
-            sharepoint: Arc::default(),
-            shared_writes: false,
-            owner: None,
-            drive_id: "test".into(),
-            work_drive: false,
-            library_user: None,
-            drive_web_url: None,
-            recycle_bin: None,
-            folder_web_url: None,
-            root: format!("{base}/root"),
-            base,
-            sessions: None,
-            move_parents: Default::default(),
-            quota: Mutex::new((Instant::now(), None)),
-        };
-        let row = json!({"id":"abc","eTag":"original","size":3,"file":{},
-            "lastModifiedDateTime":"2026-01-01T00:00:00Z"});
         let tmp = tempfile::tempdir()?;
         let cache = crate::cache::Cache::open(&tmp.path().join("state"), 0)?;
         cache.bind(&graph)?;
