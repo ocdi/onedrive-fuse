@@ -105,17 +105,25 @@ fn confirm_message(
     writeln!(output, "Invitation message: {message:?}")?;
     writeln!(output, "{}", grant.confirmation(path, folder))?;
     let phrase = format!("send {:06}", code % 1_000_000);
-    Ok(prompt(
+    let answer = prompt(
         input,
         output,
         &format!("Type '{phrase}' to confirm, or Enter to cancel: "),
-    )? == phrase)
+    )?;
+    ensure!(
+        answer.is_empty() || answer == phrase,
+        "Confirmation did not match. No invitation sent."
+    );
+    Ok(!answer.is_empty())
 }
 
-// The mount displays identity first, then role and expiry. A separator
-// inside a name can only shorten the prefix, making this check stricter.
-fn displayed_identity(description: &str) -> &str {
-    description.split(" · ").next().unwrap_or_default().trim()
+fn identity_key(name: &str) -> String {
+    use caseless::Caseless;
+    use icu_properties::{CodePointSetData, props::DefaultIgnorableCodePoint};
+    use unicode_normalization::UnicodeNormalization;
+    let invisible = CodePointSetData::new::<DefaultIgnorableCodePoint>();
+    let visible: String = name.chars().filter(|&c| !invisible.contains(c)).collect();
+    visible.trim().nfd().default_case_fold().nfd().collect()
 }
 
 fn review_direct(
@@ -128,11 +136,37 @@ fn review_direct(
     let ticket = access
         .ticket
         .context("Changing access requires a writable mount.")?;
-    let mut options = Vec::new();
+    // Count all visible people before filtering by role, including owners.
+    let mut counts = std::collections::HashMap::new();
+    let mut candidates = Vec::new();
     for (index, p) in access.permissions.iter().enumerate() {
-        if p.section == Section::People && role.allowed(p.can_edit) {
+        if p.section != Section::People {
+            continue;
+        }
+        let names = match p.associated_identities.as_slice() {
+            // Older mounts only send a description. Fail closed if a
+            // separator inside the name makes two prefixes identical.
+            [] => vec![p.description.split(" · ").next().unwrap_or_default()],
+            names => names.iter().map(String::as_str).collect(),
+        };
+        for name in &names {
+            let key = identity_key(name);
+            *counts.entry(key.clone()).or_insert(0usize) += 1;
+            if names.len() == 1 && role.allowed(p.can_edit) {
+                candidates.push((index, key));
+            }
+        }
+    }
+    let mut options = Vec::new();
+    for (index, key) in candidates {
+        if !key.is_empty() && counts[&key] == 1 {
             options.push(index);
-            writeln!(output, "{}. {}", options.len(), p.description)?;
+            writeln!(
+                output,
+                "{}. {:?}",
+                options.len(),
+                access.permissions[index].description
+            )?;
         }
     }
     ensure!(
@@ -155,27 +189,12 @@ fn review_direct(
         .and_then(|i| options.get(i))
         .context("Invalid choice")?;
     let person = &access.permissions[index].description;
-    let identity = displayed_identity(person);
-    ensure!(
-        !identity.is_empty()
-            && access
-                .permissions
-                .iter()
-                .filter(|p| p.section == Section::People
-                    && caseless::canonical_caseless_match_str(
-                        displayed_identity(&p.description),
-                        identity
-                    ))
-                .count()
-                == 1,
-        "Cannot uniquely identify this person. Check access in OneDrive."
-    );
     let action = match role {
         Direct::Edit => "Allow editing",
         Direct::View => "Change to view only",
         Direct::Remove => "Remove direct access",
     };
-    writeln!(output, "{path:?}\n{person}")?;
+    writeln!(output, "{path:?}\n{person:?}")?;
     if access.folder {
         writeln!(
             output,
@@ -488,6 +507,9 @@ mod tests {
         unicode.permissions[1].description = "JOSÉ · Can edit".into();
         unicode.permissions[3].description = "Jose\u{301} · Can view".into();
         assert!(review(unicode, "1\ny\n").is_err());
+        let mut invisible = access();
+        invisible.permissions[1].description = "Le\u{200b}e · Can edit".into();
+        assert!(review(invisible, "1\ny\n").is_err());
         let mut none = access();
         none.permissions.pop();
         assert!(review(none, "1\ny\n").is_err());
@@ -495,12 +517,51 @@ mod tests {
     }
 
     #[test]
+    fn only_unique_people_are_numbered_and_names_can_contain_separators() -> Result<()> {
+        let mut list = access();
+        list.permissions.push(list.permissions[1].clone());
+        let mut output = Vec::new();
+        let request = review_direct(
+            "/docs",
+            Direct::Remove,
+            list,
+            &mut &b"1\nyes\n"[..],
+            &mut output,
+        )?;
+        assert!(matches!(
+            request,
+            Some(Request::ChangeRole { index: 3, .. })
+        ));
+        assert!(!String::from_utf8(output)?.contains("Sam"));
+        let mut list = access();
+        for (index, name, role) in [
+            (1, "Sam · Sales <a@example.org>", "Can edit"),
+            (3, "Sam · Engineering <b@example.org>", "Can view"),
+        ] {
+            list.permissions[index].associated_identities = vec![name.into()];
+            list.permissions[index].description = format!("{name} · {role}");
+        }
+        let request = review_direct(
+            "/docs",
+            Direct::Remove,
+            list,
+            &mut &b"2\nyes\n"[..],
+            &mut Vec::new(),
+        )?;
+        assert!(matches!(
+            request,
+            Some(Request::ChangeRole { index: 3, .. })
+        ));
+        Ok(())
+    }
+
+    #[test]
     fn pasted_lines_cannot_confirm_an_invitation_with_yes() -> Result<()> {
         for (answer, expected) in [
-            ("yes", false),
-            ("", false),
-            ("send 000001", false),
-            ("send 000042", true),
+            ("yes", None),
+            ("", Some(false)),
+            ("send 000001", None),
+            ("send 000042", Some(true)),
         ] {
             let text = format!("test@example.org\nPlease review\n{answer}\n");
             let mut input = text.as_bytes();
@@ -508,7 +569,7 @@ mod tests {
             let grant = invite(&mut input, &mut output, false, true, true)?;
             grant.validate(false)?;
             assert_eq!(
-                confirm_message(&mut input, &mut output, &grant, "/docs", true, 42)?,
+                confirm_message(&mut input, &mut output, &grant, "/docs", true, 42).ok(),
                 expected
             );
             let review = String::from_utf8(output)?;

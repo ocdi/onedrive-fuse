@@ -1362,6 +1362,7 @@ dependencies = [
  "fuser",
  "getrandom 0.4.4",
  "httparse",
+ "icu_properties",
  "ignore",
  "keyring",
  "libc",
@@ -1377,6 +1378,7 @@ dependencies = [
  "sha2",
  "tempfile",
  "toml",
+ "unicode-normalization",
  "url",
 ]
 

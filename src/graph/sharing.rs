@@ -270,7 +270,7 @@ fn classify(row: &Value, work: bool, owner_url: Option<&str>) -> Permission {
         principal,
         can_edit,
         section,
-        associated_identities: if section == Section::Links {
+        associated_identities: if matches!(section, Section::Links | Section::People) {
             identities
         } else {
             Vec::new()
@@ -648,6 +648,7 @@ mod tests {
         row["roles"] = json!(["write"]);
         let p = permission(&row, true);
         assert_eq!(p.can_edit, Some(true));
+        assert_eq!(p.associated_identities, ["Sam"]);
         assert!(!p.removable);
         for (field, value) in [
             ("roles", json!(["owner"])),
