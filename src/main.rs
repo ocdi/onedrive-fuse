@@ -121,6 +121,9 @@ enum Command {
         /// Include matching, partial and online-only files in the output.
         #[arg(long)]
         details: bool,
+        /// Select the saved login used by an overridden mount mode. Verification always requests read access.
+        #[arg(long, value_parser = ["read", "write"])]
+        credential_slot: Option<String>,
         #[command(flatten)]
         source: Source,
     },
@@ -385,6 +388,10 @@ fn main() -> Result<()> {
         return Ok(());
     }
     let use_log = matches!(cli.command, Command::Mount { .. } | Command::Sync(_));
+    ensure!(
+        !matches!(cli.command, Command::Verify { .. }) || cli.log_file.is_none(),
+        "Verification does not accept --log-file. Use --verbose for diagnostics on stderr."
+    );
     onedrive_fuse::logging::init(
         cli.verbose || (use_log && settings.verbose),
         cli.log_file
@@ -395,6 +402,7 @@ fn main() -> Result<()> {
     if let Command::Verify {
         path,
         details,
+        credential_slot,
         source,
     } = cli.command
     {
@@ -402,7 +410,9 @@ fn main() -> Result<()> {
             .canonicalize()
             .context("No state for this profile. Mount it first.")?;
         let prompt = SignIn::Verify {
-            writable_profile: settings.mode != Mode::ReadOnly,
+            writable_profile: credential_slot
+                .as_deref()
+                .map_or(settings.mode != Mode::ReadOnly, |slot| slot == "write"),
             interactive: !source.non_interactive,
         };
         Cache::verification_signals()?;

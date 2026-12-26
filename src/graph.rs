@@ -949,11 +949,19 @@ impl Graph {
     ) -> Result<Self> {
         validate_settings(&client_id, tenant, folder)?;
         target.validate(tenant)?;
+        let sign_in = interactive.into();
+        // Verification only reads metadata. Avoid the long file-transfer
+        // timeout on each attempt when a listing stalls.
+        let timeout = if matches!(sign_in, SignIn::Verify { .. }) {
+            30
+        } else {
+            600
+        };
         let http = Client::builder()
             .https_only(true)
             .redirect(Policy::none())
             .connect_timeout(Duration::from_secs(15))
-            .timeout(Duration::from_secs(600))
+            .timeout(Duration::from_secs(timeout))
             .build()?;
         let auth = Auth::login(
             &http,
@@ -966,7 +974,7 @@ impl Graph {
                     .map(|state| Credential::new(state, slot))
                     .transpose()
             },
-            interactive.into(),
+            sign_in,
         )?;
         let sessions = Sessions::open(remember_in.filter(|_| write && auth.credential.is_some()))
             .context(Issue::Keyring)?;

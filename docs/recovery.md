@@ -28,6 +28,9 @@ relative to that folder. The command works mounted or unmounted and needs
 an online connection. It requests read access, can reuse a saved sign-in,
 and keeps renewed tokens in memory. It does not sync, rescue, repair,
 download file contents or change cache eviction priority.
+If the mount overrode the profile mode, use `--credential-slot write`
+for a saved `--write` login or `--credential-slot read` for `--read-only`.
+Use `--verbose` for diagnostics on stderr; verification rejects `--log-file`.
 
 Folders are recursive. Start small: `verify /` lists the entire selected
 tree, one folder at a time, and can read every complete cached file from

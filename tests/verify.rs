@@ -67,6 +67,10 @@ fn verifies_scoped_live_and_unmounted_cache_without_recovery() -> Result<()> {
     assert!(report.contains("Ranges only\t\"/Docs/movie\""));
     assert!(report.contains("Online only\t\"/Docs/online\""));
     assert!(!report.contains("Docs2"));
+    db.execute("INSERT INTO ranges(path,id,etag,start,size,blob,touched)
+        SELECT path,id,'older',900000,32,'old-range',touched FROM ranges WHERE path='/Docs/movie' LIMIT 1", [])?;
+    assert!(verify(root, "/Docs/movie", false)?.contains("Version changed\t\"/Docs/movie\""));
+    db.execute("DELETE FROM ranges WHERE blob='old-range'", [])?;
     fs::remove_file(drive.0.join("Docs/movie"))?;
     fs::create_dir(drive.0.join("Docs/movie"))?;
     assert!(verify(root, "/Docs/movie", false)?.contains("Version changed\t\"/Docs/movie\""));
@@ -137,6 +141,32 @@ fn stopped_snapshot_reads_uncheckpointed_writes_without_creating_sidecars() -> R
     let before = directory_contents(&state)?;
     assert!(verify(root, "/saved", false)?.contains("Pending edits"));
     assert_eq!(before, directory_contents(&state)?);
+    Ok(())
+}
+
+#[test]
+fn verification_rejects_log_file_before_opening_it() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let log = tmp.path().join("log");
+    let output = Command::new(env!("CARGO_BIN_EXE_onedrive-fuse"))
+        .env("HOME", tmp.path())
+        .env("XDG_CONFIG_HOME", tmp.path())
+        .args(["verify", "/", "--log-file"])
+        .arg(&log)
+        .output()?;
+    assert!(!output.status.success() && !log.exists());
+    assert!(String::from_utf8(output.stderr)?.contains("does not accept --log-file"));
+    fs::write(&log, b"keep me")?;
+    for slot in ["read", "write"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_onedrive-fuse"))
+            .env("HOME", tmp.path())
+            .env("XDG_CONFIG_HOME", tmp.path())
+            .args(["verify", "/", "--credential-slot", slot, "--log-file"])
+            .arg(&log)
+            .output()?;
+        assert!(String::from_utf8(output.stderr)?.contains("does not accept --log-file"));
+        assert_eq!(fs::read(&log)?, b"keep me");
+    }
     Ok(())
 }
 

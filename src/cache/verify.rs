@@ -591,7 +591,7 @@ impl Snapshot {
                     None if snapshot.pinned(&absolute) => Status::Incomplete,
                     None => match snapshot.ranges.get(&key) {
                         Some(versions)
-                            if item.version.as_ref().is_some_and(|v| versions.contains(v)) =>
+                            if versions.len() == 1 && item.version.as_ref() == versions.first() =>
                         {
                             Status::Partial
                         }
