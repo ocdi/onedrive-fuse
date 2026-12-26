@@ -107,6 +107,12 @@ and keeps `common` for the saved sign-in.
   arrow during transfers, amber for offline or unsynced items, and a red
   warning for conflicts, interrupted edits or unreadable status. A green
   check describes the local mount; it does not certify cloud availability.
+- **Sign-in required** and **Check keyring** show a red warning. **Sign-in
+  refresh delayed** shows amber for a temporary problem. Click the desktop
+  notification to open Activity and see [recovery steps](../docs/diagnostics.md#authentication-warnings)
+  for the affected profile. You get one notification while the same warning
+  persists, including during repeated login service attempts. The tray
+  withdraws it when the warning clears. Opening Activity leaves mounts running.
 - **Open folder** opens a mounted directory in the default file manager.
 - **View online** opens the profile’s last connected folder or library in
   your default browser, even when stopped. If the client hasn’t saved a

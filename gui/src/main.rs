@@ -1,3 +1,6 @@
+mod auth;
+#[path = "../../src/auth_status.rs"]
+mod auth_status;
 mod commands;
 #[path = "../../src/conflict_protocol.rs"]
 mod conflict_protocol;

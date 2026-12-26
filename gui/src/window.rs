@@ -91,6 +91,12 @@ fn profile_row(p: &Profile, state: &Snapshot, events: &Sender, delta: &Label) ->
     caption.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
     caption.set_tooltip_text(Some(&details));
     body.append(&caption);
+    if let Some(issue) = p.auth_issue() {
+        let warning = label(issue.advice(p), "warning");
+        warning.set_wrap(true);
+        warning.set_max_width_chars(60);
+        body.append(&warning);
+    }
     if let Some(live) = &p.live {
         body.append(&label(
             &format!(
@@ -299,6 +305,7 @@ impl View {
 pub fn run(app: &gtk::Application, show: bool) {
     let (events, rx) = async_channel::unbounded();
     crate::conflicts::register(app, &events);
+    crate::auth::register(app, &events);
     let mut view = View::new(app, &events);
     let window = view.window.clone();
 
@@ -351,6 +358,7 @@ pub fn run(app: &gtk::Application, show: bool) {
                     }
                     initialized = true;
                     crate::conflicts::notify(&app, &current, &state);
+                    crate::auth::notify(&app, &current, &state);
                     current = state;
                     if let Some(tray) = &handle {
                         tray.update(|i| i.snapshot = current.clone());

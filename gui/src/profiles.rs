@@ -1,5 +1,6 @@
 //! Observe the existing CLI without taking the mount lock, signing in, or
 //! running cache recovery. All filesystem and socket I/O runs off the UI thread.
+use crate::auth_status::{self, Issue};
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use rustix::{fs::OFlags, net::sockopt::socket_peercred, process::getuid};
@@ -57,13 +58,22 @@ impl Snapshot {
     }
 
     pub fn summary(&self) -> String {
+        let status = self.status();
+        if let Some(issue) = self
+            .profiles
+            .iter()
+            .filter_map(Profile::auth_issue)
+            .find(|i| *i != Issue::Temporary || status != Status::Error)
+        {
+            return issue.title().into();
+        }
         let active = self
             .profiles
             .iter()
             .filter(|p| p.live.is_some())
             .count()
             .max(self.folders.len());
-        match self.status() {
+        match status {
             Status::Stopped if self.profiles.is_empty() => "No profiles yet".into(),
             Status::Stopped => "No active mounts".into(),
             Status::Idle if active == 1 => "1 active mount".into(),
@@ -90,6 +100,7 @@ pub struct Profile {
     pub web_url: Option<String>,
     pub state: Option<PathBuf>,
     pub live: Option<Activity>,
+    pub startup_issue: Option<Issue>,
     pub unsynced: i64,
     pub conflicts: i64,
     pub shared_recovery: usize,
@@ -97,6 +108,10 @@ pub struct Profile {
 }
 
 impl Profile {
+    pub fn auth_issue(&self) -> Option<Issue> {
+        self.live.as_ref().map_or(self.startup_issue, |a| a.auth)
+    }
+
     pub fn folder(&self, snapshot: &Snapshot) -> Option<&PathBuf> {
         self.mount
             .as_ref()
@@ -110,6 +125,13 @@ impl Profile {
     pub fn status(&self) -> Status {
         if self.problem.is_some() || self.conflicts > 0 || self.shared_recovery > 0 {
             return Status::Error;
+        }
+        if let Some(issue) = self.auth_issue() {
+            return if issue == Issue::Temporary {
+                Status::Waiting
+            } else {
+                Status::Error
+            };
         }
         if self.stopping {
             return Status::Busy;
@@ -132,6 +154,11 @@ impl Profile {
         }
         if self.shared_recovery > 0 {
             return "Shared file recovery · run onedrive-fuse status".into();
+        }
+        if let Some(issue) = self.auth_issue()
+            && (issue != Issue::Temporary || self.conflicts == 0)
+        {
+            return issue.title().into();
         }
         if self.conflicts == 1 {
             return "1 edit to review".into();
@@ -166,6 +193,7 @@ impl Profile {
 
 #[derive(Clone, Default, PartialEq)]
 pub struct Activity {
+    auth: Option<Issue>,
     uploads: u64,
     downloads: u64,
     disconnected: bool,
@@ -238,6 +266,7 @@ impl Activity {
             downloads,
             sent,
             received,
+            auth: lines.clone().find_map(Issue::parse),
             delta: lines.find_map(delta_caption),
             disconnected: header.contains("Graph: connection failed"),
             offline: false,
@@ -528,6 +557,9 @@ impl Paths {
                 "Unsafe state directory"
             );
             p.live = Activity::read(&dir).context("Activity unavailable")?;
+            if p.live.is_none() && p.managed && cfg.local.is_none() {
+                p.startup_issue = auth_status::startup(&state);
+            }
             let journal = self.journal(&state).context("Journal unavailable")?;
             p.shared_recovery = crate::shared_edits::retained(&state)
                 .context("Shared edits unavailable")?

@@ -26,6 +26,44 @@ Downloads: 0 active, 0 bytes remaining, 2048 bytes transferred
 Cache hits: 3/4 (75.0%)\n";
 
 #[test]
+fn auth_status_survives_delta_updates_and_distinguishes_connectivity() {
+    let mut profile = Profile::default();
+    for (line, issue, status) in [
+        (
+            "Authentication: sign-in required",
+            Some(Issue::SignIn),
+            Status::Error,
+        ),
+        (
+            "Authentication: check keyring",
+            Some(Issue::Keyring),
+            Status::Error,
+        ),
+        (
+            "Authentication: refresh unavailable",
+            Some(Issue::Temporary),
+            Status::Waiting,
+        ),
+        ("Authentication: private details", None, Status::Busy),
+        ("", None, Status::Busy),
+    ] {
+        profile.live = Some(
+            Activity::parse(&format!(
+                "{REPORT}Delta: last success never | checking\n{line}\n"
+            ))
+            .unwrap(),
+        );
+        assert!(profile.live.as_ref().unwrap().delta.is_some());
+        assert_eq!(profile.auth_issue(), issue);
+        assert_eq!(profile.status(), status);
+        if let Some(issue) = issue {
+            assert_eq!(profile.description(), issue.title());
+        }
+        assert!(!profile.description().contains("private"));
+    }
+}
+
+#[test]
 fn delta_status_is_optional_and_distinguishes_checks_from_retries() {
     let parse = |line: &str| Activity::parse(&format!("{REPORT}{line}\n")).unwrap().delta;
     assert!(parse("").is_none());
@@ -71,6 +109,20 @@ fn reads_activity_from_a_private_profile_socket() {
         "# Managed by onedrive-fuse service install\n[Unit]\n",
     );
     let dir = File::open(&state).unwrap();
+    let marker = state.join(auth_status::STARTUP);
+    let other = state.join("other");
+    write(&other, Issue::Keyring.line());
+    std::os::unix::fs::symlink(&other, &marker).unwrap();
+    // The aggregate also sees unrelated FUSE mounts in /proc/self/mountinfo.
+    assert_eq!(paths.scan().profiles[0].status(), Status::Stopped);
+    fs::remove_file(&marker).unwrap();
+    write(&marker, "Authentication: untrusted details");
+    assert_eq!(paths.scan().profiles[0].status(), Status::Stopped);
+    write(&marker, Issue::SignIn.line());
+    let startup = paths.scan();
+    assert_eq!(startup.status(), Status::Error);
+    assert_eq!(startup.summary(), "Sign-in required");
+    assert!(startup.profiles[0].live.is_none());
     let listener =
         UnixListener::bind(format!("/proc/self/fd/{}/activity.sock", dir.as_raw_fd())).unwrap();
     let server = std::thread::spawn(move || {
@@ -92,6 +144,10 @@ fn reads_activity_from_a_private_profile_socket() {
     assert_eq!((activity.uploads, activity.downloads), (2, 0));
     assert_eq!((activity.sent, activity.received), (256, 2048));
     server.join().unwrap();
+    File::open(&marker)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - Duration::from_secs(120))
+        .unwrap();
     assert_eq!(paths.scan().profiles[0].status(), Status::Stopped);
     assert!(!state.join("index.sqlite").exists());
 }
@@ -267,6 +323,13 @@ fn statuses_distinguish_network_failure_from_idle_and_prioritize_conflicts() {
     assert_eq!(profile.description(), "Offline");
     profile.conflicts = 1;
     assert_eq!(profile.status(), Status::Error);
+    profile.live.as_mut().unwrap().auth = Some(Issue::Temporary);
+    assert_eq!(profile.description(), "1 edit to review");
+    assert_eq!(profile.status(), Status::Error);
+    profile.live.as_mut().unwrap().auth = Some(Issue::SignIn);
+    assert_eq!(profile.description(), "Sign-in required");
+    profile.shared_recovery = 1;
+    assert!(profile.description().contains("Shared file recovery"));
     assert!(Activity::parse("unrecognized\n").is_err());
 }
 

@@ -23,7 +23,8 @@ transfer counters. They reset at each mount.
 | --- | --- |
 | `0 unsynced file(s)` with no folder count | The local upload queue is empty. Check `Last delta (UTC)` if changes from another device are missing. |
 | `0 active` uploads with unsynced items | A save may be waiting for the two-second delay, a parent folder, or [manual recovery](recovery.md). Check the individual states. |
-| `Graph: reachable` or `connection failed` | This is the last connection outcome. Check that a particular upload finished with `status`. |
+| `Graph: reachable` or `connection failed` | This is the last connection outcome. A server can be reachable and still reject a sign-in. |
+| `Authentication: …` | Check the [sign-in warning](#authentication-warnings). `Last mount attempt` means unattended sign-in failed before the mount started. |
 | `Graph: no requests` | No connection result yet. An offline mount makes no Graph requests. |
 | `Range reads` | Active and queued [ordinary range reads](cache.md#how-reads-use-the-cache), including disk lookups. Cancellations are counted since mount. An interrupted read can occupy a worker until its current request returns. |
 | `Shared reads` | On [shared mounts](sharing.md#browsing-during-previews), active counts workers doing checks or transfers, queued counts reads waiting for a worker. Buffered hits and cancellations are totals since mount. A cancelled read can still occupy a worker until its current HTTP request returns. |
@@ -35,6 +36,26 @@ transfer counters. They reset at each mount.
 **If an upload failed, keep the state directory.** It may contain the
 only copy of an edit. See [Recover unsynced changes](recovery.md) before
 changing folders, deleting anything or retrying an uncertain save.
+
+## Authentication warnings
+
+After sleep, the first request checks whether the access token needs
+renewing. If Microsoft still returns HTTP 401, the client refreshes and
+retries the authenticated request once when it can replay it safely.
+`http=401 retry_auth=true` in the log shows this attempt. If it succeeds,
+you can keep using the mount without signing in again.
+
+`status --details` and `status --watch` show any remaining problem:
+
+| Authentication | What to do |
+| --- | --- |
+| `refresh unavailable` | Check your connection. The next request can try again. Keep your saved sign-in. |
+| `check keyring` | Unlock the desktop keyring and check that Secret Service is available. An existing session can still work with an unsaved token. The warning clears on the next successful save. |
+| `sign-in required` | Close open files and stop the service or unmount. Choose **Configure profile → Sign-in options → Sign in again** with the original account, or [refresh the sign-in from a terminal](profiles.md#refresh-a-sign-in). |
+
+If a service fails before mounting, the CLI and tray can show its last
+authentication failure for up to 90 seconds after the last attempt. A
+successful online mount clears it. See [how recovery works](adr/0016-auth-recovery.md).
 
 ## Check login startup
 

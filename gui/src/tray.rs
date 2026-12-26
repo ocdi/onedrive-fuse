@@ -82,6 +82,13 @@ pub fn profile_actions(
                 Action::Service(p.name.clone(), "stop"),
             ));
         } else {
+            if p.auth_issue().is_some() {
+                items.push((
+                    "Stop service",
+                    "media-playback-stop",
+                    Action::Service(p.name.clone(), "stop"),
+                ));
+            }
             items.push((
                 "Start service",
                 "media-playback-start",
@@ -344,8 +351,20 @@ mod tests {
             actions(&profile)[1].2,
             Action::Service(_, "uninstall")
         ));
+        profile.startup_issue = Some(crate::auth_status::Issue::SignIn);
+        assert!(matches!(actions(&profile)[0].2, Action::Service(_, "stop")));
+        assert!(
+            actions(&profile)
+                .iter()
+                .any(|(_, _, a)| matches!(a, Action::Setup(_)))
+        );
         profile.live = Some(Default::default());
         let managed = actions(&profile);
+        assert!(
+            !managed
+                .iter()
+                .any(|(_, _, a)| matches!(a, Action::Setup(_)))
+        );
         assert!(matches!(managed[0].2, Action::Service(_, "restart")));
         assert!(matches!(managed[1].2, Action::Service(_, "stop")));
         profile.stopping = true;
