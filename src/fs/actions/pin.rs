@@ -2,10 +2,25 @@ use super::{Actions, AtomicBool, Instant, Item, Mutex, Ordering, Result, ensure}
 use crate::{activity::PinProgress, drive::RetryAfter};
 use std::thread;
 
-pub(super) fn quota_exhausted(err: &anyhow::Error) -> bool {
-    err.downcast_ref::<std::io::Error>()
-        .and_then(|e| e.raw_os_error())
-        == Some(libc::EDQUOT)
+pub(super) fn allocation_failed(err: &anyhow::Error) -> bool {
+    !err.is::<crate::cache::DownloadLimit>()
+        && matches!(
+            err.downcast_ref::<std::io::Error>()
+                .and_then(|e| e.raw_os_error()),
+            Some(libc::EDQUOT | libc::ENOSPC)
+        )
+}
+
+#[test]
+fn real_space_failures_stop_downloads_even_if_statvfs_has_room() {
+    for code in [libc::ENOSPC, libc::EDQUOT] {
+        assert!(allocation_failed(
+            &std::io::Error::from_raw_os_error(code).into()
+        ));
+    }
+    let denied = anyhow::Error::from(std::io::Error::from_raw_os_error(libc::ENOSPC))
+        .context(crate::cache::DownloadLimit);
+    assert!(!allocation_failed(&denied));
 }
 
 // Only fixed categories reach the queue. Graph errors may contain private URLs.
@@ -155,7 +170,7 @@ impl Actions {
                     Err(err) => {
                         progress.failed += 1;
                         if reason(&err) == "network"
-                            || quota_exhausted(&err)
+                            || allocation_failed(&err)
                             || (reason(&err) == "space" && !self.cache.download_room()?)
                             || err.to_string() == "Pin removed"
                         {

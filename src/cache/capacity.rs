@@ -11,6 +11,15 @@ use std::{
 
 const MIB: u64 = 1024 * 1024;
 
+#[derive(Debug)]
+pub(crate) struct DownloadLimit;
+
+impl std::fmt::Display for DownloadLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Insufficient local space for download.")
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Capacity {
     percent: Option<u8>,
@@ -118,13 +127,16 @@ impl Cache {
             "Local space: critical\n"
         } else if s.available <= s.target {
             "Local space: low\n"
-        } else if !self.deferred_space.lock().is_empty() {
-            "Local space: deferred\n"
         } else {
             ""
         };
+        let stale = if self.deferred_space.lock().is_empty() {
+            ""
+        } else {
+            "Local space: deferred\n"
+        };
         Ok(format!(
-            "Local cache: {mode}, {} MiB available, {} MiB reserved for recovery\n{warning}",
+            "Local cache: {mode}, {} MiB available, {} MiB reserved for recovery\n{warning}{stale}",
             s.available / MIB,
             s.reserve / MIB
         ))
@@ -162,12 +174,12 @@ impl Cache {
                 if save {
                     *self.capacity.save_denied.lock() = Some(Instant::now());
                 }
-                let reason = if save {
-                    "Low local disk space: preserving recovery space"
+                let error = std::io::Error::from_raw_os_error(libc::ENOSPC);
+                return if save {
+                    Err(error).context("Low local disk space: preserving recovery space")
                 } else {
-                    "Insufficient local space for download."
+                    Err(error).context(DownloadLimit)
                 };
-                return Err(std::io::Error::from_raw_os_error(libc::ENOSPC)).context(reason);
             }
             let preview = !save && staged.is_none();
             if eviction.is_none() {

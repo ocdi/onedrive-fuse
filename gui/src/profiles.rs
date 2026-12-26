@@ -192,7 +192,14 @@ impl Profile {
             return Status::Busy;
         }
         match &self.live {
-            Some(a) if a.space == Some(DiskSpace::Critical) => Status::Error,
+            Some(a)
+                if matches!(
+                    a.space,
+                    Some(DiskSpace::Critical | DiskSpace::CriticalDeferred)
+                ) =>
+            {
+                Status::Error
+            }
             Some(a) if a.space.is_some() => Status::Waiting,
             Some(a) if a.disconnected || a.offline => Status::Waiting,
             Some(a) if a.pin.is_some() || a.uploads > 0 || a.downloads > 0 => Status::Busy,
@@ -261,6 +268,8 @@ impl Profile {
 #[derive(Clone, Copy, PartialEq)]
 pub enum DiskSpace {
     Deferred,
+    LowDeferred,
+    CriticalDeferred,
     Low,
     Critical,
 }
@@ -268,6 +277,10 @@ pub enum DiskSpace {
 impl DiskSpace {
     pub fn message(self) -> &'static str {
         match self {
+            Self::LowDeferred => "Low local disk space · Offline copies may be out of date",
+            Self::CriticalDeferred => {
+                "Local disk nearly full · Offline copies may be out of date · Free space before saving"
+            }
             Self::Deferred => {
                 "Offline copies may be out of date · Free local disk space to update them"
             }
@@ -383,12 +396,25 @@ impl Activity {
             sent,
             received,
             auth: lines.clone().find_map(Issue::parse),
-            space: lines.clone().find_map(|line| match line {
-                "Local space: low" => Some(DiskSpace::Low),
-                "Local space: deferred" => Some(DiskSpace::Deferred),
-                "Local space: critical" => Some(DiskSpace::Critical),
-                _ => None,
-            }),
+            space: {
+                let deferred = lines.clone().any(|line| line == "Local space: deferred");
+                lines
+                    .clone()
+                    .find_map(|line| match line {
+                        "Local space: low" => Some(if deferred {
+                            DiskSpace::LowDeferred
+                        } else {
+                            DiskSpace::Low
+                        }),
+                        "Local space: critical" => Some(if deferred {
+                            DiskSpace::CriticalDeferred
+                        } else {
+                            DiskSpace::Critical
+                        }),
+                        _ => None,
+                    })
+                    .or(deferred.then_some(DiskSpace::Deferred))
+            },
             pin: lines.clone().find_map(Pin::parse),
             delta: lines.find_map(delta_caption),
             disconnected: header.contains("Graph: connection failed"),

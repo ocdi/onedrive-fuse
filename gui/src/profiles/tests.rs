@@ -135,6 +135,14 @@ fn disk_pressure_warns_without_exposing_paths_and_clears_on_recovery() {
         assert_eq!(profile.status(), expected);
         assert!(profile.description().contains("disk"));
     }
+    profile.live = Some(
+        Activity::parse(&format!(
+            "{REPORT}Local space: critical\nLocal space: deferred\n"
+        ))
+        .unwrap(),
+    );
+    assert_eq!(profile.status(), Status::Error);
+    assert!(profile.description().contains("out of date"));
     profile.live = Some(Activity::parse(REPORT).unwrap());
     assert!(profile.live.unwrap().space.is_none());
 }

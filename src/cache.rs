@@ -14,6 +14,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tempfile::{NamedTempFile, TempPath};
 
 mod capacity;
+pub(crate) use capacity::DownloadLimit;
 mod inventory;
 mod space;
 mod verify;
