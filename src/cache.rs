@@ -134,6 +134,7 @@ impl Entry {
 pub struct Cache {
     _lock: File,
     pub(crate) pin_progress: Mutex<Option<activity::PinProgress>>,
+    pub(crate) downloads: std::sync::Arc<crate::badges::Downloads>,
     pub(crate) pin_publish: Mutex<()>,
     pub(crate) retry_pin: std::sync::atomic::AtomicBool,
     pub(crate) scope: std::sync::OnceLock<String>,
@@ -236,6 +237,7 @@ impl Cache {
         Ok(Self {
             _lock: lock,
             pin_progress: Mutex::default(),
+            downloads: Default::default(),
             pin_publish: Mutex::default(),
             retry_pin: Default::default(),
             scope: Default::default(),

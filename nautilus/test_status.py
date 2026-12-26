@@ -205,6 +205,9 @@ class StatusTests(unittest.TestCase):
         self.assertFalse(menu("file")[line].props.sensitive)
         self.assertIn("Unpin", menu("pin"))
         self.assertNotIn("Free up space", menu("pin"))
+        with patch.dict(provider.cache["/Work/docs"][2], {"pin": "downloading"}):
+            self.assertNotIn("Always keep on this device", menu("pin"))
+            self.assertIn("Unpin", menu("pin"))
         self.assertEqual(list(menu("a")), ["Resolve conflicts…", line, "View online"])
         self.assertEqual(list(menu("sheet")), ["View online"])
         self.assertNotIn("View online", menu("a", "pin"))

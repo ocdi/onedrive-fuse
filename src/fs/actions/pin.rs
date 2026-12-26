@@ -94,6 +94,7 @@ impl Actions {
                 ..Default::default()
             });
         }
+        let _downloading = self.cache.downloads.start(path);
         let start = Instant::now();
         let result = self.cache.require_clean(path).and_then(|_| {
             self.cache.pin_tree(

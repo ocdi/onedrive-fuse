@@ -16,6 +16,43 @@ use std::{
 
 type Badges = BTreeMap<String, &'static str>;
 
+// A selected folder stays active between transfers. Its workers can also
+// cover the same path (a single-file pin), so count overlapping guards.
+#[derive(Default)]
+pub(crate) struct Downloads {
+    paths: parking_lot::Mutex<BTreeMap<String, usize>>,
+    revision: std::sync::atomic::AtomicI64,
+}
+
+pub(crate) struct Download<'a>(&'a Downloads, &'a str);
+
+impl Downloads {
+    pub(crate) fn start<'a>(&'a self, path: &'a str) -> Download<'a> {
+        let mut paths = self.paths.lock();
+        let count = paths.entry(path.into()).or_default();
+        *count += 1;
+        if *count == 1 {
+            self.revision
+                .fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
+        Download(self, path)
+    }
+}
+
+impl Drop for Download<'_> {
+    fn drop(&mut self) {
+        let mut paths = self.0.paths.lock();
+        let count = paths.get_mut(self.1).unwrap();
+        *count -= 1;
+        if *count == 0 {
+            paths.remove(self.1);
+            self.0
+                .revision
+                .fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
 // Older extensions still receive the original pair. The optional third
 // request field asks only for local menu state, never a cache mutation.
 #[derive(serde::Deserialize)]
@@ -214,6 +251,7 @@ fn changes(db: &Connection, dir: &str) -> Result<Badges> {
 }
 
 pub(crate) struct Source {
+    downloads: std::sync::Arc<Downloads>,
     pub(crate) shortcuts: Option<std::sync::Arc<crate::fs::shared::Shared>>,
     pub(crate) recycle_tree: bool,
     pub(crate) recycle_bin: Option<String>,
@@ -226,6 +264,7 @@ pub(crate) struct Source {
 impl Source {
     pub(crate) fn new(cache: &Cache, offline: bool, snapshots: bool) -> Self {
         Self {
+            downloads: cache.downloads.clone(),
             shortcuts: None,
             recycle_tree: false,
             recycle_bin: None,
@@ -250,6 +289,7 @@ impl Source {
             return Ok(Badges::new());
         }
         let mut result = changes(db, dir)?;
+        let active: HashSet<String> = self.downloads.paths.lock().keys().cloned().collect();
         let mut availability = Availability::new(db, self.offline)?;
         if self.snapshots
             && let Some(listing) = availability.children(dir, false)?
@@ -272,7 +312,9 @@ impl Source {
                     continue;
                 }
                 let pinned = inherited || pins.contains(&path);
-                let status = if item.folder {
+                let status = if active.contains(&path) {
+                    "downloading"
+                } else if item.folder {
                     availability.folder(path, pinned, &local)?
                 } else {
                     availability.file(&path, item, pinned)?
@@ -309,6 +351,11 @@ impl Source {
         // data_version is comparable only on this connection. Sample before
         // the read so a concurrent commit can at worst cause an extra refresh.
         let mut version: i64 = db.pragma_query_value(None, "data_version", |r| r.get(0))?;
+        version = version.wrapping_add(
+            self.downloads
+                .revision
+                .load(std::sync::atomic::Ordering::Acquire),
+        );
         if let Some(s) = &self.shortcuts {
             version = version.wrapping_add(s.revision.load(std::sync::atomic::Ordering::Acquire));
         }
@@ -459,6 +506,21 @@ mod tests {
         let nested = local.list("/A/nested")?;
         cache.store_directory("/A/nested", &nested)?;
         assert_eq!(root()?["A"], "partial");
+        {
+            let active = cache.downloads.start("/A");
+            let transfer = cache.downloads.start("/A/nested/two");
+            let second = cache.downloads.start("/A");
+            assert_eq!(root()?["A"], "downloading");
+            assert_eq!(root()?["AB"], "cached");
+            assert_eq!(
+                source.directory(&cache.lookup.lock(), "/A/nested")?["two"],
+                "downloading"
+            );
+            drop((transfer, second));
+            assert_eq!(root()?["A"], "downloading");
+            drop(active);
+            assert_eq!(root()?["A"], "partial");
+        }
         cache
             .db
             .lock()
@@ -480,6 +542,10 @@ mod tests {
             "INSERT INTO pending_moves VALUES('/AB/three','/A/nested/two','/AB','/A/nested',X'',NULL,'pending',NULL)",
         )?;
         assert_eq!(root()?["A"], "pending");
+        {
+            let _download = cache.downloads.start("/A");
+            assert_eq!(root()?["A"], "pending");
+        }
         assert_eq!(root()?["AB"], "pending");
         cache.db.lock().execute_batch("DELETE FROM pending_moves")?;
         cache
@@ -590,6 +656,12 @@ mod tests {
             json!({"file":"conflict","new":"pending","edit":"interrupted","build":"local"})
         );
         assert!(ask(json!(["/", first[0]]))?[1].is_null());
+        // Transfers can start and fail without committing anything to SQLite.
+        let transfer = cache.downloads.start("/work/file");
+        let during = ask(json!(["/", first[0]]))?;
+        assert_eq!(during[1]["file"], "conflict");
+        drop(transfer);
+        assert_eq!(ask(json!(["/", during[0]]))?[1], first[1]);
         cache
             .db
             .lock()

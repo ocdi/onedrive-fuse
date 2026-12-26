@@ -352,13 +352,17 @@ impl Actions {
                 if self.cache.cached(path, Some(item), false)?.is_some() {
                     return self.cache.release_handle(path);
                 }
-                if let Some(tmp) = staged.take() {
+                if let Some((tmp, _downloading)) = staged.take() {
                     self.cache.install(path, Some(item), false, tmp)?;
                     return self.cache.release_handle(path);
                 }
             }
             self.cache.download_capacity(item.size)?;
-            staged = Some(self.cache.stage(&*self.drive, path, Some(item), false)?);
+            let downloading = self.cache.downloads.start(path);
+            staged = Some((
+                self.cache.stage(&*self.drive, path, Some(item), false)?,
+                downloading,
+            ));
         }
     }
 

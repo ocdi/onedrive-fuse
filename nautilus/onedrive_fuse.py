@@ -25,6 +25,7 @@ STATES = {
     "empty": ("onedrive-fuse-downloaded", "Empty file"),
     "pinned": ("onedrive-fuse-pinned", "Pinned offline"),
     "partial": ("onedrive-fuse-partial", "Partially downloaded"),
+    "downloading": ("onedrive-fuse-downloading", "Downloading for offline use"),
     "some": ("onedrive-fuse-partial", "Some downloaded · rest unknown"),
     "unknown": ("onedrive-fuse-unknown", "Availability unknown"),
     "snapshot": ("onedrive-fuse-unknown", "Pinned snapshot · contents unknown"),
@@ -577,7 +578,7 @@ class OneDriveStatus(GObject.GObject, Nautilus.InfoProvider, Nautilus.ColumnProv
             entry = (path, os.path.join(relative, name))
             selection.append(entry)
             state = badges.get(name)
-            protected = state in ("conflict", "pending", "locked", "editing", "interrupted")
+            protected = state in ("conflict", "pending", "locked", "editing", "interrupted", "downloading")
             if not protected and (state != "pinned" or file.is_directory()):
                 can_pin = True
             if name in hints.get("pins", []):

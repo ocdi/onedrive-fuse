@@ -119,6 +119,7 @@ If the new name after **Keep both** hasn't appeared, press **F5**.
 | Emblem | OneDrive column | Meaning |
 | --- | --- | --- |
 | Blue cloud | Needs download | No file data for the listed versions is cached. |
+| White down arrow on blue | Downloading for offline use | The selected folder is being scanned or downloaded, or this file is transferring. Check **Activity → Sync queue…** for progress. |
 | Half-blue circle | Partially downloaded | Some bytes or files are on this computer and some still need downloading. |
 | Half-blue circle | Some downloaded · rest unknown | Some files are cached, but the rest of the tree cannot be verified. |
 | Green check in a ring | Fully downloaded / Empty file | All bytes are available locally. Unpinned data can be evicted. |
