@@ -11,6 +11,7 @@ live-tests = []
 [dependencies]
 anyhow = "1"
 base64 = "0.22"
+caseless = "0.2.2"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 clap = { version = "4", features = ["derive", "env"] }
 ctrlc = { version = "3.5", features = ["termination"] }

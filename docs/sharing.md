@@ -82,6 +82,8 @@ review and disable a link or remove a supported link recipient instead.
 
 `invite` prompts for addresses. Use `--message` to enter a one-line
 invitation message (up to 500 characters) or `--no-email` to skip notifications.
+With `--message`, review the message and recipients, then type `send` and
+the displayed six-digit code to confirm. Press Enter to cancel.
 Both `invite` and `link` require confirmation and accept `--edit`. `list`
 omits URLs unless you pass `--links`. Treat link output and clipboard
 contents as sensitive. Anyone links can be forwarded.

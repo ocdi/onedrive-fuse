@@ -91,6 +91,27 @@ fn invite(
     })
 }
 
+fn confirm_message(
+    input: &mut impl BufRead,
+    output: &mut impl Write,
+    grant: &Grant,
+    path: &str,
+    folder: bool,
+    code: u32,
+) -> Result<bool> {
+    let Grant::Invite { message, .. } = grant else {
+        bail!("Expected an invitation");
+    };
+    writeln!(output, "Invitation message: {message:?}")?;
+    writeln!(output, "{}", grant.confirmation(path, folder))?;
+    let phrase = format!("send {:06}", code % 1_000_000);
+    Ok(prompt(
+        input,
+        output,
+        &format!("Type '{phrase}' to confirm, or Enter to cancel: "),
+    )? == phrase)
+}
+
 // The mount displays identity first, then role and expiry. A separator
 // inside a name can only shorten the prefix, making this check stricter.
 fn displayed_identity(description: &str) -> &str {
@@ -141,7 +162,10 @@ fn review_direct(
                 .permissions
                 .iter()
                 .filter(|p| p.section == Section::People
-                    && displayed_identity(&p.description).eq_ignore_ascii_case(identity))
+                    && caseless::canonical_caseless_match_str(
+                        displayed_identity(&p.description),
+                        identity
+                    ))
                 .count()
                 == 1,
         "Cannot uniquely identify this person. Check access in OneDrive."
@@ -308,6 +332,7 @@ impl Command {
             }
             return Ok(());
         }
+        let with_message = matches!(self, Self::Invite { message: true, .. });
         let grant = match self {
             Self::Invite {
                 edit,
@@ -327,11 +352,27 @@ impl Command {
             _ => unreachable!(),
         };
         grant.validate(access.work)?;
-        eprint!("{} [y/N]: ", grant.confirmation(path, access.folder));
-        io::stderr().flush()?;
-        let mut answer = String::new();
-        io::stdin().read_line(&mut answer)?;
-        if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+        let confirmed = if with_message {
+            // A second pasted line must not double as consent.
+            let code = getrandom::u32()
+                .map_err(|_| anyhow::anyhow!("Cannot generate confirmation code"))?;
+            confirm_message(
+                &mut io::stdin().lock(),
+                &mut io::stderr().lock(),
+                &grant,
+                path,
+                access.folder,
+                code,
+            )?
+        } else {
+            let answer = prompt(
+                &mut io::stdin().lock(),
+                &mut io::stderr().lock(),
+                &format!("{} [y/N]: ", grant.confirmation(path, access.folder)),
+            )?;
+            matches!(answer.to_ascii_lowercase().as_str(), "y" | "yes")
+        };
+        if !confirmed {
             return Ok(());
         }
         match send(&device, Some(pid), &Request::Add { ticket, grant })
@@ -443,9 +484,36 @@ mod tests {
         let mut same_name = access();
         same_name.permissions[1].description = "Lee · Can edit · Expires tomorrow".into();
         assert!(review(same_name, "1\ny\n").is_err());
+        let mut unicode = access();
+        unicode.permissions[1].description = "JOSÉ · Can edit".into();
+        unicode.permissions[3].description = "Jose\u{301} · Can view".into();
+        assert!(review(unicode, "1\ny\n").is_err());
         let mut none = access();
         none.permissions.pop();
         assert!(review(none, "1\ny\n").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn pasted_lines_cannot_confirm_an_invitation_with_yes() -> Result<()> {
+        for (answer, expected) in [
+            ("yes", false),
+            ("", false),
+            ("send 000001", false),
+            ("send 000042", true),
+        ] {
+            let text = format!("test@example.org\nPlease review\n{answer}\n");
+            let mut input = text.as_bytes();
+            let mut output = Vec::new();
+            let grant = invite(&mut input, &mut output, false, true, true)?;
+            grant.validate(false)?;
+            assert_eq!(
+                confirm_message(&mut input, &mut output, &grant, "/docs", true, 42)?,
+                expected
+            );
+            let review = String::from_utf8(output)?;
+            assert!(review.contains("\"Please review\"") && review.contains("send 000042"));
+        }
         Ok(())
     }
 
