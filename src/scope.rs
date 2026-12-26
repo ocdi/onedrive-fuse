@@ -72,7 +72,7 @@ pub(crate) fn relative<'a>(root: &str, path: &'a str) -> Result<&'a str> {
         .ok_or_else(|| error(libc::EXDEV))
 }
 
-fn folder_path(chain: &[Folder]) -> Result<String> {
+pub(crate) fn folder_path(chain: &[Folder]) -> Result<String> {
     let mut path = String::new();
     for folder in chain {
         ensure!(

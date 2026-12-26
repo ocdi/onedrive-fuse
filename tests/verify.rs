@@ -137,6 +137,22 @@ fn stopped_snapshot_reads_uncheckpointed_writes_without_creating_sidecars() -> R
 }
 
 #[test]
+fn mount_can_close_between_verification_snapshots() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let state = tmp.path().join("state");
+    let drive = Local(tmp.path().join("remote"));
+    fs::create_dir(&drive.0)?;
+    let cache = Cache::open(&state, 0)?;
+    cache.bind(&drive)?;
+    let report = Cache::verify(&state, "/", false, || {
+        drop(cache);
+        Ok(Box::new(drive))
+    })?;
+    assert!(!report.attention);
+    Ok(())
+}
+
+#[test]
 fn local_only_roots_hide_online_and_cached_descendants() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let root = tmp.path();

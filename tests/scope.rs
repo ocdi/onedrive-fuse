@@ -23,6 +23,32 @@ const VIEW: &str = "/Projects/α%_";
 const SIBLING: &str = "/Projects/α%_2";
 const LIMIT: u64 = 1024 * 1024;
 
+#[test]
+fn verify_rejects_same_folder_id_under_a_renamed_ancestor() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let state = tmp.path().join("state");
+    let remote = tmp.path().join("remote");
+    fs::create_dir_all(remote.join(&VIEW[1..]))?;
+    let cache = Cache::open(&state, LIMIT)?;
+    cache.bind(&View::new(&remote, VIEW))?;
+    let check = || {
+        Cache::verify(&state, "/", false, || {
+            Ok(Box::new(View::new(&remote, VIEW)))
+        })
+    };
+    assert!(!check()?.attention);
+    let db = Connection::open(state.join("index.sqlite"))?;
+    db.execute("UPDATE mount_scope SET path='/Before/α%_'", [])?;
+    assert!(
+        check()
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("moved or renamed")
+    );
+    Ok(())
+}
+
 struct View {
     local: Local,
     path: &'static str,

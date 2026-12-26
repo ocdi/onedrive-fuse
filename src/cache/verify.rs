@@ -13,7 +13,7 @@ use std::{
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::Path,
     sync::{
-        atomic::{AtomicUsize, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
         mpsc,
     },
     time::Duration,
@@ -26,9 +26,15 @@ pub struct VerificationReport {
 
 #[derive(Default)]
 struct Progress {
+    phase: AtomicUsize,
     folders: AtomicUsize,
     entries: AtomicUsize,
 }
+
+// The CLI's signal handler runs on a dedicated thread. Wait for a private
+// WAL copy to be removed before exiting, including during a failed read.
+static COPYING: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+static CANCELLED: AtomicBool = AtomicBool::new(false);
 
 impl Progress {
     // Keep reporting while the caller is waiting for a page or hashing a
@@ -37,10 +43,20 @@ impl Progress {
         &self,
         stop: mpsc::Receiver<()>,
         interval: Duration,
-        mut show: impl FnMut(usize, usize),
+        mut show: impl FnMut(&str, usize, usize),
     ) {
         while stop.recv_timeout(interval) == Err(mpsc::RecvTimeoutError::Timeout) {
-            show(self.folders.load(Relaxed), self.entries.load(Relaxed));
+            let phase = match self.phase.load(Relaxed) {
+                0 => "Reading cache",
+                1 => "Connecting",
+                2 => "Verifying",
+                _ => "Rechecking cache",
+            };
+            show(
+                phase,
+                self.folders.load(Relaxed),
+                self.entries.load(Relaxed),
+            );
         }
     }
 }
@@ -118,6 +134,8 @@ impl Snapshot {
                     );
                 }
                 // Recover the WAL index only in a disposable private copy.
+                let _guard = COPYING.lock();
+                ensure!(!CANCELLED.load(Relaxed), "Verification cancelled");
                 let tmp = tempfile::Builder::new()
                     .permissions(fs::Permissions::from_mode(0o700))
                     .tempdir()?;
@@ -127,12 +145,25 @@ impl Snapshot {
                         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
                         .open(root.join(name))?;
                     ensure!(src.metadata()?.is_file(), "Invalid cache index");
-                    std::io::copy(&mut src, &mut File::create_new(tmp.path().join(name))?)?;
+                    use std::io::{Read, Write};
+                    let mut dest = File::create_new(tmp.path().join(name))?;
+                    let mut buf = vec![0; 256 * 1024];
+                    loop {
+                        ensure!(!CANCELLED.load(Relaxed), "Verification cancelled");
+                        let n = src.read(&mut buf)?;
+                        if n == 0 {
+                            break;
+                        }
+                        dest.write_all(&buf[..n])?;
+                    }
                 }
-                Self::read(
+                let snapshot = Self::read(
                     &mut Connection::open_with_flags(tmp.path().join("index.sqlite"), flags)?,
                     path,
-                )
+                );
+                tmp.close()
+                    .context("Could not remove temporary verification index")?;
+                snapshot
             }
         }
     }
@@ -404,6 +435,16 @@ impl Report {
 }
 
 impl Cache {
+    /// Install only in the standalone verify command, never in a mount.
+    pub fn verification_signals() -> Result<()> {
+        ctrlc::set_handler(|| {
+            CANCELLED.store(true, Relaxed);
+            let _guard = COPYING.lock();
+            std::process::exit(130);
+        })?;
+        Ok(())
+    }
+
     pub fn verify(
         root: &Path,
         path: &str,
@@ -415,25 +456,38 @@ impl Cache {
             meta.uid() == unsafe { libc::getuid() } && meta.mode() & 0o077 == 0,
             "State directory must be private (mode 0700)"
         );
-        let snapshot = Snapshot::load(root, path)?;
-        ensure!(
-            root.join("files").symlink_metadata()?.is_dir(),
-            "Invalid cache directory"
-        );
-        let drive = connect()?;
-        ensure!(
-            snapshot.drive == drive.drive_identity() && snapshot.identity == drive.identity(),
-            "Use the same account, drive and folder as the last mount"
-        );
         let progress = Progress::default();
         std::thread::scope(|scope| {
             let (_guard, stop) = mpsc::channel();
             let progress = &progress;
             scope.spawn(move || {
-                progress.watch(stop, Duration::from_secs(3), |folders, entries| {
-                    eprintln!("Verifying: {folders} folders listed, {entries} entries checked");
+                progress.watch(stop, Duration::from_secs(3), |phase, folders, entries| {
+                    eprintln!("{phase}: {folders} folders listed, {entries} entries checked");
                 })
             });
+            let snapshot = Snapshot::load(root, path)?;
+            ensure!(
+                root.join("files").symlink_metadata()?.is_dir(),
+                "Invalid cache directory"
+            );
+            progress.phase.store(1, Relaxed);
+            let drive = connect()?;
+            ensure!(
+                snapshot.drive == drive.drive_identity() && snapshot.identity == drive.identity(),
+                "Use the same account, drive and folder as the last mount"
+            );
+            let current = if snapshot.identity == snapshot.drive {
+                "/".to_owned()
+            } else {
+                let chain = drive.folder_chain(&snapshot.identity)?;
+                ensure!(!chain.is_empty(), "Selected folder could not be resolved");
+                scope::folder_path(&chain)?
+            };
+            ensure!(
+                snapshot.selected == current,
+                "Selected folder moved or renamed. Check status and the previous mount before retrying."
+            );
+            progress.phase.store(2, Relaxed);
             snapshot.scan(root, path, details, &*drive, progress)
         })
     }
@@ -464,9 +518,9 @@ impl Snapshot {
         while let Some(dir) = dirs.pop() {
             let listing = drive.verification_listing(&dir).map_err(|err| {
                 if let Some(crate::drive::RetryAfter(delay)) = err.downcast_ref() {
-                    anyhow::anyhow!("Incomplete verification: server busy. Retry in {} seconds.", delay.as_secs())
+                    anyhow::anyhow!("Incomplete verification at {dir:?}: server busy. Retry in {} seconds.", delay.as_secs())
                 } else {
-                    err.context("Incomplete verification: could not list online folder. Check connectivity and access, then retry.")
+                    err.context(format!("Incomplete verification: could not list online folder {dir:?}. Check connectivity and access, then retry."))
                 }
             })?;
             progress.folders.fetch_add(1, Relaxed);
@@ -582,6 +636,7 @@ impl Snapshot {
             found || !seen.is_empty() || report.attention,
             "Path not listed online or in the cache"
         );
+        progress.phase.store(3, Relaxed);
         ensure!(
             *snapshot == Snapshot::load(root, path)?,
             "Cache changed during verification. Retry when activity settles."
@@ -598,7 +653,7 @@ fn progress_continues_during_a_stalled_listing() {
     std::thread::scope(|s| {
         let guard = guard;
         s.spawn(|| {
-            progress.watch(stop, Duration::from_millis(5), |a, b| {
+            progress.watch(stop, Duration::from_millis(5), |_, a, b| {
                 let _ = tx.send((a, b));
             })
         });

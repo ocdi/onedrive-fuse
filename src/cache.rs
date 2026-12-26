@@ -134,7 +134,6 @@ impl Entry {
 /// One caller per path at a time (enforced by the inode lock). The DB lock
 /// serializes pinning against eviction, and never spans a network request.
 pub struct Cache {
-    _lock: File,
     pub(crate) pin_progress: Mutex<Option<activity::PinProgress>>,
     pub(crate) downloads: std::sync::Arc<crate::badges::Downloads>,
     pub(crate) pin_publish: Mutex<()>,
@@ -144,6 +143,9 @@ pub struct Cache {
     pub(crate) lookup: Mutex<Connection>,
     pub(crate) blobs: PathBuf,
     limit: u64,
+    // Fields drop in declaration order. Keep exclusive ownership through
+    // both SQLite closes and any final WAL checkpoint.
+    _lock: File,
 }
 
 fn now() -> i64 {

@@ -405,6 +405,7 @@ fn main() -> Result<()> {
             writable_profile: settings.mode != Mode::ReadOnly,
             interactive: !source.non_interactive,
         };
+        Cache::verification_signals()?;
         let report = Cache::verify(&state, &path, details, || {
             source.connect_with(&settings, &state, None, false, prompt)
         })?;

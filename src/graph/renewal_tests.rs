@@ -371,7 +371,7 @@ fn shortcut_never_hides_an_ordinary_edit_or_pin() -> Result<()> {
 #[test]
 fn verify_stops_on_denial_or_long_throttle_without_reporting_absence() -> Result<()> {
     for status in [403, 429] {
-        let (server, graph, _) = upload_fixture()?;
+        let (server, graph, mut folder) = upload_fixture()?;
         let addr = server.local_addr()?;
         let tmp = tempfile::tempdir()?;
         let state = tmp.path().join("state");
@@ -380,9 +380,19 @@ fn verify_stops_on_denial_or_long_throttle_without_reporting_absence() -> Result
         std::thread::scope(|s| -> Result<()> {
             let worker = s.spawn(move || {
                 LOOPBACK.set(Some(addr));
-                crate::cache::Cache::verify(&state, "/file", false, || Ok(Box::new(graph)))
+                crate::cache::Cache::verify(&state, "/", false, || Ok(Box::new(graph)))
             });
-            let mut list = receive(&server, "GET /v1.0/drives/test/root/children", Some("old"))?;
+            let root = receive(&server, "GET /v1.0/drives/test/root/children", Some("old"))?;
+            folder["name"] = json!("nested");
+            folder["file"] = Value::Null;
+            folder["folder"] = json!({});
+            folder["parentReference"] = json!({"driveId":"test"});
+            reply(root, 200, &json!({"value":[folder]}).to_string())?;
+            let mut list = receive(
+                &server,
+                "GET /v1.0/drives/test/root:/nested:/children",
+                Some("old"),
+            )?;
             write!(
                 list,
                 "HTTP/1.1 {status} Test\r\nRetry-After: 120\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
@@ -394,6 +404,7 @@ fn verify_stops_on_denial_or_long_throttle_without_reporting_absence() -> Result
                 .err()
                 .context("Unexpected successful report")?;
             assert!(err.to_string().contains("Incomplete verification"));
+            assert!(err.to_string().contains("\"/nested\""));
             if status == 429 {
                 assert!(err.to_string().contains("120 seconds"));
             }
