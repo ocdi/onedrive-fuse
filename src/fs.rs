@@ -183,6 +183,7 @@ pub struct Mount {
     local: Overlay,
     pub(crate) delta: Option<crate::delta::Worker>,
     refresh: Option<browse::Refresh>,
+    pin_queue: Arc<actions::PinQueue>,
     next_directory: AtomicU64,
     directories: Mutex<HashMap<FileHandle, Arc<DirectoryPage>>>,
     pub(crate) notifier: Arc<std::sync::OnceLock<Notifier>>,
@@ -241,6 +242,7 @@ impl Mount {
             local: Overlay::load(&cache, Rules::new(Vec::new(), None)?)?,
             delta: None,
             refresh: None,
+            pin_queue: Arc::default(),
             next_directory: AtomicU64::new(1),
             directories: Mutex::default(),
             notifier: Arc::default(),
@@ -276,8 +278,12 @@ impl Mount {
         self
     }
 
-    pub fn with_delta(mut self, interval: Duration) -> Result<Self> {
-        if interval.is_zero() || self.ttl.is_zero() {
+    pub fn with_delta(self, interval: Duration) -> Result<Self> {
+        self.with_delta_options(interval, false)
+    }
+
+    pub fn with_delta_options(mut self, interval: Duration, polling_only: bool) -> Result<Self> {
+        if interval.is_zero() || self.ttl.is_zero() || self.drive.offline() {
             return Ok(self);
         }
         let (namespace, index) = (self.namespace.clone(), self.index.clone());
@@ -290,6 +296,7 @@ impl Mount {
             self.drive.clone(),
             cache.clone(),
             interval,
+            polling_only,
             move |root, batch| {
                 // An unchanged poll only advances the cursor. Waiting for a
                 // write lock behind a paged listing would stall other readers.

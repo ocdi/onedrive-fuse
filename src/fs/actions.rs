@@ -24,7 +24,7 @@ mod pin;
 mod recycle;
 mod refresh;
 mod sharing;
-pub(super) use refresh::Refresh;
+pub(super) use refresh::{Queue as PinQueue, Refresh};
 
 pub(super) enum Fetch<'a> {
     Desktop,
@@ -62,6 +62,7 @@ fn is_zero(count: &usize) -> bool {
 }
 
 pub(crate) struct Actions {
+    pin_queue: Arc<PinQueue>,
     write: bool,
     recycle_tree: bool,
     shared: Option<Arc<super::shared::Shared>>,
@@ -76,6 +77,7 @@ impl Actions {
     pub(crate) fn new(mount: &Mount) -> Self {
         Self {
             write: mount.write,
+            pin_queue: mount.pin_queue.clone(),
             recycle_tree: mount.write && mount.drive.can_recycle_tree(),
             shared: mount.shared.clone(),
             cache: mount.cache.clone(),

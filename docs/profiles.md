@@ -63,8 +63,10 @@ again; it rewrites the file after confirmation.
   or `Files.ReadWrite.All` for editing. Shared saves always wait for Microsoft.
   The default is `false`.
 - `cache_mib`, `ttl` and `delta_interval` control [storage and refresh](cache.md).
-  `delta_interval` is the base for [adaptive polling](cache.md#directory-refresh).
-  The default of 30 seconds gives 5 seconds during use and 5 minutes when idle.
+  `delta_interval` sets the base for [change checks](cache.md#directory-refresh).
+  The default of 30 seconds gives 15-minute reconciliation while WebSocket
+  notifications are connected. `polling_only = true` disables notifications
+  and uses adaptive polling (5 seconds during use and 5 minutes when idle).
   `local_only` and `ignore_file` apply [directory rules](cache.md#local-only-directories).
 - `verbose` and `log_file` enable [diagnostics](diagnostics.md#collect-a-private-log)
   for mounts and `sync`.

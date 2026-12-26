@@ -180,6 +180,62 @@ fn upload_fixture() -> Result<(TcpListener, Graph, Value)> {
 }
 
 #[test]
+fn delta_retries_short_throttles_before_returning_to_scheduler() -> Result<()> {
+    let (server, http, _) = setup()?;
+    let url = format!("http://{}/delta", server.local_addr()?);
+    std::thread::scope(|s| -> Result<()> {
+        let worker = s.spawn(|| send("delta", http.get(url), |r, _| Ok((r, None))));
+        receive(&server, "GET /delta", None)?.write_all(b"HTTP/1.1 429 Busy\r\nRetry-After: 1\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")?;
+        reply(receive(&server, "GET /delta", None)?, 200, "{}")?;
+        worker.join().unwrap()?;
+        Ok(())
+    })
+}
+
+#[test]
+fn discovery_leaves_expired_token_renewal_to_delta() -> Result<()> {
+    let (server, graph, _) = upload_fixture()?;
+    graph.auth.lock().tokens.expires_in = 0;
+    assert!(graph.notification_url().is_err());
+    server.set_nonblocking(true)?;
+    assert_eq!(
+        server.accept().unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    Ok(())
+}
+
+#[test]
+fn notifications_use_selected_drive_and_existing_token() -> Result<()> {
+    for status in [200, 403, 404, 501] {
+        let (server, graph, _) = upload_fixture()?;
+        let addr = server.local_addr()?;
+        std::thread::scope(|s| -> Result<()> {
+            let result = s.spawn(|| {
+                LOOPBACK.set(Some(addr));
+                graph.notification_url()
+            });
+            let request = receive(
+                &server,
+                "GET /v1.0/drives/test/root/subscriptions/socketIo",
+                Some("old"),
+            )?;
+            reply(
+                request,
+                status,
+                r#"{"notificationUrl":"https://example.invalid/channel?key=test"}"#,
+            )?;
+            assert_eq!(
+                result.join().unwrap()?.as_deref(),
+                (status == 200).then_some("https://example.invalid/channel?key=test")
+            );
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
 fn final_put_checks_destination_after_throttle_renewal_and_before_multipart_commit() -> Result<()> {
     for status in [429, 401, 404, 403] {
         let (server, graph, row) = upload_fixture()?;

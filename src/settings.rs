@@ -25,6 +25,8 @@ pub struct Settings {
     pub ttl: u64,
     pub delta_interval: u64,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub polling_only: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub no_trash: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub shared_folders: bool,
@@ -49,6 +51,7 @@ impl Default for Settings {
             cache_mib: 1024,
             ttl: 15,
             delta_interval: 30,
+            polling_only: false,
             no_trash: false,
             shared_folders: false,
             local_only: Vec::new(),
