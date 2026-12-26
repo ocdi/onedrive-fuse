@@ -91,8 +91,10 @@ The terminal prompts for these choices. Press Enter to accept a default.
 - **Access:** start with `read-only`. See [write modes](filesystem.md#choose-a-write-mode)
   before enabling uploads or deletes.
 - **Remember sign-in:** choose yes to store the refresh token in the
-  [desktop keyring](profiles.md#remembered-sign-in). Keep the default
-  1024 MiB clean cache and leave logging off unless needed.
+  [desktop keyring](profiles.md#remembered-sign-in). Leave logging off unless needed.
+- **Local cache:** new profiles aim to keep 10% of the local disk free.
+  In terminal setup enter `15%` to keep more space free or `1024` for a
+  fixed 1 GiB [clean cache limit](cache.md#local-disk-space).
 - **Start at login:** with remembered sign-in, setup can install a
   [systemd user service](profiles.md#start-at-login). The installer checks
   sign-in and starts the mount immediately.

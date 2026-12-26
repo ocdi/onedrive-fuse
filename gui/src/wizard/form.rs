@@ -1,13 +1,13 @@
 use super::{Input, Tx};
 use crate::{
-    preferences::{Defaults, valid_id},
+    preferences::{CacheControls, Defaults, valid_id},
     profiles::valid_name,
     setup_protocol::{Account, Mode, Options},
     window::label,
 };
 use anyhow::{Result, ensure};
 use gtk::prelude::*;
-use gtk::{Align, Box, Button, CheckButton, DropDown, Entry, Label, Orientation, SpinButton};
+use gtk::{Align, Box, Button, CheckButton, DropDown, Entry, Label, Orientation};
 use std::path::{Path, PathBuf};
 
 pub fn note(text: &str) -> Label {
@@ -54,7 +54,7 @@ pub struct Form {
     pub remote: Entry,
     pub folders: gtk::ScrolledWindow,
     pub mountpoint: Entry,
-    cache: SpinButton,
+    cache: CacheControls,
     pin: CheckButton,
     no_trash: CheckButton,
     pub login: CheckButton,
@@ -226,16 +226,14 @@ impl Form {
         ));
 
         let preferences = page(stack, "options");
-        let cache = SpinButton::with_range(0., u32::MAX as f64, 128.);
-        cache.set_value(f64::from(defaults.cache_mib));
-        cache.set_numeric(true);
-        preferences.append(&field("Cache limit (MiB)", &cache));
+        let cache = CacheControls::new(&defaults);
+        preferences.append(&field("Local cache", &cache.row));
         preferences.append(&note(
-            "Files download on demand. The cache can evict clean files to make room.",
+            "When space runs low, clean copies can be removed. Offline downloads pause before saves do.",
         ));
         let pin = CheckButton::with_label("Download the selected folder for offline use");
         preferences.append(&pin);
-        preferences.append(&note("This pins all files and subfolders now. Pinned files can exceed the cache limit. Existing pins are kept."));
+        preferences.append(&note("Pinned files can exceed a fixed limit. Existing pins and unsynced edits are protected."));
         let no_trash = CheckButton::with_label("Skip Trash in GNOME Files");
         no_trash.set_active(defaults.no_trash);
         preferences.append(&no_trash);
@@ -333,7 +331,7 @@ impl Form {
             self.client.set_text(&a.client_id);
             self.advanced.set_expanded(!valid_id(&a.client_id));
             self.remember.set_active(a.remember);
-            self.cache.set_value(f64::from(o.cache_mib));
+            self.cache.load(o.cache_mib, o.cache_free_percent);
         }
         self.tenant.set_text(&a.tenant);
         self.mode.set_selected(a.mode as u32);
@@ -395,11 +393,12 @@ impl Form {
             mountpoint.is_absolute() || mountpoint.starts_with("~"),
             "Choose a local folder, or enter an absolute path or ~/…"
         );
-        self.cache.update();
+        let (cache_mib, cache_free_percent) = self.cache.values();
         Ok(Options {
             folder,
             mountpoint,
-            cache_mib: self.cache.value() as u32,
+            cache_mib,
+            cache_free_percent,
             no_trash: Some(self.no_trash.is_active()),
             pin: self.pin.is_active(),
             login: self.login.is_active(),
@@ -420,12 +419,15 @@ impl Form {
         let o = self.options()?;
         let yes = |v| if v { "Yes" } else { "No" };
         let text = format!(
-            "Profile: {}\n\nRemote: {}\nLocal: {}\n\nAccess: {}\nCache: {} MiB\nDownload for offline use: {}\n\nRemember sign-in: {}\nMount now: {}\nStart at login: {}",
+            "Profile: {}\n\nRemote: {}\nLocal: {}\n\nAccess: {}\nCache: {}\nDownload for offline use: {}\n\nRemember sign-in: {}\nMount now: {}\nStart at login: {}",
             self.name.text(),
             o.folder,
             o.mountpoint.display(),
             ACCESS[self.mode.selected() as usize],
-            o.cache_mib,
+            o.cache_free_percent.map_or_else(
+                || format!("{} MiB", o.cache_mib),
+                |p| format!("keep {p}% free")
+            ),
             yes(o.pin),
             yes(self.remember.is_active()),
             yes(o.mount),
@@ -524,6 +526,7 @@ mod tests {
             Some(Defaults {
                 client_id: Some(id.into()),
                 cache_mib: 384,
+                cache_free_percent: None,
                 remember: false,
                 no_trash: true,
             }),
@@ -537,7 +540,7 @@ mod tests {
         assert!(!form.fresh.is_sensitive());
         form.browser.set_active(false);
         assert!(form.fresh.is_sensitive());
-        assert_eq!(form.cache.value(), 384.);
+        assert_eq!(form.cache.values(), (384, None));
         assert!(form.account(false).unwrap().mode == Mode::ReadOnly);
         assert_eq!(form.account(false).unwrap().shared_folders, Some(false));
         form.shared_folders.set_active(true);
@@ -562,6 +565,9 @@ mod tests {
         assert!(!options.login && !form.login.is_sensitive());
         assert!(options.mount && !options.pin);
         assert_eq!(options.no_trash, Some(true));
+        assert_eq!(options.cache_free_percent, None);
+        form.cache.load(384, Some(15));
+        assert_eq!(form.options().unwrap().cache_free_percent, Some(15));
         form.no_trash.set_active(false);
         assert_eq!(form.options().unwrap().no_trash, Some(false));
         form.no_trash.set_active(true);
@@ -569,6 +575,7 @@ mod tests {
         form.review(Some("Documents".into())).unwrap();
         assert!(form.warning.text().contains("skip Trash"));
         assert!(form.review.text().contains("Documents"));
+        assert!(form.review.text().contains("keep 15% free"));
         assert!(form.review.text().contains("/Research"));
         window.destroy();
     }
