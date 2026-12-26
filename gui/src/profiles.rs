@@ -155,6 +155,7 @@ pub struct Profile {
     pub live: Option<Activity>,
     pub startup_issue: Option<Issue>,
     pub unsynced: i64,
+    pub incomplete_pins: i64,
     pub cancelled: i64,
     pub conflicts: i64,
     pub shared_recovery: usize,
@@ -192,7 +193,8 @@ impl Profile {
         }
         match &self.live {
             Some(a) if a.disconnected || a.offline => Status::Waiting,
-            Some(a) if a.uploads > 0 || a.downloads > 0 => Status::Busy,
+            Some(a) if a.pin.is_some() || a.uploads > 0 || a.downloads > 0 => Status::Busy,
+            Some(_) if self.incomplete_pins > 0 => Status::Waiting,
             _ if self.unsynced > 0 => Status::Waiting,
             Some(_) => Status::Idle,
             None => Status::Stopped,
@@ -232,6 +234,9 @@ impl Profile {
                 }
                 .into();
             }
+            if a.pin.is_some() {
+                return "Keeping files offline".into();
+            }
             if a.uploads > 0 || a.downloads > 0 {
                 return format!("↑ {}   ↓ {}", a.uploads, a.downloads);
             }
@@ -258,6 +263,35 @@ pub struct Activity {
     pub sent: u64,
     pub received: u64,
     pub delta: Option<String>,
+    pub pin: Option<Pin>,
+}
+
+#[derive(Clone, PartialEq)]
+pub struct Pin {
+    pub row: i64,
+    pub caption: String,
+}
+
+impl Pin {
+    fn parse(line: &str) -> Option<Self> {
+        let mut parts = line.strip_prefix("Pin: ")?.split_whitespace();
+        let row = parts.next()?.parse().ok()?;
+        let ready: usize = parts.next()?.parse().ok()?;
+        let total: usize = parts.next()?.parse().ok()?;
+        let failed: usize = parts.next()?.parse().ok()?;
+        if parts.next().is_some() || ready.checked_add(failed)? > total {
+            return None;
+        }
+        let mut caption = if total == 0 {
+            "Scanning for offline use…".into()
+        } else {
+            format!("Downloading for offline use · {ready}/{total} files ready")
+        };
+        if failed > 0 {
+            caption.push_str(&format!(" · {failed} failed"))
+        }
+        Some(Self { row, caption })
+    }
 }
 
 // The optional line is absent on older clients and mounts without polling.
@@ -324,13 +358,14 @@ impl Activity {
             sent,
             received,
             auth: lines.clone().find_map(Issue::parse),
+            pin: lines.clone().find_map(Pin::parse),
             delta: lines.find_map(delta_caption),
             disconnected: header.contains("Graph: connection failed"),
             offline: false,
         })
     }
 
-    fn read(dir: &File) -> Result<Option<Self>> {
+    pub(crate) fn read(dir: &File) -> Result<Option<Self>> {
         // Match the CLI's short path even if the state directory name is long.
         let path = format!("/proc/self/fd/{}/activity.sock", dir.as_raw_fd());
         let stream = match UnixStream::connect(path) {
@@ -439,6 +474,7 @@ struct Counts {
 #[derive(Clone, Default)]
 struct Journal {
     unsynced: i64,
+    incomplete_pins: i64,
     cancelled: i64,
     conflicts: i64,
     web_url: Option<String>,
@@ -522,6 +558,15 @@ impl Paths {
         };
         let summary = Journal {
             unsynced: totals.0,
+            incomplete_pins: if tx.table_exists(None, "pins")?
+                && tx.table_exists(None, "mount_scope")?
+            {
+                tx.query_row("WITH selected(root) AS (SELECT coalesce((SELECT path FROM mount_scope LIMIT 1),'/'))
+                SELECT count(*) FROM pins, selected WHERE complete=0
+                AND (path=root OR instr(path,rtrim(root,'/')||'/')=1)",[],|row|row.get(0))?
+            } else {
+                0
+            },
             cancelled: if tx.table_exists(None, "delete_notices")? {
                 tx.query_row(
                     "SELECT count(*) FROM delete_notices
@@ -637,6 +682,7 @@ impl Paths {
                 .context("Shared edits unavailable")?
                 .len();
             p.unsynced = journal.unsynced + p.shared_recovery as i64;
+            p.incomplete_pins = journal.incomplete_pins;
             p.cancelled = journal.cancelled;
             p.conflicts = journal.conflicts;
             if cfg.local.is_none() && journal.web_url.is_some() {

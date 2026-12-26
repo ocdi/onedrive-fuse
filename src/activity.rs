@@ -17,6 +17,15 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 static START: LazyLock<Instant> = LazyLock::new(Instant::now);
+// The private queue can match a live operation to its SQLite row without
+// exposing paths in the activity report or writing progress to disk.
+#[derive(Default)]
+pub(crate) struct PinProgress {
+    pub row: i64,
+    pub total: usize,
+    pub ready: usize,
+    pub failed: usize,
+}
 static NETWORK: AtomicU64 = AtomicU64::new(0);
 pub(crate) static RETRIES: AtomicU64 = AtomicU64::new(0);
 pub(crate) static HITS: AtomicU64 = AtomicU64::new(0);
@@ -105,6 +114,7 @@ pub struct Server(
 impl Server {
     pub fn start(state: &Path, mount: &crate::fs::Mount) -> Result<Self> {
         let delta = mount.delta.as_ref().map(|w| w.wake.clone());
+        let cache = mount.cache.clone();
         let auth = mount.auth_reporter();
         let reads = mount.reads.reporter();
         let shared = mount.shared_reads.as_ref().map(|reads| reads.reporter());
@@ -131,6 +141,12 @@ impl Server {
                     if let Ok((mut client, _)) = listener.accept() {
                         let _ = client.set_nonblocking(true);
                         let mut report = snapshot(delta.as_deref());
+                        if let Some(p) = cache.pin_progress.lock().as_ref() {
+                            report.push_str(&format!(
+                                "Pin: {} {} {} {}\n",
+                                p.row, p.ready, p.total, p.failed
+                            ));
+                        }
                         if let Some(issue) = auth() {
                             report.push_str(issue.line());
                             report.push('\n');

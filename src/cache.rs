@@ -133,6 +133,9 @@ impl Entry {
 /// serializes pinning against eviction, and never spans a network request.
 pub struct Cache {
     _lock: File,
+    pub(crate) pin_progress: Mutex<Option<activity::PinProgress>>,
+    pub(crate) pin_publish: Mutex<()>,
+    pub(crate) retry_pin: std::sync::atomic::AtomicBool,
     pub(crate) scope: std::sync::OnceLock<String>,
     pub(crate) db: Mutex<Connection>,
     pub(crate) lookup: Mutex<Connection>,
@@ -207,6 +210,13 @@ impl Cache {
             );
             CREATE INDEX IF NOT EXISTS range_age ON ranges(touched);
             CREATE TABLE IF NOT EXISTS pins(path TEXT PRIMARY KEY, complete INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS pin_failures(path TEXT PRIMARY KEY, reason TEXT NOT NULL);
+            CREATE TRIGGER IF NOT EXISTS forget_pin_failure AFTER DELETE ON pins
+                BEGIN DELETE FROM pin_failures WHERE path=old.path; END;
+            CREATE TRIGGER IF NOT EXISTS reset_pin_failure AFTER INSERT ON pins
+                BEGIN DELETE FROM pin_failures WHERE path=new.path; END;
+            CREATE TRIGGER IF NOT EXISTS clear_pin_failure AFTER UPDATE OF complete ON pins
+                WHEN new.complete=1 BEGIN DELETE FROM pin_failures WHERE path=new.path; END;
             CREATE TABLE IF NOT EXISTS local_dirs(path TEXT PRIMARY KEY, dir TEXT NOT NULL UNIQUE);
             CREATE VIEW IF NOT EXISTS disposable_ranges AS SELECT * FROM ranges r
                 WHERE NOT EXISTS(SELECT 1 FROM pending_moves m WHERE m.path=r.path);
@@ -225,6 +235,9 @@ impl Cache {
         }
         Ok(Self {
             _lock: lock,
+            pin_progress: Mutex::default(),
+            pin_publish: Mutex::default(),
+            retry_pin: Default::default(),
             scope: Default::default(),
             db: Mutex::new(db),
             lookup: Mutex::new(Connection::open_with_flags(

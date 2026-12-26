@@ -47,17 +47,21 @@ impl Cache {
                 self.store_directory(dir, &listing)?;
                 Ok(listing)
             },
-            |i, count, name, item| {
-                progress(i, count, item.size);
-                ensure!(
-                    self.unsynced(name)?.is_none(),
-                    "Resolve outstanding edits before pinning"
-                );
-                if self.cached(name, Some(item), false)?.is_none() {
-                    self.download_capacity(item.size)?;
-                    self.acquire(drive, name, Some(item), false, false)?;
+            None,
+            |files| {
+                for (i, (name, item)) in files.iter().enumerate() {
+                    progress(i + 1, files.len(), item.size);
+                    ensure!(
+                        self.unsynced(name)?.is_none(),
+                        "Resolve outstanding edits before pinning"
+                    );
+                    if self.cached(name, Some(item), false)?.is_none() {
+                        self.download_capacity(item.size)?;
+                        self.acquire(drive, name, Some(item), false, false)?;
+                    }
+                    self.release(name)?;
                 }
-                self.release(name)
+                Ok(())
             },
         )
     }
@@ -76,7 +80,8 @@ impl Cache {
         &self,
         path: &str,
         mut list: impl FnMut(&str) -> Result<Listing>,
-        mut save: impl FnMut(usize, usize, &str, &Item) -> Result<()>,
+        resume: Option<i64>,
+        save: impl FnOnce(&[(String, Item)]) -> Result<()>,
     ) -> Result<usize> {
         let absolute = scope::absolute(self.root(), path)?;
         self.require_no_deletes(&absolute)?;
@@ -115,9 +120,23 @@ impl Cache {
                 }
             }
         }
-        self.db
-            .lock()
-            .execute("INSERT OR REPLACE INTO pins VALUES(?,0)", [&absolute])?;
+        let row = {
+            let db = self.db.lock();
+            if let Some(row) = resume {
+                ensure!(
+                    db.prepare("SELECT 1 FROM pins WHERE path=? AND rowid=? AND complete=0")?
+                        .exists(rusqlite::params![absolute, row])?,
+                    "Pin changed"
+                );
+                row
+            } else {
+                db.execute("INSERT OR REPLACE INTO pins VALUES(?,0)", [&absolute])?;
+                db.last_insert_rowid()
+            }
+        };
+        if let Some(p) = self.pin_progress.lock().as_mut() {
+            p.row = row;
+        }
         while let Some(dir) = pending.pop() {
             let listing = list(&dir)?;
             for (name, item) in listing {
@@ -130,12 +149,14 @@ impl Cache {
             }
         }
         let count = files.len();
-        for (i, (name, item)) in files.into_iter().enumerate() {
-            save(i + 1, count, &name, &item)?;
-        }
-        self.db
-            .lock()
-            .execute("UPDATE pins SET complete=1 WHERE path=?", [&absolute])?;
+        save(&files)?;
+        ensure!(
+            self.db.lock().execute(
+                "UPDATE pins SET complete=1 WHERE path=? AND rowid=?",
+                rusqlite::params![absolute, row]
+            )? == 1,
+            "Pin removed"
+        );
         Ok(count)
     }
 

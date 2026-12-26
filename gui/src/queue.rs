@@ -25,6 +25,14 @@ pub fn notify(app: &gtk::Application, old: &Snapshot, new: &Snapshot) {
 }
 
 fn read(dir: &Path) -> Result<String> {
+    let pin = crate::profiles::Activity::read(&std::fs::File::open(dir)?)
+        .ok()
+        .flatten()
+        .and_then(|a| a.pin);
+    read_with_pin(dir, pin.as_ref())
+}
+
+fn read_with_pin(dir: &Path, pin: Option<&crate::profiles::Pin>) -> Result<String> {
     let conn = Connection::open_with_flags(
         dir.join("index.sqlite"),
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
@@ -46,6 +54,53 @@ fn read(dir: &Path) -> Result<String> {
             .map(String::from)
     };
     let mut lines = Vec::new();
+    if let Some(p) = pin.filter(|p| p.row == 0) {
+        lines.push(p.caption.clone());
+    }
+    if db.table_exists(None, "pins")? {
+        let reason = if db.table_exists(None, "pin_failures")? {
+            "(SELECT reason FROM pin_failures WHERE path=pins.path)"
+        } else {
+            "NULL"
+        };
+        let mut stmt = db.prepare(&format!(
+            "SELECT rowid,path,{reason} FROM pins WHERE complete=0 ORDER BY rowid"
+        ))?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let id: i64 = row.get(0)?;
+            let path: String = row.get(1)?;
+            let path = if path == root {
+                "/".into()
+            } else if let Some(p) = relative(path) {
+                p
+            } else {
+                continue;
+            };
+            let caption = match pin.filter(|p| p.row == id) {
+                Some(p) => p.caption.as_str(),
+                None => match row.get::<_, Option<String>>(2)?.as_deref() {
+                    Some("busy") => {
+                        "Offline download incomplete · Close open files and check pending edits."
+                    }
+                    Some("changed") => {
+                        "Offline download incomplete · The listing or file changed. Retry after sync."
+                    }
+                    Some("space") => "Offline download incomplete · Check available disk space.",
+                    Some("network") => {
+                        "Offline download incomplete · Check connectivity or wait for OneDrive."
+                    }
+                    _ => {
+                        "Offline download incomplete · Retry Always keep on this device when online."
+                    }
+                },
+            };
+            lines.push(format!("{caption}\n{path:?}"));
+            if lines.len() > 500 {
+                break;
+            }
+        }
+    }
     for (table, fields, filter) in [
         (
             "pending_deletes",
@@ -152,6 +207,30 @@ pub fn open(parent: &gtk::Window, profile: &str, dir: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn offline_downloads_match_the_live_pin_and_hide_completed_or_unrelated_paths() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let db = Connection::open(tmp.path().join("index.sqlite"))?;
+        db.execute_batch("CREATE TABLE mount_scope(path); INSERT INTO mount_scope VALUES('/scope');
+        CREATE TABLE pins(path,complete); INSERT INTO pins VALUES('/scope',0),('/scope/tree',0),('/scope/tree/done',1),('/scope2/private',0);
+        CREATE TABLE pin_failures(path,reason); INSERT INTO pin_failures VALUES('/scope/tree','busy');")?;
+        let pin = crate::profiles::Pin {
+            row: 2,
+            caption: "3/8 files ready".into(),
+        };
+        let text = read_with_pin(tmp.path(), Some(&pin))?;
+        assert!(
+            text.contains("3/8 files ready\n\"/tree\"") && text.contains("\"/\""),
+            "{text}"
+        );
+        assert!(
+            !text.contains("private") && !text.contains("done") && !text.contains("Close open")
+        );
+        assert!(read(tmp.path())?.contains("Close open files"));
+        db.execute("UPDATE pins SET complete=1", [])?;
+        assert_eq!(read(tmp.path())?, "No pending operations.");
+        Ok(())
+    }
     #[test]
     fn queue_lists_relative_paths_and_separates_cancelled_operations() -> Result<()> {
         let tmp = tempfile::tempdir()?;

@@ -20,6 +20,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod pin;
 mod recycle;
 mod refresh;
 pub(super) use refresh::Refresh;
@@ -135,10 +136,8 @@ impl Actions {
             report.skipped = 1 - report.done;
             return Ok(report);
         }
-        let start = Instant::now();
         for path in paths {
             ensure!(!stop.load(Ordering::Acquire), "Stopping");
-            let relative = self.cache.relative(&path)?;
             let applied = if self.cache.local_only(&path)? {
                 false
             } else if matches!(action, Action::Unpin) {
@@ -146,16 +145,7 @@ impl Actions {
                 let _names = self.namespace.write();
                 self.cache.remove_pin(&path).is_ok()
             } else {
-                self.cache
-                    .require_clean(&path)
-                    .and_then(|_| {
-                        self.cache.pin_tree(
-                            relative,
-                            |dir| self.list(dir, start, stop),
-                            |_, _, path, item| self.pin_file(path, item, stop, false),
-                        )
-                    })
-                    .is_ok()
+                self.pin(&path, None, stop).is_ok()
             };
             if applied {
                 report.done += 1;
@@ -292,9 +282,25 @@ impl Actions {
         loop {
             ensure!(!stop.load(Ordering::Acquire), "Stopping");
             {
+                // Parallel downloads in the same directory must not cause
+                // each other's nonblocking listing checks to fail. FUSE
+                // requests never acquire this lock, nor do network reads.
+                let _publish = self.cache.pin_publish.lock();
                 let _names = self.namespace.read();
                 if refresh && !self.cache.covered_by_pin(path)? {
                     return Ok(());
+                }
+                if !refresh
+                    && let Some(row) = self.cache.pin_progress.lock().as_ref().map(|p| p.row)
+                {
+                    ensure!(
+                        self.cache
+                            .lookup
+                            .lock()
+                            .prepare_cached("SELECT 1 FROM pins WHERE rowid=?")?
+                            .exists([row])?,
+                        "Pin removed"
+                    );
                 }
                 self.cache.require_parent(path)?;
                 let (dir, name) = split(path);
@@ -306,8 +312,9 @@ impl Actions {
                 ensure!(live.is_none() && !self.cache.local_only(path)?, "In use");
                 self.cache.require_clean(path)?;
                 let listing = parent.listing.try_lock().context("Listing busy")?;
-                // On remount a current snapshot may exist only on disk.
-                let disk = if refresh && listing.is_none() {
+                // A delta may have cleared memory while a file was in flight.
+                // Accept only a current snapshot with the same ID, tag and size.
+                let disk = if listing.is_none() {
                     self.cache.refresh_listing(dir)?
                 } else {
                     None

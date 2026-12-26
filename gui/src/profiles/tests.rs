@@ -124,6 +124,23 @@ fn auth_status_survives_delta_updates_and_distinguishes_connectivity() {
 }
 
 #[test]
+fn pin_progress_keeps_the_profile_busy_between_transfers() {
+    let mut profile = Profile::default();
+    let parse = |fields: &str| Activity::parse(&format!("{REPORT}Pin: {fields}\n")).unwrap();
+    assert!(parse("3 6 5 0").pin.is_none());
+    assert!(parse("3 5 5 1").pin.is_none());
+    assert!(parse("3 0 0 0").pin.unwrap().caption.contains("Scanning"));
+    let mut activity = parse("3 4 8 1");
+    activity.uploads = 0;
+    activity.downloads = 0;
+    let pin = activity.pin.as_ref().unwrap();
+    assert_eq!(pin.row, 3);
+    assert!(pin.caption.contains("4/8 files ready · 1 failed"));
+    profile.live = Some(activity);
+    assert_eq!(profile.status(), Status::Busy);
+}
+
+#[test]
 fn delta_status_is_optional_and_distinguishes_checks_from_retries() {
     let parse = |line: &str| Activity::parse(&format!("{REPORT}{line}\n")).unwrap().delta;
     assert!(parse("").is_none());
@@ -222,6 +239,7 @@ fn delete_notices_follow_the_mounted_folder_without_inflating_pending_counts() -
     db.execute_batch(
         "CREATE TABLE files(state);
          CREATE TABLE mount_scope(path); INSERT INTO mount_scope VALUES('/A');
+         CREATE TABLE pins(path,complete); INSERT INTO pins VALUES('/A',0),('/A/sub',0),('/A/done',1),('/AB/outside',0);
          CREATE TABLE pending_deletes(state); INSERT INTO pending_deletes VALUES('queued'),('recycling');
          CREATE TABLE delete_notices(path,at);
          INSERT INTO delete_notices VALUES('/A/kept',unixepoch()),('/AB/other',unixepoch()),('/A/expired',0);"
@@ -229,6 +247,7 @@ fn delete_notices_follow_the_mounted_folder_without_inflating_pending_counts() -
     let snapshot = paths.scan();
     let p = &snapshot.profiles[0];
     assert_eq!((p.unsynced, p.cancelled, p.conflicts), (2, 1, 0));
+    assert_eq!(p.incomplete_pins, 2);
     Ok(())
 }
 

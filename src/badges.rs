@@ -255,7 +255,9 @@ impl Source {
             && let Some(listing) = availability.children(dir, false)?
         {
             let pins = db
-                .prepare_cached("SELECT path FROM pins WHERE complete=1")?
+                // Even an incomplete pin protects each complete file from
+                // eviction. Availability still checks the listed version.
+                .prepare_cached("SELECT path FROM pins")?
                 .query_map([], |row| row.get::<_, String>(0))?
                 .collect::<rusqlite::Result<HashSet<_>>>()?;
             let inherited = Path::new(dir)
@@ -417,7 +419,7 @@ mod tests {
         assert_eq!(states["old"], "online");
         assert_eq!(states["part"], "partial");
         assert_eq!(states["whole"], "cached");
-        assert_eq!(states["open"], "cached");
+        assert_eq!(states["open"], "pinned");
         assert_eq!(states["pin"], "pinned");
         assert_eq!(states["folder"], "snapshot");
         db.execute_batch("INSERT INTO pins VALUES('/',1);")?;
@@ -457,6 +459,20 @@ mod tests {
         let nested = local.list("/A/nested")?;
         cache.store_directory("/A/nested", &nested)?;
         assert_eq!(root()?["A"], "partial");
+        cache
+            .db
+            .lock()
+            .execute_batch("INSERT INTO pins VALUES('/A',0)")?;
+        assert_eq!(
+            source.directory(&cache.lookup.lock(), "/A")?["one"],
+            "pinned"
+        );
+        assert_eq!(
+            source.directory(&cache.lookup.lock(), "/A/nested")?["two"],
+            "online"
+        );
+        assert_eq!(root()?["A"], "partial");
+        cache.remove_pin("/A")?;
         cache.acquire(&local, "/A/nested/two", Some(&nested["two"]), false, false)?;
         cache.release("/A/nested/two")?;
         assert_eq!(root()?["A"], "cached");

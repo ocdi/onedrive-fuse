@@ -70,10 +70,16 @@ onedrive-fuse cache stats
 
 Pinning a folder recursively downloads complete files and protects them from
 eviction. Pinning `/` can download the entire selection even if it exceeds
-your cache limit. Repeat `cache pin` to finish an incomplete initial download.
+your cache limit. **Activity → Sync queue…** shows initial download progress
+and incomplete selections. The mounted client downloads up to two files at
+once, with one large file (1 MiB or more) at a time. It continues past busy
+files and protects each completed copy immediately.
 
 With [delta polling](#directory-refresh) enabled on an online Graph mount,
-completed pins refresh automatically. The first successful check schedules
+incomplete pins in the selected folder resume automatically, including
+after remounting. Existing matching files are reused. Without polling, retry
+**Always keep on this device** or repeat `cache pin` while unmounted.
+Completed pins refresh automatically. The first successful check schedules
 a catch-up pass. After that, changes are grouped into one-minute batches.
 The worker checks affected directories and downloads new or changed files
 one at a time, including new files inside pinned folders. It skips matching

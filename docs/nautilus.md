@@ -100,6 +100,12 @@ both eligible and protected files. Notifications report the amount freed
 and skipped items. Close open files, wait for sync and retry if necessary.
 To free a pinned file, first **Unpin** it at the pin's origin.
 
+**Activity → Sync queue…** shows the selected path, scanning and file
+progress for offline downloads. Each selected folder counts as one operation,
+including all its descendants. An incomplete folder stays in the queue with
+retry advice. Separate pins on subfolders remain in effect if you unpin
+the parent. Offline downloads do not increase the unsynced edit count.
+
 Downloads and verification run in the background. A pinned file may briefly
 show a cloud after an online edit, until its new version finishes downloading.
 Pinned data can exceed the cache limit. Check **Pinned offline** before
@@ -116,7 +122,7 @@ If the new name after **Keep both** hasn't appeared, press **F5**.
 | Half-blue circle | Partially downloaded | Some bytes or files are on this computer and some still need downloading. |
 | Half-blue circle | Some downloaded · rest unknown | Some files are cached, but the rest of the tree cannot be verified. |
 | Green check in a ring | Fully downloaded / Empty file | All bytes are available locally. Unpinned data can be evicted. |
-| White check on solid green | Pinned offline | A completed pin protects the downloaded copies against eviction. |
+| White check on solid green | Pinned offline | A pin protects this complete copy against eviction, even while other files in the folder are downloading. |
 | Question mark | Availability unknown / Pinned snapshot · contents unknown | The folder is known, but its full contents cannot be verified. |
 | Pencil | Editing | The mount has recorded a local edit. |
 | Circular arrow | Pending sync | A file, folder or move is waiting for confirmation, possibly offline. |

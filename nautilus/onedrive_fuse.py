@@ -398,9 +398,10 @@ def activate(_item, action, mount, selection):
                         message += (f" Kept {skipped} open, pinned, unsynced or unverified item(s)."
                                     " Check sync and connectivity before retrying.")
                 elif action == "pin":
-                    message = f"Pinned {done} item(s) for offline use."
+                    message = f"Pinned {done} selected item(s) for offline use."
                     if skipped:
-                        message += f" {skipped} incomplete. Check sync, connection and space, then retry."
+                        message += (f" {skipped} selected item(s) incomplete."
+                                    " A folder counts as one item. Check Activity → Sync queue.")
                 else:
                     message = f"Removed {done} pin(s)."
                     if skipped:

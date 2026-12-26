@@ -60,6 +60,7 @@ impl Queue {
 }
 
 pub(in crate::fs) struct Refresh {
+    cache: Arc<Cache>,
     queue: Arc<Queue>,
     worker: Option<JoinHandle<()>>,
     initial: bool,
@@ -104,6 +105,7 @@ impl Refresh {
                 }
             })?;
         Ok(Self {
+            cache: mount.cache.clone(),
             queue,
             worker: Some(worker),
             initial: true,
@@ -111,6 +113,10 @@ impl Refresh {
     }
 
     pub(in crate::fs) fn schedule(&mut self, dirty: &HashSet<String>) {
+        if self.cache.retry_pin.swap(false, Ordering::AcqRel) {
+            self.queue
+                .add(true, std::iter::empty(), Instant::now() + RETRY);
+        }
         if self.initial || !dirty.is_empty() {
             self.queue
                 .add(self.initial, dirty.iter().cloned(), Instant::now() + BATCH);
@@ -179,6 +185,10 @@ impl Cache {
 
 impl Actions {
     fn refresh(&self, work: &Work, stop: &AtomicBool) -> Result<Work> {
+        let mut retry = Work::default();
+        if work.initial {
+            retry.initial = self.resume_pins(stop)?;
+        }
         let pins = self
             .cache
             .lookup
@@ -186,7 +196,6 @@ impl Actions {
             .prepare("SELECT path FROM pins WHERE complete=1")?
             .query_map([], |row| row.get::<_, String>(0))?
             .collect::<rusqlite::Result<HashSet<_>>>()?;
-        let mut retry = Work::default();
         if pins.is_empty() {
             return Ok(retry);
         }
@@ -340,6 +349,69 @@ mod tests {
         fs::rename(&drive.0, tmp.path().join("offline"))?;
         assert!(actions.refresh(&work, &stop)?.dirs.is_empty());
         assert_eq!(latest, blob("/A/a")?);
+        Ok(())
+    }
+
+    #[test]
+    fn incomplete_tree_keeps_siblings_and_resumes_after_a_busy_child() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let drive = Local(tmp.path().join("remote"));
+        fs::create_dir_all(drive.0.join("tree/sub"))?;
+        for name in ["tree/a", "tree/b", "tree/sub/c"] {
+            fs::write(drive.0.join(name), name)?;
+        }
+        let state = tmp.path().join("state");
+        let stop = AtomicBool::new(false);
+        {
+            let mount = Mount::new(
+                Box::new(Local(drive.0.clone())),
+                Cache::open(&state, 0)?,
+                false,
+                BATCH,
+            )?;
+            let actions = Actions::new(&mount);
+            let node = mount.index.lock().register("/tree/a".into());
+            let reader = mount.begin(&node, fuser::OpenFlags(libc::O_RDONLY), false)?;
+            assert!(actions.pin("/tree", None, &stop).is_err());
+            let cache = &mount.cache;
+            assert!(cache.pin_progress.lock().is_none());
+            assert!(cache.retry_pin.load(Ordering::Acquire));
+            assert!(cache.current_copy("/tree/b", &drive.list("/tree")?["b"])?);
+            assert!(cache.current_copy("/tree/sub/c", &drive.list("/tree/sub")?["c"])?);
+            assert!(
+                cache
+                    .lookup
+                    .lock()
+                    .prepare("SELECT 1 FROM pin_failures WHERE reason='busy'")?
+                    .exists([])?
+            );
+            mount.finish(&node, reader, true)?;
+        }
+        let mount = Mount::new(
+            Box::new(Local(drive.0.clone())),
+            Cache::open(&state, 0)?,
+            false,
+            BATCH,
+        )?;
+        let actions = Actions::new(&mount);
+        assert!(!actions.resume_pins(&stop)?);
+        assert!(mount.cache.covered_by_pin("/tree/a")?);
+        assert!(
+            mount
+                .cache
+                .current_copy("/tree/a", &drive.list("/tree")?["a"])?
+        );
+        assert!(
+            !mount
+                .cache
+                .lookup
+                .lock()
+                .prepare("SELECT 1 FROM pin_failures")?
+                .exists([])?
+        );
+        // Delta can invalidate memory even when the persisted version is current.
+        *mount.index.lock().paths["/tree"].listing.lock() = None;
+        actions.pin_file("/tree/b", &drive.list("/tree")?["b"], &stop, false)?;
         Ok(())
     }
 

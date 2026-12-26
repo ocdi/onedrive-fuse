@@ -115,6 +115,17 @@ fn profile_row(p: &Profile, state: &Snapshot, events: &Sender, delta: &Label) ->
         delta.set_tooltip_text(Some("Last successful check for remote changes, in local time. The polling interval adjusts to filesystem activity."));
         body.append(delta);
     }
+    if p.incomplete_pins > 0 && p.live.as_ref().is_none_or(|a| a.pin.is_none()) {
+        let warning = label(
+            &format!(
+                "Incomplete offline downloads: {} · Check the sync queue.",
+                p.incomplete_pins
+            ),
+            "warning",
+        );
+        warning.set_wrap(true);
+        body.append(&warning);
+    }
     if p.cancelled > 0 {
         let warning = label(
             "Recent deletion cancelled. Check the sync queue for details.",
@@ -267,9 +278,17 @@ impl View {
 
     fn update_delta(&self, state: &Snapshot) {
         for (label, p) in self.delta_labels.iter().zip(&state.profiles) {
-            let caption = p.live.as_ref().and_then(|a| a.delta.as_deref());
-            label.set_visible(caption.is_some());
-            label.set_text(caption.unwrap_or_default());
+            let Some(a) = &p.live else { continue };
+            let caption = [
+                a.pin.as_ref().map(|p| p.caption.as_str()),
+                a.delta.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join("\n");
+            label.set_visible(!caption.is_empty());
+            label.set_text(&caption);
         }
     }
 
@@ -396,6 +415,9 @@ pub fn run(app: &gtk::Application, show: bool) {
                         for (old, new) in current.profiles.iter_mut().zip(&state.profiles) {
                             if let (Some(a), Some(b)) = (&mut old.live, &new.live) {
                                 a.delta.clone_from(&b.delta);
+                                if a.pin.is_some() && b.pin.is_some() {
+                                    a.pin.clone_from(&b.pin);
+                                }
                             }
                         }
                         if state == current {
