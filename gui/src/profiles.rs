@@ -236,7 +236,16 @@ impl Profile {
         }
         if let Some(a) = &self.live {
             if let Some(space) = a.space {
-                return space.message().into();
+                let mut text = space.message().to_owned();
+                if a.offline {
+                    text.push_str(" · Offline");
+                } else if a.disconnected {
+                    text.push_str(" · Connection failed");
+                }
+                if a.uploads > 0 || a.downloads > 0 {
+                    text.push_str(&format!(" · ↑ {}   ↓ {}", a.uploads, a.downloads));
+                }
+                return text;
             }
             if a.offline || a.disconnected {
                 return if a.offline {

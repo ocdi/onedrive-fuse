@@ -286,7 +286,7 @@ impl Actions {
                         {
                             self.cache.deferred_space.lock().insert(dir.clone());
                             blocked = true;
-                            if super::pin::allocation_failed(&e) || !self.cache.download_room()? {
+                            if super::pin::allocation_failed(&e) {
                                 return Err(e);
                             }
                             retry.dirs.insert(dir.clone());
@@ -475,10 +475,19 @@ mod tests {
         }
         fs::write(drive.0.join("a"), [0; 8192])?;
         fs::write(drive.0.join("b"), "updated")?;
+        fs::write(drive.0.join("disposable"), [0; 4096])?;
         let listing = drive.list("/")?;
+        cache.acquire(
+            &drive,
+            "/disposable",
+            listing.get("disposable"),
+            false,
+            false,
+        )?;
+        cache.release("/disposable")?;
         cache.store_directory("/", &listing)?;
         let mount = Mount::new(Box::new(drive), cache, false, BATCH)?;
-        mount.cache.simulate_space(2000 << 20, (200 << 20) + 4096);
+        mount.cache.simulate_space(2000 << 20, 200 << 20);
         let retry = Actions::new(&mount).refresh(&changed("/"), &AtomicBool::new(false))?;
         assert_eq!(retry.dirs, changed("/").dirs);
         assert!(!mount.cache.current_copy("/a", &listing["a"])?);
