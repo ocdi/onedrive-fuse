@@ -9,7 +9,7 @@ struct Ticket {
     path: String,
     version: Version,
     issued: Instant,
-    links: BTreeMap<usize, Permission>,
+    reviewed: BTreeMap<usize, Permission>,
 }
 
 type Tickets = BTreeMap<String, Ticket>;
@@ -113,10 +113,10 @@ impl Actions {
                             path,
                             version,
                             issued: Instant::now(),
-                            links: permissions
+                            reviewed: permissions
                                 .iter()
                                 .enumerate()
-                                .filter(|(_, p)| p.removable)
+                                .filter(|(_, p)| p.removable || p.can_edit.is_some())
                                 .map(|(i, p)| (i, p.clone()))
                                 .collect(),
                         },
@@ -132,12 +132,14 @@ impl Actions {
                     work,
                 }))
             }
-            Request::Add { ref ticket, .. } | Request::Revoke { ref ticket, .. } => {
+            Request::Add { ref ticket, .. }
+            | Request::Revoke { ref ticket, .. }
+            | Request::ChangeRole { ref ticket, .. } => {
                 ensure!(self.write, "Read only");
                 let Ticket {
                     path,
                     version,
-                    links,
+                    reviewed,
                     ..
                 } = pending.remove(ticket).context("Review expired")?;
                 ensure!(
@@ -150,8 +152,18 @@ impl Actions {
                         grant.validate(work)?;
                         self.drive.grant(relative, &version, &grant)
                     }
+                    Request::ChangeRole { index, role, .. } => {
+                        let p = reviewed.get(&index).context("Permission unavailable")?;
+                        ensure!(role.allowed(p.can_edit), "Unsupported role change");
+                        self.drive
+                            .change_role(relative, &version, p, role)
+                            .map(|()| Reply::RoleChanged)
+                    }
                     Request::Revoke { index, action, .. } => {
-                        let permission = links.get(&index).context("Link unavailable")?;
+                        let permission = reviewed
+                            .get(&index)
+                            .filter(|p| p.removable)
+                            .context("Link unavailable")?;
                         if let Removal::Recipient(i) = action {
                             ensure!(
                                 work && i < permission.recipients.len(),
@@ -199,12 +211,32 @@ mod tests {
         }
         fn permissions(&self, path: &str, _: &Version) -> Result<Vec<Permission>> {
             assert_eq!(path, "/docs");
-            Ok(vec![Permission {
-                description: "Anyone with the link · read".into(),
-                id: Some("reviewed".into()),
-                removable: true,
-                ..Default::default()
-            }])
+            Ok(vec![
+                Permission {
+                    description: "Anyone with the link · read".into(),
+                    id: Some("reviewed".into()),
+                    removable: true,
+                    ..Default::default()
+                },
+                Permission {
+                    id: Some("person".into()),
+                    can_edit: Some(true),
+                    ..Default::default()
+                },
+            ])
+        }
+        fn change_role(
+            &self,
+            path: &str,
+            _: &Version,
+            p: &Permission,
+            role: crate::sharing::Direct,
+        ) -> Result<()> {
+            assert_eq!(path, "/docs");
+            assert_eq!(p.id.as_deref(), Some("person"));
+            assert!(role.allowed(p.can_edit));
+            self.1.fetch_add(1, Ordering::Relaxed);
+            Ok(())
         }
         fn revoke(&self, path: &str, _: &Version, p: &Permission, action: Removal) -> Result<()> {
             assert_eq!(path, "/docs");
@@ -259,7 +291,7 @@ mod tests {
             let Reply::Access(a) = ask(&Request::Inspect("/docs".into()))? else {
                 anyhow::bail!("Expected access")
             };
-            assert!(a.folder && !a.work && a.permissions.len() == 1);
+            assert!(a.folder && !a.work && a.permissions.len() == 2);
             Ok(a.ticket)
         };
         let add = |ticket| Request::Add {
@@ -299,6 +331,21 @@ mod tests {
             let ticket = inspect()?;
             assert_eq!(ticket.is_some(), write);
             if let Some(ticket) = ticket {
+                use crate::sharing::Direct;
+                for (index, role, allowed) in [
+                    (0, Direct::Remove, false),
+                    (1, Direct::Edit, false),
+                    (1, Direct::View, true),
+                    (1, Direct::Remove, true),
+                ] {
+                    let req = Request::ChangeRole {
+                        ticket: inspect()?.unwrap(),
+                        index,
+                        role,
+                    };
+                    assert_eq!(matches!(ask(&req)?, Reply::RoleChanged), allowed);
+                    assert!(matches!(ask(&req)?, Reply::Failed(_)));
+                }
                 let request = add(ticket);
                 assert!(matches!(ask(&request)?, Reply::Invited));
                 assert!(matches!(ask(&request)?, Reply::Failed(_)));
@@ -317,7 +364,7 @@ mod tests {
                 assert!(matches!(ask(&stale)?, Reply::Failed(_)));
             }
         }
-        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        assert_eq!(calls.load(Ordering::Relaxed), 4);
         Ok(())
     }
 }

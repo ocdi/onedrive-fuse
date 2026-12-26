@@ -1214,6 +1214,15 @@ impl Drive for Graph {
     ) -> Result<crate::sharing::Reply> {
         self.add_access(path, version, grant)
     }
+    fn change_role(
+        &self,
+        path: &str,
+        version: &Version,
+        permission: &crate::sharing::Permission,
+        role: crate::sharing::Direct,
+    ) -> Result<()> {
+        self.update_role(path, version, permission, role)
+    }
     fn revoke(
         &self,
         path: &str,

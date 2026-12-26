@@ -25,6 +25,27 @@ pub enum Request {
         index: usize,
         action: Removal,
     },
+    ChangeRole {
+        ticket: String,
+        index: usize,
+        role: Direct,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum Direct {
+    View,
+    Edit,
+    Remove,
+}
+
+impl Direct {
+    pub fn allowed(self, current: Option<bool>) -> bool {
+        matches!(
+            (current, self),
+            (Some(true), Self::View) | (Some(false), Self::Edit) | (Some(_), Self::Remove)
+        )
+    }
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -174,6 +195,11 @@ impl Section {
 
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Permission {
+    /// Current role, only for a changeable individual permission.
+    #[serde(default)]
+    pub can_edit: Option<bool>,
+    #[serde(skip)]
+    pub principal: Option<String>,
     #[serde(default)]
     pub section: Section,
     #[serde(default)]
@@ -206,6 +232,7 @@ pub enum Reply {
     Access(Access),
     Invited,
     Revoked,
+    RoleChanged,
     Link { url: String, created: bool },
     Partial,
     Failed(String),

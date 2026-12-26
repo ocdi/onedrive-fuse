@@ -1,5 +1,5 @@
 use super::*;
-use crate::sharing::{Grant, Permission, Removal, Reply, Section};
+use crate::sharing::{Direct, Grant, Permission, Removal, Reply, Section};
 
 fn sharing_url(value: &Value) -> Option<String> {
     let raw = value.as_str()?;
@@ -190,7 +190,32 @@ fn permission(row: &Value, work: bool) -> Permission {
     } else {
         Vec::new()
     };
+    // A named Personal entry can still carry a link. Never PATCH a link
+    // based on its presentation in the People tab.
+    let principal = [&row["grantedToV2"], &row["grantedTo"]]
+        .into_iter()
+        .find(|v| identity(v).is_some())
+        .and_then(|v| v["user"]["id"].as_str())
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned);
+    let can_edit = if section == Section::People
+        && principal.is_some()
+        && id.is_some()
+        && link.is_null()
+        && users.is_empty()
+        && row["inheritedFrom"].is_null()
+    {
+        match row["roles"].as_array().map(Vec::as_slice) {
+            Some([role]) if role == "write" => Some(true),
+            Some([role]) if role == "read" => Some(false),
+            _ => None,
+        }
+    } else {
+        None
+    };
     Permission {
+        principal,
+        can_edit,
         section,
         associated_identities: if section == Section::Links {
             identities
@@ -311,6 +336,63 @@ impl Graph {
         bail!("Too many permission pages")
     }
 
+    fn reviewed_permission(
+        &self,
+        path: &str,
+        version: &Version,
+        reviewed: &Permission,
+    ) -> Result<(String, Value)> {
+        let id = reviewed.id.as_deref().context("Missing permission")?;
+        ensure!(valid_name(id), "Invalid permission");
+        let item = self.share_target(path, version)?;
+        // Never follow inheritedFrom to a parent.
+        let url = format!("{item}/permissions/{}", encode(id));
+        let current = self.get("check_permission", &url)?;
+        ensure!(
+            permission(&current, self.work_drive) == *reviewed,
+            "Permission changed"
+        );
+        Ok((url, current))
+    }
+
+    pub(super) fn update_role(
+        &self,
+        path: &str,
+        version: &Version,
+        reviewed: &Permission,
+        role: Direct,
+    ) -> Result<()> {
+        ensure!(role.allowed(reviewed.can_edit), "Protected permission");
+        let (url, _) = self.reviewed_permission(path, version, reviewed)?;
+        let edit = match role {
+            Direct::Remove => {
+                let request = self
+                    .request(Method::DELETE, &url)?
+                    .header("If-Match", &version.etag);
+                ensure!(
+                    self.send("remove_direct_access", request)?.status() == StatusCode::NO_CONTENT,
+                    "Unconfirmed removal"
+                );
+                return Ok(());
+            }
+            Direct::View => false,
+            Direct::Edit => true,
+        };
+        let request = self
+            .request(Method::PATCH, &url)?
+            .header("If-Match", &version.etag)
+            .json(&json!({"roles":[if edit {"write"} else {"read"}]}));
+        let response = self.send("change_person_role", request)?;
+        ensure!(response.status() == StatusCode::OK, "Unconfirmed change");
+        let updated: Value = response.json().map_err(reqwest::Error::without_url)?;
+        let p = permission(&updated, self.work_drive);
+        ensure!(
+            p.id == reviewed.id && p.principal == reviewed.principal && p.can_edit == Some(edit),
+            "Unconfirmed change"
+        );
+        Ok(())
+    }
+
     pub(super) fn revoke_access(
         &self,
         path: &str,
@@ -319,16 +401,8 @@ impl Graph {
         action: Removal,
     ) -> Result<()> {
         let id = reviewed.id.as_deref().context("Missing permission")?;
-        ensure!(reviewed.removable && valid_name(id), "Protected permission");
-        let item = self.share_target(path, version)?;
-        // Only address the reviewed item. Never follow inheritedFrom to a
-        // parent, even when Graph omits inheritance on a work account.
-        let url = format!("{item}/permissions/{}", encode(id));
-        let current = self.get("check_permission", &url)?;
-        ensure!(
-            permission(&current, self.work_drive) == *reviewed,
-            "Link changed"
-        );
+        ensure!(reviewed.removable, "Protected permission");
+        let (url, current) = self.reviewed_permission(path, version, reviewed)?;
         match action {
             Removal::DisableLink => {
                 let request = self
@@ -454,6 +528,33 @@ mod tests {
                     .contains("everyone")
             );
         }
+    }
+
+    #[test]
+    fn only_identified_individual_roles_are_changeable() {
+        let mut row = json!({"id":"p","grantedToV2":{"user":{"id":"u","displayName":"Sam"}},"roles":["read"]});
+        assert_eq!(permission(&row, false).can_edit, Some(false));
+        row["roles"] = json!(["write"]);
+        let p = permission(&row, true);
+        assert_eq!(p.can_edit, Some(true));
+        assert!(!p.removable);
+        for (field, value) in [
+            ("roles", json!(["owner"])),
+            ("roles", json!(["write", "read"])),
+            ("link", json!({"type":"edit"})),
+            ("inheritedFrom", json!({})),
+            ("id", Value::Null),
+            (
+                "grantedToV2",
+                json!({"group":{"id":"g","displayName":"Team"}}),
+            ),
+        ] {
+            let mut changed = row.clone();
+            changed[field] = value;
+            assert!(permission(&changed, false).can_edit.is_none());
+        }
+        row["grantedToV2"]["user"]["id"] = json!("different");
+        assert!(permission(&row, true) != p);
     }
 
     #[test]

@@ -175,6 +175,15 @@ pub trait Drive: Send + Sync {
     ) -> Result<crate::sharing::Reply> {
         bail!(error(libc::EOPNOTSUPP))
     }
+    fn change_role(
+        &self,
+        _path: &str,
+        _version: &Version,
+        _permission: &crate::sharing::Permission,
+        _role: crate::sharing::Direct,
+    ) -> Result<()> {
+        bail!(error(libc::EOPNOTSUPP))
+    }
     fn revoke(
         &self,
         _path: &str,
