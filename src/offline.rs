@@ -79,6 +79,7 @@ impl Cache {
         mut save: impl FnMut(usize, usize, &str, &Item) -> Result<()>,
     ) -> Result<usize> {
         let absolute = scope::absolute(self.root(), path)?;
+        self.require_no_deletes(&absolute)?;
         ensure!(
             self.pending_moves()?.iter().all(|job| {
                 !Path::new(&job.source).starts_with(&absolute)

@@ -311,6 +311,68 @@ fn write_back_fixture() -> Result<tempfile::TempDir> {
     Ok(tmp)
 }
 
+#[test]
+#[ignore = "requires /dev/fuse and fusermount3"]
+fn queued_tree_removal_is_immediate_child_first_and_restores_conflicts() -> Result<()> {
+    let tmp = write_back_fixture()?;
+    let root = tmp.path();
+    let remote = root.join("remote");
+    let mount = root.join("mnt");
+    for path in ["success", "late", "changed"] {
+        fs::create_dir_all(remote.join(path).join("inner"))?;
+        fs::write(remote.join(path).join("inner/file"), "original")?;
+    }
+    {
+        let _session = start_cached(root)?;
+        assert_eq!(
+            fs::remove_dir(mount.join("late"))
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::ENOTEMPTY)
+        );
+        for path in ["success", "late", "changed"] {
+            fs::remove_dir_all(mount.join(path))?;
+            assert!(!mount.join(path).try_exists()?);
+            assert!(fs::create_dir(mount.join(path)).is_err());
+            assert!(remote.join(path).join("inner/file").exists());
+        }
+        assert_eq!(fs::read_dir(&mount)?.count(), 1);
+        let queued = status(root)?;
+        assert!(
+            queued.contains("3 unsynced file(s), 6 unsynced folder(s)"),
+            "{queued}"
+        );
+        assert!(queued.contains("delete-folder-queued") && queued.contains("delete-file-queued"));
+        fs::write(remote.join("late/inner/new"), "late arrival")?;
+        fs::write(remote.join("changed/inner/file"), "other device")?;
+        let start = Instant::now();
+        while !status(root)?.contains("0 unsynced file(s)")
+            || status(root)?.contains("unsynced folder(s)")
+        {
+            ensure!(
+                start.elapsed() < Duration::from_secs(10),
+                "Stuck delete queue: {}",
+                status(root)?
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(fs::read(mount.join("late/inner/new"))?, b"late arrival");
+        assert!(!mount.join("late/inner/file").try_exists()?);
+        assert_eq!(fs::read(mount.join("changed/inner/file"))?, b"other device");
+        assert!(!mount.join("success").try_exists()?);
+        assert!(!remote.join("success").exists());
+        let report = status(root)?;
+        assert!(
+            report.contains("no longer empty") && report.contains("changed online"),
+            "{report}"
+        );
+    }
+    let _session = start_cached(root)?;
+    assert!(!mount.join("success").try_exists()?);
+    assert!(mount.join("late/inner/new").exists());
+    Ok(())
+}
+
 fn desktop(mount: &Path, purpose: &str, request: serde_json::Value) -> Result<serde_json::Value> {
     use std::os::{
         linux::net::SocketAddrExt,

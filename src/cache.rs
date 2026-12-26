@@ -102,6 +102,8 @@ pub struct Status {
     pub files: Vec<Entry>,
     pub folders: Vec<(String, String)>,
     pub moves: Vec<crate::moves::PendingMove>,
+    pub deletes: Vec<crate::deletes::PendingDelete>,
+    pub delete_notices: Vec<(String, &'static str)>,
 }
 
 impl Entry {
@@ -184,6 +186,7 @@ impl Cache {
         scope::init(&db)?;
         crate::folders::init(&db)?;
         crate::moves::init(&db)?;
+        crate::deletes::init(&db)?;
         event!("cache opened limit_bytes={limit}");
         db.execute_batch(
             "
@@ -360,8 +363,10 @@ impl Cache {
         let db = self.lookup.try_lock().context("Lookup busy")?;
         Ok(db.query_row(
             "SELECT count(*), count(*) FILTER (WHERE state IN ('queued','locked')),
-                    count(*) FILTER (WHERE state IN ('pending','moving')), (SELECT count(*) FROM pending_dirs)
-             FROM (SELECT state FROM files WHERE state!='clean' UNION ALL SELECT state FROM pending_moves)",
+                    count(*) FILTER (WHERE state IN ('pending','moving','deleting')),
+                    (SELECT count(*) FROM pending_dirs)+(SELECT count(*) FROM pending_deletes WHERE folder)
+             FROM (SELECT state FROM files WHERE state!='clean' UNION ALL SELECT state FROM pending_moves
+                   UNION ALL SELECT state FROM pending_deletes WHERE NOT folder)",
             [],
             |row| Ok((row.get::<_,i64>(0)? + shared, row.get(1)?, row.get(2)?, row.get(3)?)),
         )?)
@@ -391,10 +396,22 @@ impl Cache {
             job.source = scope::relative(&selected, &job.source)?.into();
             job.path = scope::relative(&selected, &job.path)?.into();
         }
+        let mut deletes = crate::deletes::pending(&tx)?;
+        for job in &mut deletes {
+            job.path = scope::relative(&selected, &job.path)?.into();
+        }
+        let delete_notices = crate::delete_status::notices(&tx)?
+            .into_iter()
+            .filter_map(|(path, reason)| {
+                Some((scope::relative(&selected, &path).ok()?.to_owned(), reason))
+            })
+            .collect();
         Ok(Status {
             files: entries,
             folders,
             moves,
+            deletes,
+            delete_notices,
         })
     }
 
@@ -513,6 +530,31 @@ impl Cache {
     /// Namespace changes must never hide, overwrite or strand a journal entry.
     /// Include descendants, matching path components literally (including % and _).
     pub(crate) fn require_clean(&self, path: &str) -> Result<()> {
+        self.require_no_edits(path)?;
+        self.require_no_deletes(path)
+    }
+
+    pub(crate) fn require_no_deletes(&self, path: &str) -> Result<()> {
+        let base = path.trim_end_matches('/');
+        let db = self.lookup.lock();
+        if db
+            .prepare_cached("SELECT 1 FROM pending_deletes WHERE path>=?1 AND path<?2")?
+            .exists(params![format!("{base}/"), format!("{base}0")])?
+        {
+            bail!(error(libc::EBUSY));
+        }
+        let mut exact = db.prepare_cached("SELECT 1 FROM pending_deletes WHERE path=?")?;
+        let mut current = path;
+        while current != "/" {
+            if exact.exists([current])? {
+                bail!(error(libc::EBUSY));
+            }
+            current = split(current).0;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn require_no_edits(&self, path: &str) -> Result<()> {
         let busy: bool = self.db.lock().query_row(
             "SELECT EXISTS(SELECT 1 FROM files WHERE state!='clean'
                AND (path=?1 OR instr(path,?2)=1)
@@ -600,6 +642,12 @@ impl Cache {
         let db = self.db.lock();
         crate::folders::overlay(&db, parent, entries)?;
         crate::moves::overlay(&db, parent, entries)?;
+        for path in db
+            .prepare_cached("SELECT path FROM pending_deletes WHERE parent=?")?
+            .query_map([parent], |row| row.get::<_, String>(0))?
+        {
+            entries.remove(split(&path?).1);
+        }
         let mut stmt = db.prepare("SELECT * FROM files WHERE parent=? AND state!='clean'")?;
         for row in stmt.query_map([parent], Entry::row)? {
             let e = row?;

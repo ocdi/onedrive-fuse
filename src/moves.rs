@@ -275,7 +275,19 @@ impl Cache {
         if confirmed {
             Self::rekey(&tx, path, path, &old, new)?;
         }
-        let (dir, name) = split(&from);
+        Self::remove_member(&tx, &from, &old)?;
+        Self::store_member(&tx, path, moved)?;
+        tx.commit()?;
+        event!("write-back move committed");
+        Ok(())
+    }
+
+    pub(crate) fn remove_member(
+        tx: &rusqlite::Transaction<'_>,
+        from: &str,
+        old: &Version,
+    ) -> Result<()> {
+        let (dir, name) = split(from);
         if let Some(bytes) = tx
             .query_row("SELECT listing FROM directories WHERE path=?", [dir], |r| {
                 r.get::<_, Vec<u8>>(0)
@@ -283,7 +295,7 @@ impl Cache {
             .optional()?
         {
             let mut listing: Listing = serde_json::from_slice(&bytes)?;
-            remove_source(&mut listing, name, &old);
+            remove_source(&mut listing, name, old);
             tx.execute(
                 "UPDATE directories SET listing=? WHERE path=?",
                 params![serde_json::to_vec(&listing)?, dir],
@@ -293,9 +305,6 @@ impl Cache {
                 params![dir, name, old.id],
             )?;
         }
-        Self::store_member(&tx, path, moved)?;
-        tx.commit()?;
-        event!("write-back move committed");
         Ok(())
     }
 

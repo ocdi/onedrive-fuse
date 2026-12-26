@@ -248,7 +248,8 @@ impl Cache {
         {
             let dirty: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM files WHERE state!='clean'
-                   UNION ALL SELECT 1 FROM pending_dirs UNION ALL SELECT 1 FROM pending_moves)",
+                   UNION ALL SELECT 1 FROM pending_dirs UNION ALL SELECT 1 FROM pending_moves
+                   UNION ALL SELECT 1 FROM pending_deletes)",
                 [],
                 |r| r.get(0),
             )?;

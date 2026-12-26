@@ -1075,7 +1075,11 @@ fn quota(drive: &Value) -> Option<(u64, u64)> {
 fn empty_folder<'a>(row: &'a Value, children: &Value, expected: &Version) -> Result<&'a str> {
     let item = item(row)?;
     let current = item.version.context("Missing directory version")?;
-    if !item.folder || !row["remoteItem"].is_null() || current.id != expected.id {
+    if !item.folder
+        || !row["remoteItem"].is_null()
+        || !row["deleted"].is_null()
+        || current.id != expected.id
+    {
         bail!(error(libc::ESTALE));
     }
     if row["folder"]["childCount"].as_u64() != Some(0)
@@ -1088,7 +1092,17 @@ fn empty_folder<'a>(row: &'a Value, children: &Value, expected: &Version) -> Res
     // protects the observed empty contents against a concurrent insertion.
     row["cTag"]
         .as_str()
-        .filter(|tag| !tag.trim().is_empty() && tag.trim() != "*")
+        .filter(|tag| {
+            // Allow commas inside a single quoted OneDrive tag, never an
+            // If-Match list, wildcard, weak tag or invalid header value.
+            let inner = tag.strip_prefix('"').and_then(|t| t.strip_suffix('"'));
+            let value = inner.unwrap_or(tag);
+            !value.is_empty()
+                && value != "*"
+                && !value.contains('"')
+                && (inner.is_some() || !value.contains(','))
+                && value.bytes().all(|b| b.is_ascii_graphic())
+        })
         .ok_or_else(|| error(libc::EOPNOTSUPP))
 }
 
@@ -1111,7 +1125,12 @@ impl Drive for Graph {
     fn remove_dir(&self, path: &str, version: &Version) -> Result<()> {
         // Check raw children including types hidden by the mount. Graph can
         // otherwise recycle an entire tree with a single DELETE.
-        let row = self.get("check_folder", &endpoint(&self.root, path, ""))?;
+        let url = endpoint(&self.root, path, "")
+            + "?$select=id,name,eTag,cTag,folder,size,lastModifiedDateTime,remoteItem,deleted,parentReference";
+        let row = self.get("check_folder", &url)?;
+        if row["name"] != split(path).1 || row["id"] != version.id {
+            bail!(error(libc::ESTALE));
+        }
         if self.shared_writes {
             shared::check_member(&row, &self.drive_id, split(path).1)?;
         }
@@ -1944,10 +1963,29 @@ mod tests {
             etag: "old".into(),
         };
         assert!(empty_folder(&row, &json!({"value":[]}), &version).is_err());
-        row["cTag"] = json!("content");
+        for invalid in [
+            "",
+            " ",
+            "*",
+            " * ",
+            "\"\"",
+            "\"*\"",
+            "*,other",
+            "\"a\",\"b\"",
+            "W/\"weak\"",
+            "tag\r\n",
+        ] {
+            row["cTag"] = json!(invalid);
+            let err = empty_folder(&row, &json!({"value":[]}), &version).unwrap_err();
+            assert_eq!(
+                err.downcast_ref::<std::io::Error>().unwrap().raw_os_error(),
+                Some(libc::EOPNOTSUPP)
+            );
+        }
+        row["cTag"] = json!("\"c:{content},1\"");
         assert_eq!(
             empty_folder(&row, &json!({"value":[]}), &version).unwrap(),
-            "content"
+            "\"c:{content},1\""
         );
         assert!(empty_folder(&row, &json!({"value":[{"id":"hidden"}]}), &version).is_err());
         assert!(

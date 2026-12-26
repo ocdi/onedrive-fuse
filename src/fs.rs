@@ -339,10 +339,50 @@ impl Mount {
         }
         let (drive, cache) = (self.drive.clone(), self.cache.clone());
         let (namespace, index) = (self.namespace.clone(), self.index.clone());
+        let notifier = self.notifier.clone();
         self.uploads = Some(Arc::new(WriteBack::start(move |job| {
             let path = job.path.as_str();
             let names = namespace.read();
             let (dir, name) = split(path);
+            if cache.deleting(path)? {
+                let relative = cache.relative(path)?;
+                let Some(delete) = cache.claim_delete(path)? else {
+                    return Ok(());
+                };
+                drop(names);
+                let result = delete.send(&*drive, relative);
+                let guard = namespace.write();
+                let restored = cache.finish_delete(path, &delete, &result)?;
+                if result.is_ok() {
+                    let parent = index.lock().register(dir.into());
+                    parent.invalidations.fetch_add(1, Ordering::Relaxed);
+                    if let Some((_, listing)) = parent.listing.lock().as_mut() {
+                        crate::moves::remove_source(listing, name, &delete.version);
+                    }
+                    if cache.delete_ready(dir)? {
+                        job.wake_parent(dir);
+                    }
+                    return Ok(());
+                }
+                // A failed child also cancels every queued ancestor. Force
+                // the next lookup to see the current remote contents.
+                let mut changed = Vec::new();
+                for path in &restored {
+                    let (dir, name) = split(path);
+                    let parent = index.lock().register(dir.into());
+                    parent.invalidations.fetch_add(1, Ordering::Relaxed);
+                    *parent.listing.lock() = None;
+                    changed.push((parent.ino, name));
+                }
+                drop(guard);
+                if let Some(notify) = notifier.get() {
+                    for (ino, name) in changed {
+                        let _ = notify.inval_entry(ino, OsStr::new(name));
+                        let _ = notify.inval_inode(ino, -1, 0);
+                    }
+                }
+                return Ok(());
+            }
             if cache.pending_folder(dir)? {
                 // A parent failed or conflicted. Keep its children queued
                 // for a later sync instead of racing it or creating orphans.
@@ -500,6 +540,9 @@ impl Mount {
 
     fn ordinary_write(&self, n: &Node, tree: bool) -> Result<()> {
         self.writable()?;
+        if self.cache.deleting(&n.path)? {
+            bail!(error(libc::EBUSY));
+        }
         if let Some(shared) = &self.shared {
             shared.guard_mutation(self.cache.relative(&n.path)?, tree)?;
         }
@@ -641,6 +684,9 @@ impl Mount {
         }
         if let Some(path) = self.local.path(&n.path)? {
             return path.try_exists()?.then(|| Local::item(&path)).transpose();
+        }
+        if self.cache.deleting(&n.path)? {
+            return Ok(None);
         }
         match self.cache.move_view(&n.path)? {
             Some(crate::moves::View::Hidden) => return Ok(None),
@@ -1276,6 +1322,34 @@ impl Mount {
         Ok(())
     }
 
+    // Bind a delete to the version in the local listing. Never refresh an
+    // expired listing just to pick a newer target for a destructive request.
+    fn delete_target(&self, n: &Node) -> Result<Item> {
+        let parent = self.parent(n);
+        let name = split(&n.path).1;
+        let cached = parent.listing.lock();
+        let item = if let Some((_, listing)) = cached.as_ref() {
+            listing.get(name).cloned()
+        } else {
+            self.cache
+                .browse_snapshot(&parent.path)?
+                .and_then(|mut snapshot| snapshot.items.remove(name))
+        };
+        item.ok_or_else(|| error(libc::ESTALE))
+    }
+
+    fn queue_delete(&self, uploads: &WriteBack, n: &Node, item: &Item) -> Result<()> {
+        let version = item.version.as_ref().context("Missing delete version")?;
+        self.cache.queue_delete(&n.path, item.folder, version)?;
+        self.index.lock().relocate(&n.path, None);
+        // Only schedule leaves. Otherwise the upload scheduler would give
+        // a directory priority over its children, as it does for mkdir.
+        if !item.folder || self.cache.delete_ready(&n.path)? {
+            uploads.schedule(&n.path);
+        }
+        Ok(())
+    }
+
     fn unlink_file(&self, n: &Node) -> Result<()> {
         if let Some(path) = self.local.path(&n.path)? {
             std::fs::remove_file(path)?;
@@ -1289,6 +1363,17 @@ impl Mount {
             self.index.lock().relocate(&n.path, None);
             return Ok(());
         }
+        if let Some(uploads) = &self.uploads
+            && n.live.lock().is_none()
+            && self.cache.queued(&n.path)?.is_none()
+        {
+            self.cache.require_clean(&n.path)?;
+            let item = self.delete_target(n)?;
+            if item.folder {
+                bail!(error(libc::EISDIR));
+            }
+            return self.queue_delete(uploads, n, &item);
+        }
         if self.drive.offline() {
             bail!(error(libc::ENETDOWN));
         }
@@ -1297,6 +1382,9 @@ impl Mount {
             .ok_or_else(|| error(libc::ENOENT))?;
         if item.folder {
             bail!(error(libc::EISDIR));
+        }
+        if let Some(uploads) = &self.uploads {
+            return self.queue_delete(uploads, n, &item);
         }
         let version = item.version.as_ref().context("Missing file version")?;
         self.cache.invalidate(&n.path)?;
@@ -1391,6 +1479,32 @@ impl Filesystem for Mount {
         {
             return empty(reply, shared.remove(self, parent, name, true));
         }
+        // An unvisited folder needs one listing so recursive callers know
+        // whether to descend. Fetch without holding the namespace lock.
+        if self.uploads.is_some() {
+            let prepare = (|| -> Result<()> {
+                let names = self.namespace.read();
+                let n = self.child(parent, name)?;
+                self.ordinary_write(&n, true)?;
+                if self.local.path(&n.path)?.is_none()
+                    && !self.cache.pending_folder(&n.path)?
+                    && n.listing.lock().is_none()
+                    && self.cache.browse_snapshot(&n.path)?.is_none()
+                {
+                    drop(names);
+                    actions::Actions::new(self).fetch(
+                        &n.path,
+                        Instant::now(),
+                        &false.into(),
+                        None,
+                    )?;
+                }
+                Ok(())
+            })();
+            if prepare.is_err() {
+                return empty(reply, prepare);
+            }
+        }
         let _guard = self.namespace.write();
         let result = (|| -> Result<()> {
             self.writable()?;
@@ -1408,6 +1522,34 @@ impl Filesystem for Mount {
                 *self.parent(&n).listing.lock() = None;
                 self.index.lock().relocate(&n.path, None);
                 return Ok(());
+            }
+            if let Some(uploads) = &self.uploads {
+                let item = self.delete_target(&n)?;
+                if !item.folder {
+                    bail!(error(libc::ENOTDIR));
+                }
+                let mut children = match n.listing.lock().as_ref() {
+                    Some((_, listing)) => listing.clone(),
+                    None => {
+                        let snapshot = self
+                            .cache
+                            .browse_snapshot(&n.path)?
+                            .ok_or_else(|| error(libc::ESTALE))?;
+                        if snapshot.links.is_some_and(|links| !links.is_empty()) {
+                            bail!(error(libc::ENOTEMPTY));
+                        }
+                        snapshot.items
+                    }
+                };
+                self.cache.overlay(&n.path, &mut children)?;
+                if !children.is_empty() {
+                    bail!(error(libc::ENOTEMPTY));
+                }
+                if self.index.lock().open_descendant(&n.path).is_some() {
+                    bail!(error(libc::EBUSY));
+                }
+                self.cache.require_no_edits(&n.path)?;
+                return self.queue_delete(uploads, &n, &item);
             }
             if self.drive.offline() {
                 bail!(error(libc::ENETDOWN));
@@ -1460,6 +1602,15 @@ impl Filesystem for Mount {
             for job in self.cache.pending_moves().map_err(io::Error::other)? {
                 if job.state == "queued" {
                     uploads.schedule_move(&job.path);
+                }
+            }
+            for job in self.cache.pending_deletes().map_err(io::Error::other)? {
+                if self
+                    .cache
+                    .delete_ready(&job.path)
+                    .map_err(io::Error::other)?
+                {
+                    uploads.schedule(&job.path);
                 }
             }
             for entry in self.cache.pending().map_err(io::Error::other)? {

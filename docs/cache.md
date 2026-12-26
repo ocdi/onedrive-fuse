@@ -90,8 +90,10 @@ onedrive-fuse mount --offline --write --write-back
 ```
 
 You can edit cached files, create files and directory trees under known
-directories, and save via temporary files. Deleting or moving existing
-remote items requires connectivity.
+directories, and save via temporary files. Offline write-back can queue
+[deletes](filesystem.md#remove-files-and-folders) of closed, unmodified
+files and empty folders with cached listings. Moving existing remote items
+and deleting files with pending edits require connectivity.
 
 When back online, unmount and run `onedrive-fuse sync` followed by
 `onedrive-fuse status`, or start an online write-back mount. The client

@@ -191,6 +191,7 @@ fn changes(db: &Connection, dir: &str) -> Result<Badges> {
     let mut journal = db.prepare_cached(
         "SELECT path,state FROM files WHERE path>=?1 AND path<?2 AND state!='clean'
          UNION ALL SELECT path,state FROM pending_dirs WHERE path>=?1 AND path<?2
+         UNION ALL SELECT path,state FROM pending_deletes WHERE path>=?1 AND path<?2
          UNION ALL SELECT path,state FROM pending_moves WHERE path>=?1 AND path<?2
          UNION ALL SELECT source,state FROM pending_moves WHERE source>=?1 AND source<?2 AND source_parent!=?3",
     )?;
@@ -274,7 +275,10 @@ impl Source {
             }
         }
         for row in db
-            .prepare_cached("SELECT source FROM pending_moves WHERE source_parent=?")?
+            .prepare_cached(
+                "SELECT source FROM pending_moves WHERE source_parent=?1
+                             UNION ALL SELECT path FROM pending_deletes WHERE parent=?1",
+            )?
             .query_map([dir], |row| row.get::<_, String>(0))?
         {
             result.remove(split(&row?).1);

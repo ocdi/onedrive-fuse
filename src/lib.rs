@@ -6,6 +6,8 @@ mod badges;
 pub mod cache;
 pub mod conflict_protocol;
 pub mod credentials;
+mod delete_status;
+pub mod deletes;
 mod delta;
 mod desktop;
 pub mod drive;

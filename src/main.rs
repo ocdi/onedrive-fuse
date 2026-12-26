@@ -448,15 +448,15 @@ fn main() -> Result<()> {
                 print!("{}", Cache::stats(&state)?);
             }
             let shared = Cache::shared_edits(&state)?;
-            let files = report.files.len() + report.moves.len() + shared.len();
-            if report.folders.is_empty() {
+            let dirs = report.deletes.iter().filter(|d| d.folder).count();
+            let files =
+                report.files.len() + report.moves.len() + shared.len() + report.deletes.len()
+                    - dirs;
+            let folders = report.folders.len() + dirs;
+            if folders == 0 {
                 println!("{files} unsynced file(s)");
             } else {
-                println!(
-                    "{} unsynced file(s), {} unsynced folder(s)",
-                    files,
-                    report.folders.len()
-                );
+                println!("{} unsynced file(s), {} unsynced folder(s)", files, folders);
             }
             for (path, state) in report.folders {
                 println!("folder-{state}\t{path:?}");
@@ -466,6 +466,13 @@ fn main() -> Result<()> {
             }
             for entry in report.files {
                 println!("{}\t{:?}", entry.state, entry.path);
+            }
+            for job in report.deletes {
+                let kind = if job.folder { "folder" } else { "file" };
+                println!("delete-{kind}-{}\t{:?}", job.state, job.path);
+            }
+            for (path, reason) in report.delete_notices {
+                println!("delete-cancelled\t{path:?}: {reason}");
             }
             for data in shared {
                 println!("shared-edit\t{data:?} (manual recovery; see adjacent info.json)");
@@ -533,11 +540,13 @@ fn main() -> Result<()> {
                     eprintln!("{:?}: {e:#}", cache.relative(&entry.path)?);
                 }
             }
+            cache.sync_deletes(&*drive)?;
             cache.evict()?;
             ensure!(
                 cache.pending()?.is_empty()
                     && cache.pending_folders()?.is_empty()
                     && cache.pending_moves()?.is_empty()
+                    && cache.pending_deletes()?.is_empty()
                     && Cache::shared_edits(&state)?.is_empty(),
                 "Unsynced edits remain; see status"
             );

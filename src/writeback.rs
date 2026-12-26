@@ -99,6 +99,16 @@ pub(crate) struct Reservation<'a> {
 }
 
 impl Reservation<'_> {
+    /// The last child has finished. This also runs while draining on unmount,
+    /// before releasing the worker that can service the parent.
+    pub fn wake_parent(&self, parent: &str) {
+        self.queue
+            .state
+            .lock()
+            .schedule(parent.into(), Instant::now());
+        self.queue.changed.notify_one();
+    }
+
     /// Schedule while the caller still owns the inode, then release the
     /// worker and inode for other work throughout the wait.
     pub fn retry_locked(&self, after: Duration) {

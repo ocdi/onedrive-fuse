@@ -32,6 +32,13 @@ upload can block further writes. Some applications ignore errors on close.
 | `folder-queued` / `folder-creating` | A new directory is waiting or being created. Children wait for their parent. |
 | `folder-pending` | Creation failed or the outcome is uncertain. Retry online. |
 | `folder-conflict` | A remote item blocks this branch. [Resolve the folder collision](#resolve-a-folder-collision). |
+| `delete-file-queued` / `delete-folder-queued` | Hidden locally. The next online write-back mount or `sync` processes the delete after its children. |
+| `delete-file-deleting` / `delete-folder-deleting` | A worker is verifying or recycling the item. Wait for the result. |
+| `delete-cancelled` | No automatic retry. Inspect the online item and Recycle Bin, especially after a lost response or crash. The current contents appear on refresh. |
+
+Cancelled deletes are recent notices, excluded from the unsynced count.
+`status` shows up to 100 from the last day. Retrying a delete clears its
+previous notice. Already recycled children must be restored separately.
 
 ## Review file conflicts
 

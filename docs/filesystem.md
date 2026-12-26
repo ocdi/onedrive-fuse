@@ -33,7 +33,7 @@ for unsynced files and a working copy when editing an already queued file.
   Linux may need a listing of an **existing** destination directory first
   if its metadata is missing or stale. A visible duplicate gives “File exists”.
 - Up to three workers per mount upload independent items in parallel.
-  Parents sync before children. Workers normally wait two seconds before
+  Creations sync parent first and deletions child first. Workers normally wait two seconds before
   creating a folder or uploading a file, so rapid saves can share an upload.
 - If OneDrive refuses a file upload with **423 Locked**, close the online
   document. You can keep saving locally. Write-back retries after 10, 20,
@@ -53,7 +53,7 @@ for unsynced files and a working copy when editing an already queued file.
 
 Run `onedrive-fuse status --watch` in another terminal. Look for
 `0 unsynced file(s)` with no outstanding folders. A normal online shutdown
-skips the save delay and waits for queued uploads. Files waiting on online
+skips the delay and waits for queued uploads and deletes. Files waiting on online
 locks resume on the next online write-back mount. Wait for the client to exit,
 then check `onedrive-fuse status`. See [recovery after a failed upload or crash](recovery.md)
 and [offline edits](cache.md#work-offline-and-reconnect).
@@ -113,12 +113,22 @@ Directory replacement and rename exchange are unsupported.
   to the OneDrive Recycle Bin. On `--local` they remove the
   test file directly. An open reader retains access to the previous bytes
   after removal or replacement, which may require a full download.
-- `rmdir` on a synced folder checks outstanding edits, remote identity,
-  child count and raw children before a conditional recycle. It needs the
-  folder's content tag (`cTag`) because adding a child can leave its eTag
-  unchanged. OneDrive for Business and SharePoint omit folder content tags,
-  so `rmdir` returns “Operation not supported” there. Graph provides no
-  atomic empty-only delete. Avoid concurrent changes from other devices.
+- In **write-back** mode, deleting an ordinary synced file or locally empty
+  folder hides it as soon as the delete is recorded on disk. Its name stays
+  reserved until sync finishes. A cold folder can need a listing first.
+  Open readers and outstanding edits can require a download or upload.
+  `rm -rf` and recursive permanent deletion in Files remove children first.
+  Workers wait for those deletes before trying their parent.
+- If a file changed or someone added a child, the client cancels that delete
+  and any queued parent deletes. Refresh Files to see the current contents.
+  **Already recycled children stay in the OneDrive Recycle Bin.** Check
+  `onedrive-fuse status` for [cancelled deletes](recovery.md#read-the-journal).
+- For `rmdir`, the client checks folder identity, child count and raw
+  children and explicitly requests a content tag (`cTag`). A folder eTag
+  alone can stay unchanged when a file arrives. Without a usable cTag,
+  write-back restores the folder and synchronous deletion returns “Operation
+  not supported”. This can happen on Personal and is expected on Business
+  and SharePoint. Inspect the folder online before recycling it manually.
 - Unsynced edits block removal, replacement and moves of containing folders.
   See [pending folder recovery](recovery.md#resolve-a-folder-collision) if
   a directory has yet to sync.

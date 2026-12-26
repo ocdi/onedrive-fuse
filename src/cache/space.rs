@@ -64,6 +64,7 @@ impl Cache {
                 UNION ALL SELECT 1 FROM local_dirs WHERE path=?1 OR instr(?1,path||'/')=1
                 UNION ALL SELECT 1 FROM pending_dirs WHERE path=?1 OR instr(?1,path||'/')=1
                 UNION ALL SELECT 1 FROM pending_moves WHERE path=?1 OR source=?1
+                UNION ALL SELECT 1 FROM pending_deletes WHERE path=?1 OR instr(?1,path||'/')=1
                 UNION ALL SELECT 1 FROM files WHERE path=?1 AND (state!='clean' OR pinned!=0))",
             [path],
             |r| r.get(0),
