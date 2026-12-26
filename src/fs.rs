@@ -207,6 +207,11 @@ pub struct Mount {
 }
 
 impl Mount {
+    pub(crate) fn auth_reporter(&self) -> impl Fn() -> Option<crate::auth_status::Issue> + use<> {
+        let drive = self.drive.clone();
+        move || drive.auth_issue()
+    }
+
     pub(crate) fn review_listener(
         &self,
     ) -> Option<Arc<std::sync::OnceLock<std::os::unix::net::UnixListener>>> {

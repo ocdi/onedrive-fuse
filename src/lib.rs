@@ -1,6 +1,7 @@
 #[macro_use]
 pub mod logging;
 pub mod activity;
+pub mod auth_status;
 mod badges;
 pub mod cache;
 pub mod conflict_protocol;

@@ -71,32 +71,39 @@ impl Graph {
         match target {
             Audience::Anonymous => send(operation, request, |r, _| Ok((r, None))),
             Audience::Graph => self.send(operation, request),
-            Audience::SharePoint => send(operation, request, |request, rejected| {
-                let mut sp = self.sharepoint.lock();
-                let sp = sp.as_mut().context("Missing SharePoint host")?;
-                if sp.token.as_ref().is_none_or(|(issued, lifetime, _)| {
-                    renew_token(*issued, *lifetime, rejected, boottime())
-                }) {
-                    let mut auth = self.auth.lock();
-                    let refresh = auth
-                        .tokens
-                        .refresh_token
-                        .clone()
-                        .context("Remount to sign in again")?;
-                    // Use the resource from drive metadata, never a host supplied
-                    // by a transfer URL. This only uses previously consented grants.
-                    let tokens = Auth::refresh(
-                        &self.http, &auth.client_id, &auth.authority,
-                        &format!("https://{}/.default", sp.host), refresh,
-                    ).context("Cannot authorize file transfers. Check delegated SharePoint Online permissions and consent")?;
-                    auth.tokens.refresh_token = tokens.refresh_token;
-                    auth.save()?;
-                    sp.token = Some((boottime(), tokens.expires_in, tokens.access_token));
-                }
-                let (issued, _, token) = sp.token.as_ref().unwrap();
-                Ok((request.bearer_auth(token), Some(*issued)))
+            Audience::SharePoint => self.health.sharepoint.track(|| {
+                send(operation, request, |r, rejected| {
+                    self.authorize_sharepoint(r, rejected)
+                })
             }),
         }
+    }
+
+    fn authorize_sharepoint(
+        &self,
+        request: RequestBuilder,
+        rejected: Option<Duration>,
+    ) -> Result<(RequestBuilder, Option<Duration>)> {
+        let mut sp = self.sharepoint.lock();
+        let sp = sp.as_mut().context("Missing SharePoint host")?;
+        if sp.token.as_ref().is_none_or(|(issued, lifetime, _)| {
+            renew_token(*issued, *lifetime, rejected, boottime())
+        }) {
+            let mut auth = self.auth.lock();
+            // Only use the previously consented resource from drive metadata.
+            let tokens = Auth::refresh(
+                &self.http,
+                &auth.client_id,
+                &auth.authority,
+                &format!("https://{}/.default", sp.host),
+                auth.refresh_token()?,
+            ).context("Cannot authorize file transfers. Check delegated SharePoint Online permissions and consent")?;
+            auth.tokens.refresh_token = tokens.refresh_token;
+            auth.save()?;
+            sp.token = Some((boottime(), tokens.expires_in, tokens.access_token));
+        }
+        let (issued, _, token) = sp.token.as_ref().unwrap();
+        Ok((request.bearer_auth(token), Some(*issued)))
     }
 }
 

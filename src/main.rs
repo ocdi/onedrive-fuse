@@ -8,6 +8,7 @@ use anyhow::{Context, Result, ensure};
 use clap::{Args, Parser, Subcommand};
 use fuser::{Config, MountOption};
 use onedrive_fuse::{
+    auth_status::{self, Issue},
     cache::Cache,
     drive::{Drive, Local},
     fs::Mount,
@@ -271,6 +272,22 @@ fn state_path(base: Option<PathBuf>, profile: Option<&str>) -> Result<PathBuf> {
     Ok(state)
 }
 
+// Only called after checking profile state. Startup reporting is best effort;
+// never mask the actual login error or save the server's error text.
+fn startup_issue(state: &Path, issue: Option<Issue>) {
+    use std::io::Write;
+    let path = state.join(auth_status::STARTUP);
+    if let Some(issue) = issue {
+        if let Ok(mut file) = tempfile::NamedTempFile::new_in(state)
+            && file.write_all(issue.line().as_bytes()).is_ok()
+        {
+            let _ = file.persist(path);
+        }
+    } else {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     let profile = cli.profile.as_deref();
@@ -421,8 +438,12 @@ fn main() -> Result<()> {
             if details || watch {
                 println!(
                     "{}",
-                    onedrive_fuse::activity::read(&state)
-                        .unwrap_or_else(|_| "No live activity report".into())
+                    onedrive_fuse::activity::read(&state).unwrap_or_else(|_| {
+                        match auth_status::startup(&state) {
+                            Some(issue) => format!("Last mount attempt | {issue}"),
+                            None => "No live activity report".into(),
+                        }
+                    })
                 );
                 print!("{}", Cache::stats(&state)?);
             }
@@ -464,6 +485,7 @@ fn main() -> Result<()> {
     match cli.command {
         Command::Logout => {
             onedrive_fuse::credentials::forget(&state)?;
+            startup_issue(&state, None);
             println!(
                 "Removed saved sign-in for this profile. Cached files and unsynced edits are unchanged."
             );
@@ -553,10 +575,18 @@ fn main() -> Result<()> {
             let mount = mountpoint::prepare(mountpoint)?;
             separate(&state, &mount)?;
             let rules = settings.rules()?;
+            let unattended = source.non_interactive && !offline;
+            let report = |err: &anyhow::Error| {
+                if unattended {
+                    startup_issue(&state, err.downcast_ref::<Issue>().copied());
+                }
+            };
             let drive = if offline {
                 cache.offline()?
             } else {
-                source.connect(&settings, &state, Some(&mount), write)?
+                source
+                    .connect(&settings, &state, Some(&mount), write)
+                    .inspect_err(report)?
             };
             let fs = Mount::new(
                 drive,
@@ -567,10 +597,15 @@ fn main() -> Result<()> {
                 } else {
                     Duration::from_secs(ttl)
                 },
-            )?
-            .with_rules(rules)
-            .with_no_trash(no_trash || (settings.no_trash && !trash))
-            .with_shared_folders(settings.shared_folders)?;
+            )
+            .inspect_err(report)?;
+            if !offline {
+                startup_issue(&state, None);
+            }
+            let fs = fs
+                .with_rules(rules)
+                .with_no_trash(no_trash || (settings.no_trash && !trash))
+                .with_shared_folders(settings.shared_folders)?;
             let fs = if offline {
                 eprintln!(
                     "Offline: using cached data only. Edits stay queued until an online sync."

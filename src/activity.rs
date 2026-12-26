@@ -105,6 +105,7 @@ pub struct Server(
 impl Server {
     pub fn start(state: &Path, mount: &crate::fs::Mount) -> Result<Self> {
         let delta = mount.delta.as_ref().map(|w| w.wake.clone());
+        let auth = mount.auth_reporter();
         let reads = mount.reads.reporter();
         let shared = mount.shared_reads.as_ref().map(|reads| reads.reporter());
         LazyLock::force(&START);
@@ -130,6 +131,10 @@ impl Server {
                     if let Ok((mut client, _)) = listener.accept() {
                         let _ = client.set_nonblocking(true);
                         let mut report = snapshot(delta.as_deref());
+                        if let Some(issue) = auth() {
+                            report.push_str(issue.line());
+                            report.push('\n');
+                        }
                         report.push_str(&reads());
                         if let Some(shared) = &shared {
                             report.push_str(&shared());

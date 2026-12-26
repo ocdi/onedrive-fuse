@@ -185,6 +185,18 @@ fn service_refuses_unattended_device_login_or_an_unmanaged_unit() -> Result<()> 
     let run = client(home).args(["mount", "--non-interactive"]).output()?;
     assert!(!run.status.success());
     assert!(String::from_utf8_lossy(&run.stderr).contains("No remembered sign-in"));
+    let marker = home.join(".local/state/onedrive-fuse/profiles/personal/auth-startup");
+    assert_eq!(fs::metadata(&marker)?.mode() & 0o777, 0o600);
+    assert_eq!(
+        fs::read_to_string(&marker)?,
+        "Authentication: sign-in required"
+    );
+    let report = client(home).args(["status", "--details"]).output()?;
+    assert!(report.status.success());
+    assert!(
+        String::from_utf8_lossy(&report.stdout)
+            .contains("Last mount attempt | Authentication: sign-in required")
+    );
     let unit = home.join("config/systemd/user/onedrive-fuse@personal.service");
     fs::create_dir_all(unit.parent().unwrap())?;
     fs::write(&unit, "# existing unit")?;

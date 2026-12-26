@@ -300,6 +300,7 @@ fn session(profile: Option<&str>, create: bool, override_state: Option<PathBuf>)
         unchanged()?;
         settings.save(&path, !exists)?;
     }
+    super::startup_issue(&state, None);
     if options.pin {
         let _ = reply(Reply::Progress {
             message: "Finding files to keep offline…".into(),

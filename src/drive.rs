@@ -161,6 +161,9 @@ pub trait Drive: Send + Sync {
     fn offline(&self) -> bool {
         false
     }
+    fn auth_issue(&self) -> Option<crate::auth_status::Issue> {
+        None
+    }
     fn quota(&self) -> Result<Option<(u64, u64)>> {
         Ok(None)
     }

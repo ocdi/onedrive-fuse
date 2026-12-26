@@ -13,6 +13,7 @@ fn setup() -> Result<(TcpListener, Client, Mutex<Auth>)> {
         .timeout(Duration::from_secs(5))
         .build()?;
     let auth = Auth {
+        health: Arc::default(),
         client_id: "app".into(),
         authority: format!("http://{}", server.local_addr()?),
         credential: None,
@@ -153,11 +154,84 @@ fn second_unauthorized_forbidden_and_anonymous_denials_stop() -> Result<()> {
             }
             let e = result.join().unwrap().unwrap_err();
             assert_eq!(
+                e.downcast_ref::<Issue>(),
+                (!anonymous && status == 401).then_some(&Issue::SignIn)
+            );
+            assert_eq!(
                 e.downcast_ref::<io::Error>().unwrap().raw_os_error(),
                 Some(libc::EACCES)
             );
             Ok(())
         })?;
     }
+    Ok(())
+}
+
+#[test]
+fn refresh_reports_a_safe_reason_and_recovers_only_on_authenticated_success() -> Result<()> {
+    let health = AuthHealth::default();
+    for (code, reason, issue) in [
+        (400, "invalid_grant", Issue::SignIn),
+        (400, "temporarily_unavailable", Issue::Temporary),
+        (503, "temporarily_unavailable", Issue::Temporary),
+    ] {
+        let (server, http, mut auth) = setup()?;
+        auth.get_mut().tokens.expires_in = 1;
+        let url = format!("http://{}/delta", server.local_addr()?);
+        let poll = || {
+            health.track(|| {
+                send("delta", http.get(&url), |r, t| {
+                    auth.lock().authorize(&http, r, t)
+                })
+            })
+        };
+        std::thread::scope(|s| -> Result<()> {
+            let failed = s.spawn(poll);
+            let body = format!(r#"{{"error":"{reason}","error_description":"private details"}}"#);
+            reply(receive(&server, "POST /token", None)?, code, &body)?;
+            let error = failed.join().unwrap().unwrap_err();
+            assert!(!format!("{error:#}").contains("private details"));
+            assert_eq!(health.issue(), Some(issue));
+            assert!(health.track::<()>(|| bail!("unrelated error")).is_err());
+            assert_eq!(health.issue(), Some(issue));
+            let next = s.spawn(poll);
+            reply(receive(&server, "POST /token", None)?, 200, RENEWED)?;
+            reply(receive(&server, "GET /delta", Some("new"))?, 200, "{}")?;
+            next.join().unwrap()?;
+            assert_eq!(health.issue(), None);
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn delayed_success_does_not_hide_a_newer_auth_failure() -> Result<()> {
+    let health = AuthHealth::default();
+    health.track(|| {
+        let failed = health.track::<()>(|| Err(anyhow::anyhow!("failed").context(Issue::SignIn)));
+        assert!(failed.is_err());
+        Ok(())
+    })?;
+    assert_eq!(health.issue(), Some(Issue::SignIn));
+    Ok(())
+}
+
+#[test]
+fn graph_success_cannot_clear_sharepoint_or_keyring_failures() -> Result<()> {
+    let health = SessionHealth::default();
+    assert!(health.saved(Err(anyhow::anyhow!("locked"))).is_err());
+    health.graph.track(|| Ok(()))?;
+    assert_eq!(health.issue(), Some(Issue::Keyring));
+    let failure = health
+        .sharepoint
+        .track::<()>(|| Err(anyhow::anyhow!("401").context(Issue::SignIn)));
+    assert!(failure.is_err());
+    health.graph.track(|| Ok(()))?;
+    assert_eq!(health.issue(), Some(Issue::SignIn));
+    health.sharepoint.track(|| Ok(()))?;
+    assert_eq!(health.issue(), Some(Issue::Keyring));
+    health.saved(Ok(()))?;
+    assert_eq!(health.issue(), None);
     Ok(())
 }

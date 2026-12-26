@@ -1,3 +1,4 @@
+use crate::auth_status::Issue;
 use crate::credentials::{Credential, Sessions};
 use crate::drive::{Change, DeltaPage};
 use crate::drive::{Drive, Item, Listing, Replacement, Version, check, error, split, valid_name};
@@ -14,6 +15,7 @@ use std::io::{self, Read, Seek};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 use url::Url;
 
@@ -101,12 +103,71 @@ struct Tokens {
 }
 
 struct Auth {
+    health: Arc<SessionHealth>,
     client_id: String,
     authority: String,
     credential: Option<Credential>,
     scope: &'static str,
     tokens: Tokens,
     issued: Duration,
+}
+
+#[derive(Default)]
+struct SessionHealth {
+    graph: AuthHealth,
+    sharepoint: AuthHealth,
+    save_failed: AtomicBool,
+}
+
+impl SessionHealth {
+    fn issue(&self) -> Option<Issue> {
+        let requests = [self.graph.issue(), self.sharepoint.issue()];
+        if requests.contains(&Some(Issue::SignIn)) {
+            Some(Issue::SignIn)
+        } else if self.save_failed.load(Relaxed) {
+            Some(Issue::Keyring)
+        } else {
+            requests.into_iter().flatten().next()
+        }
+    }
+
+    // A valid access token can outlive a failed keyring update. Clear the
+    // warning only when we manage to store a refresh token again.
+    fn saved(&self, result: Result<()>) -> Result<()> {
+        self.save_failed.store(result.is_err(), Relaxed);
+        result.context(Issue::Keyring)
+    }
+}
+
+// Keep status independent of the locks held over token exchanges. A late
+// response from an older request must not clear a newer sign-in failure.
+#[derive(Default)]
+struct AuthHealth {
+    sequence: AtomicU64,
+    latest: Mutex<(u64, Option<Issue>)>,
+}
+
+impl AuthHealth {
+    fn track<T>(&self, run: impl FnOnce() -> Result<T>) -> Result<T> {
+        let started = self.sequence.fetch_add(1, Relaxed);
+        let result = run();
+        let issue = match &result {
+            Ok(_) => None,
+            Err(e) => match e.downcast_ref::<Issue>() {
+                Some(issue @ (Issue::SignIn | Issue::Temporary)) => Some(*issue),
+                _ => return result,
+            },
+        };
+        let mut current = self.latest.lock();
+        if started >= current.0 {
+            *current = (started, issue);
+        }
+        result
+    }
+
+    fn issue(&self) -> Option<Issue> {
+        self.latest.lock().1
+    }
 }
 
 // The issue time also identifies which token a 401 rejected. A concurrent
@@ -268,9 +329,12 @@ impl Auth {
         };
         event!("auth audience={audience} writable={write}");
         let desktop = matches!(sign_in, SignIn::Desktop { .. });
-        let credential = state.map(|s| Credential::new(s, write)).transpose()?;
+        let credential = state
+            .map(|s| Credential::new(s, write))
+            .transpose()
+            .context(Issue::Keyring)?;
         let tokens = if let Some(store) = &credential
-            && let Some(refresh) = store.load(&client_id, &saved_authority).map_err(|e| {
+            && let Some(refresh) = store.load(&client_id, &saved_authority).context(Issue::Keyring).map_err(|e| {
                 if desktop {
                     e.context("Check the desktop keyring or clear Remember sign-in to use this session only.")
                 } else {
@@ -296,12 +360,13 @@ impl Auth {
                 saved_authority.clone()
             };
             match sign_in {
-                SignIn::Unattended => bail!("No remembered sign-in for this profile and access mode. Stop the service and run service install in a terminal."),
+                SignIn::Unattended => return Err(anyhow::anyhow!("No remembered sign-in for this profile and access mode. Stop the service and run service install in a terminal.").context(Issue::SignIn)),
                 SignIn::Desktop { browser: Some(open), .. } => browser::login(http, &authority, &client_id, scope, open)?,
                 _ => Self::device_login(http, &authority, &client_id, scope, sign_in)?,
             }
         };
         Ok(Self {
+            health: Arc::default(),
             client_id,
             authority: saved_authority,
             credential,
@@ -356,15 +421,25 @@ impl Auth {
     ) -> Result<Tokens> {
         let response = http
             .post(format!("{authority}/token"))
+            .timeout(Duration::from_secs(30))
             .form(&[
                 ("client_id", client_id),
                 ("grant_type", "refresh_token"),
                 ("refresh_token", refresh.as_str()),
                 ("scope", scope),
             ])
-            .send()?;
-        let mut tokens: Tokens =
-            serde_json::from_value(auth_response(response, "token refresh", false)?)?;
+            .send()
+            .inspect_err(|_| activity::network(false))
+            .context(Issue::Temporary)?;
+        let status = response.status();
+        let body: Value = response.json().context(Issue::Temporary)?;
+        let issue = match (status.as_u16(), body["error"].as_str()) {
+            (_, Some("temporarily_unavailable" | "server_error")) => Issue::Temporary,
+            (400 | 401 | 403, _) => Issue::SignIn,
+            _ => Issue::Temporary,
+        };
+        let body = check_auth_response(status, "token refresh", false, body).context(issue)?;
+        let mut tokens: Tokens = serde_json::from_value(body).context(Issue::Temporary)?;
         if tokens.refresh_token.is_none() {
             tokens.refresh_token = Some(refresh);
         }
@@ -377,10 +452,20 @@ impl Auth {
                 .tokens
                 .refresh_token
                 .as_deref()
-                .context("Microsoft did not issue a refresh token for --remember")?;
-            store.store(&self.client_id, &self.authority, refresh)?;
+                .context("Microsoft did not issue a refresh token for --remember")
+                .context(Issue::SignIn)?;
+            self.health
+                .saved(store.store(&self.client_id, &self.authority, refresh))?;
         }
         Ok(())
+    }
+
+    fn refresh_token(&self) -> Result<String> {
+        self.tokens
+            .refresh_token
+            .clone()
+            .context("Remount to sign in again")
+            .context(Issue::SignIn)
     }
 
     fn authorize(
@@ -390,13 +475,13 @@ impl Auth {
         rejected: Option<Duration>,
     ) -> Result<(RequestBuilder, Option<Duration>)> {
         if renew_token(self.issued, self.tokens.expires_in, rejected, boottime()) {
-            let refresh = self
-                .tokens
-                .refresh_token
-                .clone()
-                .context("Remount to sign in again")?;
-            self.tokens =
-                Self::refresh(http, &self.client_id, &self.authority, self.scope, refresh)?;
+            self.tokens = Self::refresh(
+                http,
+                &self.client_id,
+                &self.authority,
+                self.scope,
+                self.refresh_token()?,
+            )?;
             self.issued = boottime();
             self.save()?;
         }
@@ -410,6 +495,7 @@ impl Auth {
 pub struct Graph {
     http: Client,
     auth: Arc<Mutex<Auth>>,
+    health: Arc<SessionHealth>,
     sharepoint: Arc<Mutex<Option<transfer::SharePoint>>>,
     shared_writes: bool,
     owner: Option<shared::Binding>,
@@ -581,7 +667,7 @@ fn send(
     let mut attempt = 0;
     let mut rejected = None;
     let mut retried_auth = false;
-    let mut response = loop {
+    let (mut response, authenticated) = loop {
         // Clone before authorization: retries must preserve the body, range
         // and preconditions, but never carry a second or expired bearer.
         let next = request.try_clone();
@@ -632,7 +718,7 @@ fn send(
             std::thread::sleep(delay);
             request = next;
         } else {
-            break result?;
+            break (result?, issued.is_some());
         }
     };
     let status = response.status();
@@ -659,6 +745,9 @@ fn send(
         return Err(error(libc::EOPNOTSUPP));
     }
     let err = graph_error(status, &body);
+    if authenticated && status == StatusCode::UNAUTHORIZED {
+        return Err(err.context(Issue::SignIn));
+    }
     // Preserve server deadlines across delta and pin refresh batches.
     if matches!(
         operation,
@@ -776,9 +865,11 @@ impl Graph {
         if matches!(sign_in, SignIn::Desktop { .. }) {
             auth.credential = None;
         }
-        let sessions = Sessions::open(remember_in.filter(|_| write && auth.credential.is_some()))?;
+        let sessions = Sessions::open(remember_in.filter(|_| write && auth.credential.is_some()))
+            .context(Issue::Keyring)?;
         let mut graph = Self {
             http,
+            health: auth.health.clone(),
             auth: Arc::new(Mutex::new(auth)),
             sharepoint: Arc::new(Mutex::new(None)),
             shared_writes: write && !matches!(target, Target::OneDrive),
@@ -855,8 +946,10 @@ impl Graph {
     }
 
     fn send(&self, operation: &'static str, request: RequestBuilder) -> Result<Response> {
-        send(operation, request, |request, rejected| {
-            self.auth.lock().authorize(&self.http, request, rejected)
+        self.health.graph.track(|| {
+            send(operation, request, |request, rejected| {
+                self.auth.lock().authorize(&self.http, request, rejected)
+            })
         })
     }
 
@@ -1000,6 +1093,10 @@ fn empty_folder<'a>(row: &'a Value, children: &Value, expected: &Version) -> Res
 }
 
 impl Drive for Graph {
+    fn auth_issue(&self) -> Option<Issue> {
+        self.health.issue()
+    }
+
     fn quota(&self) -> Result<Option<(u64, u64)>> {
         let mut snapshot = self.quota.lock();
         // Some libraries omit quota. Cache that result too so each statfs
@@ -1208,6 +1305,7 @@ impl Drive for Graph {
         Ok(Box::new(Self {
             http: self.http.clone(),
             auth: self.auth.clone(),
+            health: self.health.clone(),
             sharepoint: self.sharepoint.clone(),
             shared_writes: true,
             owner: Some(shared::Binding {
