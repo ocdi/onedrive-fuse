@@ -26,6 +26,66 @@ Downloads: 0 active, 0 bytes remaining, 2048 bytes transferred
 Cache hits: 3/4 (75.0%)\n";
 
 #[test]
+fn starting_survives_scans_until_the_profile_and_mount_are_ready() {
+    let now = Instant::now();
+    let mount = PathBuf::from("/mnt/work");
+    let scan = || Snapshot {
+        profiles: vec![Profile {
+            managed: true,
+            name: Some("work".into()),
+            mount: Some(mount.clone()),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let mut clicked = scan();
+    clicked.profiles[0].starting = Some(now);
+    assert_eq!(clicked.status(), Status::Busy);
+    assert_eq!(clicked.summary(), "Starting service…");
+    assert_eq!(clicked.profiles[0].description(), "Starting service…");
+
+    let mut creating = scan();
+    creating.profiles[0].problem = Some("Journal unavailable".into());
+    let mut persistent = creating.clone();
+    assert!(creating.track_starts(&clicked, now).is_empty());
+    assert_eq!(creating.status(), Status::Busy);
+    assert!(
+        persistent
+            .track_starts(&creating, now + Duration::from_secs(2))
+            .is_empty()
+    );
+    assert_eq!(persistent.status(), Status::Error);
+    assert!(!persistent.starting());
+
+    let mut waiting = scan();
+    waiting.folders.push(mount.clone());
+    assert!(waiting.track_starts(&clicked, now).is_empty());
+    assert!(waiting.starting());
+    let mut socket = scan();
+    socket.profiles[0].live = Some(Activity::default());
+    assert!(socket.track_starts(&waiting, now).is_empty());
+    assert!(socket.starting());
+    let mut ready = scan();
+    ready.profiles[0].live = Some(Activity::default());
+    ready.folders.push(mount.clone());
+    assert!(ready.track_starts(&socket, now).is_empty());
+    assert!(!ready.starting());
+    assert_eq!(ready.profiles[0].description(), "Mounted");
+
+    let mut failed = scan();
+    failed.profiles[0].startup_issue = Some(Issue::SignIn);
+    assert!(failed.track_starts(&waiting, now).is_empty());
+    assert!(!failed.starting());
+    assert_eq!(failed.summary(), "Sign-in required");
+
+    let mut late = scan();
+    let deadline = now + Duration::from_secs(30);
+    assert_eq!(late.track_starts(&waiting, deadline), ["work"]);
+    assert!(!late.starting());
+    assert!(scan().track_starts(&late, deadline).is_empty());
+}
+
+#[test]
 fn auth_status_survives_delta_updates_and_distinguishes_connectivity() {
     let mut profile = Profile::default();
     for (line, issue, status) in [

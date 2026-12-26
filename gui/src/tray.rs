@@ -39,6 +39,9 @@ pub fn profile_actions(
     p: &Profile,
     snapshot: &Snapshot,
 ) -> Vec<(&'static str, &'static str, Action)> {
+    if p.starting.is_some() {
+        return Vec::new();
+    }
     if p.stopping {
         return vec![(
             "Show processes…",
@@ -351,6 +354,9 @@ mod tests {
             actions(&profile)[1].2,
             Action::Service(_, "uninstall")
         ));
+        profile.starting = Some(std::time::Instant::now());
+        assert!(actions(&profile).is_empty());
+        profile.starting = None;
         profile.startup_issue = Some(crate::auth_status::Issue::SignIn);
         assert!(matches!(actions(&profile)[0].2, Action::Service(_, "stop")));
         assert!(

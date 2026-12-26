@@ -45,6 +45,7 @@ enum Event {
     WindowShown,
     TrayAvailable(bool),
     ServiceFinished(Option<String>),
+    StartFailed(Option<String>, std::time::Instant, String),
     QuitForUpdate,
     Error(String),
 }

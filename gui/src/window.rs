@@ -5,7 +5,7 @@ use gtk::{Align, Box, Button, Label, Orientation, gdk, glib};
 use ksni::blocking::TrayMethods;
 use std::sync::mpsc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 fn send(events: &Sender, action: Action) {
     let _ = events.try_send(Event::Action(action));
@@ -76,7 +76,11 @@ fn profile_row(p: &Profile, state: &Snapshot, events: &Sender, delta: &Label) ->
     name.set_ellipsize(gtk::pango::EllipsizeMode::End);
     name.set_tooltip_text(Some(p.label()));
     heading.append(&name);
-    heading.append(&gtk::Image::from_icon_name(p.status().symbol()));
+    if p.starting.is_some() {
+        heading.append(&gtk::Spinner::builder().spinning(true).build());
+    } else {
+        heading.append(&gtk::Image::from_icon_name(p.status().symbol()));
+    }
     heading.append(&label(&p.description(), "body"));
     body.append(&heading);
 
@@ -334,13 +338,34 @@ pub fn run(app: &gtk::Application, show: bool) {
     let app = app.clone();
     glib::spawn_future_local(async move {
         let mut current = Snapshot::default();
+        let render = |view: &mut View, state: &Snapshot| {
+            if let Some(tray) = &handle {
+                tray.update(|i| i.snapshot = state.clone());
+            }
+            view.render(state, &events);
+        };
         let mut stopping = std::collections::HashMap::<Option<String>, gtk::Dialog>::new();
         let review = glib::WeakRef::<gtk::Dialog>::new();
         let mut initialized = false;
         let setup = glib::WeakRef::<gtk::Window>::new();
-        while let Ok(event) = rx.recv().await {
+        loop {
+            // Request fresh snapshots during startup without changing the
+            // normal idle monitor interval or doing I/O on the GTK thread.
+            let next = if current.starting() {
+                glib::future_with_timeout(Duration::from_millis(500), rx.recv())
+                    .await
+                    .unwrap_or(Ok(Event::Action(Action::Refresh)))
+            } else {
+                rx.recv().await
+            };
+            let Ok(event) = next else { break };
             match event {
                 Event::Update(mut state) => {
+                    for profile in state.track_starts(&current, Instant::now()) {
+                        let _ = events.try_send(Event::Error(format!(
+                            "{profile} hasn’t mounted after 30 seconds. Check the service status and sign-in. The service may still be starting."
+                        )));
+                    }
                     for profile in &mut state.profiles {
                         profile.stopping = stopping.contains_key(&profile.name);
                     }
@@ -366,10 +391,7 @@ pub fn run(app: &gtk::Application, show: bool) {
                     crate::conflicts::notify(&app, &current, &state);
                     crate::auth::notify(&app, &current, &state);
                     current = state;
-                    if let Some(tray) = &handle {
-                        tray.update(|i| i.snapshot = current.clone());
-                    }
-                    view.render(&current, &events);
+                    render(&mut view, &current);
                 }
                 Event::WindowShown => {
                     if initialized {
@@ -407,6 +429,16 @@ pub fn run(app: &gtk::Application, show: bool) {
                     }
                     let _ = wake.try_send(());
                 }
+                Event::StartFailed(name, started, message) => {
+                    if let Some(p) = current.profiles.iter_mut().find(|p| p.name == name)
+                        && p.starting == Some(started)
+                    {
+                        p.starting = None;
+                        render(&mut view, &current);
+                        let _ = events.try_send(Event::Error(message));
+                        let _ = wake.try_send(());
+                    }
+                }
                 Event::Action(Action::ShowProcesses(name)) => {
                     if let Some(dialog) = stopping.get(&name) {
                         dialog.present();
@@ -414,6 +446,36 @@ pub fn run(app: &gtk::Application, show: bool) {
                 }
                 Event::Action(Action::Service(name, _)) if stopping.contains_key(&name) => {
                     stopping[&name].present();
+                }
+                Event::Action(Action::Service(name, _) | Action::Setup(name))
+                    if current
+                        .profiles
+                        .iter()
+                        .any(|p| p.name == name && p.starting.is_some()) => {}
+                Event::Action(Action::Service(name, "start")) => {
+                    let Some(p) = current
+                        .profiles
+                        .iter_mut()
+                        .find(|p| p.name == name && p.managed && p.live.is_none())
+                    else {
+                        continue;
+                    };
+                    let started = Instant::now();
+                    p.starting = Some(started);
+                    render(&mut view, &current);
+                    let events = events.clone();
+                    thread::spawn(move || {
+                        match commands::run(Action::Service(name.clone(), "start")) {
+                            Ok(()) => send(&events, Action::Refresh),
+                            Err(e) => {
+                                let _ = events.try_send(Event::StartFailed(
+                                    name,
+                                    started,
+                                    format!("{e:#}"),
+                                ));
+                            }
+                        }
+                    });
                 }
                 Event::Action(Action::Service(name, verb @ ("stop" | "restart"))) => {
                     let mount = current
@@ -532,7 +594,8 @@ pub fn run(app: &gtk::Application, show: bool) {
                     )));
                 }
                 Event::QuitForUpdate
-                    if !stopping.is_empty()
+                    if current.starting()
+                        || !stopping.is_empty()
                         || setup.upgrade().is_some()
                         || review.upgrade().is_some()
                         || gtk::Window::list_toplevels()

@@ -120,6 +120,9 @@ and keeps `common` for the saved sign-in.
   Your browser may ask you to sign in or switch accounts. With just one
   cloud profile, **View online** is also on the main tray menu.
 - The profile menu offers start, stop and restart for installed user services.
+  **Start service** shows **Starting service…** in the tray and a spinner
+  in Activity until the mount is ready. If the mount hasn’t appeared after
+  30 seconds, Activity reports the delay and the service can keep trying.
   For a stopped profile with a saved mountpoint and keyring sign-in, **Install
   login service** offers to start it now and at login. Choose **Stop service**
   followed by **Disable startup** to remove the service and keep the profile,

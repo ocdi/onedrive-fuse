@@ -12,7 +12,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
 pub enum Status {
@@ -43,6 +43,57 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
+    pub fn starting(&self) -> bool {
+        self.profiles.iter().any(|p| p.starting.is_some())
+    }
+
+    // systemd Type=exec returns before sign-in. Even activity.sock can
+    // appear just before FUSE publishes the mount in /proc/self/mountinfo.
+    pub fn track_starts(&mut self, previous: &Self, now: Instant) -> Vec<String> {
+        let mut delayed = Vec::new();
+        for old in &previous.profiles {
+            let Some(started) = old.starting else {
+                continue;
+            };
+            let Some(p) = self.profiles.iter_mut().find(|p| p.name == old.name) else {
+                continue;
+            };
+            let elapsed = now.duration_since(started);
+            // The first scan can land between creation of index.sqlite and
+            // its tables, or while the socket is being bound. Keep the last
+            // complete row briefly and retry at the startup interval.
+            if p.managed
+                && p.mount == old.mount
+                && p.problem.is_some()
+                && old.problem.is_none()
+                && p.auth_issue().is_none()
+                && elapsed < Duration::from_secs(2)
+            {
+                p.clone_from(old);
+                continue;
+            }
+            let mounted = p.live.is_some()
+                && p.mount
+                    .as_ref()
+                    .is_none_or(|path| self.folders.contains(path));
+            if mounted
+                || !p.managed
+                || p.problem.is_some()
+                || (p.auth_issue().is_some() && p.auth_issue() != old.auth_issue())
+            {
+                continue;
+            }
+            if elapsed >= Duration::from_secs(30) {
+                if p.auth_issue().is_none() {
+                    delayed.push(p.label().to_owned());
+                }
+            } else {
+                p.starting = Some(started);
+            }
+        }
+        delayed
+    }
+
     pub fn status(&self) -> Status {
         let folders = if self.folders.is_empty() {
             Status::Stopped
@@ -78,6 +129,7 @@ impl Snapshot {
             Status::Stopped => "No active mounts".into(),
             Status::Idle if active == 1 => "1 active mount".into(),
             Status::Idle => format!("{active} active mounts"),
+            Status::Busy if self.starting() => "Starting service…".into(),
             Status::Busy if self.profiles.iter().any(|p| p.stopping) => {
                 "Waiting for service".into()
             }
@@ -93,6 +145,7 @@ pub struct Profile {
     pub name: Option<String>,
     pub configured: bool,
     pub managed: bool,
+    pub starting: Option<Instant>,
     pub stopping: bool,
     pub can_install: bool,
     pub kind: &'static str,
@@ -133,7 +186,7 @@ impl Profile {
                 Status::Error
             };
         }
-        if self.stopping {
+        if self.stopping || self.starting.is_some() {
             return Status::Busy;
         }
         match &self.live {
@@ -146,6 +199,9 @@ impl Profile {
     }
 
     pub fn description(&self) -> String {
+        if self.starting.is_some() {
+            return "Starting service…".into();
+        }
         if self.stopping {
             return "Waiting for service…".into();
         }
