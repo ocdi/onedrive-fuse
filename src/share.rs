@@ -63,6 +63,40 @@ fn prompt(input: &mut impl BufRead, output: &mut impl Write, label: &str) -> Res
     Ok(line.trim().to_owned())
 }
 
+fn invite(
+    input: &mut impl BufRead,
+    output: &mut impl Write,
+    edit: bool,
+    notify: bool,
+    message: bool,
+) -> Result<Grant> {
+    let addresses = prompt(
+        input,
+        output,
+        "Recipient email addresses, separated by commas: ",
+    )?;
+    Ok(Grant::Invite {
+        emails: addresses.split(',').map(|e| e.trim().to_owned()).collect(),
+        edit,
+        notify,
+        message: if message {
+            prompt(
+                input,
+                output,
+                "Invitation message (one line, up to 500 characters): ",
+            )?
+        } else {
+            String::new()
+        },
+    })
+}
+
+// The mount displays identity first, then role and expiry. A separator
+// inside a name can only shorten the prefix, making this check stricter.
+fn displayed_identity(description: &str) -> &str {
+    description.split(" · ").next().unwrap_or_default().trim()
+}
+
 fn review_direct(
     path: &str,
     role: Direct,
@@ -100,14 +134,17 @@ fn review_direct(
         .and_then(|i| options.get(i))
         .context("Invalid choice")?;
     let person = &access.permissions[index].description;
+    let identity = displayed_identity(person);
     ensure!(
-        access
-            .permissions
-            .iter()
-            .filter(|p| p.section == Section::People && p.description == *person)
-            .count()
-            == 1,
-        "Multiple permissions look identical. Check access in OneDrive."
+        !identity.is_empty()
+            && access
+                .permissions
+                .iter()
+                .filter(|p| p.section == Section::People
+                    && displayed_identity(&p.description).eq_ignore_ascii_case(identity))
+                .count()
+                == 1,
+        "Cannot uniquely identify this person. Check access in OneDrive."
     );
     let action = match role {
         Direct::Edit => "Allow editing",
@@ -277,28 +314,13 @@ impl Command {
                 no_email,
                 message,
                 ..
-            } => {
-                let (mut stdin, mut stderr) = (io::stdin().lock(), io::stderr().lock());
-                let input = prompt(
-                    &mut stdin,
-                    &mut stderr,
-                    "Recipient email addresses, separated by commas: ",
-                )?;
-                Grant::Invite {
-                    emails: input.split(',').map(|e| e.trim().to_owned()).collect(),
-                    edit,
-                    notify: !no_email,
-                    message: if message {
-                        prompt(
-                            &mut stdin,
-                            &mut stderr,
-                            "Invitation message (one line, up to 500 characters): ",
-                        )?
-                    } else {
-                        String::new()
-                    },
-                }
-            }
+            } => invite(
+                &mut io::stdin().lock(),
+                &mut io::stderr().lock(),
+                edit,
+                !no_email,
+                message,
+            )?,
             Self::Link {
                 organization, edit, ..
             } => Grant::Link { organization, edit },
@@ -418,9 +440,39 @@ mod tests {
         let mut duplicate = access();
         duplicate.permissions.push(duplicate.permissions[3].clone());
         assert!(review(duplicate, "1\ny\n").is_err());
+        let mut same_name = access();
+        same_name.permissions[1].description = "Lee · Can edit · Expires tomorrow".into();
+        assert!(review(same_name, "1\ny\n").is_err());
         let mut none = access();
         none.permissions.pop();
         assert!(review(none, "1\ny\n").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn invitation_message_is_optional_and_validated_before_confirmation() -> Result<()> {
+        for (ask, line, expected) in [
+            (true, "Please review", "Please review"),
+            (true, "", ""),
+            (false, "yes", ""),
+        ] {
+            let text = format!("test@example.org\n{line}\n");
+            let mut input = text.as_bytes();
+            let grant = invite(&mut input, &mut Vec::new(), false, true, ask)?;
+            grant.validate(false)?;
+            assert!(
+                matches!(grant, Grant::Invite {message, notify:true, edit:false, ..} if message == expected)
+            );
+            if !ask {
+                assert_eq!(input, b"yes\n");
+            }
+        }
+        let text = format!("test@example.org\n{}\n", "x".repeat(501));
+        assert!(
+            invite(&mut text.as_bytes(), &mut Vec::new(), false, true, true)?
+                .validate(false)
+                .is_err()
+        );
         Ok(())
     }
 

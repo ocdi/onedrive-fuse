@@ -738,6 +738,14 @@ mod tests {
             data,
             json!({"recipients":[{"email":"sam+docs@example.org"}],"roles":["read"],"sendInvitation":false,"requireSignIn":true,"retainInheritedPermissions":true})
         );
+        let (_, emailed) = payload(&Grant::Invite {
+            emails: vec!["test@example.org".into()],
+            edit: false,
+            notify: true,
+            message: "Please review".into(),
+        });
+        assert_eq!(emailed["message"], "Please review");
+        assert_eq!(emailed["sendInvitation"], true);
         let ok = json!({"value":[{"id":"p1"}]});
         assert!(matches!(added(StatusCode::OK, &ok, &data)?, Reply::Invited));
         assert!(matches!(
