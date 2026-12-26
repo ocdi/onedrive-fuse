@@ -278,11 +278,8 @@ impl Actions {
                             return Err(e);
                         }
                         Err(e)
-                            if matches!(
-                                e.downcast_ref::<std::io::Error>()
-                                    .and_then(|e| e.raw_os_error()),
-                                Some(libc::ENOSPC | libc::EDQUOT)
-                            ) =>
+                            if super::pin::allocation_failed(&e)
+                                || e.is::<crate::cache::DownloadLimit>() =>
                         {
                             self.cache.deferred_space.lock().insert(dir.clone());
                             blocked = true;
@@ -459,6 +456,51 @@ mod tests {
         // Delta can invalidate memory even when the persisted version is current.
         *mount.index.lock().paths["/tree"].listing.lock() = None;
         actions.pin_file("/tree/b", &drive.list("/tree")?["b"], &stop, false)?;
+        Ok(())
+    }
+
+    #[test]
+    fn allocation_failure_stops_all_pin_selections_until_retry() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let drive = Local(tmp.path().join("remote"));
+        fs::create_dir(&drive.0)?;
+        let cache = Cache::open(&tmp.path().join("state"), 0)?.with_free_percent(Some(10))?;
+        cache.simulate_space(2000 << 20, 500 << 20);
+        for name in ["a", "b", "c"] {
+            fs::write(drive.0.join(name), "old")?;
+        }
+        cache.pin(&drive, "/c")?;
+        cache
+            .db
+            .lock()
+            .execute_batch("INSERT INTO pins VALUES('/a',0),('/b',0)")?;
+        fs::write(drive.0.join("c"), "new version")?;
+        let listing = drive.list("/")?;
+        cache.store_directory("/", &listing)?;
+        let mount = Mount::new(Box::new(drive), cache, false, BATCH)?;
+        let actions = Actions::new(&mount);
+        let work = Work {
+            initial: true,
+            ..Default::default()
+        };
+        let stop = AtomicBool::new(false);
+        mount.cache.fail_next_download(libc::EDQUOT);
+        assert!(actions.refresh(&work, &stop).is_err());
+        for name in ["a", "b", "c"] {
+            assert!(
+                !mount
+                    .cache
+                    .current_copy(&format!("/{name}"), &listing[name])?
+            );
+        }
+        actions.refresh(&work, &stop)?;
+        for name in ["a", "b", "c"] {
+            assert!(
+                mount
+                    .cache
+                    .current_copy(&format!("/{name}"), &listing[name])?
+            );
+        }
         Ok(())
     }
 

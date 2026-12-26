@@ -1530,7 +1530,7 @@ impl Mount {
             self.modify(n, live, size == 0, Some(4096), |f| f.set_len(size))
         };
         if fh.is_none() {
-            self.finish(n, WRITER, true)?;
+            return result.and(self.finish(n, WRITER, true));
         }
         result
     }

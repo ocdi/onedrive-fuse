@@ -643,6 +643,14 @@ fn move_body(name: &str, parent_id: Option<&str>, modified: Option<SystemTime>) 
     body
 }
 
+#[derive(Debug)]
+pub(crate) struct RemoteFull(String);
+impl std::fmt::Display for RemoteFull {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
 fn graph_error(status: StatusCode, body: &Value) -> anyhow::Error {
     let mut detail = format!("OneDrive HTTP {status}");
     let mut node = &body["error"];
@@ -692,7 +700,7 @@ fn graph_error(status: StatusCode, body: &Value) -> anyhow::Error {
         410 | 412 => libc::ESTALE,
         423 => libc::EBUSY,
         429 => libc::EAGAIN,
-        507 => libc::ENOSPC,
+        507 => return error(libc::ENOSPC).context(RemoteFull(detail)),
         _ => libc::EIO,
     };
     error(code).context(detail)
@@ -2758,6 +2766,14 @@ mod tests {
         assert!(!err.to_string().contains("secret"));
         assert!(err.to_string().contains("invalidRequest"));
         let err = graph_error(StatusCode::NOT_FOUND, &Value::Null);
+        let full = graph_error(StatusCode::INSUFFICIENT_STORAGE, &Value::Null);
+        assert!(!crate::cache::Cache::allocation_failed(&full));
+        assert_eq!(
+            full.downcast_ref::<std::io::Error>()
+                .unwrap()
+                .raw_os_error(),
+            Some(libc::ENOSPC)
+        );
         assert_eq!(
             err.downcast_ref::<io::Error>().unwrap().raw_os_error(),
             Some(libc::ENOENT)
