@@ -66,13 +66,22 @@ the parent directory first so the client can verify the selected version.
 ```sh
 onedrive-fuse share list /Documents/report.pdf
 onedrive-fuse share invite /Documents/report.pdf
+onedrive-fuse share invite /Documents/report.pdf --message
+onedrive-fuse share direct /Documents/report.pdf view
+onedrive-fuse share direct /Documents/report.pdf edit
+onedrive-fuse share direct /Documents/report.pdf remove
 onedrive-fuse share revoke /Documents/report.pdf
 onedrive-fuse --profile work share link /Documents --organization
 onedrive-fuse share link /Documents/report.pdf --anyone
 ```
 
-`revoke` lists available actions by number and asks for confirmation.
-`invite` prompts for addresses. Use `--no-email` to skip notifications.
+`direct` lists only people eligible for the requested change. Choose a
+number and confirm the person, path and action. Press Enter to cancel.
+`remove` leaves access through groups and links intact. Use `revoke` to
+review and disable a link or remove a supported link recipient instead.
+
+`invite` prompts for addresses. Use `--message` to enter a one-line
+invitation message (up to 500 characters) or `--no-email` to skip notifications.
 Both `invite` and `link` require confirmation and accept `--edit`. `list`
 omits URLs unless you pass `--links`. Treat link output and clipboard
 contents as sensitive. Anyone links can be forwarded.

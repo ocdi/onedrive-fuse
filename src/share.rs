@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, bail, ensure};
-use onedrive_fuse::sharing::{Grant, Removal, Reply, Request, send};
+use onedrive_fuse::sharing::{Access, Direct, Grant, Removal, Reply, Request, Section, send};
 use std::{
-    io::{self, Write},
+    io::{self, BufRead, Write},
     os::{
         fd::AsRawFd,
         unix::{fs::MetadataExt, net::UnixStream},
@@ -11,6 +11,13 @@ use std::{
 
 #[derive(clap::Subcommand)]
 pub enum Command {
+    /// Change or remove one person's direct access after confirmation.
+    Direct {
+        path: String,
+        /// Choose the new access level or remove the direct grant.
+        #[arg(value_parser = ["view", "edit", "remove"])]
+        role: String,
+    },
     /// Review a sharing link and disable it or remove a named recipient.
     Revoke { path: String },
     /// List visible permissions on a mount-relative path, e.g. /Documents.
@@ -29,6 +36,9 @@ pub enum Command {
         /// Grant access without emailing the recipients.
         #[arg(long)]
         no_email: bool,
+        /// Prompt for a one-line invitation message.
+        #[arg(long, conflicts_with = "no_email")]
+        message: bool,
     },
     /// Create or reuse a link after confirmation. Prints the resulting URL.
     Link {
@@ -43,6 +53,88 @@ pub enum Command {
         #[arg(long)]
         anyone: bool,
     },
+}
+
+fn prompt(input: &mut impl BufRead, output: &mut impl Write, label: &str) -> Result<String> {
+    write!(output, "{label}")?;
+    output.flush()?;
+    let mut line = String::new();
+    input.read_line(&mut line)?;
+    Ok(line.trim().to_owned())
+}
+
+fn review_direct(
+    path: &str,
+    role: Direct,
+    access: Access,
+    input: &mut impl BufRead,
+    output: &mut impl Write,
+) -> Result<Option<Request>> {
+    let ticket = access
+        .ticket
+        .context("Changing access requires a writable mount.")?;
+    let mut options = Vec::new();
+    for (index, p) in access.permissions.iter().enumerate() {
+        if p.section == Section::People && role.allowed(p.can_edit) {
+            options.push(index);
+            writeln!(output, "{}. {}", options.len(), p.description)?;
+        }
+    }
+    ensure!(
+        !options.is_empty(),
+        "No eligible direct permissions for this change. Check access in OneDrive."
+    );
+    let selection = prompt(
+        input,
+        output,
+        "Choose a person by number, or press Enter to cancel: ",
+    )?;
+    if selection.is_empty() {
+        return Ok(None);
+    }
+    // Preserve the index into the original review, even when entries are hidden.
+    let &index = selection
+        .parse::<usize>()
+        .ok()
+        .and_then(|n| n.checked_sub(1))
+        .and_then(|i| options.get(i))
+        .context("Invalid choice")?;
+    let person = &access.permissions[index].description;
+    ensure!(
+        access
+            .permissions
+            .iter()
+            .filter(|p| p.section == Section::People && p.description == *person)
+            .count()
+            == 1,
+        "Multiple permissions look identical. Check access in OneDrive."
+    );
+    let action = match role {
+        Direct::Edit => "Allow editing",
+        Direct::View => "Change to view only",
+        Direct::Remove => "Remove direct access",
+    };
+    writeln!(output, "{path:?}\n{person}")?;
+    if access.folder {
+        writeln!(
+            output,
+            "This can affect current and future folder contents."
+        )?;
+    }
+    writeln!(
+        output,
+        "Other permissions, links and group access remain unchanged."
+    )?;
+    let answer = prompt(input, output, &format!("{action}? [y/N]: "))?;
+    Ok(
+        matches!(answer.to_ascii_lowercase().as_str(), "y" | "yes").then_some(
+            Request::ChangeRole {
+                ticket,
+                index,
+                role,
+            },
+        ),
+    )
 }
 
 impl Command {
@@ -63,7 +155,8 @@ impl Command {
             .as_raw_pid();
         drop(socket);
         let path = match &self {
-            Self::Revoke { path }
+            Self::Direct { path, .. }
+            | Self::Revoke { path }
             | Self::List { path, .. }
             | Self::Invite { path, .. }
             | Self::Link { path, .. } => path,
@@ -90,6 +183,34 @@ impl Command {
                 }
             }
             return Ok(());
+        }
+        if let Self::Direct { ref role, .. } = self {
+            let role = match role.as_str() {
+                "edit" => Direct::Edit,
+                "view" => Direct::View,
+                "remove" => Direct::Remove,
+                _ => bail!("Invalid role"),
+            };
+            let Some(request) = review_direct(
+                path,
+                role,
+                access,
+                &mut io::stdin().lock(),
+                &mut io::stderr().lock(),
+            )?
+            else {
+                return Ok(());
+            };
+            return match send(&device, Some(pid), &request)
+                .context("Check access before retrying; the change may have succeeded.")?
+            {
+                Reply::RoleChanged => {
+                    println!("Direct access updated.");
+                    Ok(())
+                }
+                Reply::Failed(msg) => bail!("{msg}"),
+                _ => bail!("Unexpected sharing response"),
+            };
         }
         let ticket = access
             .ticket
@@ -151,16 +272,31 @@ impl Command {
             return Ok(());
         }
         let grant = match self {
-            Self::Invite { edit, no_email, .. } => {
-                eprint!("Recipient email addresses, separated by commas: ");
-                io::stderr().flush()?;
-                let mut input = String::new();
-                io::stdin().read_line(&mut input)?;
+            Self::Invite {
+                edit,
+                no_email,
+                message,
+                ..
+            } => {
+                let (mut stdin, mut stderr) = (io::stdin().lock(), io::stderr().lock());
+                let input = prompt(
+                    &mut stdin,
+                    &mut stderr,
+                    "Recipient email addresses, separated by commas: ",
+                )?;
                 Grant::Invite {
                     emails: input.split(',').map(|e| e.trim().to_owned()).collect(),
                     edit,
                     notify: !no_email,
-                    message: String::new(),
+                    message: if message {
+                        prompt(
+                            &mut stdin,
+                            &mut stderr,
+                            "Invitation message (one line, up to 500 characters): ",
+                        )?
+                    } else {
+                        String::new()
+                    },
                 }
             }
             Self::Link {
@@ -198,5 +334,109 @@ impl Command {
             _ => bail!("Unexpected sharing response"),
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+    use onedrive_fuse::sharing::Permission;
+
+    fn access() -> Access {
+        let person = |description: &str, can_edit| Permission {
+            description: description.into(),
+            can_edit,
+            section: Section::People,
+            ..Default::default()
+        };
+        Access {
+            permissions: vec![
+                person("Owner", None),
+                person("Sam · Can edit", Some(true)),
+                Permission {
+                    section: Section::Links,
+                    description: "Sharing link".into(),
+                    link: Some("sensitive".into()),
+                    removable: true,
+                    ..Default::default()
+                },
+                person("Lee · Can view", Some(false)),
+            ],
+            ticket: Some("review".into()),
+            folder: true,
+            work: false,
+        }
+    }
+
+    #[test]
+    fn direct_changes_keep_the_original_review_index() -> Result<()> {
+        for (role, choice, expected, action) in [
+            (Direct::Edit, "1", 3, "Allow editing"),
+            (Direct::View, "1", 1, "Change to view only"),
+            (Direct::Remove, "2", 3, "Remove direct access"),
+        ] {
+            let mut output = Vec::new();
+            let input = format!("{choice}\nyes\n");
+            let req = review_direct("/docs", role, access(), &mut input.as_bytes(), &mut output)?;
+            assert!(
+                matches!(req,Some(Request::ChangeRole{index,role:r,ticket}) if index==expected && role==r && ticket=="review")
+            );
+            let text = String::from_utf8(output)?;
+            assert!(
+                text.contains(action) && text.contains("/docs") && text.contains("folder contents")
+            );
+            assert!(
+                !text.contains("Owner")
+                    && !text.contains("sensitive")
+                    && !text.contains("Sharing link")
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn direct_changes_fail_closed_without_a_unique_confirmed_selection() -> Result<()> {
+        let review = |access, input: &str| {
+            review_direct(
+                "/docs",
+                Direct::Edit,
+                access,
+                &mut input.as_bytes(),
+                &mut Vec::new(),
+            )
+        };
+        for input in ["", "\n", "1\n", "1\nn\n", "1\n\n"] {
+            assert!(review(access(), input)?.is_none());
+        }
+        for input in ["0\ny\n", "2\ny\n", "bad\ny\n"] {
+            assert!(review(access(), input).is_err());
+        }
+        let mut readonly = access();
+        readonly.ticket = None;
+        assert!(review(readonly, "1\ny\n").is_err());
+        let mut duplicate = access();
+        duplicate.permissions.push(duplicate.permissions[3].clone());
+        assert!(review(duplicate, "1\ny\n").is_err());
+        let mut none = access();
+        none.permissions.pop();
+        assert!(review(none, "1\ny\n").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn sharing_arguments_require_an_explicit_role_and_email_for_messages() {
+        let parse = |args: &str| {
+            crate::Cli::try_parse_from(
+                ["onedrive-fuse", "share"]
+                    .into_iter()
+                    .chain(args.split_whitespace()),
+            )
+        };
+        assert!(parse("direct /docs edit").is_ok());
+        assert!(parse("direct /docs").is_err());
+        assert!(parse("direct /docs owner").is_err());
+        assert!(parse("invite /docs --message").is_ok());
+        assert!(parse("invite /docs --message --no-email").is_err());
     }
 }
