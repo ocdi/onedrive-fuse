@@ -1,11 +1,12 @@
 #!/bin/sh
-# Build the checkout before changing the service or the Files extension.
+# Build everything selected before changing any installed copies.
 set -eu
 usage() {
     echo 'Usage: ./update.sh [--release] [--profile NAME] [--service-only]'
-    echo '       ./update.sh [--release] --nautilus-only'
-    echo 'Update a mount service and any user-installed Nautilus extension.'
-    echo 'Only a running mount is restarted. Files stays open.'
+    echo '       ./update.sh [--release] --desktop-only|--tray-only|--nautilus-only'
+    echo 'Update a mount service, the existing tray and the user Nautilus extension.'
+    echo '--desktop-only builds the tray and installs the extension without remounting.'
+    echo 'Only running services and trays are restarted. Files stays open.'
 }
 
 release=
@@ -14,7 +15,7 @@ mode=auto
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --release) release=--release ;;
-        --service-only|--nautilus-only)
+        --service-only|--desktop-only|--tray-only|--nautilus-only)
             if [ "$mode" != auto ]; then usage >&2; exit 2; fi
             mode=$1 ;;
         --profile)
@@ -29,7 +30,7 @@ while [ "$#" -gt 0 ]; do
     esac
     shift
 done
-if [ "$mode" = --nautilus-only ] && [ -n "$profile" ]; then
+if [ "$mode" != auto ] && [ "$mode" != --service-only ] && [ -n "$profile" ]; then
     usage >&2
     exit 2
 fi
@@ -37,23 +38,87 @@ fi
 cd "$(dirname "$0")"
 data=${XDG_DATA_HOME:-"$HOME/.local/share"}
 extension="$data/nautilus-python/extensions/onedrive_fuse.py"
-helper=
-if [ "$mode" = --nautilus-only ] || { [ "$mode" = auto ] && [ -f "$extension" ]; }; then
-    # A package-only installation must not acquire a shadowing user copy.
-    case "$data" in /*) ;; *) echo 'XDG_DATA_HOME must be absolute' >&2; exit 2 ;; esac
-    target=${CARGO_TARGET_DIR:-gui/target}
-    cargo build --locked ${release:+"$release"} --manifest-path gui/Cargo.toml --target-dir "$target"
-    build=debug
-    if [ -n "$release" ]; then build=release; fi
-    helper="$(realpath "$target")/$build/onedrive-fuse-tray"
-    if [ ! -x "$helper" ]; then echo "Missing GTK helper: $helper" >&2; exit 1; fi
+target=${CARGO_TARGET_DIR:-gui/target}
+client_target=${CARGO_TARGET_DIR:-target}
+build=debug
+if [ -n "$release" ]; then build=release; fi
+
+# Only refresh existing user binaries. Never install over a link or pick an
+# arbitrary executable from PATH (which may belong to a system package).
+user_binary() {
+    [ -f "$1" ] && [ -x "$1" ] && [ ! -L "$1" ] &&
+        [ "$(head -c 4 "$1")" = "$(printf '\177ELF')" ]
+}
+
+set --
+if [ "$mode" = auto ] || [ "$mode" = --tray-only ] || [ "$mode" = --desktop-only ]; then
+    home=$(realpath "$HOME")
+    for bin in "$HOME/.local/bin" "${CARGO_INSTALL_ROOT:-${CARGO_HOME:-$HOME/.cargo}}/bin"; do
+        if ! user_binary "$bin/onedrive-fuse-tray"; then continue; fi
+        bin=$(realpath "$bin")
+        if [ "$bin/onedrive-fuse-tray" != "${1:-}" ]; then
+            case "$bin" in "$home"/*) set -- "$@" "$bin/onedrive-fuse-tray" ;; esac
+        fi
+    done
 fi
 
-if [ "$mode" != --nautilus-only ]; then
-    cargo run --locked ${release:+"$release"} -- ${profile:+"$profile"} service update
+service=no
+tray=no
+nautilus=no
+case "$mode" in
+    auto)
+        service=yes
+        if [ -f "$extension" ]; then nautilus=yes; fi
+        if [ "$nautilus" = yes ] || [ "$#" -gt 0 ] ||
+            [ -x "$target/debug/onedrive-fuse-tray" ] || [ -x "$target/release/onedrive-fuse-tray" ]; then
+            tray=yes
+        fi ;;
+    --service-only) service=yes ;;
+    --desktop-only) tray=yes; nautilus=yes ;;
+    --tray-only) tray=yes ;;
+    --nautilus-only) nautilus=yes ;;
+esac
+
+if [ "$nautilus" = yes ]; then
+    case "$data" in /*) ;; *) echo 'XDG_DATA_HOME must be absolute' >&2; exit 2 ;; esac
 fi
-if [ -n "$helper" ]; then
+if [ "$tray" = yes ] || [ "$nautilus" = yes ]; then
+    cargo build --locked ${release:+"$release"} --manifest-path gui/Cargo.toml --target-dir "$target"
+    target=$(realpath "$target")
+    helper="$target/$build/onedrive-fuse-tray"
+    if [ ! -x "$helper" ]; then echo "Missing GTK helper: $helper" >&2; exit 1; fi
+fi
+if [ "$service" = yes ] || [ "$tray" = yes ]; then
+    cargo build --locked ${release:+"$release"} --target-dir "$client_target"
+    client="$(realpath "$client_target")/$build/onedrive-fuse"
+    if [ ! -x "$client" ]; then echo "Missing client: $client" >&2; exit 1; fi
+fi
+
+if [ "$service" = yes ]; then
+    "$client" ${profile:+"$profile"} service update
+fi
+if [ "$nautilus" = yes ]; then
     sh nautilus/install.sh "$data" "$helper"
     echo 'Updated the Nautilus extension, emblems and conflict dialog.'
     echo 'After file transfers finish, run nautilus -q and reopen Files to load the update.'
+fi
+
+replace_binary() (
+    tmp=$(mktemp "$2.XXXXXXXX")
+    trap 'rm -f "$tmp"' EXIT
+    install -m700 "$1" "$tmp"
+    mv -fT "$tmp" "$2"
+    echo "Updated $2"
+)
+
+if [ "$tray" = yes ]; then
+    echo "Built the tray: $helper"
+    for copy do
+        cli=${copy%-tray}
+        if user_binary "$cli"; then replace_binary "$client" "$cli"; fi
+        replace_binary "$helper" "$copy"
+    done
+    if ! /usr/bin/python3 -I gui/restart_tray.py "$target" "$helper" "$@"; then
+        echo "Could not reload the tray automatically. If it is running, choose Quit tray and reopen $helper." >&2
+    fi
 fi

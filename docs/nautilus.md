@@ -30,8 +30,10 @@ root as your desktop user:
 This builds the [GTK conflict dialog](../gui/README.md#run-from-the-checkout)
 and installs it alongside the provider and emblems for your user. Add
 `--release` for an optimized build. The extension applies to all profiles.
-Subsequent `./update.sh` runs refresh this user copy with the selected
-mount service. Use `--service-only` to skip the desktop build, or run
+Subsequent `./update.sh` runs refresh this user copy with the tray and the
+selected mount service. `./update.sh --desktop-only` updates the tray and
+extension without remounting. The updater leaves Files open.
+Use `--service-only` to skip the desktop build, or run
 `sh nautilus/install.sh` to install just the provider, emblems and any
 existing debug helper without building GTK.
 
@@ -49,8 +51,8 @@ install -Dm755 bin/onedrive-fuse-tray "$data/nautilus-python/onedrive-fuse-tray"
 Use a matching mount binary. If you run a login service, [update its
 executable](profiles.md#upgrade-an-installed-service). Wait for file
 operations to finish, run `nautilus -q` to close Files, then reopen it.
-The tray is optional. If it is running, choose **Quit tray** and reopen
-OneDrive Activity to use the updated conflict dialog there too.
+The tray is optional. For package or tar upgrades, choose **Quit tray** and
+reopen OneDrive Activity to use the updated conflict dialog there too.
 A user-installed extension takes precedence over
 the packaged version; remove the user copy when switching to a package.
 

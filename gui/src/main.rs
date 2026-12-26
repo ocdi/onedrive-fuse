@@ -45,6 +45,7 @@ enum Event {
     WindowShown,
     TrayAvailable(bool),
     ServiceFinished(Option<String>),
+    QuitForUpdate,
     Error(String),
 }
 

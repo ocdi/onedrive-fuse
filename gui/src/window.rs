@@ -306,6 +306,12 @@ pub fn run(app: &gtk::Application, show: bool) {
     let (events, rx) = async_channel::unbounded();
     crate::conflicts::register(app, &events);
     crate::auth::register(app, &events);
+    let quit = gtk::gio::SimpleAction::new("quit-for-update", None);
+    let tx = events.clone();
+    quit.connect_activate(move |_, _| {
+        let _ = tx.try_send(Event::QuitForUpdate);
+    });
+    app.add_action(&quit);
     let mut view = View::new(app, &events);
     let window = view.window.clone();
 
@@ -525,7 +531,17 @@ pub fn run(app: &gtk::Application, show: bool) {
                         defaults,
                     )));
                 }
-                Event::Action(Action::Quit) => {
+                Event::QuitForUpdate
+                    if !stopping.is_empty()
+                        || setup.upgrade().is_some()
+                        || review.upgrade().is_some()
+                        || gtk::Window::list_toplevels()
+                            .iter()
+                            .any(|w| w.is_visible() && w != window.upcast_ref::<gtk::Window>()) =>
+                {
+                    continue;
+                }
+                Event::QuitForUpdate | Event::Action(Action::Quit) => {
                     if let Some(dialog) = setup.upgrade() {
                         dialog.present();
                         continue;

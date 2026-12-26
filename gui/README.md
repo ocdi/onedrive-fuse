@@ -160,6 +160,24 @@ An ad hoc mount with a custom `--state` directory is still listed under
 `ONEDRIVE_FUSE_STATE` base directory or save `state` in the profile.
 User services use their saved settings regardless of that environment variable.
 
+## Update from the checkout
+
+Run `./update.sh` from the repository root to update the selected
+[mount service](../docs/profiles.md#upgrade-an-installed-service), tray and
+existing user Nautilus extension. Use `./update.sh --desktop-only` to build
+the tray and install or refresh the extension without touching any mounts.
+`./update.sh --tray-only` skips Nautilus too.
+
+The updater builds the tray and CLI in the checkout. It also replaces existing
+tray binaries and their adjacent CLI in `~/.local/bin` and Cargo's install
+directory under your home. It skips symbolic links and wrapper scripts.
+A running tray from one of these locations restarts through the desktop
+session bus. A stopped tray stays stopped. Automatic restart uses
+`/usr/bin/python3` with GTK 4 bindings (`python3-gi` and `gir1.2-gtk-4.0`
+on Debian and Ubuntu). Finish setup, conflict review and service changes
+first. If the tray cannot restart, choose **Quit tray** and
+reopen it. Files stays open until you [reload the extension](../docs/nautilus.md#enable-the-extension).
+
 ## Optional desktop launcher
 
 Put both binaries in the same directory on your desktop session's `PATH`:

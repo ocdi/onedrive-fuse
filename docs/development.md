@@ -16,9 +16,11 @@ or install the CLI on your `PATH` with `cargo install --locked --path .`.
 See the [GTK app](../gui/README.md#run-from-the-checkout) for its separate
 build and tests, and [Linux packages](../packaging/README.md) for distribution.
 
-Run `./update.sh` to build and [refresh an installed mount service](profiles.md#upgrade-an-installed-service).
-Use `./update.sh --profile work` for a named profile. Add `--release` for
-an optimized build.
+Run `./update.sh` to [refresh an installed mount service](profiles.md#upgrade-an-installed-service)
+and the existing tray and user Nautilus extension. Use `--profile work` for
+a named service, `--service-only` to skip GTK, or `--desktop-only` to update
+the tray and install the extension without touching a mount. Add `--release`
+for optimized builds.
 
 ## Try a local mount
 
@@ -64,6 +66,7 @@ run the extension tests without a display or a Microsoft account:
 
 ```sh
 /usr/bin/python3 -B nautilus/test_status.py
+/usr/bin/python3 -B tests/test_update.py
 ```
 
 These additional integration tests exercise real Linux FUSE mounts against

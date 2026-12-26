@@ -123,18 +123,24 @@ Close files and tabs on the mount and leave its directories in all shells.
 From a source checkout, run one of these commands as your regular user:
 
 ```sh
-./update.sh                  # default service, debug build
-./update.sh --profile work   # just the work service
-./update.sh --release        # optimized build for the default service
-./update.sh --service-only   # skip the Nautilus extension
+./update.sh                  # default service and existing desktop components
+./update.sh --profile work   # work service and the same desktop components
+./update.sh --release        # optimized builds
+./update.sh --service-only   # skip the tray and Nautilus
+./update.sh --desktop-only   # update the tray and install/refresh Nautilus, no remount
+./update.sh --tray-only      # update the tray and its CLI, no remount
 ./update.sh --nautilus-only  # install or refresh the extension without remounting
 ```
 
-The script builds the current checkout first. If you have a user-installed
-[Nautilus extension](nautilus.md#enable-the-extension), it also refreshes
-the provider, icons and GTK conflict dialog. This requires the
-[GTK build dependencies](../gui/README.md#run-from-the-checkout).
-It leaves Git, running desktop applications and system packages alone.
+The script builds the selected components before updating the service.
+It detects an existing [tray](../gui/README.md#update-from-the-checkout)
+and a user-installed [Nautilus extension](nautilus.md#enable-the-extension).
+Both use the same GTK build. A running tray restarts when safe. A stopped
+tray stays stopped. Files stays open: after transfers finish, run
+`nautilus -q` and reopen Files to load the extension. Desktop updates apply
+to all profiles. Use `--profile work --service-only` for just one service.
+
+The script leaves Git and system packages alone.
 After a package upgrade, use
 `/usr/bin/onedrive-fuse service update` instead. For a named service, add
 `--profile NAME` before `service`.

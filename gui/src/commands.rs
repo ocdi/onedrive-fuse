@@ -18,12 +18,16 @@ fn client() -> Result<PathBuf> {
         return Ok(binary);
     }
     // Support `cargo run --manifest-path gui/Cargo.toml` in a development checkout.
-    #[cfg(debug_assertions)]
-    {
-        let gui = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        let debug = gui.join("../target/debug/onedrive-fuse");
-        if binary.starts_with(gui.join("target/debug")) && debug.is_file() {
-            return Ok(debug);
+    let gui = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let build = if cfg!(debug_assertions) {
+        "debug"
+    } else {
+        "release"
+    };
+    if binary.starts_with(gui.join("target").join(build)) {
+        let client = gui.join("../target").join(build).join("onedrive-fuse");
+        if client.is_file() {
+            return Ok(client);
         }
     }
     env::split_paths(&env::var_os("PATH").unwrap_or_default())
