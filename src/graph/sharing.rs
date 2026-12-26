@@ -64,7 +64,35 @@ fn recipient(user: &Value) -> Option<&str> {
     .then_some(email)
 }
 
+fn bare_url(row: &Value) -> Option<&str> {
+    let link = row["link"].as_object()?;
+    if link.len() != 1 {
+        return None;
+    }
+    link.get("webUrl")?
+        .as_str()
+        .filter(|url| !url.is_empty() && url.len() <= 8192)
+}
+
+fn permissions(rows: &[Value], work: bool) -> Vec<Permission> {
+    // OneDrive Personal also includes a URL on direct permissions. Only
+    // accept the exact URL-only facet found on this item's owner record.
+    let mut owners = rows.iter().filter(
+        |r| matches!(r["roles"].as_array().map(Vec::as_slice),Some([role]) if role=="owner"),
+    );
+    let owner_url = owners
+        .next()
+        .and_then(bare_url)
+        .filter(|_| !work && owners.next().is_none());
+    rows.iter().map(|r| classify(r, work, owner_url)).collect()
+}
+
+#[cfg(test)]
 fn permission(row: &Value, work: bool) -> Permission {
+    classify(row, work, None)
+}
+
+fn classify(row: &Value, work: bool, owner_url: Option<&str>) -> Permission {
     let link = &row["link"];
     let mut identities: Vec<_> = identity(&row["grantedToV2"])
         .or_else(|| identity(&row["grantedTo"]))
@@ -190,18 +218,42 @@ fn permission(row: &Value, work: bool) -> Permission {
     } else {
         Vec::new()
     };
-    // A named Personal entry can still carry a link. Never PATCH a link
-    // based on its presentation in the People tab.
+    // Bind the identifier to the same identity used for the displayed name.
     let principal = [&row["grantedToV2"], &row["grantedTo"]]
         .into_iter()
         .find(|v| identity(v).is_some())
-        .and_then(|v| v["user"]["id"].as_str())
-        .filter(|s| !s.trim().is_empty())
-        .map(str::to_owned);
+        .and_then(|v| {
+            let kind = if v["user"].is_object() {
+                "user"
+            } else {
+                "siteUser"
+            };
+            v[kind]["id"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .map(|id| format!("{kind}:{id}"))
+        });
+    let owner_url = owner_url.filter(|url| {
+        !work
+            && !owner
+            && bare_url(row) == Some(*url)
+            && row["grantedToIdentities"].is_null()
+            && row["grantedToIdentitiesV2"].is_null()
+            && row["hasPassword"].is_null()
+            && row["invitation"].is_null()
+            && row["grantedToV2"]["siteUser"]["email"]
+                .as_str()
+                .is_some_and(|email| {
+                    !email.is_empty()
+                        && row["grantedTo"]["user"]["email"]
+                            .as_str()
+                            .is_some_and(|e| e.eq_ignore_ascii_case(email))
+                })
+    });
     let can_edit = if section == Section::People
         && principal.is_some()
         && id.is_some()
-        && link.is_null()
+        && (link.is_null() || owner_url.is_some())
         && users.is_empty()
         && row["inheritedFrom"].is_null()
     {
@@ -214,6 +266,7 @@ fn permission(row: &Value, work: bool) -> Permission {
         None
     };
     Permission {
+        owner_url: owner_url.map(str::to_owned),
         principal,
         can_edit,
         section,
@@ -322,13 +375,16 @@ impl Graph {
         let mut url = format!("{}/permissions", self.share_target(path, version)?);
         let mut result = Vec::new();
         for _ in 0..100 {
-            let page = self.get("list_permissions", &url)?;
-            let rows = page["value"].as_array().context("Invalid permissions")?;
-            result.extend(rows.iter().map(|row| permission(row, self.work_drive)));
+            let mut page = self.get("list_permissions", &url)?;
+            let rows = page["value"]
+                .as_array_mut()
+                .context("Invalid permissions")?;
+            result.append(rows);
             ensure!(result.len() <= 5000, "Too many permissions");
             if page["@odata.nextLink"].is_null() {
-                result.sort_by_key(|p| p.section);
-                return Ok(result);
+                let mut parsed = permissions(&result, self.work_drive);
+                parsed.sort_by_key(|p| p.section);
+                return Ok(parsed);
             }
             url = text(&page, "@odata.nextLink")?.into();
             ensure!(graph_url(&url), "Unexpected permission page");
@@ -344,12 +400,18 @@ impl Graph {
     ) -> Result<(String, Value)> {
         let id = reviewed.id.as_deref().context("Missing permission")?;
         ensure!(valid_name(id), "Invalid permission");
+        if reviewed.owner_url.is_some() {
+            ensure!(
+                self.list_access(path, version)?.contains(reviewed),
+                "Personal access changed"
+            );
+        }
         let item = self.share_target(path, version)?;
         // Never follow inheritedFrom to a parent.
         let url = format!("{item}/permissions/{}", encode(id));
         let current = self.get("check_permission", &url)?;
         ensure!(
-            permission(&current, self.work_drive) == *reviewed,
+            classify(&current, self.work_drive, reviewed.owner_url.as_deref()) == *reviewed,
             "Permission changed"
         );
         Ok((url, current))
@@ -385,7 +447,7 @@ impl Graph {
         let response = self.send("change_person_role", request)?;
         ensure!(response.status() == StatusCode::OK, "Unconfirmed change");
         let updated: Value = response.json().map_err(reqwest::Error::without_url)?;
-        let p = permission(&updated, self.work_drive);
+        let p = classify(&updated, self.work_drive, reviewed.owner_url.as_deref());
         ensure!(
             p.id == reviewed.id && p.principal == reviewed.principal && p.can_edit == Some(edit),
             "Unconfirmed change"
@@ -526,6 +588,55 @@ mod tests {
                 Removal::DisableLink
                     .confirmation("/example", &broad)
                     .contains("everyone")
+            );
+        }
+    }
+
+    #[test]
+    fn personal_direct_access_requires_matching_owner_url_and_identity() {
+        let owner = json!({"id":"one","roles":["owner"],"link":{"webUrl":"https://1drv.ms/f/common"},
+            "grantedToV2":{"siteUser":{"id":"1","email":"owner@example.org"}},
+            "grantedTo":{"user":{"id":"owner","email":"owner@example.org"}}});
+        let person = json!({"id":"two","roles":["write"],"link":owner["link"],
+            "grantedToV2":{"siteUser":{"id":"2","email":"jo@example.org"}},
+            "grantedTo":{"user":{"id":"jo","email":"jo@example.org"}}});
+        let rows = [person.clone(), owner.clone()];
+        let parsed = permissions(&rows, false);
+        let editor = &parsed[0];
+        assert_eq!(editor.can_edit, Some(true));
+        assert!(editor.link.is_none() && !editor.removable && parsed[1].can_edit.is_none());
+        assert!(!serde_json::to_string(editor).unwrap().contains("1drv.ms"));
+        assert!(classify(&person, false, editor.owner_url.as_deref()) == *editor);
+        assert!(permissions(&rows, true)[0].can_edit.is_none());
+        assert!(permissions(&rows[..1], false)[0].can_edit.is_none());
+        let mut viewer = person.clone();
+        viewer["roles"] = json!(["read"]);
+        assert_eq!(
+            permissions(&[viewer, owner.clone()], false)[0].can_edit,
+            Some(false)
+        );
+        for (field, value) in [
+            ("link", json!({"webUrl":"https://1drv.ms/f/other"})),
+            (
+                "link",
+                json!({"webUrl":"https://1drv.ms/f/common","type":"edit"}),
+            ),
+            (
+                "link",
+                json!({"webUrl":"https://1drv.ms/f/common","scope":"anonymous"}),
+            ),
+            ("grantedToIdentities", json!([{}])),
+            ("grantedTo", json!({"user":{"email":"else@example.org"}})),
+            ("inheritedFrom", json!({})),
+            ("hasPassword", json!(true)),
+        ] {
+            let mut changed = person.clone();
+            changed[field] = value;
+            assert!(
+                permissions(&[changed, owner.clone()], false)[0]
+                    .can_edit
+                    .is_none(),
+                "{field}"
             );
         }
     }

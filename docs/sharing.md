@@ -39,9 +39,10 @@ link also leaves direct permissions in place.
 
 The button appears only for individual read or write permissions that
 Graph identifies separately from links. Owner, inherited and ambiguous
-entries are protected. OneDrive Personal sometimes includes link data
-on a named entry even when the website shows direct access. Use the
-website if the button is unavailable.
+entries are protected. OneDrive Personal sometimes attaches the owner's
+URL to a person's direct permission. The client checks the matching owner
+record and recipient identity before allowing changes. Use the website
+if the button is unavailable.
 
 ### Remove link access
 

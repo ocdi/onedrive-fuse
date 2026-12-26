@@ -200,6 +200,9 @@ pub struct Permission {
     pub can_edit: Option<bool>,
     #[serde(skip)]
     pub principal: Option<String>,
+    // Personal's owner URL is evidence for classification, never a share link.
+    #[serde(skip)]
+    pub owner_url: Option<String>,
     #[serde(default)]
     pub section: Section,
     #[serde(default)]
