@@ -235,7 +235,7 @@ pub(super) fn children(
     let default_page = endpoint(
         root,
         path,
-        "/children?$select=id,name,size,eTag,lastModifiedDateTime,file,folder,remoteItem,deleted,shared,parentReference",
+        "/children?$select=id,name,size,eTag,lastModifiedDateTime,fileSystemInfo,file,folder,remoteItem,deleted,shared,parentReference",
     );
     // Graph normally returns 200 children. Ask for more on the first
     // request only; subsequent pages must use the exact continuation URL.

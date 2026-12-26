@@ -426,6 +426,37 @@ impl Cache {
         Ok(Self::get(&self.db.lock(), path)?.filter(Entry::queued))
     }
 
+    pub(crate) fn cached_version(&self, path: &str) -> Result<Version> {
+        Self::get(&self.lookup.lock(), path)?
+            .and_then(|entry| entry.version)
+            .ok_or_else(|| error(libc::ESTALE))
+    }
+
+    // A metadata PATCH changes the validator without changing the bytes.
+    // Only relabel a full copy of the exact version we updated.
+    pub(crate) fn commit_modified(&self, path: &str, old: &Version, item: &Item) -> Result<()> {
+        let version = item.version.as_ref().context("Missing timestamp version")?;
+        ensure!(
+            old.id == version.id && !item.folder,
+            "Timestamp target changed"
+        );
+        let mut db = self.db.lock();
+        let tx = db.transaction()?;
+        if let Some(entry) = Self::get(&tx, path)?
+            && entry.state == "clean"
+            && entry.version.as_ref() == Some(old)
+        {
+            File::open(self.blobs.join(entry.blob))?.set_modified(item.modified)?;
+            tx.execute(
+                "UPDATE files SET etag=? WHERE path=?",
+                params![version.etag, path],
+            )?;
+        }
+        Self::store_member(&tx, path, item)?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// An explicit unlink of an unsubmitted creation cancels it locally.
     /// Never delete a remote file that might have appeared under this name.
     pub(crate) fn cancel_creation(&self, path: &str) -> Result<bool> {

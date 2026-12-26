@@ -16,7 +16,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use url::Url;
 
 mod browser;
@@ -543,7 +543,15 @@ fn web_url(row: &Value) -> Option<String> {
     crate::online::browser_url(url.as_str()).then(|| url.into())
 }
 
+fn file_times(modified: SystemTime) -> Value {
+    let time = chrono::DateTime::<chrono::Utc>::from(modified);
+    json!({"lastModifiedDateTime":time.to_rfc3339_opts(chrono::SecondsFormat::Millis,true)})
+}
+
 fn item(row: &Value) -> Result<Item> {
+    let modified = row["fileSystemInfo"]["lastModifiedDateTime"]
+        .as_str()
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok());
     Ok(Item {
         shared: row["shared"].is_object(),
         version: Some(Version {
@@ -551,7 +559,12 @@ fn item(row: &Value) -> Result<Item> {
             etag: text(row, "eTag")?.into(),
         }),
         size: row["size"].as_u64().context("Missing file size")?,
-        modified: chrono::DateTime::parse_from_rfc3339(text(row, "lastModifiedDateTime")?)?.into(),
+        modified: match modified.filter(|_| !row["folder"].is_object()) {
+            Some(time) => time.into(),
+            None => {
+                chrono::DateTime::parse_from_rfc3339(text(row, "lastModifiedDateTime")?)?.into()
+            }
+        },
         folder: row["folder"].is_object(),
     })
 }
@@ -587,10 +600,20 @@ fn endpoint(root: &str, path: &str, action: &str) -> String {
     format!("{root}:{path}{colon}{action}")
 }
 
-fn move_body(name: &str, parent_id: Option<&str>) -> Value {
+fn upload_body(behavior: &str, modified: SystemTime) -> Value {
+    json!({"item": {
+        "@microsoft.graph.conflictBehavior":behavior,
+        "fileSystemInfo":file_times(modified)
+    }})
+}
+
+fn move_body(name: &str, parent_id: Option<&str>, modified: Option<SystemTime>) -> Value {
     let mut body = json!({"name": name, "@microsoft.graph.conflictBehavior": "fail"});
     if let Some(id) = parent_id {
         body["parentReference"] = json!({"id": id});
+    }
+    if let Some(time) = modified {
+        body["fileSystemInfo"] = file_times(time);
     }
     body
 }
@@ -1072,6 +1095,9 @@ fn parse_delta(page: &Value) -> Result<DeltaPage> {
                     && row["file"].is_object()
                     && row["folder"].is_null()
                     && row["remoteItem"].is_null()
+                    // Old cursors omit client times. Refresh the directory
+                    // instead of replacing a preserved time with upload time.
+                    && row["fileSystemInfo"]["lastModifiedDateTime"].is_string()
                 {
                     item(row).ok()
                 } else {
@@ -1278,7 +1304,7 @@ impl Drive for Graph {
     fn delta_page(&self, link: Option<&str>) -> Result<DeltaPage> {
         // A single drive-wide cursor covers every cached view of the drive.
         let initial = format!(
-            "{}/root/delta?token=latest&$select=id,name,parentReference,deleted,size,eTag,lastModifiedDateTime,file,folder,remoteItem,shared",
+            "{}/root/delta?token=latest&$select=id,name,parentReference,deleted,size,eTag,lastModifiedDateTime,fileSystemInfo,file,folder,remoteItem,shared",
             self.base
         );
         let request = self
@@ -1503,6 +1529,37 @@ impl Drive for Graph {
         check(Some(&item(&after)?), Some(version))
     }
 
+    fn set_modified(&self, path: &str, version: &Version, time: SystemTime) -> Result<Item> {
+        ensure!(
+            time.duration_since(SystemTime::UNIX_EPOCH).map_or_else(
+                |err| err.duration().as_secs() <= 62_135_596_800,
+                |age| age.as_secs() < 253_402_300_800
+            ),
+            "Timestamp outside supported calendar range"
+        );
+        let current = self.verify_path(path, version)?;
+        check(Some(&current), Some(version))?;
+        ensure!(single_tag(&version.etag), "Invalid timestamp validator");
+        let patch = self
+            .request(Method::PATCH, &self.by_id(&version.id))?
+            .header("If-Match", &version.etag)
+            .json(&json!({"fileSystemInfo":file_times(time)}));
+        let row: Value = self
+            .send("set_modified", patch)?
+            .json()
+            .map_err(reqwest::Error::without_url)?;
+        let saved = self.upload_result(&row, split(path).1, Some(version))?;
+        ensure!(
+            row["id"] == version.id
+                && row["name"] == split(path).1
+                && !saved.folder
+                && saved.size == current.size
+                && row["remoteItem"].is_null(),
+            "Unexpected timestamp update"
+        );
+        Ok(saved)
+    }
+
     fn upload(&self, path: &str, version: Option<&Version>, source: &Path) -> Result<Item> {
         let operation = if version.is_none() {
             CHECK_NEW_UPLOAD
@@ -1562,7 +1619,27 @@ impl Drive for Graph {
                 .send("upload_empty", put)?
                 .json()
                 .map_err(reqwest::Error::without_url)?;
-            return self.upload_result(&row, name, version);
+            let saved = self.upload_result(&row, name, version)?;
+            let modified = file.metadata()?.modified()?;
+            // Empty PUTs cannot carry metadata. Never classify a failure
+            // after the PUT as a refused upload eligible for automatic retry.
+            // Avoid extra requests for a just-created placeholder (shared
+            // creates reserve the name with an empty PUT before writing).
+            if saved
+                .modified
+                .duration_since(modified)
+                .unwrap_or_else(|e| e.duration())
+                >= Duration::from_secs(1)
+            {
+                let v = saved
+                    .version
+                    .as_ref()
+                    .context("Missing empty file version")?;
+                return self.set_modified(path, v, modified).map_err(|_| {
+                    anyhow::anyhow!("Empty file saved; timestamp update unconfirmed")
+                });
+            }
+            return Ok(saved);
         }
         let meta = file.metadata()?;
         let key = serde_json::to_string(&(
@@ -1604,7 +1681,7 @@ impl Drive for Graph {
                 .send(
                     "create_upload_session",
                     conditional(Method::POST, "/createUploadSession")?
-                        .json(&json!({"item":{"@microsoft.graph.conflictBehavior":behavior}})),
+                        .json(&upload_body(behavior, meta.modified()?)),
                 )?
                 .json()
                 .map_err(reqwest::Error::without_url)?;
@@ -1772,10 +1849,15 @@ impl Drive for Graph {
             // Even the drive root requires its actual item ID.
             Some(self.move_parent(parent, parent_id)?)
         };
+        let body = move_body(
+            name,
+            folder.as_deref(),
+            (!source.folder).then_some(source.modified),
+        );
         let patch = self
             .request(Method::PATCH, &self.by_id(&version.id))?
             .header("If-Match", &version.etag)
-            .json(&move_body(name, folder.as_deref()));
+            .json(&body);
         let result = (|| {
             let row: Value = self
                 .send("rename", patch)?
@@ -2155,14 +2237,25 @@ mod tests {
     #[test]
     fn delta_only_supplies_complete_ordinary_files() -> Result<()> {
         let full = json!({"id":"id","name":"note","parentReference":{"id":"parent"},
+            "fileSystemInfo":{"lastModifiedDateTime":"2010-01-02T03:04:05.123Z"},
             "file":{},"size":7,"eTag":"tag","lastModifiedDateTime":"2026-01-02T03:04:05Z","shared":{}});
         let mut alias = full.clone();
         alias["remoteItem"] = json!({});
         let mut partial = full.clone();
         partial["size"] = Value::Null;
-        let page = parse_delta(&json!({"value":[full,alias,partial],
+        let mut legacy = full.clone();
+        legacy["fileSystemInfo"] = Value::Null;
+        assert_eq!(
+            file_times(item(&legacy)?.modified)["lastModifiedDateTime"],
+            "2026-01-02T03:04:05.000Z"
+        );
+        let page = parse_delta(&json!({"value":[full,alias,partial,legacy],
             "@odata.deltaLink":"https://graph.microsoft.com/v1.0/drives/id/root/delta?token=x"}))?;
         assert!(page.changes[0].file.as_ref().unwrap().shared);
+        assert_eq!(
+            file_times(page.changes[0].file.as_ref().unwrap().modified),
+            json!({"lastModifiedDateTime":"2010-01-02T03:04:05.123Z"})
+        );
         assert!(
             page.changes[1..]
                 .iter()
@@ -2174,12 +2267,21 @@ mod tests {
 
     #[test]
     fn rename_requests_fail_on_collision_and_only_move_when_needed() {
-        let rename = move_body("A #1.pdf", None);
+        let rename = move_body("A #1.pdf", None, None);
         assert_eq!(rename["name"], "A #1.pdf");
         assert_eq!(rename["@microsoft.graph.conflictBehavior"], "fail");
         assert!(rename.get("parentReference").is_none());
-        let moved = move_body("notes", Some("drive!42"));
+        assert!(rename.get("fileSystemInfo").is_none());
+        let time = SystemTime::UNIX_EPOCH + Duration::from_millis(1_600_000_001_123);
+        let moved = move_body("notes", Some("drive!42"), Some(time));
         assert_eq!(moved["parentReference"], json!({"id":"drive!42"}));
+        let times = json!({"lastModifiedDateTime":"2020-09-13T12:26:41.123Z"});
+        assert_eq!(moved["fileSystemInfo"], times);
+        for behavior in ["fail", "replace"] {
+            let body = upload_body(behavior, time);
+            assert_eq!(body["item"]["fileSystemInfo"], times);
+            assert_eq!(body["item"]["@microsoft.graph.conflictBehavior"], behavior);
+        }
     }
 
     #[test]

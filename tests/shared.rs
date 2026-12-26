@@ -436,6 +436,8 @@ fn gio_moves_to_a_shared_folder_and_keeps_the_source_on_denial() -> Result<()> {
     let original = home.join("mine/mine-transfer");
     let received = home.join("owner/a/transfer");
     fs::write(&original, b"transfer me")?;
+    let stamp = std::time::UNIX_EPOCH + Duration::from_secs(1_600_000_001);
+    File::open(&original)?.set_modified(stamp)?;
     let session = writable(home, &access, true)?;
     let transfer = || {
         Command::new("gio")
@@ -456,7 +458,8 @@ fn gio_moves_to_a_shared_folder_and_keeps_the_source_on_denial() -> Result<()> {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    assert_eq!(fs::read(received)?, b"transfer me");
+    assert_eq!(fs::read(&received)?, b"transfer me");
+    assert_eq!(received.metadata()?.modified()?, stamp);
     // The shared destination is committed before the ordinary write-back
     // source disappears locally. Shutdown drains the queued source delete.
     assert!(!source.try_exists()?);

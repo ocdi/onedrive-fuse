@@ -252,6 +252,9 @@ pub trait Drive: Send + Sync {
     }
     /// None means create exclusively. Some means replace only this version.
     fn upload(&self, path: &str, version: Option<&Version>, source: &Path) -> Result<Item>;
+    fn set_modified(&self, _path: &str, _version: &Version, _time: SystemTime) -> Result<Item> {
+        bail!(error(libc::EOPNOTSUPP))
+    }
     fn mkdir(&self, path: &str) -> Result<()>;
     /// Create exclusively and return the new directory's identity. Graph can
     /// use the POST response directly, without listing the parent again.
@@ -389,6 +392,7 @@ impl Drive for Local {
         let p = self.path(path)?;
         let mut tmp = NamedTempFile::new_in(p.parent().unwrap())?;
         io::copy(&mut File::open(source)?, &mut tmp)?;
+        tmp.as_file().set_modified(source.metadata()?.modified()?)?;
         tmp.as_file().sync_all()?;
         let current = p.try_exists()?.then(|| Self::item(&p)).transpose()?;
         check(current.as_ref(), version)?;
@@ -398,6 +402,14 @@ impl Drive for Local {
             tmp.persist_noclobber(&p)?;
         }
         Self::item(&p)
+    }
+
+    fn set_modified(&self, path: &str, version: &Version, time: SystemTime) -> Result<Item> {
+        let path = self.path(path)?;
+        let file = File::open(&path)?;
+        check(Some(&Self::item(&path)?), Some(version))?;
+        file.set_modified(time)?;
+        Self::item(&path)
     }
 
     fn mkdir(&self, path: &str) -> Result<()> {

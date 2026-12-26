@@ -313,6 +313,124 @@ fn write_back_fixture() -> Result<tempfile::TempDir> {
 
 #[test]
 #[ignore = "requires /dev/fuse and fusermount3"]
+fn queued_timestamp_survives_offline_remount() -> Result<()> {
+    let tmp = write_back_fixture()?;
+    let root = tmp.path();
+    let mount = root.join("mnt");
+    let file = mount.join("offline");
+    let stamp = std::time::UNIX_EPOCH + Duration::from_secs(1_600_000_001);
+    drop(start_cached(root)?);
+    for create in [true, false] {
+        let mut cmd = client(root);
+        cmd.arg("--state")
+            .arg(root.join("state"))
+            .arg("mount")
+            .arg(&mount)
+            .args(["--offline", "--write", "--write-back"]);
+        let _session = start_command(cmd, mount.clone())?;
+        if create {
+            fs::write(&file, b"offline")?;
+            File::open(&file)?.set_modified(stamp)?;
+        }
+        assert_eq!(file.metadata()?.modified()?, stamp);
+        assert!(!root.join("remote/offline").exists());
+    }
+    drop(start_cached(root)?);
+    assert_eq!(root.join("remote/offline").metadata()?.modified()?, stamp);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires /dev/fuse and fusermount3"]
+fn timestamp_changes_follow_versions_and_reject_replacements() -> Result<()> {
+    let tmp = write_back_fixture()?;
+    let root = tmp.path();
+    let remote = root.join("remote/notes");
+    let path = root.join("mnt/notes");
+    let _mount = start_with_ttl(root, true, "60")?;
+    let stamp = std::time::UNIX_EPOCH + Duration::from_secs(1_600_000_001);
+    let mut file = OpenOptions::new().write(true).open(&path)?;
+    file.set_modified(stamp)?;
+    assert_eq!(remote.metadata()?.modified()?, stamp);
+    // The edit must use the version returned by the timestamp update.
+    file.write_all(b"after!")?;
+    file.sync_all()?;
+    assert_eq!(fs::read(&remote)?, b"after!");
+    fs::rename(&remote, root.join("remote/old"))?;
+    fs::write(&remote, b"replacement")?;
+    let before = remote.metadata()?.modified()?;
+    assert!(file.set_modified(stamp).is_err());
+    assert_eq!(remote.metadata()?.modified()?, before);
+    assert_eq!(fs::read(&remote)?, b"replacement");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires /dev/fuse, fusermount3 and gio"]
+fn copies_and_moves_preserve_modified_times_across_remount() -> Result<()> {
+    let stamp = std::time::UNIX_EPOCH + Duration::from_secs(1_600_000_001);
+    for queued in [true, false] {
+        let tmp = write_back_fixture()?;
+        let root = tmp.path();
+        let mount = root.join("mnt");
+        let remote = root.join("remote");
+        let source = root.join("source");
+        fs::write(&source, b"original")?;
+        File::open(&source)?.set_modified(stamp)?;
+        fs::write(remote.join("before"), b"old")?;
+        File::open(remote.join("before"))?.set_modified(stamp)?;
+        let names = ["copied", "moved", "renamed", "preserved", "empty"];
+        {
+            let _mount = start_config(root, true, "60", queued)?;
+            fs::rename(mount.join("before"), mount.join("renamed"))?;
+            assert!(
+                Command::new("cp")
+                    .arg("--preserve=timestamps")
+                    .arg(&source)
+                    .arg(mount.join("preserved"))
+                    .status()?
+                    .success()
+            );
+            for (action, name) in [("copy", "copied"), ("move", "moved")] {
+                assert!(
+                    Command::new("gio")
+                        .env("GIO_USE_VFS", "local")
+                        .arg(action)
+                        .arg(&source)
+                        .arg(mount.join(name))
+                        .status()?
+                        .success()
+                );
+            }
+            fs::write(mount.join("empty"), b"")?;
+            File::open(mount.join("empty"))?.set_modified(stamp)?;
+            for name in names {
+                assert_eq!(
+                    mount.join(name).metadata()?.modified()?,
+                    stamp,
+                    "{name}, queued={queued}"
+                );
+            }
+        }
+        let _mount = start(root, false)?;
+        for name in names {
+            assert_eq!(
+                remote.join(name).metadata()?.modified()?,
+                stamp,
+                "{name}, queued={queued}"
+            );
+            assert_eq!(
+                mount.join(name).metadata()?.modified()?,
+                stamp,
+                "{name}, queued={queued}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires /dev/fuse and fusermount3"]
 fn offline_deletes_survive_remount_and_sync_checks_for_new_children() -> Result<()> {
     let tmp = write_back_fixture()?;
     let root = tmp.path();
@@ -972,8 +1090,10 @@ fn remote_metadata_and_links_stay_within_the_mount_policy() -> Result<()> {
         open.set_permissions(fs::Permissions::from_mode(0o755))
             .is_err()
     );
-    assert!(open.set_modified(stamp + Duration::from_secs(1)).is_err());
-    assert_eq!(target.metadata()?.modified()?, stamp);
+    let updated = stamp + Duration::from_secs(1);
+    open.set_modified(updated)?;
+    assert_eq!(open.metadata()?.modified()?, updated);
+    assert_eq!(target.metadata()?.modified()?, updated);
     Ok(())
 }
 

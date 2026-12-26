@@ -171,12 +171,15 @@ there. It never appears in listings or uploads. See [ADR 0009](adr/0009-gnome-tr
   [shared folders enabled](sharing.md), it generates relative links to
   read-only virtual folders. Arbitrary links remain unsupported, including
   in local-only trees.
-- **Timestamps:** the mount displays `lastModifiedDateTime` and keeps it
-  on full downloads. Access and change times mirror that value. Local-only
-  files support setting modification times. Explicit remote times are
-  unsupported: Graph's writable [fileSystemInfo](https://learn.microsoft.com/graph/api/resources/filesysteminfo)
-  uses separate client times that would need tracking across queued saves
-  and eTag changes.
+- **Timestamps:** file moves and copies made by GNOME Files preserve the
+  modification time. From a shell use `cp --preserve=timestamps`; plain `cp`
+  normally sets a new time. For moves across filesystems, use `gio move`
+  if your `mv` implementation omits timestamps (as uutils 0.12.0 does).
+  Queued saves carry the time on the staged file.
+  The mount uses [fileSystemInfo.lastModifiedDateTime](https://learn.microsoft.com/graph/api/resources/filesysteminfo)
+  when available, falling back to the service time. OneDrive may round times
+  or display the upload time on the web. Access and change times mirror the
+  modification time. Remote directory timestamps cannot be set.
 - **Permissions:** Graph controls sharing. The mount presents files as
   `0400` and directories as `0500`, adding owner write access on writable
   mounts. Changing owner, group or permissions is unsupported. `noexec`,

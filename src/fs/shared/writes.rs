@@ -212,6 +212,7 @@ impl Shared {
         let (dir, mut file) = self.stage(mount, &parent, &entry.path)?;
         if !truncate {
             owner.download(&path, &version, &mut file)?;
+            file.set_modified(current.modified)?;
             ensure!(
                 file.metadata()?.len() == current.size,
                 "Incomplete shared download"
@@ -420,7 +421,6 @@ impl Shared {
         if changes.mode.is_some_and(|m| m.bits() != current.perm)
             || changes.uid.is_some_and(|id| id != current.uid)
             || changes.gid.is_some_and(|id| id != current.gid)
-            || matches!(changes.mtime, Some(fuser::TimeOrNow::SpecificTime(_)))
         {
             bail!(error(libc::EOPNOTSUPP));
         }
@@ -440,6 +440,49 @@ impl Shared {
                 saved?;
             } else {
                 result?;
+            }
+        }
+        if let Some(fuser::TimeOrNow::SpecificTime(time)) = changes.mtime {
+            if current.kind != FileType::RegularFile {
+                bail!(error(libc::EOPNOTSUPP));
+            }
+            let _mutation = self.writers.mutation.lock();
+            if let Some(writer) = fh.and_then(|handle| self.writers.get(ino, handle)) {
+                let mut edit = writer.edit.lock();
+                if edit.dirty {
+                    edit.change(|file| file.set_modified(time))?;
+                } else {
+                    let owner = self.writer_owner(mount, &writer)?;
+                    let location = writer.path.lock().clone();
+                    let path = format!("/{}", split(&location).1);
+                    let result = owner.set_modified(&path, &edit.version, time);
+                    self.expire(&writer.parent);
+                    let saved = result?;
+                    edit.version = version(&saved)?.clone();
+                    edit.file.set_modified(saved.modified)?;
+                    self.publish_file(&writer, location, saved);
+                }
+            } else {
+                let entry = self.entry(ino)?;
+                self.writers.available(&entry.key, &entry.path)?;
+                let parent = self.parent_for_write(mount, entry.parent)?;
+                let (alias, link) = self.verified_alias(&*mount.drive, &parent)?;
+                let owner = self.owner(mount, &parent, &alias, &link)?;
+                let path = format!("/{}", split(&entry.path).1);
+                let result = owner.set_modified(&path, version(&entry.item)?, time);
+                self.expire(&parent);
+                let saved = result?;
+                let mut reg = self.registry.write();
+                let slot = (ino.0 - super::FIRST - 1) as usize;
+                reg.entries[slot] = Arc::new(Entry {
+                    ino,
+                    parent: entry.parent,
+                    key: entry.key.clone(),
+                    path: entry.path.clone(),
+                    link: None,
+                    item: saved,
+                    children: Arc::default(),
+                });
             }
         }
         self.attr(mount, ino)
@@ -604,6 +647,7 @@ impl Shared {
             let mut tmp = tempfile::NamedTempFile::new_in(&mount.cache.blobs)?;
             owner.checked_file(&a, expected)?;
             owner.download(&a, expected, tmp.as_file_mut())?;
+            tmp.as_file().set_modified(file.item.modified)?;
             ensure!(
                 tmp.as_file().metadata()?.len() == file.item.size,
                 "Incomplete replacement"

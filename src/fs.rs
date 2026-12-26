@@ -1401,6 +1401,65 @@ impl Mount {
         Ok(())
     }
 
+    fn set_modified(&self, n: &Node, time: SystemTime) -> Result<()> {
+        if n.unlinked {
+            bail!(error(libc::ESTALE));
+        }
+        if let Some(path) = self.local.path(&n.path)? {
+            use std::os::unix::fs::OpenOptionsExt;
+            File::options()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(path)?
+                .set_modified(time)?;
+            return Ok(());
+        }
+        let _writer = n.writer.lock();
+        let mut guard = n.live.lock();
+        if let Some(live) = guard.as_ref() {
+            if live.failed {
+                bail!(error(libc::EIO));
+            }
+            if live.dirty
+                && let Contents::Complete(file) = &live.contents
+            {
+                file.set_modified(time)?;
+                return Ok(());
+            }
+        }
+        // GIO can set the time by path after closing the destination. The
+        // worker takes the same live lock before claiming the queued blob.
+        if let Some(entry) = self.cache.queued(&n.path)? {
+            let file = File::open(self.cache.blobs.join(entry.blob))?;
+            file.set_modified(time)?;
+            file.sync_all()?;
+            return Ok(());
+        }
+        self.cache.require_clean(&n.path)?;
+        let version = match guard.as_ref().map(|l| &l.contents) {
+            Some(Contents::Ranged(item, _)) => item.version.clone(),
+            Some(Contents::Complete(_)) => Some(self.cache.cached_version(&n.path)?),
+            None => self
+                .lookup_item(n)?
+                .filter(|i| !i.folder)
+                .and_then(|i| i.version),
+        }
+        .ok_or_else(|| error(libc::EOPNOTSUPP))?;
+        let parent = self.parent(n);
+        let result = self
+            .drive
+            .set_modified(self.cache.relative(&n.path)?, &version, time);
+        let mut listing = parent.listing.lock();
+        parent.invalidations.fetch_add(1, Ordering::Relaxed);
+        *listing = None;
+        let saved = result?;
+        self.cache.commit_modified(&n.path, &version, &saved)?;
+        if let Some(Contents::Ranged(item, _)) = guard.as_mut().map(|l| &mut l.contents) {
+            *item = saved;
+        }
+        Ok(())
+    }
+
     fn resize(&self, n: &Node, fh: Option<FileHandle>, size: u64) -> Result<()> {
         if fh.is_none() {
             let flags = libc::O_WRONLY | if size == 0 { libc::O_TRUNC } else { 0 };
@@ -1734,42 +1793,21 @@ impl Filesystem for Mount {
                     bail!(error(libc::EOPNOTSUPP));
                 }
             }
-            // Graph's service timestamp is read-only. Never acknowledge an
-            // explicit timestamp change that will disappear on the next lookup.
+            // Copy tools commonly pass atime and mtime together. The mount
+            // mirrors mtime for atime and cannot store a distinct access time.
             let modified = match changes.mtime {
                 Some(TimeOrNow::SpecificTime(t)) => Some(t),
                 Some(TimeOrNow::Now) if changes.size.is_none() => Some(SystemTime::now()),
                 _ => None,
             };
-            if matches!(changes.atime, Some(TimeOrNow::SpecificTime(_)))
-                || (changes.atime.is_some() && changes.size.is_none() && modified.is_none())
-            {
+            if changes.atime.is_some() && changes.size.is_none() && modified.is_none() {
                 bail!(error(libc::EOPNOTSUPP));
             }
-            let target = if let Some(t) = modified {
-                let path = self
-                    .local
-                    .path(&n.path)?
-                    .ok_or_else(|| error(libc::EOPNOTSUPP))?;
-                if n.unlinked {
-                    bail!(error(libc::ESTALE));
-                }
-                use std::os::unix::fs::OpenOptionsExt;
-                Some((
-                    File::options()
-                        .read(true)
-                        .custom_flags(libc::O_NOFOLLOW)
-                        .open(path)?,
-                    t,
-                ))
-            } else {
-                None
-            };
             if let Some(size) = changes.size {
                 self.resize(&n, fh, size)?;
             }
-            if let Some((file, t)) = target {
-                file.set_modified(t)?;
+            if let Some(t) = modified {
+                self.set_modified(&n, t)?;
             }
             self.attr(&n)
         });
