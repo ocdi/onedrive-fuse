@@ -205,6 +205,7 @@ impl Actions {
             .query_map([], |row| row.get::<_, String>(0))?
             .collect::<rusqlite::Result<HashSet<_>>>()?;
         if pins.is_empty() {
+            self.cache.deferred_space.lock().clear();
             return Ok(retry);
         }
         let covers = |path: &str| {
@@ -231,6 +232,7 @@ impl Actions {
                 || self.cache.relative(&dir).is_err()
                 || self.cache.local_only(&dir)?
             {
+                self.cache.deferred_space.lock().remove(&dir);
                 continue;
             }
             let listing = match self.cache.refresh_listing(&dir)? {
@@ -251,6 +253,7 @@ impl Actions {
                     }
                 },
             };
+            let mut blocked = false;
             for (name, item) in listing {
                 ensure!(!stop.load(Ordering::Acquire), "Stopping");
                 let path = format!("{}/{name}", dir.trim_end_matches('/'));
@@ -275,16 +278,23 @@ impl Actions {
                         Err(e)
                             if e.downcast_ref::<std::io::Error>()
                                 .and_then(|e| e.raw_os_error())
-                                == Some(libc::ENOSPC)
-                                && !self.cache.download_room()? =>
+                                == Some(libc::ENOSPC) =>
                         {
-                            return Err(e);
+                            self.cache.deferred_space.lock().insert(dir.clone());
+                            blocked = true;
+                            if !self.cache.download_room()? {
+                                return Err(e);
+                            }
+                            retry.dirs.insert(dir.clone());
                         }
                         Err(_) => {
                             retry.dirs.insert(dir.clone());
                         }
                     }
                 }
+            }
+            if !blocked {
+                self.cache.deferred_space.lock().remove(&dir);
             }
         }
         event!(
@@ -469,6 +479,21 @@ mod tests {
         assert_eq!(retry.dirs, changed("/").dirs);
         assert!(!mount.cache.current_copy("/a", &listing["a"])?);
         assert!(mount.cache.current_copy("/b", &listing["b"])?);
+        assert!(
+            mount
+                .cache
+                .space_report()?
+                .contains("Local space: deferred")
+        );
+        mount.cache.simulate_space(2000 << 20, 500 << 20);
+        Actions::new(&mount).refresh(&changed("/"), &AtomicBool::new(false))?;
+        assert!(mount.cache.current_copy("/a", &listing["a"])?);
+        assert!(
+            !mount
+                .cache
+                .space_report()?
+                .contains("Local space: deferred")
+        );
         Ok(())
     }
 

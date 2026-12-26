@@ -67,8 +67,10 @@ onedrive-fuse mount --cache-mib 1024
 The client removes least recently used preview ranges and closed clean
 files first. Pins, open full copies, pending moves and unsynced edits are
 protected. Readers can keep the current range until the next read or close.
-When there is no room for more cache data, previews can use memory and
-offline downloads pause. Check **Activity**, the sync queue or
+When there is no room for more cache data, previews can use memory (up to
+32 MiB of retained windows per mount) and offline downloads pause. If an
+update to a pinned file no longer fits, Activity warns that offline copies
+may be out of date until refresh succeeds. Check **Activity**, the sync queue or
 `onedrive-fuse status --details`. See [pin retries](#pin-files-for-offline-use).
 
 Saves can use space below the target. The client aims to leave **64 MiB**
