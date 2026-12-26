@@ -59,7 +59,9 @@ exit status of zero can include metadata-only, online-only and range entries.
 This checks ordinary files on the selected drive; it skips incoming shortcuts,
 local-only contents and separate shared working copies. It does not cover
 unsaved application buffers. Online listings reflect each request's time,
-not an atomic snapshot. If the selected journal changes or a listing fails,
+not an atomic snapshot. For previews, verification compares the set of
+file versions only. Adding or evicting ranges of the same version can go
+undetected. If verification reports a cache change or a listing fails,
 retry after activity settles or the service's requested wait.
 
 ## Transfer verification
