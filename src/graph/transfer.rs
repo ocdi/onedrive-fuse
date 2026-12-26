@@ -1,15 +1,18 @@
 //! Graph can return a signed link, a Graph URL, or a SharePoint URL that
 //! requires a separate Entra access token. Never forward tokens on redirects.
-use super::{Auth, Graph, graph_url, target::sharepoint_host};
+use super::{Auth, Graph, boottime, graph_url, renew_token, send, target::sharepoint_host};
 use anyhow::{Context, Result, ensure};
-use reqwest::{Method, blocking::RequestBuilder};
+use reqwest::{
+    Method,
+    blocking::{RequestBuilder, Response},
+};
 use serde_json::Value;
-use std::time::Instant;
+use std::time::Duration;
 use url::Url;
 
 pub(super) struct SharePoint {
     host: String,
-    token: Option<(Instant, u64, String)>,
+    token: Option<(Duration, u64, String)>,
 }
 
 impl SharePoint {
@@ -55,16 +58,24 @@ fn audience(url: &Url, sharepoint: Option<&SharePoint>) -> Result<Audience> {
 }
 
 impl Graph {
-    pub(super) fn transfer(&self, method: Method, raw: &str) -> Result<RequestBuilder> {
+    pub(super) fn transfer(
+        &self,
+        operation: &'static str,
+        method: Method,
+        raw: &str,
+        prepare: impl FnOnce(RequestBuilder) -> RequestBuilder,
+    ) -> Result<Response> {
         let url = Url::parse(raw).context("Invalid Microsoft file transfer URL")?;
-        let mut sp = self.sharepoint.lock();
-        match audience(&url, sp.as_ref())? {
-            Audience::Anonymous => Ok(self.http.request(method, url)),
-            Audience::Graph => self.request(method, raw),
-            Audience::SharePoint => {
+        let target = audience(&url, self.sharepoint.lock().as_ref())?;
+        let request = prepare(self.http.request(method, url));
+        match target {
+            Audience::Anonymous => send(operation, request, |r, _| Ok((r, None))),
+            Audience::Graph => self.send(operation, request),
+            Audience::SharePoint => send(operation, request, |request, rejected| {
+                let mut sp = self.sharepoint.lock();
                 let sp = sp.as_mut().context("Missing SharePoint host")?;
                 if sp.token.as_ref().is_none_or(|(issued, lifetime, _)| {
-                    issued.elapsed().as_secs() + 90 >= *lifetime
+                    renew_token(*issued, *lifetime, rejected, boottime())
                 }) {
                     let mut auth = self.auth.lock();
                     let refresh = auth
@@ -80,11 +91,11 @@ impl Graph {
                     ).context("Cannot authorize file transfers. Check delegated SharePoint Online permissions and consent")?;
                     auth.tokens.refresh_token = tokens.refresh_token;
                     auth.save()?;
-                    sp.token = Some((Instant::now(), tokens.expires_in, tokens.access_token));
+                    sp.token = Some((boottime(), tokens.expires_in, tokens.access_token));
                 }
-                let (_, _, token) = sp.token.as_ref().unwrap();
-                Ok(self.http.request(method, url).bearer_auth(token))
-            }
+                let (issued, _, token) = sp.token.as_ref().unwrap();
+                Ok((request.bearer_auth(token), Some(*issued)))
+            }),
         }
     }
 }

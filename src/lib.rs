@@ -20,3 +20,10 @@ mod scope;
 mod shared_edits;
 pub mod shutdown;
 mod writeback;
+
+/// Monotonic elapsed time including Linux system suspend.
+fn boottime() -> std::time::Duration {
+    rustix::time::clock_gettime(rustix::time::ClockId::Boottime)
+        .try_into()
+        .expect("nonnegative boot time")
+}

@@ -1,6 +1,7 @@
 //! Apply a complete delta round to previously browsed directories. Incomplete
 //! or ambiguous changes expire a snapshot for reconciliation via /children.
 use crate::{
+    boottime as now,
     cache::Cache,
     drive::{Change, DeltaPage, Drive, Listing, RetryAfter, valid_name},
 };
@@ -288,14 +289,6 @@ impl Cache {
         );
         Ok(dirty)
     }
-}
-
-// Unlike Instant on Linux, this clock includes time spent suspended. The first
-// request after opening a laptop can therefore wake an overdue poll.
-fn now() -> Duration {
-    rustix::time::clock_gettime(rustix::time::ClockId::Boottime)
-        .try_into()
-        .expect("nonnegative boot time")
 }
 
 fn poll_interval(base: Duration, idle: Duration) -> Duration {

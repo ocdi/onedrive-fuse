@@ -1,7 +1,7 @@
-use crate::activity;
 use crate::credentials::{Credential, Sessions};
 use crate::drive::{Change, DeltaPage};
 use crate::drive::{Drive, Item, Listing, Replacement, Version, check, error, split, valid_name};
+use crate::{activity, boottime};
 use anyhow::{Context, Result, bail, ensure};
 use parking_lot::Mutex;
 use reqwest::blocking::{Client, RequestBuilder, Response};
@@ -20,6 +20,8 @@ use url::Url;
 mod browser;
 mod folders;
 mod move_parents;
+#[cfg(test)]
+mod renewal_tests;
 mod shared;
 mod target;
 mod transfer;
@@ -104,7 +106,13 @@ struct Auth {
     credential: Option<Credential>,
     scope: &'static str,
     tokens: Tokens,
-    issued: Instant,
+    issued: Duration,
+}
+
+// The issue time also identifies which token a 401 rejected. A concurrent
+// request may already have renewed it under the same session lock.
+fn renew_token(issued: Duration, lifetime: u64, rejected: Option<Duration>, now: Duration) -> bool {
+    rejected == Some(issued) || now.saturating_sub(issued).as_secs() >= lifetime.saturating_sub(90)
 }
 
 fn application_id(input: &str) -> Result<String> {
@@ -299,7 +307,7 @@ impl Auth {
             credential,
             scope,
             tokens,
-            issued: Instant::now(),
+            issued: boottime(),
         })
     }
 
@@ -375,8 +383,13 @@ impl Auth {
         Ok(())
     }
 
-    fn token(&mut self, http: &Client) -> Result<&str> {
-        if self.issued.elapsed().as_secs() + 90 >= self.tokens.expires_in {
+    fn authorize(
+        &mut self,
+        http: &Client,
+        request: RequestBuilder,
+        rejected: Option<Duration>,
+    ) -> Result<(RequestBuilder, Option<Duration>)> {
+        if renew_token(self.issued, self.tokens.expires_in, rejected, boottime()) {
             let refresh = self
                 .tokens
                 .refresh_token
@@ -384,10 +397,13 @@ impl Auth {
                 .context("Remount to sign in again")?;
             self.tokens =
                 Self::refresh(http, &self.client_id, &self.authority, self.scope, refresh)?;
-            self.issued = Instant::now();
+            self.issued = boottime();
             self.save()?;
         }
-        Ok(&self.tokens.access_token)
+        Ok((
+            request.bearer_auth(&self.tokens.access_token),
+            Some(self.issued),
+        ))
     }
 }
 
@@ -548,7 +564,14 @@ fn expected_absence(operation: &str, status: StatusCode, body: &Value) -> bool {
         && body["error"]["code"] == "itemNotFound"
 }
 
-fn send(operation: &'static str, mut request: RequestBuilder) -> Result<Response> {
+fn send(
+    operation: &'static str,
+    mut request: RequestBuilder,
+    mut authorize: impl FnMut(
+        RequestBuilder,
+        Option<Duration>,
+    ) -> Result<(RequestBuilder, Option<Duration>)>,
+) -> Result<Response> {
     event!("graph operation={operation} started");
     let start = Instant::now();
     let read = request
@@ -556,10 +579,31 @@ fn send(operation: &'static str, mut request: RequestBuilder) -> Result<Response
         .and_then(|r| r.build().ok())
         .is_some_and(|r| r.method() == Method::GET);
     let mut attempt = 0;
+    let mut rejected = None;
+    let mut retried_auth = false;
     let mut response = loop {
+        // Clone before authorization: retries must preserve the body, range
+        // and preconditions, but never carry a second or expired bearer.
         let next = request.try_clone();
-        let result = request.send().map_err(reqwest::Error::without_url);
+        let (authorized, issued) = authorize(request, rejected.take())?;
+        let result = authorized.send().map_err(reqwest::Error::without_url);
         activity::network(result.is_ok());
+        // An explicit 401 means the server refused the request. Never infer
+        // that from a transport failure, a permission denial or a signed URL.
+        if !retried_auth
+            && result
+                .as_ref()
+                .is_ok_and(|r| r.status() == StatusCode::UNAUTHORIZED)
+            && let Some(issued) = issued
+            && let Some(next) = next
+        {
+            retried_auth = true;
+            rejected = Some(issued);
+            request = next;
+            activity::RETRIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            event!("graph operation={operation} http=401 retry_auth=true");
+            continue;
+        }
         let retry = match &result {
             Err(e) => {
                 event!("graph operation={operation} transport_error");
@@ -807,14 +851,18 @@ impl Graph {
     fn request(&self, method: Method, url: &str) -> Result<RequestBuilder> {
         let url = Url::parse(url)?;
         ensure!(graph_url(url.as_str()), "Unexpected Graph URL");
-        Ok(self
-            .http
-            .request(method, url)
-            .bearer_auth(self.auth.lock().token(&self.http)?))
+        Ok(self.http.request(method, url))
+    }
+
+    fn send(&self, operation: &'static str, request: RequestBuilder) -> Result<Response> {
+        send(operation, request, |request, rejected| {
+            self.auth.lock().authorize(&self.http, request, rejected)
+        })
     }
 
     fn get(&self, operation: &'static str, url: &str) -> Result<Value> {
-        Ok(send(operation, self.request(Method::GET, url)?)?
+        Ok(self
+            .send(operation, self.request(Method::GET, url)?)?
             .json()
             .map_err(reqwest::Error::without_url)?)
     }
@@ -839,7 +887,7 @@ impl Graph {
             if let Some(tag) = tag {
                 request = request.header("If-None-Match", tag);
             }
-            let response = send(MOVE_PARENT, request)?;
+            let response = self.send(MOVE_PARENT, request)?;
             if response.status() == StatusCode::NOT_MODIFIED {
                 return Ok(None);
             }
@@ -852,7 +900,8 @@ impl Graph {
     }
 
     fn resume_offset(&self, url: &str, size: u64) -> Result<u64> {
-        let data = send("upload_status", self.transfer(Method::GET, url)?)?
+        let data = self
+            .transfer("upload_status", Method::GET, url, |r| r)?
             .json()
             .map_err(reqwest::Error::without_url)?;
         resume_offset(&data, size)
@@ -975,7 +1024,7 @@ impl Drive for Graph {
         let delete = self
             .request(Method::DELETE, &url)?
             .header("If-Match", content_tag);
-        let result = send("recycle_folder", delete);
+        let result = self.send("recycle_folder", delete);
         self.move_parents.forget(path);
         ensure!(
             result?.status() == StatusCode::NO_CONTENT,
@@ -1018,7 +1067,8 @@ impl Drive for Graph {
         let request = self
             .request(Method::GET, &format!("{}/root?$select=id", self.base))?
             .timeout(Duration::from_secs(15));
-        let row = send("delta_root", request)?
+        let row = self
+            .send("delta_root", request)?
             .json()
             .map_err(reqwest::Error::without_url)?;
         Ok(Some(text(&row, "id")?.into()))
@@ -1034,7 +1084,8 @@ impl Drive for Graph {
             .request(Method::GET, link.unwrap_or(&initial))?
             .header("deltaExcludeParent", "true")
             .timeout(Duration::from_secs(15));
-        let page = send("delta", request)?
+        let page = self
+            .send("delta", request)?
             .json()
             .map_err(reqwest::Error::without_url)?;
         let page = parse_delta(&page)?;
@@ -1072,7 +1123,8 @@ impl Drive for Graph {
             if let Some(value) = preference {
                 request = request.header("Prefer", value);
             }
-            Ok(send("list_children", request)?
+            Ok(self
+                .send("list_children", request)?
                 .json()
                 .map_err(reqwest::Error::without_url)?)
         })?;
@@ -1099,7 +1151,8 @@ impl Drive for Graph {
             let request = self
                 .request(Method::GET, url)?
                 .timeout(Duration::from_secs(15));
-            Ok(send("shared_delta", request)?
+            Ok(self
+                .send("shared_delta", request)?
                 .json()
                 .map_err(reqwest::Error::without_url)?)
         })
@@ -1204,9 +1257,11 @@ impl Drive for Graph {
     fn download(&self, path: &str, version: &Version, dest: &mut File) -> Result<()> {
         let row = self.get("download_metadata", &self.by_id(&version.id))?;
         check(Some(&item(&row)?), Some(version))?;
-        let mut response = send(
+        let mut response = self.transfer(
             "download",
-            self.transfer(Method::GET, text(&row, "@microsoft.graph.downloadUrl")?)?,
+            Method::GET,
+            text(&row, "@microsoft.graph.downloadUrl")?,
+            |r| r,
         )?;
         let mut progress = activity::DOWNLOAD.start(item(&row)?.size);
         let mut buf = vec![0; 256 * 1024];
@@ -1300,7 +1355,8 @@ impl Drive for Graph {
                 .query(&[("@microsoft.graph.conflictBehavior", behavior)])
                 .header("Content-Type", "application/octet-stream")
                 .body(Vec::new());
-            let row = send("upload_empty", put)?
+            let row = self
+                .send("upload_empty", put)?
                 .json()
                 .map_err(reqwest::Error::without_url)?;
             return self.upload_result(&row, name, version);
@@ -1341,13 +1397,14 @@ impl Drive for Graph {
         let (url, mut offset) = if let Some(saved) = resume {
             saved
         } else {
-            let session: Value = send(
-                "create_upload_session",
-                conditional(Method::POST, "/createUploadSession")?
-                    .json(&json!({"item":{"@microsoft.graph.conflictBehavior":behavior}})),
-            )?
-            .json()
-            .map_err(reqwest::Error::without_url)?;
+            let session: Value = self
+                .send(
+                    "create_upload_session",
+                    conditional(Method::POST, "/createUploadSession")?
+                        .json(&json!({"item":{"@microsoft.graph.conflictBehavior":behavior}})),
+                )?
+                .json()
+                .map_err(reqwest::Error::without_url)?;
             let url = text(&session, "uploadUrl")?.to_owned();
             if let Some(store) = sessions {
                 let expiry =
@@ -1375,13 +1432,12 @@ impl Drive for Graph {
                     self.checked_file(path, version)?;
                 }
             }
-            let result = send(
-                "upload_chunk",
-                self.transfer(Method::PUT, &url)?.body(bytes).header(
+            let result = self.transfer("upload_chunk", Method::PUT, &url, |r| {
+                r.body(bytes).header(
                     "Content-Range",
                     format!("bytes {offset}-{}/{size}", end - 1),
-                ),
-            );
+                )
+            });
             let response = match result {
                 Ok(response) => response,
                 Err(e)
@@ -1439,7 +1495,7 @@ impl Drive for Graph {
         } else {
             endpoint(&self.root, parent, "/children")
         };
-        let response = send(
+        let response = self.send(
             "create_folder",
             self.request(Method::POST, &url)?
                 .json(&json!({"name":name,"folder":{},"@microsoft.graph.conflictBehavior":"fail"})),
@@ -1518,7 +1574,8 @@ impl Drive for Graph {
             .header("If-Match", &version.etag)
             .json(&move_body(name, folder.as_deref()));
         let result = (|| {
-            let row: Value = send("rename", patch)?
+            let row: Value = self
+                .send("rename", patch)?
                 .json()
                 .map_err(reqwest::Error::without_url)?;
             if self.owner.is_some() {
@@ -1551,7 +1608,7 @@ impl Drive for Graph {
             .request(Method::DELETE, &self.by_id(&version.id))?
             .header("If-Match", &version.etag);
         ensure!(
-            send("recycle_file", delete)?.status() == StatusCode::NO_CONTENT,
+            self.send("recycle_file", delete)?.status() == StatusCode::NO_CONTENT,
             "Unexpected OneDrive delete response"
         );
         Ok(())
@@ -1577,11 +1634,14 @@ impl Graph {
         let end = offset + dest.len() as u64 - 1;
         let mut progress = activity::DOWNLOAD.start(dest.len() as u64);
         // Send Range directly to the content URL to avoid any redirects.
-        let response = send(
+        let response = self.transfer(
             "download_range",
-            self.transfer(Method::GET, text(row, "@microsoft.graph.downloadUrl")?)?
-                .header(RANGE, format!("bytes={offset}-{end}"))
-                .header(ACCEPT_ENCODING, "identity"),
+            Method::GET,
+            text(row, "@microsoft.graph.downloadUrl")?,
+            |r| {
+                r.header(RANGE, format!("bytes={offset}-{end}"))
+                    .header(ACCEPT_ENCODING, "identity")
+            },
         )?;
         verify_range(
             response.status(),
@@ -2003,7 +2063,7 @@ mod tests {
         ] {
             let err = std::thread::scope(|scope| -> Result<_> {
                 let request = client.get(&url);
-                let response = scope.spawn(move || send(operation, request));
+                let response = scope.spawn(move || send(operation, request, |r, _| Ok((r, None))));
                 let (mut stream, _) = server.accept()?;
                 stream.set_read_timeout(Some(Duration::from_secs(5)))?;
                 assert!(stream.read(&mut [0; 1024])? > 0);
@@ -2038,7 +2098,7 @@ mod tests {
         ] {
             let err = std::thread::scope(|scope| -> Result<_> {
                 let request = client.put(&url);
-                let response = scope.spawn(move || send(op, request));
+                let response = scope.spawn(move || send(op, request, |r, _| Ok((r, None))));
                 let (mut stream, _) = server.accept()?;
                 stream.set_read_timeout(Some(Duration::from_secs(5)))?;
                 let mut buf = [0; 1024];
