@@ -3,8 +3,14 @@
 ## Inspect and add access
 
 On a running online mount, select one synced file or folder in Files and
-choose **OneDrive → Share…**. The dialog lists the people, groups and links
-Microsoft Graph makes visible to your account. **Copy link** copies an
+choose **OneDrive → Share…**. Click the initials beside **Manage access**
+to see **People**, **Groups / family** and **Links**. Read-only mounts open
+there directly. **Back to Share** keeps your draft invitation.
+
+Expand a link to see the names, password requirement and expiration Microsoft
+reports. A name can appear under both People and Shared with. This alone
+doesn't establish whether the person also has independent access. Edit link
+settings on the OneDrive website. **Copy link** copies an
 existing URL without creating new access. Microsoft may hide some grants,
 URLs or inheritance details, especially for non-owners. An empty list does
 not establish that a file is private.

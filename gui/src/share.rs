@@ -1,7 +1,7 @@
 //! Short-lived helper launched by Files. The selection comes from stdin;
 //! the mount owns all authentication and permission changes.
 use crate::{
-    sharing::{self, Access, Grant, Removal, Reply, Request},
+    sharing::{self, Access, Grant, Permission, Removal, Reply, Request, Section},
     window::{dialog_actions, label, padded},
 };
 use anyhow::{Result, ensure};
@@ -195,6 +195,104 @@ fn access_panel(list: &gtk::Box, max_height: i32) -> gtk::ScrolledWindow {
         .build()
 }
 
+fn initials(description: &str) -> String {
+    let name = description
+        .split(" · ")
+        .next()
+        .unwrap_or_default()
+        .split(" <")
+        .next()
+        .unwrap_or_default();
+    let mut words = name.split_whitespace();
+    words
+        .next()
+        .into_iter()
+        .chain(words.next_back())
+        .filter_map(|s| s.chars().next())
+        .flat_map(char::to_uppercase)
+        .take(2)
+        .collect()
+}
+
+fn navigation(label: &str) -> gtk::Button {
+    let button = gtk::Button::with_label(label);
+    button.set_halign(gtk::Align::Start);
+    button.add_css_class("flat");
+    button.connect_clicked(|b| {
+        if let Some(dialog) = b.root().and_downcast::<gtk::Dialog>() {
+            dialog.response(ResponseType::Other(2));
+        }
+    });
+    button
+}
+
+fn link_details(p: &Permission) -> gtk::Expander {
+    let heading = gtk::Label::builder()
+        .label(p.link.as_deref().unwrap_or("Link details"))
+        .xalign(0.0)
+        .ellipsize(gtk::pango::EllipsizeMode::End)
+        .max_width_chars(48)
+        .build();
+    let details = padded(Vertical, 6, 10);
+    details.append(&text("Settings", "heading"));
+    details.append(&text(
+        match p.password_required {
+            Some(true) => "Password required",
+            Some(false) => "No password required",
+            None => "Password status unavailable",
+        },
+        "body",
+    ));
+    let expiration = match p.expiration.as_deref() {
+        Some(date) if date.starts_with("0001-01-01T00:00:00") => "No expiration".into(),
+        Some(date) => format!("Expires {date}"),
+        None => "Expiration unavailable".into(),
+    };
+    details.append(&text(&expiration, "body"));
+    details.append(&text("Shared with", "heading"));
+    if p.associated_identities.is_empty() {
+        details.append(&text("No names reported for this link.", "dim-label"));
+    }
+    for person in &p.associated_identities {
+        let line = row(person, None);
+        line.prepend(&gtk::Label::new(Some(&initials(person))));
+        details.append(&line);
+    }
+    details.append(&text(
+        "Microsoft may omit names. Manage link settings in OneDrive on the web.",
+        "dim-label",
+    ));
+    gtk::Expander::builder()
+        .label_widget(&heading)
+        .child(&details)
+        .build()
+}
+
+fn manage_button(permissions: &[Permission]) -> gtk::Button {
+    let button = navigation("Manage access");
+    let content = gtk::Box::new(Horizontal, 6);
+    let people = permissions.iter().filter(|p| p.section == Section::People);
+    let count = people.clone().count();
+    let css = gtk::CssProvider::new();
+    css.load_from_data("label { background-color: @theme_selected_bg_color; color: @theme_selected_fg_color; border-radius: 50%; font-weight: bold; }");
+    for p in people.take(4) {
+        let avatar = gtk::Label::new(Some(&initials(&p.description)));
+        avatar.set_size_request(32, 32);
+        avatar
+            .style_context()
+            .add_provider(&css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
+        content.append(&avatar);
+    }
+    if count > 4 {
+        content.append(&gtk::Label::new(Some(&format!("+{}", count - 4))));
+    }
+    content.append(&gtk::Label::new(Some("Manage access")));
+    content.append(&gtk::Image::from_icon_name("go-next-symbolic"));
+    button.set_child(Some(&content));
+    button.set_tooltip_text(Some("Manage access"));
+    button
+}
+
 async fn run(device: String, path: String) {
     let dialog = gtk::Dialog::builder()
         .title("Share · OneDrive")
@@ -212,6 +310,8 @@ async fn run(device: String, path: String) {
     let body = padded(Vertical, 10, 20);
     dialog.content_area().append(&body);
     let mut result: Option<(String, Option<String>)> = None;
+    let mut active = None;
+    let mut managing = false;
     'refresh: loop {
         while let Some(child) = body.first_child() {
             body.remove(&child);
@@ -246,65 +346,131 @@ async fn run(device: String, path: String) {
             break;
         };
         status.set_text("Microsoft may show only some permissions or omit inheritance details.");
-        body.append(&text(
-            &format!("People and links ({})", permissions.len()),
-            "heading",
-        ));
-        let list = padded(Vertical, 10, 12);
-        if permissions.is_empty() {
-            list.append(&text("No visible permissions.", "dim-label"));
+        let manage = gtk::Box::new(Vertical, 10);
+        body.append(&manage);
+        if ticket.is_some() {
+            manage.append(&navigation("← Back to Share"));
         }
+        manage.append(&text("Manage access", "title-4"));
         let selection = Selection::default();
-        for (index, p) in permissions.iter().enumerate() {
-            if list.first_child().is_some() {
-                list.append(&gtk::Separator::new(Horizontal));
-            }
-            let line = row(&p.description, p.link.clone());
-            list.append(&line);
-            if ticket.is_some() && p.removable {
-                line.append(&removal_button(&selection, index, Removal::DisableLink));
-                for (person, email) in p.recipients.iter().enumerate() {
-                    let recipient = row(email, None);
-                    recipient.set_margin_start(16);
-                    recipient.append(&removal_button(
-                        &selection,
-                        index,
-                        Removal::Recipient(person),
-                    ));
-                    list.append(&recipient);
-                }
-            }
-        }
-        // Leave room for the invitation form and confirmation controls on
-        // short or scaled displays. Resizing still expands the list.
+        let tabs = gtk::Stack::new();
+        let switcher = gtk::StackSwitcher::builder().stack(&tabs).build();
+        manage.append(&switcher);
         let max_height = dialog
             .surface()
             .and_then(|surface| surface.display().monitor_at_surface(&surface))
             .map_or(300, |monitor| {
                 (monitor.geometry().height() - 600).clamp(96, 300)
             });
-        body.append(&access_panel(&list, max_height));
+        for section in [
+            Section::People,
+            Section::Groups,
+            Section::Links,
+            Section::Other,
+        ] {
+            let count = permissions.iter().filter(|p| p.section == section).count();
+            if section == Section::Other && count == 0 {
+                continue;
+            }
+            let list = padded(Vertical, 10, 12);
+            if count == 0 {
+                list.append(&text("No visible entries.", "dim-label"));
+            } else if active.is_none() {
+                active = Some(section);
+            }
+            for (index, p) in permissions
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| p.section == section)
+            {
+                if list.first_child().is_some() {
+                    list.append(&gtk::Separator::new(Horizontal));
+                }
+                let line = row(&p.description, p.link.clone());
+                if section == Section::People {
+                    line.prepend(&gtk::Label::new(Some(&initials(&p.description))));
+                }
+                if section == Section::Links {
+                    list.append(&link_details(p));
+                }
+                list.append(&line);
+                if ticket.is_some() && p.removable {
+                    line.append(&removal_button(&selection, index, Removal::DisableLink));
+                    for (person, email) in p.recipients.iter().enumerate() {
+                        let recipient = row(email, None);
+                        recipient.set_margin_start(16);
+                        recipient.append(&removal_button(
+                            &selection,
+                            index,
+                            Removal::Recipient(person),
+                        ));
+                        list.append(&recipient);
+                    }
+                }
+            }
+            let panel = access_panel(&list, max_height);
+            if section == Section::Links && count > 0 {
+                panel.set_min_content_height(panel.min_content_height().max(max_height.min(180)));
+            }
+            tabs.add_titled(
+                &panel,
+                Some(section.title()),
+                &format!("{} ({count})", section.title()),
+            );
+        }
+        if let Some(section) = active
+            && tabs.child_by_name(section.title()).is_some()
+        {
+            tabs.set_visible_child_name(section.title());
+        }
+        manage.append(&tabs);
+        let selected = || {
+            permissions
+                .iter()
+                .find(|p| tabs.visible_child_name().as_deref() == Some(p.section.title()))
+                .map(|p| p.section)
+        };
         let Some(ticket) = ticket else {
             body.append(&text(
                 "Read-only mount. A writable mount is required to change access.",
                 "dim-label",
             ));
             if dialog.run_future().await == ResponseType::Apply {
+                active = selected();
                 continue;
             }
             break;
         };
-        let form = Form::new(&body, work);
+        let share = gtk::Box::new(Vertical, 10);
+        body.append(&share);
+        let form = Form::new(&share, work);
         let feedback = text(
             "View access by default. Review the audience before granting access.",
             "dim-label",
         );
-        body.append(&feedback);
-        review.set_visible(true);
+        share.append(&feedback);
+        let links = permissions.iter().filter(|p| p.section == Section::Links);
+        if let [link] = links.collect::<Vec<_>>().as_slice()
+            && link.link.is_some()
+        {
+            share.append(&row(&link.description, link.link.clone()));
+        }
+        share.append(&manage_button(&permissions));
         loop {
+            share.set_visible(!managing);
+            manage.set_visible(managing);
+            status.set_visible(managing);
+            review.set_visible(!managing);
             let request = match dialog.run_future().await {
-                ResponseType::Apply => continue 'refresh,
-                ResponseType::Other(1) => {
+                ResponseType::Other(2) => {
+                    managing = !managing;
+                    continue;
+                }
+                ResponseType::Apply => {
+                    active = selected();
+                    continue 'refresh;
+                }
+                ResponseType::Other(1) if managing => {
                     let Some((index, action)) = selection.take() else {
                         continue;
                     };
@@ -323,7 +489,7 @@ async fn run(device: String, path: String) {
                         action,
                     }
                 }
-                ResponseType::Accept => {
+                ResponseType::Accept if !managing => {
                     let grant = form.grant();
                     if let Err(e) = grant.validate(work) {
                         feedback.set_text(&e.to_string());
@@ -337,8 +503,18 @@ async fn run(device: String, path: String) {
                 _ => break 'refresh,
             };
             feedback.set_text("Updating access…");
+            status.set_text("Updating access…");
+            active = selected();
             dialog.set_sensitive(false);
             let reply = exchange(&device, request).await;
+            if matches!(reply, Reply::Link { .. }) {
+                active = Some(Section::Links);
+                managing = true;
+            }
+            if matches!(reply, Reply::Invited) {
+                active = Some(Section::People);
+                managing = true;
+            }
             dialog.set_sensitive(true);
             if !dialog.is_visible() {
                 break 'refresh;
@@ -386,7 +562,6 @@ pub fn selection() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sharing::Permission;
     use std::{
         os::{
             linux::net::SocketAddrExt,
@@ -411,6 +586,39 @@ mod tests {
             .into_iter()
             .filter_map(|w| w.downcast::<gtk::Dialog>().ok())
             .find(|d| d.is_visible() && d.title().as_deref() == Some(title))
+    }
+
+    #[gtk::test]
+    #[ignore = "needs a GTK display"]
+    fn link_details_reveal_reported_names_and_settings() {
+        let details = link_details(&Permission {
+            section: Section::Links,
+            associated_identities: vec!["Sam".into()],
+            password_required: Some(true),
+            expiration: Some("0001-01-01T00:00:00Z".into()),
+            ..Default::default()
+        });
+        assert!(!details.is_expanded());
+        details.set_expanded(true);
+        let children = details.child().unwrap().observe_children();
+        let labels = children
+            .iter::<glib::Object>()
+            .flatten()
+            .filter_map(|w| w.downcast::<gtk::Label>().ok())
+            .map(|l| l.text().to_string())
+            .collect::<Vec<_>>();
+        assert!(labels.iter().any(|s| s == "Password required"));
+        assert!(labels.iter().any(|s| s == "No expiration"));
+        let person = children.item(4).unwrap().downcast::<gtk::Box>().unwrap();
+        assert_eq!(
+            person
+                .last_child()
+                .unwrap()
+                .downcast::<gtk::Label>()
+                .unwrap()
+                .text(),
+            "Sam"
+        );
     }
 
     #[gtk::test]
@@ -457,18 +665,31 @@ mod tests {
                     }
                 } else if n == 3 {
                     assert!(
-                        matches!(request,Request::Revoke{ticket,index:0,action:Removal::DisableLink} if ticket=="two")
+                        matches!(request,Request::Revoke{ticket,index:2,action:Removal::DisableLink} if ticket=="two")
                     );
                     Reply::Revoked
                 } else {
                     assert!(matches!(request,Request::Inspect(path) if path=="/docs"));
                     Reply::Access(Access {
-                        permissions: vec![Permission {
-                            description: "Sam · read".into(),
-                            link: None,
-                            removable: n == 2,
-                            ..Default::default()
-                        }],
+                        permissions: vec![
+                            Permission {
+                                section: Section::People,
+                                description: "Sam Smith <sam@example.org> · Owner".into(),
+                                ..Default::default()
+                            },
+                            Permission {
+                                section: Section::People,
+                                description: "Jo · Can edit".into(),
+                                ..Default::default()
+                            },
+                            Permission {
+                                section: Section::Links,
+                                description: "Organization link · Can view".into(),
+                                link: Some("https://tenant.sharepoint.com/example".into()),
+                                removable: n == 2,
+                                ..Default::default()
+                            },
+                        ],
                         folder: true,
                         work: true,
                         ticket: match n {
@@ -491,7 +712,8 @@ mod tests {
         })
         .await;
         let body = dialog.content_area().first_child().unwrap();
-        let audience = body
+        let share = body.last_child().unwrap();
+        let audience = share
             .observe_children()
             .iter::<glib::Object>()
             .flatten()
@@ -499,6 +721,37 @@ mod tests {
             .unwrap();
         assert_eq!(audience.active_id().as_deref(), Some("invite"));
         assert!(audience.set_active_id(Some("organization")));
+        assert_eq!(initials("Sam Smith <sam@example.org> · Owner"), "SS");
+        assert_eq!(initials("Jo · Can edit"), "J");
+        let manage = share.prev_sibling().unwrap();
+        assert!(!manage.is_visible());
+        share
+            .last_child()
+            .unwrap()
+            .downcast::<gtk::Button>()
+            .unwrap()
+            .emit_clicked();
+        wait_for(|| manage.is_visible().then_some(())).await;
+        let tabs = manage
+            .last_child()
+            .unwrap()
+            .downcast::<gtk::Stack>()
+            .unwrap();
+        assert_eq!(tabs.visible_child_name().as_deref(), Some("People"));
+        for title in ["People (2)", "Groups / family (0)", "Links (1)"] {
+            let child = tabs
+                .child_by_name(title.split(" (").next().unwrap())
+                .unwrap();
+            assert_eq!(tabs.page(&child).title().as_deref(), Some(title));
+        }
+        manage
+            .first_child()
+            .unwrap()
+            .downcast::<gtk::Button>()
+            .unwrap()
+            .emit_clicked();
+        wait_for(|| share.is_visible().then_some(())).await;
+        assert_eq!(audience.active_id().as_deref(), Some("organization"));
         for response in [ResponseType::Cancel, ResponseType::Accept] {
             dialog.response(ResponseType::Accept);
             let prompt = wait_for(|| window("Confirm sharing")).await;
@@ -525,6 +778,7 @@ mod tests {
             None
         }
         let disable = wait_for(|| find_button(&body)).await;
+        assert!(disable.is_mapped());
         for response in [ResponseType::Cancel, ResponseType::Accept] {
             disable.emit_clicked();
             let prompt = wait_for(|| window("Confirm removal")).await;
@@ -536,10 +790,11 @@ mod tests {
             wait_for(|| (!prompt.is_visible()).then_some(())).await;
         }
         wait_for(|| {
-            (!dialog
-                .widget_for_response(ResponseType::Accept)
-                .unwrap()
-                .is_visible()
+            (find_button(&body).is_none()
+                && !dialog
+                    .widget_for_response(ResponseType::Accept)
+                    .unwrap()
+                    .is_visible()
                 && dialog
                     .widget_for_response(ResponseType::Apply)
                     .unwrap()
