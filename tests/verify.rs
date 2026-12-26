@@ -71,7 +71,14 @@ fn verifies_scoped_live_and_unmounted_cache_without_recovery() -> Result<()> {
     assert!(verify(root, "/Docs/../Docs2", false)?.is_empty());
     assert!(verify(root, "/absent", false)?.is_empty());
     drop(cache);
+    // Make the writable connection the last one to close. A final
+    // read-only lookup connection can otherwise leave sidecars behind.
+    db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+    drop(db);
+    let before = directory_contents(&state)?;
+    assert!(!state.join("index.sqlite-wal").exists());
     let report = verify(root, "/Docs2/private", false)?;
+    assert_eq!(before, directory_contents(&state)?);
     assert!(report.contains("Pending edits") && report.contains("editing"));
     assert_eq!(Cache::live_status(&state)?[0].state, "editing");
     assert_eq!(
@@ -82,6 +89,70 @@ fn verifies_scoped_live_and_unmounted_cache_without_recovery() -> Result<()> {
         )?,
         b"edit"
     );
+    Ok(())
+}
+
+fn directory_contents(
+    dir: &Path,
+) -> Result<std::collections::BTreeMap<std::ffi::OsString, Vec<u8>>> {
+    let mut files = std::collections::BTreeMap::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_type()?.is_file() {
+            files.insert(entry.file_name(), fs::read(entry.path())?);
+        }
+    }
+    Ok(files)
+}
+
+#[test]
+fn stopped_snapshot_reads_uncheckpointed_writes_without_creating_sidecars() -> Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let drive = Local(root.join("remote"));
+    fs::create_dir(&drive.0)?;
+    let live = root.join("live");
+    let cache = Cache::open(&live, 0)?;
+    cache.bind(&drive)?;
+    cache
+        .acquire(&drive, "/saved", None, true, true)?
+        .write_all(b"pending")?;
+    let state = root.join("state");
+    fs::DirBuilder::new().mode(0o700).create(&state)?;
+    fs::create_dir(state.join("files"))?;
+    for name in ["index.sqlite", "index.sqlite-wal", "lock"] {
+        fs::copy(live.join(name), state.join(name))?;
+    }
+    let blob = &cache.pending()?[0].blob;
+    fs::copy(
+        live.join("files").join(blob),
+        state.join("files").join(blob),
+    )?;
+    drop(cache);
+    let before = directory_contents(&state)?;
+    assert!(verify(root, "/saved", false)?.contains("Pending edits"));
+    assert_eq!(before, directory_contents(&state)?);
+    Ok(())
+}
+
+#[test]
+fn local_only_roots_hide_online_and_cached_descendants() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let state = root.join("state");
+    let drive = Local(root.join("remote"));
+    fs::create_dir_all(drive.0.join("shadow"))?;
+    fs::write(drive.0.join("shadow/hidden"), b"online")?;
+    let cache = Cache::open(&state, 1024)?;
+    cache.bind(&drive)?;
+    let item = &drive.list("/shadow")?["hidden"];
+    cache.acquire(&drive, "/shadow/hidden", Some(item), false, false)?;
+    let db = rusqlite::Connection::open(state.join("index.sqlite"))?;
+    db.execute("INSERT INTO local_dirs VALUES('/shadow','test')", [])?;
+    let text = verify(root, "/", true)?;
+    assert!(text.contains("Local-only folder skipped") && !text.contains("hidden"));
+    assert!(verify(root, "/shadow/hidden", false)?.is_empty());
     Ok(())
 }
 

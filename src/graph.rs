@@ -324,8 +324,8 @@ impl Auth {
         client_id: String,
         tenant: &str,
         write: bool,
-        scope: &'static str,
-        state: Option<&Path>,
+        target: &Target<'_>,
+        open: impl FnOnce(bool) -> Result<Option<Credential>>,
         sign_in: SignIn,
     ) -> Result<Self> {
         let client_id = application_id(&client_id)?;
@@ -336,10 +336,19 @@ impl Auth {
         };
         event!("auth audience={audience} writable={write}");
         let desktop = matches!(sign_in, SignIn::Desktop { .. });
-        let credential = state
-            .map(|s| Credential::new(s, write))
-            .transpose()
-            .context(Issue::Keyring)?;
+        let verify = matches!(sign_in, SignIn::Verify { .. });
+        let (slot, sign_in) = match sign_in {
+            SignIn::Verify {
+                writable_profile,
+                interactive,
+            } => {
+                ensure!(!write, "Verification requires read-only access");
+                (writable_profile, SignIn::from(interactive))
+            }
+            _ => (write, sign_in),
+        };
+        let scope = target.scope(write);
+        let credential = open(slot).context(Issue::Keyring)?;
         let tokens = if let Some(store) = &credential
             && let Some(refresh) = store.load(&client_id, &saved_authority).context(Issue::Keyring).map_err(|e| {
                 if desktop {
@@ -376,7 +385,8 @@ impl Auth {
             health: Arc::default(),
             client_id,
             authority: saved_authority,
-            credential,
+            // Verification never saves a token. Setup persists only after Finish.
+            credential: if verify || desktop { None } else { credential },
             scope,
             tokens,
             issued: boottime(),
@@ -426,7 +436,7 @@ impl Auth {
         scope: &str,
         refresh: String,
     ) -> Result<Tokens> {
-        let response = http
+        let request = http
             .post(format!("{authority}/token"))
             .timeout(Duration::from_secs(30))
             .form(&[
@@ -434,7 +444,10 @@ impl Auth {
                 ("grant_type", "refresh_token"),
                 ("refresh_token", refresh.as_str()),
                 ("scope", scope),
-            ])
+            ]);
+        #[cfg(test)]
+        let request = renewal_tests::route(request)?;
+        let response = request
             .send()
             .inspect_err(|_| activity::network(false))
             .context(Issue::Temporary)?;
@@ -938,31 +951,19 @@ impl Graph {
             .connect_timeout(Duration::from_secs(15))
             .timeout(Duration::from_secs(600))
             .build()?;
-        let sign_in = interactive.into();
-        let (slot, prompt) = match sign_in {
-            SignIn::Verify {
-                writable_profile,
-                interactive,
-            } => {
-                ensure!(!write, "Verification requires read-only access");
-                (writable_profile, SignIn::from(interactive))
-            }
-            _ => (write, sign_in),
-        };
-        let mut auth = Auth::login(
+        let auth = Auth::login(
             &http,
             client_id,
             tenant,
-            slot,
-            target.scope(write),
-            remember_in,
-            prompt,
+            write,
+            &target,
+            |slot| {
+                remember_in
+                    .map(|state| Credential::new(state, slot))
+                    .transpose()
+            },
+            interactive.into(),
         )?;
-        // The wizard can stay open across a token refresh. Do not persist
-        // anything until Finish and successful binding to this profile.
-        if matches!(sign_in, SignIn::Desktop { .. } | SignIn::Verify { .. }) {
-            auth.credential = None;
-        }
         let sessions = Sessions::open(remember_in.filter(|_| write && auth.credential.is_some()))
             .context(Issue::Keyring)?;
         let mut graph = Self {

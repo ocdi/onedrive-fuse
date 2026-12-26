@@ -231,6 +231,98 @@ fn verify_uses_listing_hashes_without_downloading_or_repairing() -> Result<()> {
 }
 
 #[test]
+fn verify_reuses_profile_slot_with_read_scopes_and_no_saved_renewals() -> Result<()> {
+    for writable_profile in [false, true] {
+        let (server, http, _) = setup()?;
+        let addr = server.local_addr()?;
+        let app = "00000000-0000-0000-0000-000000000001";
+        let store = Credential::mock();
+        store.store(app, &authority("common")?, "original")?;
+        std::thread::scope(|s| -> Result<()> {
+            let worker = s.spawn(|| -> Result<()> {
+                LOOPBACK.set(Some(addr));
+                let mut auth = Auth::login(
+                    &http,
+                    app.into(),
+                    "common",
+                    false,
+                    &Target::OneDrive,
+                    |slot| {
+                        assert_eq!(slot, writable_profile);
+                        Ok(Some(store))
+                    },
+                    SignIn::Verify {
+                        writable_profile,
+                        interactive: false,
+                    },
+                )?;
+                assert!(auth.credential.is_none());
+                auth.save()?;
+                let _ = auth.authorize(&http, http.get(GRAPH), Some(auth.issued))?;
+                assert!(auth.credential.is_none());
+                Ok(())
+            });
+            for token in ["original", "rotated"] {
+                let (stream, _, data) =
+                    read_request(&server, "POST /common/oauth2/v2.0/token", None)?;
+                let form: std::collections::HashMap<_, _> =
+                    url::form_urlencoded::parse(&data).collect();
+                assert_eq!(form["refresh_token"], token);
+                assert_eq!(form["scope"], "Files.Read offline_access");
+                reply(stream, 200, RENEWED)?;
+            }
+            worker.join().unwrap()
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn verify_rejects_folder_becoming_shortcut_between_pages() -> Result<()> {
+    let (server, graph, mut folder) = upload_fixture()?;
+    let addr = server.local_addr()?;
+    let tmp = tempfile::tempdir()?;
+    let state = tmp.path().join("state");
+    let cache = crate::cache::Cache::open(&state, 0)?;
+    cache.bind(&graph)?;
+    folder["name"] = json!("docs");
+    folder["file"] = Value::Null;
+    folder["folder"] = json!({});
+    folder["parentReference"] = json!({"driveId":"test"});
+    let alias = json!({"name":"docs","id":"alias","remoteItem":{"id":"b",
+        "parentReference":{"driveId":"owner"},"folder":{}}});
+    std::thread::scope(|s| -> Result<()> {
+        let worker = s.spawn(move || {
+            LOOPBACK.set(Some(addr));
+            crate::cache::Cache::verify(&state, "/", false, || Ok(Box::new(graph)))
+        });
+        let list = receive(&server, "GET /v1.0/drives/test/root/children", Some("old"))?;
+        reply(
+            list,
+            200,
+            &json!({"value":[folder],"@odata.nextLink":format!("{GRAPH}/page2")}).to_string(),
+        )?;
+        reply(
+            receive(&server, "GET /v1.0/page2", Some("old"))?,
+            200,
+            &json!({"value":[alias]}).to_string(),
+        )?;
+        let err = worker
+            .join()
+            .unwrap()
+            .err()
+            .context("Expected inconsistent listing")?;
+        assert!(err.to_string().contains("inconsistent folder listing"));
+        server.set_nonblocking(true)?;
+        assert_eq!(
+            server.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        Ok(())
+    })
+}
+
+#[test]
 fn verify_stops_on_denial_or_long_throttle_without_reporting_absence() -> Result<()> {
     for status in [403, 429] {
         let (server, graph, _) = upload_fixture()?;

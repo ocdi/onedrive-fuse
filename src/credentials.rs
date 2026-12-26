@@ -70,6 +70,13 @@ impl Sessions {
 }
 
 impl Credential {
+    #[cfg(test)]
+    pub(crate) fn mock() -> Self {
+        Self(Entry::new_with_credential(Box::new(
+            keyring::mock::MockCredential::default(),
+        )))
+    }
+
     pub fn new(state: &Path, write: bool) -> Result<Self> {
         let state = state
             .to_str()

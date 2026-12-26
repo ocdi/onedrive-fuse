@@ -10,7 +10,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fmt::Write,
     fs::{self, File},
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::Path,
 };
 
@@ -36,6 +36,7 @@ struct Snapshot {
     ranges: BTreeMap<String, Vec<Version>>,
     pins: BTreeMap<String, bool>,
     jobs: BTreeSet<(String, String)>,
+    local: BTreeSet<String>,
 }
 
 fn under(path: &str, parent: &str) -> bool {
@@ -46,7 +47,70 @@ fn under(path: &str, parent: &str) -> bool {
             .is_some_and(|s| s.starts_with('/'))
 }
 
+fn excluded(path: &str, roots: &BTreeSet<String>) -> bool {
+    roots.contains(path)
+        || path
+            .match_indices('/')
+            .skip(1)
+            .any(|(i, _)| roots.contains(&path[..i]))
+}
+
 impl Snapshot {
+    fn load(root: &Path, path: &str) -> Result<Self> {
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW;
+        let index = root.join("index.sqlite");
+        let wal = root.join("index.sqlite-wal");
+        let lock = File::options()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(root.join("lock"))?;
+        match lock.try_lock_shared() {
+            Err(std::fs::TryLockError::WouldBlock) => {
+                // A live mount owns the WAL. Never use immutable mode here.
+                ensure!(
+                    wal.try_exists()? && root.join("index.sqlite-shm").try_exists()?,
+                    "Cache is starting or stopping. Retry verification."
+                );
+                Self::read(&mut Connection::open_with_flags(index, flags)?, path)
+            }
+            Err(e) => Err(e.into()),
+            Ok(()) => {
+                // A normal read-only connection can create WAL sidecars even
+                // after a clean shutdown. Immutable reads ignore outstanding WAL
+                // records, so only use them when there are none.
+                if !wal.try_exists()? {
+                    let mut uri = url::Url::from_file_path(index.canonicalize()?)
+                        .map_err(|_| anyhow::anyhow!("Invalid index path"))?;
+                    ensure!(index.symlink_metadata()?.is_file(), "Invalid cache index");
+                    uri.set_query(Some("immutable=1"));
+                    return Self::read(
+                        &mut Connection::open_with_flags(
+                            uri.as_str(),
+                            flags | OpenFlags::SQLITE_OPEN_URI,
+                        )?,
+                        path,
+                    );
+                }
+                // Recover the WAL index only in a disposable private copy.
+                let tmp = tempfile::Builder::new()
+                    .permissions(fs::Permissions::from_mode(0o700))
+                    .tempdir()?;
+                for name in ["index.sqlite", "index.sqlite-wal"] {
+                    let mut src = File::options()
+                        .read(true)
+                        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                        .open(root.join(name))?;
+                    ensure!(src.metadata()?.is_file(), "Invalid cache index");
+                    std::io::copy(&mut src, &mut File::create_new(tmp.path().join(name))?)?;
+                }
+                Self::read(
+                    &mut Connection::open_with_flags(tmp.path().join("index.sqlite"), flags)?,
+                    path,
+                )
+            }
+        }
+    }
+
     fn read(db: &mut Connection, path: &str) -> Result<Self> {
         let tx = db.transaction()?;
         let (identity, selected) = scope::last_scope(&tx)?.context("Mount this profile first")?;
@@ -61,10 +125,19 @@ impl Snapshot {
             ranges: BTreeMap::new(),
             pins: BTreeMap::new(),
             jobs: BTreeSet::new(),
+            local: BTreeSet::new(),
         };
         let relative = |key: String| -> Result<String> {
             Ok(scope::relative(&snapshot.selected, &key)?.to_owned())
         };
+        let mut dirs = tx.prepare("SELECT path FROM local_dirs")?;
+        for key in dirs.query_map([], |r| r.get::<_, String>(0))? {
+            let key = key?;
+            ensure!(!under(&target, &key), "Cannot verify local-only contents");
+            if under(&key, &target) {
+                snapshot.local.insert(relative(key)?);
+            }
+        }
         let mut files =
             tx.prepare("SELECT * FROM files WHERE path=?1 OR (path>=?2 AND path<?3)")?;
         let mut rows = files.query(bounds)?;
@@ -316,11 +389,7 @@ impl Cache {
             meta.uid() == unsafe { libc::getuid() } && meta.mode() & 0o077 == 0,
             "State directory must be private (mode 0700)"
         );
-        let mut db = Connection::open_with_flags(
-            root.join("index.sqlite"),
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-        )?;
-        let snapshot = Snapshot::read(&mut db, path)?;
+        let snapshot = Snapshot::load(root, path)?;
         ensure!(
             root.join("files").symlink_metadata()?.is_dir(),
             "Invalid cache directory"
@@ -335,11 +404,18 @@ impl Cache {
             ..Default::default()
         };
         let mut seen = BTreeSet::new();
+        let mut skipped = snapshot.local.clone();
+        for key in &snapshot.local {
+            writeln!(report.lines, "Local-only folder skipped\t{key:?}")?;
+        }
+        let mut last_progress = std::time::Instant::now();
+        let mut folders = 0usize;
         let mut found = path == "/";
         let mut listed_pins = BTreeSet::new();
         let mut dirs = vec!["/".to_owned()];
         // Walk ancestors too: a selected path must never traverse a shortcut.
         while let Some(dir) = dirs.pop() {
+            folders += 1;
             let listing = drive.verification_listing(&dir).map_err(|err| {
                 if let Some(crate::drive::RetryAfter(delay)) = err.downcast_ref() {
                     anyhow::anyhow!("Incomplete verification: server busy. Retry in {} seconds.", delay.as_secs())
@@ -350,13 +426,31 @@ impl Cache {
             let child = |name: &str| format!("{}/{name}", dir.trim_end_matches('/'));
             for name in listing.shortcuts.keys() {
                 let key = child(name);
+                ensure!(
+                    !listing.items.contains_key(name),
+                    "Incomplete verification: inconsistent folder listing. Retry."
+                );
+                if snapshot.local.contains(&key) {
+                    continue;
+                }
                 ensure!(!under(path, &key), "Incoming shortcuts cannot be verified");
                 if under(&key, path) {
                     report.record(&key, Status::Skipped, "")?;
+                    skipped.insert(key);
                 }
             }
             for (name, item) in listing.items {
+                if last_progress.elapsed().as_secs() >= 3 {
+                    eprintln!(
+                        "Verifying: {folders} folders listed, {} entries checked",
+                        report.counts.values().sum::<usize>()
+                    );
+                    last_progress = std::time::Instant::now();
+                }
                 let key = child(&name);
+                if snapshot.local.contains(&key) {
+                    continue;
+                }
                 if !under(&key, path) && !under(path, &key) {
                     continue;
                 }
@@ -374,8 +468,10 @@ impl Cache {
                 if item.folder && !snapshot.files.contains_key(&key) {
                     continue;
                 }
-                seen.insert(key.clone());
                 let info = snapshot.files.get(&key);
+                if info.is_some() || snapshot.ranges.contains_key(&key) {
+                    seen.insert(key.clone());
+                }
                 let status = match info {
                     Some(copy) => inspect(root, copy, Some(&item), listing.hashes.get(&name)),
                     None if snapshot.pinned(&absolute) => Status::Incomplete,
@@ -404,6 +500,9 @@ impl Cache {
             }
         }
         for key in snapshot.files.keys().chain(snapshot.ranges.keys()) {
+            if excluded(key, &skipped) {
+                continue;
+            }
             if seen.insert(key.clone()) {
                 let (status, detail) = match snapshot.files.get(key) {
                     Some(info) => (
@@ -421,6 +520,9 @@ impl Cache {
         }
         for (key, complete) in &snapshot.pins {
             let pin = scope::relative(&snapshot.selected, key).unwrap_or("/");
+            if excluded(pin, &skipped) {
+                continue;
+            }
             if !complete {
                 report.attention = true;
                 writeln!(
@@ -437,7 +539,7 @@ impl Cache {
             "Path not listed online or in the cache"
         );
         ensure!(
-            snapshot == Snapshot::read(&mut db, path)?,
+            snapshot == Snapshot::load(root, path)?,
             "Cache changed during verification. Retry when activity settles."
         );
         report.finish(path)

@@ -33,6 +33,9 @@ Folders are recursive. Start small: `verify /` lists the entire selected
 tree, one folder at a time, and can read every complete cached file from
 disk. The report shows counts and paths needing attention; `--details`
 includes the other paths too. Treat the output as private.
+Long scans print counts to standard error. If a stopped cache still has
+a SQLite write-ahead log, verification reads the index and log through a
+private temporary copy. Allow temporary space for those two files.
 
 | Result | Meaning and next step |
 | --- | --- |
