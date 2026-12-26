@@ -230,7 +230,18 @@ pub(super) fn children(
     path: &str,
     drive: &str,
     aliases: bool,
+    get: impl FnMut(&str) -> Result<Value>,
+) -> Result<(Listing, Shortcuts)> {
+    inspect_children(root, path, drive, aliases, get, |_, _| {})
+}
+
+pub(super) fn inspect_children(
+    root: &str,
+    path: &str,
+    drive: &str,
+    aliases: bool,
     mut get: impl FnMut(&str) -> Result<Value>,
+    mut observe: impl FnMut(&str, &Value),
 ) -> Result<(Listing, Shortcuts)> {
     let default_page = endpoint(
         root,
@@ -276,6 +287,7 @@ pub(super) fn children(
                     bail!(error(libc::ESTALE));
                 }
                 entries.insert(name.into(), item(row)?);
+                observe(name, row);
             }
         }
         match &page["@odata.nextLink"] {

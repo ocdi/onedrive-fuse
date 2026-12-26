@@ -88,6 +88,19 @@ impl Item {
 
 pub type Listing = BTreeMap<String, Item>;
 
+/// Transient verification data. Never persist Graph responses or URLs.
+#[derive(Default)]
+pub struct FileHashes {
+    pub sha1: Option<String>,
+    pub quick_xor: Option<String>,
+}
+
+pub struct VerificationListing {
+    pub items: Listing,
+    pub shortcuts: Shortcuts,
+    pub hashes: BTreeMap<String, FileHashes>,
+}
+
 /// An alias in this drive and a folder in another drive. Never use the
 /// latter's ID in this drive's file, change tracking or write APIs.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -229,6 +242,14 @@ pub trait Drive: Send + Sync {
         Ok(())
     }
     fn list(&self, path: &str) -> Result<Listing>;
+    fn verification_listing(&self, path: &str) -> Result<VerificationListing> {
+        let (items, shortcuts) = self.list_with_shortcuts(path)?;
+        Ok(VerificationListing {
+            items,
+            shortcuts,
+            hashes: Default::default(),
+        })
+    }
     fn checked_file(&self, path: &str, version: &Version) -> Result<Item> {
         let (parent, name) = split(path);
         let item = self.list(parent)?.remove(name);

@@ -180,6 +180,97 @@ fn upload_fixture() -> Result<(TcpListener, Graph, Value)> {
 }
 
 #[test]
+fn verify_uses_listing_hashes_without_downloading_or_repairing() -> Result<()> {
+    use crate::cache::Cache;
+    let (server, graph, mut row) = upload_fixture()?;
+    let addr = server.local_addr()?;
+    let tmp = tempfile::tempdir()?;
+    let state = tmp.path().join("state");
+    let cache = Cache::open(&state, 0)?;
+    cache.bind(&graph)?;
+    row["parentReference"] = json!({"driveId":"test"});
+    row["file"]["hashes"]["sha1Hash"] = json!("a9993e364706816aba3e25717850c26c9cd0d89d");
+    let mut children = Vec::new();
+    for (name, bytes) in [("good", b"abc"), ("damaged", b"abd"), ("metadata", b"abc")] {
+        let path = format!("/{name}");
+        row["name"] = json!(name);
+        row["id"] = json!(name);
+        if name == "metadata" {
+            row["file"] = json!({});
+        }
+        let entry = item(&row)?;
+        cache
+            .acquire(&graph, &path, Some(&entry), true, true)?
+            .write_all(bytes)?;
+        cache.commit_upload(&path, &entry)?;
+        children.push(row.clone());
+    }
+    std::thread::scope(|s| -> Result<()> {
+        let worker = s.spawn(move || {
+            LOOPBACK.set(Some(addr));
+            Cache::verify(&state, "/", true, || Ok(Box::new(graph)))
+        });
+        let list = receive(&server, "GET /v1.0/drives/test/root/children", Some("old"))?;
+        reply(list, 200, &json!({"value":children}).to_string())?;
+        let report = worker.join().unwrap()?;
+        assert!(report.attention);
+        for line in [
+            "Content verified\t\"/good\"",
+            "Size/checksum mismatch\t\"/damaged\"",
+            "Metadata only\t\"/metadata\"",
+        ] {
+            assert!(report.text.contains(line), "{}", report.text);
+        }
+        server.set_nonblocking(true)?;
+        assert_eq!(
+            server.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn verify_stops_on_denial_or_long_throttle_without_reporting_absence() -> Result<()> {
+    for status in [403, 429] {
+        let (server, graph, _) = upload_fixture()?;
+        let addr = server.local_addr()?;
+        let tmp = tempfile::tempdir()?;
+        let state = tmp.path().join("state");
+        let cache = crate::cache::Cache::open(&state, 0)?;
+        cache.bind(&graph)?;
+        std::thread::scope(|s| -> Result<()> {
+            let worker = s.spawn(move || {
+                LOOPBACK.set(Some(addr));
+                crate::cache::Cache::verify(&state, "/file", false, || Ok(Box::new(graph)))
+            });
+            let mut list = receive(&server, "GET /v1.0/drives/test/root/children", Some("old"))?;
+            write!(
+                list,
+                "HTTP/1.1 {status} Test\r\nRetry-After: 120\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )?;
+            drop(list);
+            let err = worker
+                .join()
+                .unwrap()
+                .err()
+                .context("Unexpected successful report")?;
+            assert!(err.to_string().contains("Incomplete verification"));
+            if status == 429 {
+                assert!(err.to_string().contains("120 seconds"));
+            }
+            server.set_nonblocking(true)?;
+            assert_eq!(
+                server.accept().unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
 fn final_put_checks_destination_after_throttle_renewal_and_before_multipart_commit() -> Result<()> {
     for status in [429, 401, 404, 403] {
         let (server, graph, row) = upload_fixture()?;

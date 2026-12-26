@@ -13,7 +13,7 @@ use onedrive_fuse::{
     cache::Cache,
     drive::{Drive, Local},
     fs::Mount,
-    graph::{Graph, Target},
+    graph::{Graph, SignIn, Target},
 };
 use settings::{Mode, Settings};
 use std::path::{Path, PathBuf};
@@ -114,6 +114,16 @@ enum Command {
     /// Inspect and manage permissions on a mounted profile.
     #[command(subcommand)]
     Share(share::Command),
+    /// Check cached files against online metadata and checksums without syncing.
+    Verify {
+        /// Mount-relative file or folder. Folders are checked recursively.
+        path: String,
+        /// Include matching, partial and online-only files in the output.
+        #[arg(long)]
+        details: bool,
+        #[command(flatten)]
+        source: Source,
+    },
     /// Reconcile queued folders and moves, and retry saved files (unmount first).
     Sync(Source),
     /// Drop a pending move and refresh both locations on next mount. Does not undo a server move.
@@ -231,6 +241,18 @@ impl Source {
         mount: Option<&Path>,
         write: bool,
     ) -> Result<Box<dyn Drive>> {
+        let prompt = SignIn::from(!self.non_interactive);
+        self.connect_with(settings, state, mount, write, prompt)
+    }
+
+    fn connect_with(
+        self,
+        settings: &Settings,
+        state: &Path,
+        mount: Option<&Path>,
+        write: bool,
+        prompt: SignIn,
+    ) -> Result<Box<dyn Drive>> {
         let folder = self.folder.as_deref().unwrap_or(&settings.folder);
         if let Some(local) = self.local.as_ref().or(settings.local.as_ref()) {
             ensure!(
@@ -265,7 +287,7 @@ impl Source {
                 folder,
                 write,
                 ((self.remember || settings.remember) && !self.no_remember).then_some(state),
-                !self.non_interactive,
+                prompt,
             )?))
         }
     }
@@ -311,6 +333,7 @@ fn main() -> Result<()> {
     // Explicit local test mounts must never inherit a real profile's write access.
     let mut settings = match &cli.command {
         Command::Mount { source, .. }
+        | Command::Verify { source, .. }
         | Command::Sync(source)
         | Command::Cache(CacheCommand::Pin { source, .. })
             if source.local.is_some() =>
@@ -369,6 +392,29 @@ fn main() -> Result<()> {
             .or(settings.log_file.as_deref().filter(|_| use_log)),
     )?;
     let state = state_path(cli.state.or_else(|| settings.state.clone()), profile)?;
+    if let Command::Verify {
+        path,
+        details,
+        source,
+    } = cli.command
+    {
+        let state = state
+            .canonicalize()
+            .context("No state for this profile. Mount it first.")?;
+        let prompt = SignIn::Verify {
+            writable_profile: settings.mode != Mode::ReadOnly,
+            interactive: !source.non_interactive,
+        };
+        let report = Cache::verify(&state, &path, details, || {
+            source.connect_with(&settings, &state, None, false, prompt)
+        })?;
+        print!("{}", report.text);
+        ensure!(
+            !report.attention,
+            "Verification needs attention. No changes made."
+        );
+        return Ok(());
+    }
     if let Command::Share(command) = cli.command {
         return command.run(&state, settings.mountpoint.as_deref());
     }
@@ -528,7 +574,7 @@ fn main() -> Result<()> {
         | Command::Status { .. }
         | Command::Service(_)
         | Command::Cache(CacheCommand::Stats | CacheCommand::List { .. }) => unreachable!(),
-        Command::Resolve { .. } | Command::Share(_) => unreachable!(),
+        Command::Resolve { .. } | Command::Share(_) | Command::Verify { .. } => unreachable!(),
         Command::CancelMove { path } => cache.cancel_move(&path)?,
         Command::Rescue { path, destination } => {
             cache.rescue(&path, &destination)?;

@@ -14,6 +14,8 @@ use tempfile::{NamedTempFile, TempPath};
 
 mod inventory;
 mod space;
+mod verify;
+pub use verify::VerificationReport;
 
 const BLOCK: u64 = 256 * 1024;
 const SMALL_FILE: u64 = 2 * BLOCK;

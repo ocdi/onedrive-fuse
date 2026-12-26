@@ -68,7 +68,7 @@ impl DeviceCode {
                 eprintln!("{}", self.message);
                 Ok(())
             }
-            SignIn::Unattended => unreachable!(),
+            SignIn::Unattended | SignIn::Verify { .. } => unreachable!(),
         }
     }
 }
@@ -77,6 +77,11 @@ impl DeviceCode {
 /// authorization URL. Credentials, callback codes and tokens stay here.
 #[derive(Clone, Copy)]
 pub enum SignIn {
+    /// Use the configured credential slot, but read scopes and memory-only renewal.
+    Verify {
+        writable_profile: bool,
+        interactive: bool,
+    },
     Unattended,
     Terminal,
     Desktop {
@@ -934,18 +939,28 @@ impl Graph {
             .timeout(Duration::from_secs(600))
             .build()?;
         let sign_in = interactive.into();
+        let (slot, prompt) = match sign_in {
+            SignIn::Verify {
+                writable_profile,
+                interactive,
+            } => {
+                ensure!(!write, "Verification requires read-only access");
+                (writable_profile, SignIn::from(interactive))
+            }
+            _ => (write, sign_in),
+        };
         let mut auth = Auth::login(
             &http,
             client_id,
             tenant,
-            write,
+            slot,
             target.scope(write),
             remember_in,
-            sign_in,
+            prompt,
         )?;
         // The wizard can stay open across a token refresh. Do not persist
         // anything until Finish and successful binding to this profile.
-        if matches!(sign_in, SignIn::Desktop { .. }) {
+        if matches!(sign_in, SignIn::Desktop { .. } | SignIn::Verify { .. }) {
             auth.credential = None;
         }
         let sessions = Sessions::open(remember_in.filter(|_| write && auth.credential.is_some()))
@@ -1257,6 +1272,35 @@ fn confirmed_tree(row: &Value, drive: &str, path: &str, expected: &Version) -> R
     Ok(())
 }
 
+impl Graph {
+    fn list_observed(
+        &self,
+        path: &str,
+        observe: impl FnMut(&str, &Value),
+    ) -> Result<(Listing, crate::drive::Shortcuts)> {
+        let preference = shared::listing_preference(&self.root, path, &self.drive_id);
+        let entries = shared::inspect_children(
+            &self.root,
+            path,
+            &self.drive_id,
+            true,
+            |url| {
+                let mut request = self.request(Method::GET, url)?;
+                if let Some(value) = preference {
+                    request = request.header("Prefer", value);
+                }
+                Ok(self
+                    .send("list_children", request)?
+                    .json()
+                    .map_err(reqwest::Error::without_url)?)
+            },
+            observe,
+        )?;
+        self.move_parents.listed(path);
+        Ok(entries)
+    }
+}
+
 impl Drive for Graph {
     fn sharing(&self) -> Option<bool> {
         self.owner.is_none().then_some(self.work_drive)
@@ -1449,19 +1493,21 @@ impl Drive for Graph {
     }
 
     fn list_with_shortcuts(&self, path: &str) -> Result<(Listing, crate::drive::Shortcuts)> {
-        let preference = shared::listing_preference(&self.root, path, &self.drive_id);
-        let entries = shared::children(&self.root, path, &self.drive_id, true, |url| {
-            let mut request = self.request(Method::GET, url)?;
-            if let Some(value) = preference {
-                request = request.header("Prefer", value);
+        self.list_observed(path, |_, _| {})
+    }
+
+    fn verification_listing(&self, path: &str) -> Result<crate::drive::VerificationListing> {
+        let mut hashes = std::collections::BTreeMap::new();
+        let (items, shortcuts) = self.list_observed(path, |name, row| {
+            if row["file"].is_object() {
+                hashes.insert(name.to_owned(), crate::drive::FileHashes::from_graph(row));
             }
-            Ok(self
-                .send("list_children", request)?
-                .json()
-                .map_err(reqwest::Error::without_url)?)
         })?;
-        self.move_parents.listed(path);
-        Ok(entries)
+        Ok(crate::drive::VerificationListing {
+            items,
+            shortcuts,
+            hashes,
+        })
     }
 
     fn verify_shortcut(&self, path: &str, link: &crate::drive::Shortcut) -> Result<()> {

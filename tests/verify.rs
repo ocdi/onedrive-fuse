@@ -1,0 +1,164 @@
+use anyhow::Result;
+use onedrive_fuse::{
+    cache::{Cache, Window},
+    drive::{Drive, Local},
+};
+use std::{fs, io::Write, path::Path, process::Command};
+
+fn verify(root: &Path, target: &str, success: bool) -> Result<String> {
+    let output = Command::new(env!("CARGO_BIN_EXE_onedrive-fuse"))
+        .env("HOME", root)
+        .env("XDG_CONFIG_HOME", root.join("config"))
+        .arg("--state")
+        .arg(root.join("state"))
+        .args(["verify", target, "--details", "--local"])
+        .arg(root.join("remote"))
+        .output()?;
+    let report = String::from_utf8(output.stdout)?;
+    assert_eq!(
+        output.status.success(),
+        success,
+        "{report} {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(report)
+}
+
+#[test]
+fn verifies_scoped_live_and_unmounted_cache_without_recovery() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let state = root.join("state");
+    let drive = Local(root.join("remote"));
+    fs::create_dir_all(drive.0.join("Docs/sub"))?;
+    fs::create_dir_all(drive.0.join("Docs2"))?;
+    fs::write(drive.0.join("Docs/sub/full"), "hello")?;
+    fs::write(drive.0.join("Docs/online"), "remote")?;
+    fs::File::create(drive.0.join("Docs/movie"))?.set_len(1024 * 1024)?;
+    assert!(verify(root, "/Docs", false)?.is_empty());
+    assert!(!state.exists());
+    let cache = Cache::open(&state, 8 * 1024 * 1024)?;
+    cache.bind(&drive)?;
+    let item = &drive.list("/Docs/sub")?["full"];
+    cache.acquire(&drive, "/Docs/sub/full", Some(item), false, false)?;
+    cache.read_range(
+        &drive,
+        "/Docs/movie",
+        &drive.list("/Docs")?["movie"],
+        &mut Window::default(),
+        0,
+        &mut [0; 32],
+    )?;
+    cache
+        .acquire(&drive, "/Docs2/private", None, true, true)?
+        .write_all(b"edit")?;
+    let db = rusqlite::Connection::open(state.join("index.sqlite"))?;
+    let touched = || {
+        db.query_row(
+            "SELECT touched FROM files WHERE path='/Docs/sub/full'",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+    };
+    let before = touched()?;
+    let report = verify(root, "/Docs", true)?;
+    assert!(report.contains("Metadata only\t\"/Docs/sub/full\""));
+    assert!(report.contains("Ranges only\t\"/Docs/movie\""));
+    assert!(report.contains("Online only\t\"/Docs/online\""));
+    assert!(!report.contains("Docs2"));
+    assert_eq!(touched()?, before);
+    assert!(!verify(root, "/Docs/sub/full", true)?.contains("movie"));
+    assert!(verify(root, "/Docs/../Docs2", false)?.is_empty());
+    assert!(verify(root, "/absent", false)?.is_empty());
+    drop(cache);
+    let report = verify(root, "/Docs2/private", false)?;
+    assert!(report.contains("Pending edits") && report.contains("editing"));
+    assert_eq!(Cache::live_status(&state)?[0].state, "editing");
+    assert_eq!(
+        fs::read(
+            state
+                .join("files")
+                .join(&Cache::live_status(&state)?[0].blob)
+        )?,
+        b"edit"
+    );
+    Ok(())
+}
+
+#[test]
+fn reports_missing_stale_and_damaged_copies_and_rejects_wrong_drive() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let state = root.join("state");
+    let drive = Local(root.join("remote"));
+    fs::create_dir_all(drive.0.join("sub"))?;
+    for name in ["stale", "gone", "short", "missing", "link"] {
+        fs::write(drive.0.join("sub").join(name), "data")?;
+    }
+    let cache = Cache::open(&state, 0)?;
+    cache.pin(&drive, "/sub")?;
+    let db = rusqlite::Connection::open(state.join("index.sqlite"))?;
+    let blob = |name: &str| -> Result<_> {
+        let file: String = db.query_row(
+            "SELECT blob FROM files WHERE path=?",
+            [format!("/sub/{name}")],
+            |r| r.get(0),
+        )?;
+        Ok(state.join("files").join(file))
+    };
+    fs::write(drive.0.join("sub/stale"), "different")?;
+    fs::remove_file(drive.0.join("sub/gone"))?;
+    fs::write(drive.0.join("sub/new"), "new")?;
+    fs::write(blob("short")?, "x")?;
+    fs::remove_file(blob("missing")?)?;
+    fs::remove_file(blob("link")?)?;
+    std::os::unix::fs::symlink(drive.0.join("sub/link"), blob("link")?)?;
+    let report = verify(root, "/sub", false)?;
+    for label in [
+        "Version changed",
+        "Not listed online",
+        "Size/checksum mismatch",
+        "Copy unavailable",
+        "Missing pinned copy",
+    ] {
+        assert!(report.contains(label), "{report}");
+    }
+    assert!(report.contains("Copy unavailable\t\"/sub/link\""));
+    assert_eq!(fs::read(blob("short")?)?, b"x");
+    assert!(!blob("missing")?.exists());
+    db.execute("UPDATE pins SET complete=0 WHERE path='/sub'", [])?;
+    let incomplete = verify(root, "/sub/new", false)?;
+    assert!(incomplete.contains("Incomplete pin") && incomplete.contains("Missing pinned copy"));
+    assert!(
+        Cache::verify(&state, "/", false, || Ok(Box::new(Local(
+            root.join("wrong")
+        ))))
+        .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn verification_rejects_a_changed_journal_and_reports_conflicts() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let state = root.join("state");
+    let drive = Local(root.join("remote"));
+    fs::create_dir(&drive.0)?;
+    let cache = Cache::open(&state, 0)?;
+    cache.bind(&drive)?;
+    let result = Cache::verify(&state, "/", false, || {
+        cache
+            .acquire(&drive, "/new", None, true, true)?
+            .write_all(b"local")?;
+        Ok(Box::new(Local(drive.0.clone())))
+    });
+    assert!(result.err().unwrap().to_string().contains("Cache changed"));
+    fs::write(drive.0.join("new"), "other")?;
+    assert!(cache.upload(&drive, "/new").is_err());
+    let report = verify(root, "/new", false)?;
+    assert!(report.contains("Conflicts") && report.contains("occupied"));
+    assert_eq!(cache.pending()?[0].state, "conflict");
+    assert_eq!(fs::read(drive.0.join("new"))?, b"other");
+    Ok(())
+}

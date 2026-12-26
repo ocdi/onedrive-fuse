@@ -1,0 +1,445 @@
+//! Read the journal without mount recovery, eviction, or a long-lived WAL reader.
+use super::Cache;
+use crate::{
+    drive::{Drive, FileHashes, Item, Version, valid_name},
+    scope,
+};
+use anyhow::{Context, Result, ensure};
+use rusqlite::{Connection, OpenFlags, params};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt::Write,
+    fs::{self, File},
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    path::Path,
+};
+
+pub struct VerificationReport {
+    pub text: String,
+    pub attention: bool,
+}
+
+#[derive(PartialEq)]
+struct CopyInfo {
+    blob: String,
+    state: String,
+    version: Option<Version>,
+    size: i64,
+}
+
+#[derive(PartialEq)]
+struct Snapshot {
+    drive: String,
+    identity: String,
+    selected: String,
+    files: BTreeMap<String, CopyInfo>,
+    ranges: BTreeMap<String, Vec<Version>>,
+    pins: BTreeMap<String, bool>,
+    jobs: BTreeSet<(String, String)>,
+}
+
+fn under(path: &str, parent: &str) -> bool {
+    parent == "/"
+        || path == parent
+        || path
+            .strip_prefix(parent)
+            .is_some_and(|s| s.starts_with('/'))
+}
+
+impl Snapshot {
+    fn read(db: &mut Connection, path: &str) -> Result<Self> {
+        let tx = db.transaction()?;
+        let (identity, selected) = scope::last_scope(&tx)?.context("Mount this profile first")?;
+        let target = scope::absolute(&selected, path)?;
+        let base = target.trim_end_matches('/');
+        let bounds = params![target, format!("{base}/"), format!("{base}0")];
+        let mut snapshot = Self {
+            drive: scope::stored_drive(&tx)?.context("Unknown cache drive")?,
+            identity,
+            selected,
+            files: BTreeMap::new(),
+            ranges: BTreeMap::new(),
+            pins: BTreeMap::new(),
+            jobs: BTreeSet::new(),
+        };
+        let relative = |key: String| -> Result<String> {
+            Ok(scope::relative(&snapshot.selected, &key)?.to_owned())
+        };
+        let mut files =
+            tx.prepare("SELECT * FROM files WHERE path=?1 OR (path>=?2 AND path<?3)")?;
+        let mut rows = files.query(bounds)?;
+        while let Some(row) = rows.next()? {
+            let entry = super::Entry::row(row)?;
+            ensure!(valid_name(&entry.blob), "Invalid cache entry");
+            snapshot.files.insert(
+                relative(entry.path)?,
+                CopyInfo {
+                    blob: entry.blob,
+                    state: entry.state,
+                    version: entry.version,
+                    size: row.get("size")?,
+                },
+            );
+        }
+        let mut ranges = tx.prepare(
+            "SELECT DISTINCT path,id,etag FROM ranges WHERE path=?1 OR (path>=?2 AND path<?3)
+             ORDER BY path,id,etag",
+        )?;
+        let mut rows = ranges.query(bounds)?;
+        while let Some(row) = rows.next()? {
+            snapshot
+                .ranges
+                .entry(relative(row.get(0)?)?)
+                .or_default()
+                .push(Version {
+                    id: row.get(1)?,
+                    etag: row.get(2)?,
+                });
+        }
+        let mut pins = tx.prepare("SELECT path,complete FROM pins")?;
+        let mut rows = pins.query([])?;
+        while let Some(row) = rows.next()? {
+            let key: String = row.get(0)?;
+            if under(&target, &key) || under(&key, &target) {
+                snapshot.pins.insert(key, row.get(1)?);
+            }
+        }
+        let mut jobs = tx.prepare(
+            "SELECT path,'folder-'||state FROM pending_dirs
+             UNION ALL SELECT path,'move-'||state FROM pending_moves
+             UNION ALL SELECT source,'move-source-'||state FROM pending_moves
+             UNION ALL SELECT path,'delete-'||state FROM pending_deletes",
+        )?;
+        let mut rows = jobs.query([])?;
+        while let Some(row) = rows.next()? {
+            let key: String = row.get(0)?;
+            if under(&key, &target) || under(&target, &key) {
+                snapshot.jobs.insert((relative(key)?, row.get(1)?));
+            }
+        }
+        for (key, reason) in crate::delete_status::notices(&tx)? {
+            if under(&key, &target) {
+                snapshot
+                    .jobs
+                    .insert((relative(key)?, format!("delete-cancelled: {reason}")));
+            }
+        }
+        Ok(snapshot)
+    }
+
+    fn pinned(&self, absolute: &str) -> bool {
+        self.pins.contains_key("/")
+            || self.pins.contains_key(absolute)
+            || absolute
+                .match_indices('/')
+                .skip(1)
+                .any(|(i, _)| self.pins.contains_key(&absolute[..i]))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Status {
+    Content,
+    Metadata,
+    Online,
+    Partial,
+    Pending,
+    Conflict,
+    Changed,
+    Missing,
+    Unavailable,
+    Mismatch,
+    Incomplete,
+    Skipped,
+}
+
+impl Status {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Content => "Content verified",
+            Self::Metadata => "Metadata only",
+            Self::Online => "Online only",
+            Self::Partial => "Ranges only",
+            Self::Pending => "Pending edits",
+            Self::Conflict => "Conflicts",
+            Self::Changed => "Version changed",
+            Self::Missing => "Not listed online",
+            Self::Unavailable => "Copy unavailable",
+            Self::Mismatch => "Size/checksum mismatch",
+            Self::Incomplete => "Missing pinned copy",
+            Self::Skipped => "Shortcuts skipped",
+        }
+    }
+
+    fn needs_attention(self) -> bool {
+        !matches!(
+            self,
+            Self::Content | Self::Metadata | Self::Online | Self::Partial | Self::Skipped
+        )
+    }
+}
+
+fn blob(root: &Path, info: &CopyInfo) -> std::io::Result<File> {
+    File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(root.join("files").join(&info.blob))
+}
+
+fn inspect(
+    root: &Path,
+    info: &CopyInfo,
+    remote: Option<&Item>,
+    hashes: Option<&FileHashes>,
+) -> Status {
+    let Ok(mut file) = blob(root, info) else {
+        return Status::Unavailable;
+    };
+    let Ok(before) = file.metadata() else {
+        return Status::Unavailable;
+    };
+    if !before.is_file() {
+        return Status::Unavailable;
+    }
+    if info.state != "clean" {
+        return if info.state == "conflict" {
+            Status::Conflict
+        } else {
+            Status::Pending
+        };
+    }
+    let Some(item) = remote else {
+        return Status::Missing;
+    };
+    if item.folder
+        || item
+            .version
+            .as_ref()
+            .is_none_or(|v| v.id.is_empty() || matches!(v.etag.trim(), "" | "*"))
+        || info.version != item.version
+    {
+        return Status::Changed;
+    }
+    if before.len() != item.size || u64::try_from(info.size).ok() != Some(item.size) {
+        return Status::Mismatch;
+    }
+    let Some(hashes) = hashes else {
+        return Status::Metadata;
+    };
+    let result = hashes.verify(&mut file, item.size);
+    let stamp = |m: &fs::Metadata| (m.dev(), m.ino(), m.ctime(), m.ctime_nsec(), m.len());
+    if !fs::symlink_metadata(root.join("files").join(&info.blob))
+        .is_ok_and(|after| stamp(&after) == stamp(&before))
+    {
+        return Status::Unavailable;
+    }
+    match result {
+        Ok(true) => Status::Content,
+        Ok(false) => Status::Metadata,
+        Err(e) if e.is::<std::io::Error>() => Status::Unavailable,
+        Err(_) => Status::Mismatch,
+    }
+}
+
+#[derive(Default)]
+struct Report {
+    counts: BTreeMap<Status, usize>,
+    lines: String,
+    attention: bool,
+    details: bool,
+}
+
+impl Report {
+    fn record(&mut self, path: &str, status: Status, detail: &str) -> Result<()> {
+        *self.counts.entry(status).or_default() += 1;
+        self.attention |= status.needs_attention();
+        if self.details || status.needs_attention() || status == Status::Skipped {
+            writeln!(self.lines, "{}\t{path:?}{detail}", status.label())?;
+        }
+        Ok(())
+    }
+
+    fn finish(self, path: &str) -> Result<VerificationReport> {
+        let mut text = format!("Verification: {path:?}\n");
+        let files: usize = self
+            .counts
+            .iter()
+            .filter(|(status, _)| **status != Status::Skipped)
+            .map(|(_, n)| n)
+            .sum();
+        writeln!(text, "{:<26} {files}", "File paths inspected")?;
+        for (status, count) in &self.counts {
+            writeln!(text, "{:<26} {count}", status.label())?;
+        }
+        text.push_str(&self.lines);
+        if self.counts.contains_key(&Status::Metadata) {
+            text.push_str(
+                "Metadata only: ID, version and size match; no supported checksum available.\n",
+            );
+        }
+        if self.counts.contains_key(&Status::Conflict) {
+            text.push_str(
+                "Review conflicts in OneDrive Activity. Keep both if you need both versions.\n",
+            );
+        }
+        if self.counts.contains_key(&Status::Pending) {
+            text.push_str("Close editors and check status. Compare pending saves online before retrying sync.\n");
+        }
+        if self.counts.contains_key(&Status::Incomplete) {
+            text.push_str("Check the sync queue and retry Always keep on this device.\n");
+        }
+        if self.counts.contains_key(&Status::Mismatch)
+            || self.counts.contains_key(&Status::Unavailable)
+        {
+            text.push_str("Do not rely on the affected cached copies. Check disk health and obtain a separate online copy before recovery.\n");
+        }
+        if self.attention {
+            text.push_str("Keep the cache. Compare online copies and protect unsynced edits before replacing anything. See docs/recovery.md.\n");
+        }
+        text.push_str("No files changed by verification.\n");
+        Ok(VerificationReport {
+            text,
+            attention: self.attention,
+        })
+    }
+}
+
+impl Cache {
+    pub fn verify(
+        root: &Path,
+        path: &str,
+        details: bool,
+        connect: impl FnOnce() -> Result<Box<dyn Drive>>,
+    ) -> Result<VerificationReport> {
+        let meta = root.metadata()?;
+        ensure!(
+            meta.uid() == unsafe { libc::getuid() } && meta.mode() & 0o077 == 0,
+            "State directory must be private (mode 0700)"
+        );
+        let mut db = Connection::open_with_flags(
+            root.join("index.sqlite"),
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        let snapshot = Snapshot::read(&mut db, path)?;
+        ensure!(
+            root.join("files").symlink_metadata()?.is_dir(),
+            "Invalid cache directory"
+        );
+        let drive = connect()?;
+        ensure!(
+            snapshot.drive == drive.drive_identity() && snapshot.identity == drive.identity(),
+            "Use the same account, drive and folder as the last mount"
+        );
+        let mut report = Report {
+            details,
+            ..Default::default()
+        };
+        let mut seen = BTreeSet::new();
+        let mut found = path == "/";
+        let mut listed_pins = BTreeSet::new();
+        let mut dirs = vec!["/".to_owned()];
+        // Walk ancestors too: a selected path must never traverse a shortcut.
+        while let Some(dir) = dirs.pop() {
+            let listing = drive.verification_listing(&dir).map_err(|err| {
+                if let Some(crate::drive::RetryAfter(delay)) = err.downcast_ref() {
+                    anyhow::anyhow!("Incomplete verification: server busy. Retry in {} seconds.", delay.as_secs())
+                } else {
+                    err.context("Incomplete verification: could not list online folder. Check connectivity and access, then retry.")
+                }
+            })?;
+            let child = |name: &str| format!("{}/{name}", dir.trim_end_matches('/'));
+            for name in listing.shortcuts.keys() {
+                let key = child(name);
+                ensure!(!under(path, &key), "Incoming shortcuts cannot be verified");
+                if under(&key, path) {
+                    report.record(&key, Status::Skipped, "")?;
+                }
+            }
+            for (name, item) in listing.items {
+                let key = child(&name);
+                if !under(&key, path) && !under(path, &key) {
+                    continue;
+                }
+                if item.folder {
+                    dirs.push(key.clone());
+                }
+                if !under(&key, path) {
+                    continue;
+                }
+                found = true;
+                let absolute = scope::absolute(&snapshot.selected, &key)?;
+                if snapshot.pins.contains_key(&absolute) {
+                    listed_pins.insert(absolute.clone());
+                }
+                if item.folder && !snapshot.files.contains_key(&key) {
+                    continue;
+                }
+                seen.insert(key.clone());
+                let info = snapshot.files.get(&key);
+                let status = match info {
+                    Some(copy) => inspect(root, copy, Some(&item), listing.hashes.get(&name)),
+                    None if snapshot.pinned(&absolute) => Status::Incomplete,
+                    None => match snapshot.ranges.get(&key) {
+                        Some(versions)
+                            if item.version.as_ref().is_some_and(|v| versions.contains(v)) =>
+                        {
+                            Status::Partial
+                        }
+                        Some(_) => Status::Changed,
+                        None => Status::Online,
+                    },
+                };
+                let detail = match info {
+                    Some(copy) if copy.state != "clean" => {
+                        let version = if copy.version == item.version {
+                            "base matches"
+                        } else {
+                            "destination changed or occupied"
+                        };
+                        format!(" ({}, {version})", copy.state)
+                    }
+                    _ => String::new(),
+                };
+                report.record(&key, status, &detail)?;
+            }
+        }
+        for key in snapshot.files.keys().chain(snapshot.ranges.keys()) {
+            if seen.insert(key.clone()) {
+                let (status, detail) = match snapshot.files.get(key) {
+                    Some(info) => (
+                        inspect(root, info, None, None),
+                        format!(" ({}, not listed online)", info.state),
+                    ),
+                    None => (Status::Missing, String::new()),
+                };
+                report.record(key, status, &detail)?;
+            }
+        }
+        for (key, state) in &snapshot.jobs {
+            report.attention = true;
+            writeln!(report.lines, "Journal: {state}\t{key:?}")?;
+        }
+        for (key, complete) in &snapshot.pins {
+            let pin = scope::relative(&snapshot.selected, key).unwrap_or("/");
+            if !complete {
+                report.attention = true;
+                writeln!(
+                    report.lines,
+                    "Incomplete pin\t{pin:?} — check the sync queue and retry pinning."
+                )?;
+            } else if pin != "/" && under(pin, path) && !listed_pins.contains(key) {
+                report.attention = true;
+                writeln!(report.lines, "Pin not listed online\t{pin:?}")?;
+            }
+        }
+        ensure!(
+            found || !seen.is_empty() || report.attention,
+            "Path not listed online or in the cache"
+        );
+        ensure!(
+            snapshot == Snapshot::read(&mut db, path)?,
+            "Cache changed during verification. Retry when activity settles."
+        );
+        report.finish(path)
+    }
+}
