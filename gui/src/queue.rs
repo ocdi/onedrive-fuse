@@ -1,0 +1,179 @@
+//! Read journal names only while the local queue dialog is open. Neither
+//! tray menus nor desktop notifications carry paths.
+use crate::{
+    profiles::Snapshot,
+    window::{dialog_actions, padded},
+};
+use anyhow::Result;
+use gtk::{gio, glib, prelude::*};
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
+use std::{path::Path, time::Duration};
+
+pub fn notify(app: &gtk::Application, old: &Snapshot, new: &Snapshot) {
+    for p in &new.profiles {
+        let previous = old.profiles.iter().find(|o| o.name == p.name);
+        if previous.is_some_and(|o| p.cancelled > o.cancelled) {
+            let note = gio::Notification::new("OneDrive · Deletion cancelled");
+            note.set_body(Some(&format!(
+                "{} · Open the sync queue in Activity to check what happened.",
+                p.label()
+            )));
+            note.set_default_action("app.show-activity");
+            app.send_notification(Some(&format!("delete:{}", p.label())), &note);
+        }
+    }
+}
+
+fn read(dir: &Path) -> Result<String> {
+    let conn = Connection::open_with_flags(
+        dir.join("index.sqlite"),
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    conn.busy_timeout(Duration::from_millis(200))?;
+    let db = conn.unchecked_transaction()?;
+    let root = if db.table_exists(None, "mount_scope")? {
+        db.query_row("SELECT path FROM mount_scope", [], |row| {
+            row.get::<_, String>(0)
+        })
+        .optional()?
+    } else {
+        None
+    };
+    let root = root.as_deref().unwrap_or("/").trim_end_matches('/');
+    let relative = |path: String| {
+        path.strip_prefix(root)
+            .filter(|s| s.starts_with('/'))
+            .map(String::from)
+    };
+    let mut lines = Vec::new();
+    for (table, fields, filter) in [
+        (
+            "pending_deletes",
+            "CASE WHEN folder THEN 'Delete folder' ELSE 'Delete file' END,NULL",
+            "",
+        ),
+        ("pending_moves", "'Move',source", ""),
+        ("pending_dirs", "'Create folder',NULL", ""),
+        ("files", "'Upload',NULL", "WHERE state!='clean'"),
+    ] {
+        if !db.table_exists(None, table)? {
+            continue;
+        }
+        let mut stmt = db.prepare(&format!(
+            "SELECT path,state,{fields} FROM {table} {filter} ORDER BY path LIMIT 501"
+        ))?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let Some(path) = relative(row.get(0)?) else {
+                continue;
+            };
+            let state: String = row.get(1)?;
+            let action: String = row.get(2)?;
+            let source = row
+                .get::<_, Option<String>>(3)?
+                .and_then(relative)
+                .map(|s| format!("{s:?} → "))
+                .unwrap_or_default();
+            lines.push(format!("{action} · {state}\n{source}{path:?}"));
+        }
+    }
+    if lines.len() > 500 {
+        lines.truncate(500);
+        lines.push(
+            "Showing the first 500 operations. Run onedrive-fuse status for the full list.".into(),
+        );
+    }
+    if lines.is_empty() {
+        lines.push("No pending operations.".into());
+    }
+    let mut notices = Vec::new();
+    for (path, reason) in crate::delete_status::notices(&db)? {
+        if let Some(path) = relative(path) {
+            notices.push(format!("{path:?}\n{reason}"));
+        }
+    }
+    if !notices.is_empty() {
+        lines.insert(
+            0,
+            format!(
+                "Cancelled deletes · last 24 hours\n\n{}\n\nSync queue",
+                notices.join("\n\n")
+            ),
+        );
+    }
+    Ok(lines.join("\n\n"))
+}
+
+pub fn open(parent: &gtk::Window, profile: &str, dir: &Path) {
+    let dialog = gtk::Dialog::builder()
+        .title(format!("Sync queue · {profile}"))
+        .transient_for(parent)
+        .destroy_with_parent(true)
+        .default_width(540)
+        .default_height(420)
+        .build();
+    dialog.add_button("Close", gtk::ResponseType::Close);
+    dialog_actions(&dialog, gtk::ResponseType::Close);
+    let text = gtk::TextView::builder()
+        .editable(false)
+        .cursor_visible(false)
+        .wrap_mode(gtk::WrapMode::WordChar)
+        .build();
+    text.buffer().set_text("Reading sync queue…");
+    let body = padded(gtk::Orientation::Vertical, 0, 16);
+    body.append(
+        &gtk::ScrolledWindow::builder()
+            .vexpand(true)
+            .child(&text)
+            .build(),
+    );
+    dialog.content_area().append(&body);
+    dialog.connect_response(|d, _| d.destroy());
+    dialog.present();
+    let dir = dir.to_owned();
+    glib::spawn_future_local(async move {
+        let mut previous = String::new();
+        while dialog.is_visible() {
+            let path = dir.clone();
+            let contents = gio::spawn_blocking(move || read(&path))
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_else(|| "Sync queue unavailable.".into());
+            if previous != contents {
+                text.buffer().set_text(&contents);
+                previous = contents;
+            }
+            glib::timeout_future(Duration::from_secs(1)).await;
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn queue_lists_relative_paths_and_separates_cancelled_operations() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let db = Connection::open(tmp.path().join("index.sqlite"))?;
+        db.execute_batch("CREATE TABLE mount_scope(path); INSERT INTO mount_scope VALUES('/scope');
+            CREATE TABLE files(path,state); INSERT INTO files VALUES('/scope/doc','queued'),('/scope/skip','clean');
+            CREATE TABLE pending_moves(path,state,source); INSERT INTO pending_moves VALUES('/scope/new','moving','/scope/old');
+            CREATE TABLE pending_deletes(path,state,folder); INSERT INTO pending_deletes VALUES('/scope/folder','queued',1);
+            CREATE TABLE delete_notices(path,reason,at); INSERT INTO delete_notices VALUES('/scope/kept','unsupported',unixepoch());")?;
+        let text = read(tmp.path())?;
+        for expected in [
+            "Upload · queued",
+            "Move · moving",
+            "Delete folder · queued",
+            "/old",
+            "/new",
+            "/kept",
+            "recycle the folder online",
+        ] {
+            assert!(text.contains(expected), "{text}");
+        }
+        assert!(!text.contains("scope") && !text.contains("skip"));
+        Ok(())
+    }
+}

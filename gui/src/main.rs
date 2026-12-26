@@ -5,11 +5,14 @@ mod commands;
 #[path = "../../src/conflict_protocol.rs"]
 mod conflict_protocol;
 mod conflicts;
+#[path = "../../src/delete_status.rs"]
+mod delete_status;
 mod icon;
 #[path = "../../src/online.rs"]
 mod online;
 mod preferences;
 mod profiles;
+mod queue;
 #[path = "../../src/setup_protocol.rs"]
 mod setup_protocol;
 #[path = "../../src/shared_edits.rs"]

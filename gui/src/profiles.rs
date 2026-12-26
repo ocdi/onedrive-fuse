@@ -155,6 +155,7 @@ pub struct Profile {
     pub live: Option<Activity>,
     pub startup_issue: Option<Issue>,
     pub unsynced: i64,
+    pub cancelled: i64,
     pub conflicts: i64,
     pub shared_recovery: usize,
     pub problem: Option<String>,
@@ -432,11 +433,13 @@ struct Counts {
     db: Stamp,
     wal: Option<Stamp>,
     summary: Journal,
+    checked: Instant,
 }
 
 #[derive(Clone, Default)]
 struct Journal {
     unsynced: i64,
+    cancelled: i64,
     conflicts: i64,
     web_url: Option<String>,
 }
@@ -474,6 +477,7 @@ impl Paths {
         if let Some(old) = self.counts.get(dir)
             && old.db == db
             && old.wal == wal
+            && (old.summary.cancelled == 0 || old.checked.elapsed() < Duration::from_secs(60))
         {
             return Ok(old.summary.clone());
         }
@@ -491,7 +495,7 @@ impl Paths {
             [],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
-        for table in ["pending_dirs", "pending_moves"] {
+        for table in ["pending_dirs", "pending_moves", "pending_deletes"] {
             if !tx.table_exists(None, table)? {
                 continue;
             }
@@ -518,6 +522,15 @@ impl Paths {
         };
         let summary = Journal {
             unsynced: totals.0,
+            cancelled: if tx.table_exists(None, "delete_notices")? {
+                tx.query_row(
+                    "SELECT count(*) FROM delete_notices WHERE at>=unixepoch()-86400",
+                    [],
+                    |row| row.get(0),
+                )?
+            } else {
+                0
+            },
             conflicts: totals.1,
             web_url,
         };
@@ -527,6 +540,7 @@ impl Paths {
                 db,
                 wal,
                 summary: summary.clone(),
+                checked: Instant::now(),
             },
         );
         Ok(summary)
@@ -621,6 +635,7 @@ impl Paths {
                 .context("Shared edits unavailable")?
                 .len();
             p.unsynced = journal.unsynced + p.shared_recovery as i64;
+            p.cancelled = journal.cancelled;
             p.conflicts = journal.conflicts;
             if cfg.local.is_none() && journal.web_url.is_some() {
                 p.web_url = journal.web_url;

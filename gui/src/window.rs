@@ -115,8 +115,16 @@ fn profile_row(p: &Profile, state: &Snapshot, events: &Sender, delta: &Label) ->
         delta.set_tooltip_text(Some("Last successful check for remote changes, in local time. The polling interval adjusts to filesystem activity."));
         body.append(delta);
     }
+    if p.cancelled > 0 {
+        let warning = label(
+            "Recent deletion cancelled. Check the sync queue for details.",
+            "warning",
+        );
+        warning.set_wrap(true);
+        body.append(&warning);
+    }
     let actions = tray::profile_actions(p, state);
-    if !actions.is_empty() {
+    if !actions.is_empty() || p.state.is_some() {
         let controls = gtk::FlowBox::builder()
             .selection_mode(gtk::SelectionMode::None)
             .min_children_per_line(1)
@@ -127,6 +135,16 @@ fn profile_row(p: &Profile, state: &Snapshot, events: &Sender, delta: &Label) ->
         for (title, _, action) in actions {
             let button = Button::with_label(title);
             on_click(&button, events, action);
+            controls.insert(&button, -1);
+        }
+        if let Some(dir) = p.state.clone() {
+            let button = Button::with_label("Sync queue…");
+            let profile = p.label().to_owned();
+            button.connect_clicked(move |button| {
+                if let Some(parent) = button.root().and_downcast::<gtk::Window>() {
+                    crate::queue::open(&parent, &profile, &dir);
+                }
+            });
             controls.insert(&button, -1);
         }
         body.append(&controls);
@@ -390,6 +408,7 @@ pub fn run(app: &gtk::Application, show: bool) {
                     initialized = true;
                     crate::conflicts::notify(&app, &current, &state);
                     crate::auth::notify(&app, &current, &state);
+                    crate::queue::notify(&app, &current, &state);
                     current = state;
                     render(&mut view, &current);
                 }

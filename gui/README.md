@@ -21,6 +21,12 @@ or pass `-- --show` to `cargo run`. Running the app again opens the existing
 window. With a tray, closing the window hides it. Without a tray, the window
 opens automatically and closing it quits the app.
 
+Choose **Sync queue…** on a profile in Activity to see uploads, folder
+creations, moves and deletes. The window updates every second and shows
+up to 500 pending operations. Cancelled deletions appear separately with
+recovery advice for up to a day. File names stay out of tray menus and
+desktop notifications. Use `onedrive-fuse status --watch` for the full queue.
+
 Plasma and Ubuntu's AppIndicators support StatusNotifierItem. On stock
 GNOME, enable [AppIndicator and KStatusNotifierItem Support](https://extensions.gnome.org/extension/615/appindicator-support/)
 if you want the panel icon.
