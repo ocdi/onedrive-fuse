@@ -502,12 +502,40 @@ pub struct Graph {
     drive_id: String,
     library_user: Option<String>,
     drive_web_url: Option<String>,
+    recycle_bin: Option<String>,
     folder_web_url: Option<String>,
     base: String,
     root: String,
     sessions: Option<Sessions>,
     move_parents: move_parents::MoveParents,
     quota: Mutex<(Instant, Option<(u64, u64)>)>,
+}
+
+fn recycle_bin_url(drive: &Value) -> Option<String> {
+    match drive["driveType"].as_str()? {
+        "personal" => Some("https://onedrive.live.com/recycle".into()),
+        "business" | "documentLibrary" => {
+            // The drive webUrl identifies the library. Only use its parent
+            // for recognizable site roots, never a selected folder's URL.
+            let link = web_url(drive)?;
+            let url = url::Url::parse(&link).ok()?;
+            target::sharepoint_host(&url)?;
+            let library = url.path().trim_end_matches('/');
+            let (site, _) = library.rsplit_once('/')?;
+            let parts: Vec<_> = site.split('/').collect();
+            if !site.is_empty()
+                && !matches!(parts.as_slice(),
+                ["", "personal" | "sites" | "teams", name] if !name.is_empty())
+            {
+                return None;
+            }
+            Some(format!(
+                "{}{site}/_layouts/15/RecycleBin.aspx",
+                url.origin().ascii_serialization()
+            ))
+        }
+        _ => None,
+    }
 }
 
 fn web_url(row: &Value) -> Option<String> {
@@ -877,6 +905,7 @@ impl Graph {
             drive_id: String::new(),
             library_user: None,
             drive_web_url: None,
+            recycle_bin: None,
             folder_web_url: None,
             base: String::new(),
             root: String::new(),
@@ -887,6 +916,7 @@ impl Graph {
         let (drive, user) = target.resolve(|op, url| graph.get(op, url))?;
         *graph.sharepoint.lock() = transfer::SharePoint::from_drive(&drive);
         graph.drive_web_url = web_url(&drive);
+        graph.recycle_bin = recycle_bin_url(&drive);
         graph.library_user = user;
         graph.drive_id = text(&drive, "id")?.into();
         graph.base = format!("{GRAPH}/drives/{}", encode(&graph.drive_id));
@@ -1199,6 +1229,10 @@ impl Drive for Graph {
         );
         Ok(())
     }
+    fn recycle_bin_url(&self) -> Option<&str> {
+        self.recycle_bin.as_deref()
+    }
+
     fn web_url(&self) -> Option<&str> {
         self.folder_web_url
             .as_deref()
@@ -1389,6 +1423,7 @@ impl Drive for Graph {
             drive_id: link.drive.clone(),
             library_user: None,
             drive_web_url: None,
+            recycle_bin: None,
             folder_web_url: None,
             base: format!("{GRAPH}/drives/{}", encode(&link.drive)),
             root,
@@ -1842,6 +1877,38 @@ fn text_range(data: &Value) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn bin_links_belong_to_the_drive_or_site() {
+        let bin = |kind: &str, url: &str| recycle_bin_url(&json!({"driveType":kind,"webUrl":url}));
+        assert_eq!(
+            bin("personal", "").as_deref(),
+            Some("https://onedrive.live.com/recycle")
+        );
+        assert_eq!(
+            bin(
+                "business",
+                "https://example-my.sharepoint.com/personal/user/Documents"
+            )
+            .as_deref(),
+            Some("https://example-my.sharepoint.com/personal/user/_layouts/15/RecycleBin.aspx")
+        );
+        assert_eq!(
+            bin(
+                "documentLibrary",
+                "https://example.sharepoint.com/sites/Team%20A/Docs/"
+            )
+            .as_deref(),
+            Some("https://example.sharepoint.com/sites/Team%20A/_layouts/15/RecycleBin.aspx")
+        );
+        for link in [
+            "https://example.sharepoint.com/sites/team",
+            "https://example.org/Documents",
+            "https://onedrive.live.com/Documents",
+        ] {
+            assert!(bin("business", link).is_none());
+        }
+    }
+
     #[test]
     fn browser_link_only_uses_web_url() {
         let mut row = json!({"@microsoft.graph.downloadUrl":"https://onedrive.live.com/download"});

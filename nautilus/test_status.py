@@ -39,6 +39,36 @@ class File(GObject.GObject):
 
 
 class StatusTests(unittest.TestCase):
+    def test_bin_shortcut_works_in_an_empty_folder_and_rechecks_the_mount(self):
+        provider = status.OneDriveStatus()
+        folder = File("/Work")
+        mount = ("1", "0:1")
+        table = {"/Work": mount}
+        url = "https://onedrive.live.com/recycle"
+        hints = dict(directory="/", local=False, offline=False, recycle_bin=url)
+        with patch.object(provider, "_schedule") as schedule:
+            self.assertFalse(provider.get_background_items(folder))
+            schedule.assert_called_once()
+        provider.waiting.clear()
+        provider.inflight.add("/Work")
+        with patch.object(GLib, "timeout_add", return_value=1):
+            provider._finish("/Work", (mount, 1, {}, hints))
+        background = provider.get_background_items(folder)[0].props.menu.get_items()
+        self.assertEqual([i.props.label for i in background], ["View Recycle Bin"])
+        items = provider.get_file_items([File("/Work/file")])[0].props.menu.get_items()
+        self.assertIn("View Recycle Bin", [i.props.label for i in items])
+        with patch.object(status, "read_mounts", side_effect=lambda done: done(table)), \
+                patch.object(status, "open_online") as launch, patch.object(status, "notify"):
+            background[0].activate()
+            self.assertEqual(launch.call_args.args[0], url)
+            table.clear()
+            background[0].activate()
+            launch.assert_called_once()
+        for change in [dict(offline=True), dict(local=True), dict(recycle_bin=None),
+                       dict(shortcuts={"inside": {"writable": True}})]:
+            with patch.dict(hints, change):
+                self.assertFalse(provider.get_background_items(folder))
+
     def test_shortcut_and_contents_have_online_and_incoming_icons_and_properties(self):
         provider = status.OneDriveStatus()
         self.assertNotEqual(status.INCOMING, status.PEOPLE)

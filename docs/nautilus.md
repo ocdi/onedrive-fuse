@@ -69,8 +69,16 @@ selections can hit a 32 KiB message limit; select the parent folder instead.
 | Unpin | Remove the explicit pins you selected. A parent pin still protects its children. Unpinned data is eligible for normal cache eviction. |
 | Free up space | Verify the saved versions online, then discard eligible local file data and partial ranges. This leaves cloud files, directory listings and GNOME thumbnails in place. |
 | View online | Open the current OneDrive or SharePoint item at this path in the default browser. Select one item. No sharing link is created. |
+| View Recycle Bin | Open the full online bin in your browser, where you can select items and choose **Restore**. |
 | Recycle folder… | Confirm moving a single folder **and all its online contents** to the OneDrive Recycle Bin, including unseen and newly added files. |
 | Resolve conflicts… | **Keep both**, **Overwrite online** with your version, or **Overwrite local** to discard your edit and use the OneDrive version. **Apply to all** covers only the remaining files in that review. Requires an online write-back mount and the matching GTK executable. |
+
+**View Recycle Bin** is also available by right-clicking empty space inside
+a mounted folder. It opens the [Personal bin](https://onedrive.live.com/recycle)
+or the site bin for recognized work and SharePoint library URLs. The bin
+can include items outside the mounted folder. Check which account is signed
+in to your browser before restoring. The shortcut also works on read-only
+online mounts and does not depend on `no_trash`.
 
 **Recycle folder…** works on a writable, online Microsoft mount. It bypasses
 GNOME Trash regardless of `no_trash`. The client checks the selected folder

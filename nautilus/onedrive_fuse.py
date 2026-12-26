@@ -399,6 +399,41 @@ def activate(_item, action, mount, selection):
     read_mounts(checked)
 
 
+def add_recycle_bin(menu, current, directory):
+    mount, _, _, hints = current
+    url = hints.get("recycle_bin")
+    relative = hints.get("directory")
+    shortcuts = hints.get("shortcuts") or {}
+    if (not isinstance(url, str) or not isinstance(relative, str)
+            or hints.get("offline", True) or hints.get("local", True)
+            or shortcuts.get("inside") or shortcuts.get("catalog")):
+        return
+
+    def clicked(_item):
+        key = f"onedrive-fuse-{GLib.get_monotonic_time()}"
+
+        def checked(mounts):
+            if locate(mounts, directory) == (mount, relative):
+                open_online(url, key)
+            else:
+                notify(key, "Mount changed. Open the menu again.")
+
+        read_mounts(checked)
+
+    item = Nautilus.MenuItem.new("OneDriveFuse::bin", "View Recycle Bin",
+                                 "View and restore deleted items in your browser", None)
+    item.connect("activate", clicked)
+    menu.append_item(item)
+
+
+def onedrive_menu(menu):
+    if not menu.get_items():
+        return []
+    root = Nautilus.MenuItem.new("OneDriveFuse::menu", "OneDrive", None, None)
+    root.set_submenu(menu)
+    return [root]
+
+
 def shortcut(current, name):
     if current and len(current) == 4:
         shortcuts = current[3].get("shortcuts") or {}
@@ -457,6 +492,25 @@ class OneDriveStatus(GObject.GObject, Nautilus.InfoProvider, Nautilus.ColumnProv
             rows.append(Nautilus.PropertiesItem.new("Availability", "Online only"))
         return [Nautilus.PropertiesModel.new("OneDrive", rows)]
 
+    def get_background_items(self, folder):
+        if folder.get_uri_scheme() != "file":
+            return []
+        directory = folder.get_location().get_path()
+        if not directory:
+            return []
+        # Empty directories have no child FileInfo to trigger a status read.
+        self.files.setdefault(directory, {})[""] = folder.weak_ref()
+        current = self.cache.get(directory)
+        if not current:
+            if directory not in self.inflight:
+                self.waiting.add(directory)
+                self._schedule()
+            return []
+        menu = Nautilus.Menu.new()
+        if len(current) == 4:
+            add_recycle_bin(menu, current, directory)
+        return onedrive_menu(menu)
+
     def get_file_items(self, files):
         if not files or len(files) > 256:
             return []
@@ -514,17 +568,14 @@ class OneDriveStatus(GObject.GObject, Nautilus.InfoProvider, Nautilus.ColumnProv
             add("free", "Free up space", "Remove only verified, unpinned local copies", selection)
         if online and len(selection) == 1:
             add("view", "View online", "Open the OneDrive web page in your browser", selection)
+            add_recycle_bin(menu, current, directory)
             if (hints.get("recycle_tree") is True and file.is_directory()
                     and not protected and not pinned and name != ".Trash"
                     and not name.startswith(".Trash-")):
                 add("recycle", "Recycle folder…",
                     "Move the entire online folder and its contents to the OneDrive Recycle Bin",
                     selection)
-        if not menu.get_items():
-            return []
-        root = Nautilus.MenuItem.new("OneDriveFuse::menu", "OneDrive", None, None)
-        root.set_submenu(menu)
-        return [root]
+        return onedrive_menu(menu)
 
     def update_file_info(self, file):
         if file.get_uri_scheme() != "file":

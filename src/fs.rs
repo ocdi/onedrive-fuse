@@ -223,6 +223,7 @@ impl Mount {
             crate::badges::Source::new(&self.cache, self.drive.offline(), !self.ttl.is_zero());
         source.shortcuts = self.shared.clone();
         source.recycle_tree = self.write && self.drive.can_recycle_tree();
+        source.recycle_bin = self.drive.recycle_bin_url().map(str::to_owned);
         source
     }
 

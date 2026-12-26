@@ -216,6 +216,7 @@ fn changes(db: &Connection, dir: &str) -> Result<Badges> {
 pub(crate) struct Source {
     pub(crate) shortcuts: Option<std::sync::Arc<crate::fs::shared::Shared>>,
     pub(crate) recycle_tree: bool,
+    pub(crate) recycle_bin: Option<String>,
     database: PathBuf,
     root: String,
     offline: bool,
@@ -227,6 +228,7 @@ impl Source {
         Self {
             shortcuts: None,
             recycle_tree: false,
+            recycle_bin: None,
             database: cache.blobs.with_file_name("index.sqlite"),
             root: cache.root().into(),
             offline,
@@ -339,6 +341,7 @@ impl Source {
         let hints = serde_json::json!({
             "directory": path, "local": local, "offline": self.offline,
             "recycle_tree": self.recycle_tree,
+            "recycle_bin": self.recycle_bin,
             "pins": pins, "inherited": inherited, "shared": shared,
             "shortcuts": self.shortcuts.as_ref().map(|s| s.hints(&path)),
         });

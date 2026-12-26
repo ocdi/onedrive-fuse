@@ -149,6 +149,9 @@ pub trait Drive: Send + Sync {
     fn web_url(&self) -> Option<&str> {
         None
     }
+    fn recycle_bin_url(&self) -> Option<&str> {
+        None
+    }
     /// Resolve the selected item by mount-relative path on explicit request.
     fn item_url(&self, _path: &str) -> Result<String> {
         bail!(error(libc::EOPNOTSUPP))
