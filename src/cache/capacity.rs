@@ -17,6 +17,7 @@ pub(super) struct Capacity {
     active: Mutex<Vec<Weak<Reservation>>>,
     pub(super) eviction: Mutex<()>,
     save_denied: Mutex<Option<Instant>>,
+    insufficient: Mutex<Option<(Instant, u64)>>,
     #[cfg(test)]
     pub(super) held_blob: Mutex<Option<String>>,
     #[cfg(test)]
@@ -182,12 +183,26 @@ impl Cache {
             if !save && !preview && !checked {
                 // Avoid flushing unrelated previews for a pin that cannot
                 // fit even after reclaiming all eligible blocks.
+                // Reuse negative estimates briefly across a folder of large
+                // pins. Never admit a request from a cached estimate.
+                if self
+                    .capacity
+                    .insufficient
+                    .lock()
+                    .is_some_and(|(at, bytes)| at.elapsed().as_secs() == 0 && bytes < deficit)
+                {
+                    exhausted = true;
+                    continue;
+                }
                 let reclaimable: f64 = self.db.lock().query_row(
                     "SELECT total(((size+4095)/4096)*4096) FROM
                      (SELECT size FROM disposable_files UNION ALL SELECT size FROM disposable_ranges)",
                     [], |r|r.get(0))?;
                 checked = true;
                 exhausted = reclaimable < deficit as f64;
+                if exhausted {
+                    *self.capacity.insufficient.lock() = Some((Instant::now(), reclaimable as u64));
+                }
                 continue;
             }
             // Unlinked reader windows can still own their blocks. Continue

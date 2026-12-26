@@ -2,6 +2,57 @@ use super::*;
 use crate::drive::Local;
 
 #[test]
+fn rejected_first_chunk_blocks_later_writes_and_resumes_previous_upload() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let remote = tmp.path().join("remote");
+    std::fs::create_dir(&remote)?;
+    std::fs::write(remote.join("edit"), b"original")?;
+    let mount = Mount::new(
+        Box::new(Local(remote.clone())),
+        Cache::open(&tmp.path().join("state"), 0)?.with_free_percent(Some(10))?,
+        true,
+        Duration::from_secs(30),
+    )?
+    .with_write_back()?;
+    let node = mount.index.lock().register("/edit".into());
+    let write = |data: &[u8]| {
+        let mut guard = node.live.lock();
+        mount.modify(
+            &node,
+            guard.as_mut().unwrap(),
+            false,
+            Some(data.len() as u64),
+            |f| f.write_all_at(data, 0),
+        )
+    };
+    let flags = OpenFlags(libc::O_WRONLY);
+    mount.cache.simulate_space(2000 << 20, 300 << 20);
+    let writer = mount.begin(&node, flags, false)?;
+    mount.cache.simulate_space(2000 << 20, (64 << 20) + 4096);
+    assert_eq!(errno(write(&[0; 8192]).unwrap_err()), Errno::ENOSPC);
+    assert!(write(b"x").is_err());
+    assert!(mount.finish(&node, writer, true).is_err());
+    assert!(mount.cache.unsynced("/edit")?.is_none());
+    mount.cache.simulate_space(2000 << 20, 300 << 20);
+    let writer = mount.begin(&node, flags, false)?;
+    write(b"accepted")?;
+    mount.finish(&node, writer, true)?;
+    let writer = mount.begin(&node, flags, false)?;
+    mount.cache.simulate_space(2000 << 20, (64 << 20) + 4096);
+    // The chunk fits; copying the acknowledged revision does not.
+    assert_eq!(errno(write(b"x").unwrap_err()), Errno::ENOSPC);
+    mount.cache.simulate_space(2000 << 20, 300 << 20);
+    assert!(write(b"y").is_err());
+    let uploads = mount.uploads.as_ref().unwrap();
+    uploads.wait_for_folder("/edit");
+    assert_eq!(std::fs::read(remote.join("edit"))?, b"original");
+    assert!(mount.finish(&node, writer, true).is_err());
+    uploads.wait_for_folder("/edit");
+    assert_eq!(std::fs::read(remote.join("edit"))?, b"accepted");
+    Ok(())
+}
+
+#[test]
 fn failed_chunk_never_uploads_a_prefix_or_replaces_a_queued_save() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let remote = tmp.path().join("remote");

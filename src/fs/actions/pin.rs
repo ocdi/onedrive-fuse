@@ -2,6 +2,12 @@ use super::{Actions, AtomicBool, Instant, Item, Mutex, Ordering, Result, ensure}
 use crate::{activity::PinProgress, drive::RetryAfter};
 use std::thread;
 
+pub(super) fn quota_exhausted(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<std::io::Error>()
+        .and_then(|e| e.raw_os_error())
+        == Some(libc::EDQUOT)
+}
+
 // Only fixed categories reach the queue. Graph errors may contain private URLs.
 fn reason(err: &anyhow::Error) -> &'static str {
     if err.is::<RetryAfter>() || err.is::<reqwest::Error>() {
@@ -11,7 +17,7 @@ fn reason(err: &anyhow::Error) -> &'static str {
         .downcast_ref::<std::io::Error>()
         .and_then(|e| e.raw_os_error())
     {
-        Some(libc::ENOSPC) => "space",
+        Some(libc::ENOSPC | libc::EDQUOT) => "space",
         Some(libc::EBUSY) => "busy",
         _ => match err.to_string().as_str() {
             "Busy" | "In use" | "Listing busy" => "busy",
@@ -149,6 +155,7 @@ impl Actions {
                     Err(err) => {
                         progress.failed += 1;
                         if reason(&err) == "network"
+                            || quota_exhausted(&err)
                             || (reason(&err) == "space" && !self.cache.download_room()?)
                             || err.to_string() == "Pin removed"
                         {

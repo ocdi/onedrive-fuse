@@ -47,6 +47,7 @@ struct Live {
     writer: bool,
     dirty: bool,
     failed: bool,
+    upload_deferred: bool,
     working: Option<tempfile::TempPath>,
 }
 
@@ -474,7 +475,13 @@ impl Mount {
             let mut live = node.live.lock();
             // The timer may refer to a renamed temp file or a superseded
             // edit. The next successful close/fsync schedules a fresh timer.
-            if live.as_ref().is_some_and(|l| l.dirty || l.failed) || cache.queued(path)?.is_none() {
+            if let Some(l) = live.as_mut()
+                && (l.dirty || l.failed)
+            {
+                l.upload_deferred = true;
+                return Ok(());
+            }
+            if cache.queued(path)?.is_none() {
                 return Ok(());
             }
             // Keep this inode stable during the upload. Do not block unrelated
@@ -891,6 +898,7 @@ impl Mount {
                 writer: false,
                 dirty: create,
                 failed: false,
+                upload_deferred: false,
                 working: None,
             });
         }
@@ -929,9 +937,9 @@ impl Mount {
         let _reservation = match bytes.map(|n| self.cache.reserve_save(n)).transpose() {
             Ok(guard) => guard,
             Err(err) => {
-                if live.dirty && !live.native {
+                if !live.native {
                     live.failed = true;
-                    if live.working.is_none() {
+                    if live.dirty && live.working.is_none() {
                         self.cache.interrupt(&n.path)?;
                     }
                 }
@@ -945,12 +953,17 @@ impl Mount {
         }
         if !live.dirty {
             if self.uploads.is_some()
-                && let Some((copy, tmp)) = self.cache.working_copy(&n.path, truncate)?
+                && let Some((copy, tmp)) = self
+                    .cache
+                    .working_copy(&n.path, truncate)
+                    .inspect_err(|_| live.failed = true)?
             {
                 *file = copy.into();
                 live.working = Some(tmp);
             } else {
-                self.cache.start_edit(&n.path)?;
+                self.cache
+                    .start_edit(&n.path)
+                    .inspect_err(|_| live.failed = true)?;
             }
             live.dirty = true;
         }
@@ -1027,8 +1040,17 @@ impl Mount {
             }
             if live.refs == 0 {
                 let native = live.native;
+                let retry = live.failed && live.upload_deferred;
                 *guard = None;
                 if !n.unlinked && !native {
+                    // A timer consumed during a failed replacement must still
+                    // deliver the last successfully journaled revision.
+                    if retry
+                        && let Some(uploads) = &self.uploads
+                        && self.cache.queued(&n.path)?.is_some()
+                    {
+                        uploads.schedule(&n.path);
+                    }
                     self.cache.release(&n.path)?;
                 }
             }

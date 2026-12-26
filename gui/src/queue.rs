@@ -38,14 +38,21 @@ pub fn notify(app: &gtk::Application, old: &Snapshot, new: &Snapshot) {
 }
 
 fn read(dir: &Path) -> Result<String> {
-    let pin = crate::profiles::Activity::read(&std::fs::File::open(dir)?)
+    let activity = crate::profiles::Activity::read(&std::fs::File::open(dir)?)
         .ok()
-        .flatten()
-        .and_then(|a| a.pin);
-    read_with_pin(dir, pin.as_ref())
+        .flatten();
+    read_with_pin(
+        dir,
+        activity.as_ref().and_then(|a| a.pin.as_ref()),
+        activity.as_ref().and_then(|a| a.space),
+    )
 }
 
-fn read_with_pin(dir: &Path, pin: Option<&crate::profiles::Pin>) -> Result<String> {
+fn read_with_pin(
+    dir: &Path,
+    pin: Option<&crate::profiles::Pin>,
+    space: Option<crate::profiles::DiskSpace>,
+) -> Result<String> {
     let conn = Connection::open_with_flags(
         dir.join("index.sqlite"),
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
@@ -67,6 +74,9 @@ fn read_with_pin(dir: &Path, pin: Option<&crate::profiles::Pin>) -> Result<Strin
             .map(String::from)
     };
     let mut lines = Vec::new();
+    if let Some(space) = space {
+        lines.push(space.message().into());
+    }
     if let Some(p) = pin.filter(|p| p.row == 0) {
         lines.push(p.caption.clone());
     }
@@ -231,7 +241,7 @@ mod tests {
             row: 2,
             caption: "3/8 files ready".into(),
         };
-        let text = read_with_pin(tmp.path(), Some(&pin))?;
+        let text = read_with_pin(tmp.path(), Some(&pin), None)?;
         assert!(
             text.contains("3/8 files ready\n\"/tree\"") && text.contains("\"/\""),
             "{text}"
@@ -242,6 +252,10 @@ mod tests {
         assert!(read(tmp.path())?.contains("Close open files"));
         db.execute("UPDATE pins SET complete=1", [])?;
         assert_eq!(read(tmp.path())?, "No pending operations.");
+        assert!(
+            read_with_pin(tmp.path(), None, Some(crate::profiles::DiskSpace::Deferred))?
+                .contains("out of date")
+        );
         Ok(())
     }
     #[test]
