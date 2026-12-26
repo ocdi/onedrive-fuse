@@ -457,8 +457,11 @@ fn gio_moves_to_a_shared_folder_and_keeps_the_source_on_denial() -> Result<()> {
         String::from_utf8_lossy(&out.stderr)
     );
     assert_eq!(fs::read(received)?, b"transfer me");
-    assert!(!original.exists());
+    // The shared destination is committed before the ordinary write-back
+    // source disappears locally. Shutdown drains the queued source delete.
+    assert!(!source.try_exists()?);
     session.umount_and_join()?;
+    assert!(!original.try_exists()?);
     Ok(())
 }
 
