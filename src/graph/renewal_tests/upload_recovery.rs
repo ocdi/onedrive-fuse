@@ -111,9 +111,10 @@ fn vanished_session_after_lost_final_response_rechecks_destination_on_restart() 
         Committed,
         Expired,
         CompetingEdit,
+        Replaced,
     }
     use Outcome::*;
-    for outcome in [Committed, Expired, CompetingEdit] {
+    for outcome in [Committed, Expired, CompetingEdit, Replaced] {
         let (server, graph, row) = upload_fixture()?;
         let tmp = tempfile::tempdir()?;
         let state = tmp.path().join("state");
@@ -137,6 +138,11 @@ fn vanished_session_after_lost_final_response_rechecks_destination_on_restart() 
                     version = committed(&row, &remote);
                 }
                 Expired => {}
+                Replaced => {
+                    // Same name, size and eTag: only the item ID changed.
+                    remote = b"new".to_vec();
+                    version["id"] = json!("replacement");
+                }
                 CompetingEdit => {
                     remote = b"another writer".to_vec();
                     version = committed(&row, &remote);
@@ -172,10 +178,10 @@ fn vanished_session_after_lost_final_response_rechecks_destination_on_restart() 
             }
             Ok(())
         })?;
-        if matches!(outcome, CompetingEdit) {
-            assert_eq!(remote, b"another writer");
-        } else {
-            assert_eq!(remote, bytes);
+        match outcome {
+            CompetingEdit => assert_eq!(remote, b"another writer"),
+            Replaced => assert_eq!(remote, b"new"),
+            _ => assert_eq!(remote, bytes),
         }
         if !matches!(outcome, Expired) {
             assert_eq!(
