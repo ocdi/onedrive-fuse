@@ -37,13 +37,41 @@ pub(super) fn check_upload(file: &mut File, size: u64, row: &Value) -> Result<()
 }
 
 pub(super) fn copy_checked(
+    source: impl Read,
+    dest: impl Write,
+    size: u64,
+    row: &Value,
+    advance: impl FnMut(u64),
+) -> Result<()> {
+    copy_with_hashes(source, dest, size, hashes(row), advance)
+}
+
+impl crate::drive::FileHashes {
+    pub(super) fn from_graph(row: &Value) -> Self {
+        let (sha, xor) = hashes(row);
+        Self {
+            sha1: sha.map(str::to_owned),
+            quick_xor: xor.map(str::to_owned),
+        }
+    }
+
+    pub(crate) fn verify(&self, file: &mut File, size: u64) -> Result<bool> {
+        let expected = (self.sha1.as_deref(), self.quick_xor.as_deref());
+        if expected == (None, None) {
+            return Ok(false);
+        }
+        copy_with_hashes(file, io::sink(), size, expected, |_| {})?;
+        Ok(true)
+    }
+}
+
+fn copy_with_hashes(
     mut source: impl Read,
     mut dest: impl Write,
     size: u64,
-    row: &Value,
+    (sha, xor): (Option<&str>, Option<&str>),
     mut advance: impl FnMut(u64),
 ) -> Result<()> {
-    let (sha, xor) = hashes(row);
     let mut sha1 = sha.map(|_| Sha1::new());
     let mut quick = xor.map(|_| QuickXorHash::new());
     let mut remaining = size;

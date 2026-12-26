@@ -31,6 +31,8 @@ have both a full copy and preview ranges. Other labels are [write journal
 states](recovery.md). This is a local inventory, not a freshness check.
 It skips online-only entries and does not download files or change eviction
 priority. Use `cache stats` for pins and separate local-only directories.
+To compare cached copies with OneDrive, run
+[`onedrive-fuse verify /Documents`](recovery.md#verify-a-file-or-folder).
 
 For a whole-cache cleanup, **unmount first**, then run:
 

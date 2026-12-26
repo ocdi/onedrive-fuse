@@ -16,6 +16,56 @@ upload can block further writes. Some applications ignore errors on close.
    named profile, use e.g. `onedrive-fuse --profile work status` and include
    `--profile work` on every command. Repeat any custom `--state` option.
 
+## Verify a file or folder
+
+```sh
+onedrive-fuse verify /Documents
+onedrive-fuse --profile work verify /Documents/report.pdf --details
+```
+
+Use the same profile, drive and folder as the last mount. The path is
+relative to that folder. The command works mounted or unmounted and needs
+an online connection. It requests read access, can reuse a saved sign-in,
+and keeps renewed tokens in memory. It does not sync, rescue, repair,
+download file contents or change cache eviction priority.
+SQLite can update shared-memory reader marks while a mount is running.
+If the mount overrode the profile mode, use `--remember --credential-slot write`
+for a saved `--write` login or `--remember --credential-slot read` for `--read-only`.
+Use `--verbose` for diagnostics on stderr; verification rejects `--log-file`.
+
+Folders are recursive. Start small: `verify /` lists the entire selected
+tree, one folder at a time, and can read every complete cached file from
+disk. The report shows counts and paths needing attention; `--details`
+includes the other paths too. Treat the output as private.
+Long scans print counts to standard error. If a stopped cache still has
+a SQLite write-ahead log, verification reads the index and log through a
+private temporary copy under `/var/tmp`, ignoring `TMPDIR` to avoid
+syncing the index. Allow space there for those two files. Ctrl+C
+and normal termination wait for cleanup; a forced kill or system crash can
+leave that private copy behind.
+
+| Result | Meaning and next step |
+| --- | --- |
+| Content verified | The cached copy matches the listed ID, version, size and supported checksums. |
+| Metadata only | ID, version and size match. No supported checksum was listed, so same-size corruption could go undetected. This includes the local test backend. |
+| Online only / Ranges only | No full cached copy was checked. Preview ranges are never certified as complete. Pin the file if you need it offline. |
+| Missing pinned copy / Incomplete pin | Check the sync queue and retry **Always keep on this device**. |
+| Pending edits / Conflicts / Journal | Check `status` and the [journal guide](#read-the-journal). Unsynced edits are never treated as clean copies. |
+| Version changed / Not listed online | Check OneDrive for a rename, replacement, deletion or change in access. Absence from a listing does not prove deletion. |
+| Copy unavailable / Size/checksum mismatch | Keep the cache and protect any edits. Check local storage and compare a separate copy from OneDrive before replacing anything. |
+
+The command exits nonzero for attention items or an incomplete scan. An
+exit status of zero can include metadata-only, online-only and range entries.
+Pending deletions require attention. Cancelled deletion notices remain in
+`status` for up to 24 hours and do not affect verification.
+This checks ordinary files on the selected drive; it skips incoming shortcuts,
+local-only contents and separate shared working copies. It does not cover
+unsaved application buffers. Online listings reflect each request's time,
+not an atomic snapshot. For previews, verification compares the set of
+file versions only. Adding or evicting ranges of the same version can go
+undetected. If verification reports a cache change or a listing fails,
+retry after activity settles or the service's requested wait.
+
 ## Transfer verification
 
 For full downloads and uploads, the client checks the byte count and compares

@@ -68,7 +68,7 @@ impl DeviceCode {
                 eprintln!("{}", self.message);
                 Ok(())
             }
-            SignIn::Unattended => unreachable!(),
+            SignIn::Unattended | SignIn::Verify { .. } => unreachable!(),
         }
     }
 }
@@ -77,6 +77,11 @@ impl DeviceCode {
 /// authorization URL. Credentials, callback codes and tokens stay here.
 #[derive(Clone, Copy)]
 pub enum SignIn {
+    /// Use the configured credential slot, but read scopes and memory-only renewal.
+    Verify {
+        writable_profile: bool,
+        interactive: bool,
+    },
     Unattended,
     Terminal,
     Desktop {
@@ -319,8 +324,8 @@ impl Auth {
         client_id: String,
         tenant: &str,
         write: bool,
-        scope: &'static str,
-        state: Option<&Path>,
+        target: &Target<'_>,
+        open: impl FnOnce(bool) -> Result<Option<Credential>>,
         sign_in: SignIn,
     ) -> Result<Self> {
         let client_id = application_id(&client_id)?;
@@ -331,13 +336,24 @@ impl Auth {
         };
         event!("auth audience={audience} writable={write}");
         let desktop = matches!(sign_in, SignIn::Desktop { .. });
-        let credential = state
-            .map(|s| Credential::new(s, write))
-            .transpose()
-            .context(Issue::Keyring)?;
+        let verify = matches!(sign_in, SignIn::Verify { .. });
+        let (slot, sign_in) = match sign_in {
+            SignIn::Verify {
+                writable_profile,
+                interactive,
+            } => {
+                ensure!(!write, "Verification requires read-only access");
+                (writable_profile, SignIn::from(interactive))
+            }
+            _ => (write, sign_in),
+        };
+        let scope = target.scope(write);
+        let credential = open(slot).context(Issue::Keyring)?;
         let tokens = if let Some(store) = &credential
             && let Some(refresh) = store.load(&client_id, &saved_authority).context(Issue::Keyring).map_err(|e| {
-                if desktop {
+                if verify {
+                    anyhow::anyhow!("Cannot use this saved sign-in. Check the keyring, profile, app and tenant, or retry verification with --no-remember in a terminal.").context(Issue::Keyring)
+                } else if desktop {
                     e.context("Check the desktop keyring or clear Remember sign-in to use this session only.")
                 } else {
                     e
@@ -348,6 +364,7 @@ impl Auth {
             event!("auth using saved sign-in");
             Self::refresh(http, &client_id, &saved_authority, scope, refresh)
                 .context(match sign_in {
+                    _ if verify => "Saved sign-in could not be refreshed. Check the selected profile and account, or retry verification with --no-remember in a terminal.",
                     SignIn::Desktop { .. } => "Saved sign-in could not be refreshed. Under Sign-in options, select Sign in again.",
                     _ => "Saved sign-in could not be refreshed. If expired, run logout for this profile and sign in again.",
                 })?
@@ -362,6 +379,7 @@ impl Auth {
                 saved_authority.clone()
             };
             match sign_in {
+                SignIn::Unattended if verify => return Err(anyhow::anyhow!("No saved sign-in for verification. Check the selected profile and account, or retry with --no-remember in a terminal.").context(Issue::SignIn)),
                 SignIn::Unattended => return Err(anyhow::anyhow!("No remembered sign-in for this profile and access mode. Stop the service and run service install in a terminal.").context(Issue::SignIn)),
                 SignIn::Desktop { browser: Some(open), .. } => browser::login(http, &authority, &client_id, scope, open)?,
                 _ => Self::device_login(http, &authority, &client_id, scope, sign_in)?,
@@ -371,7 +389,8 @@ impl Auth {
             health: Arc::default(),
             client_id,
             authority: saved_authority,
-            credential,
+            // Verification never saves a token. Setup persists only after Finish.
+            credential: if verify || desktop { None } else { credential },
             scope,
             tokens,
             issued: boottime(),
@@ -421,7 +440,7 @@ impl Auth {
         scope: &str,
         refresh: String,
     ) -> Result<Tokens> {
-        let response = http
+        let request = http
             .post(format!("{authority}/token"))
             .timeout(Duration::from_secs(30))
             .form(&[
@@ -429,7 +448,10 @@ impl Auth {
                 ("grant_type", "refresh_token"),
                 ("refresh_token", refresh.as_str()),
                 ("scope", scope),
-            ])
+            ]);
+        #[cfg(test)]
+        let request = renewal_tests::route(request)?;
+        let response = request
             .send()
             .inspect_err(|_| activity::network(false))
             .context(Issue::Temporary)?;
@@ -936,27 +958,33 @@ impl Graph {
     ) -> Result<Self> {
         validate_settings(&client_id, tenant, folder)?;
         target.validate(tenant)?;
+        let sign_in = interactive.into();
+        // Verification only reads metadata. Avoid the long file-transfer
+        // timeout on each attempt when a listing stalls.
+        let timeout = if matches!(sign_in, SignIn::Verify { .. }) {
+            30
+        } else {
+            600
+        };
         let http = Client::builder()
             .https_only(true)
             .redirect(Policy::none())
             .connect_timeout(Duration::from_secs(15))
-            .timeout(Duration::from_secs(600))
+            .timeout(Duration::from_secs(timeout))
             .build()?;
-        let sign_in = interactive.into();
-        let mut auth = Auth::login(
+        let auth = Auth::login(
             &http,
             client_id,
             tenant,
             write,
-            target.scope(write),
-            remember_in,
+            &target,
+            |slot| {
+                remember_in
+                    .map(|state| Credential::new(state, slot))
+                    .transpose()
+            },
             sign_in,
         )?;
-        // The wizard can stay open across a token refresh. Do not persist
-        // anything until Finish and successful binding to this profile.
-        if matches!(sign_in, SignIn::Desktop { .. }) {
-            auth.credential = None;
-        }
         let sessions = Sessions::open(remember_in.filter(|_| write && auth.credential.is_some()))
             .context(Issue::Keyring)?;
         let mut graph = Self {
@@ -1266,6 +1294,35 @@ fn confirmed_tree(row: &Value, drive: &str, path: &str, expected: &Version) -> R
     Ok(())
 }
 
+impl Graph {
+    fn list_observed(
+        &self,
+        path: &str,
+        observe: impl FnMut(&str, &Value),
+    ) -> Result<(Listing, crate::drive::Shortcuts)> {
+        let preference = shared::listing_preference(&self.root, path, &self.drive_id);
+        let entries = shared::inspect_children(
+            &self.root,
+            path,
+            &self.drive_id,
+            true,
+            |url| {
+                let mut request = self.request(Method::GET, url)?;
+                if let Some(value) = preference {
+                    request = request.header("Prefer", value);
+                }
+                Ok(self
+                    .send("list_children", request)?
+                    .json()
+                    .map_err(reqwest::Error::without_url)?)
+            },
+            observe,
+        )?;
+        self.move_parents.listed(path);
+        Ok(entries)
+    }
+}
+
 impl Drive for Graph {
     fn sharing(&self) -> Option<bool> {
         self.owner.is_none().then_some(self.work_drive)
@@ -1497,19 +1554,28 @@ impl Drive for Graph {
     }
 
     fn list_with_shortcuts(&self, path: &str) -> Result<(Listing, crate::drive::Shortcuts)> {
-        let preference = shared::listing_preference(&self.root, path, &self.drive_id);
-        let entries = shared::children(&self.root, path, &self.drive_id, true, |url| {
-            let mut request = self.request(Method::GET, url)?;
-            if let Some(value) = preference {
-                request = request.header("Prefer", value);
-            }
-            Ok(self
-                .send("list_children", request)?
-                .json()
-                .map_err(reqwest::Error::without_url)?)
+        self.list_observed(path, |_, _| {})
+    }
+
+    fn verification_listing(&self, path: &str) -> Result<crate::drive::VerificationListing> {
+        let mut hashes = std::collections::BTreeMap::new();
+        let mut duplicate = false;
+        let (items, shortcuts) = self.list_observed(path, |name, row| {
+            // Include folder and alias names so a changing page cannot
+            // silently replace an earlier entry or hide its descendants.
+            duplicate |= hashes
+                .insert(name.to_owned(), crate::drive::FileHashes::from_graph(row))
+                .is_some();
         })?;
-        self.move_parents.listed(path);
-        Ok(entries)
+        ensure!(
+            !duplicate,
+            "Incomplete verification: inconsistent folder listing. Retry."
+        );
+        Ok(crate::drive::VerificationListing {
+            items,
+            shortcuts,
+            hashes,
+        })
     }
 
     fn verify_shortcut(&self, path: &str, link: &crate::drive::Shortcut) -> Result<()> {

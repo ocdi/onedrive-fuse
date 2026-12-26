@@ -230,7 +230,18 @@ pub(super) fn children(
     path: &str,
     drive: &str,
     aliases: bool,
+    get: impl FnMut(&str) -> Result<Value>,
+) -> Result<(Listing, Shortcuts)> {
+    inspect_children(root, path, drive, aliases, get, |_, _| {})
+}
+
+pub(super) fn inspect_children(
+    root: &str,
+    path: &str,
+    drive: &str,
+    aliases: bool,
     mut get: impl FnMut(&str) -> Result<Value>,
+    mut observe: impl FnMut(&str, &Value),
 ) -> Result<(Listing, Shortcuts)> {
     let default_page = endpoint(
         root,
@@ -263,6 +274,7 @@ pub(super) fn children(
             if !valid_name(name) || !row["deleted"].is_null() {
                 continue;
             }
+            observe(name, row);
             if !row["remoteItem"].is_null() {
                 // Do not follow another reference within a target, even to
                 // a third drive. This also cuts all shortcut cycles.

@@ -13,7 +13,7 @@ use onedrive_fuse::{
     cache::Cache,
     drive::{Drive, Local},
     fs::Mount,
-    graph::{Graph, Target},
+    graph::{Graph, SignIn, Target},
 };
 use settings::{Mode, Settings};
 use std::path::{Path, PathBuf};
@@ -117,6 +117,19 @@ enum Command {
     /// Inspect and manage permissions on a mounted profile.
     #[command(subcommand)]
     Share(share::Command),
+    /// Check cached files against online metadata and checksums without syncing.
+    Verify {
+        /// Mount-relative file or folder. Folders are checked recursively.
+        path: String,
+        /// Include matching, partial and online-only files in the output.
+        #[arg(long)]
+        details: bool,
+        /// Select a saved login with --remember. Verification always requests read access.
+        #[arg(long, value_parser = ["read", "write"])]
+        credential_slot: Option<String>,
+        #[command(flatten)]
+        source: Source,
+    },
     /// Reconcile queued folders and moves, and retry saved files (unmount first).
     Sync(Source),
     /// Drop a pending move and refresh both locations on next mount. Does not undo a server move.
@@ -234,6 +247,19 @@ impl Source {
         mount: Option<&Path>,
         write: bool,
     ) -> Result<Box<dyn Drive>> {
+        let prompt = SignIn::from(!self.non_interactive);
+        self.connect_with(settings, state, mount, write, prompt, None)
+    }
+
+    fn connect_with(
+        self,
+        settings: &Settings,
+        state: &Path,
+        mount: Option<&Path>,
+        write: bool,
+        prompt: SignIn,
+        expected_drive: Option<&str>,
+    ) -> Result<Box<dyn Drive>> {
         let folder = self.folder.as_deref().unwrap_or(&settings.folder);
         if let Some(local) = self.local.as_ref().or(settings.local.as_ref()) {
             ensure!(
@@ -252,7 +278,7 @@ impl Source {
             Ok(Box::new(Local(root)))
         } else {
             let id = self.drive_id.as_deref().or(settings.drive_id.as_deref());
-            Ok(Box::new(Graph::login_target(
+            let mut graph = Graph::login_target(
                 self.client_id
                     .or_else(|| settings.client_id.clone())
                     .context("Run setup or set ONEDRIVE_CLIENT_ID or --client-id")?,
@@ -265,11 +291,23 @@ impl Source {
                     },
                     Target::Library,
                 ),
-                folder,
+                if expected_drive.is_some() {
+                    "/"
+                } else {
+                    folder
+                },
                 write,
                 ((self.remember || settings.remember) && !self.no_remember).then_some(state),
-                !self.non_interactive,
-            )?))
+                prompt,
+            )?;
+            if let Some(expected) = expected_drive {
+                ensure!(
+                    graph.drive_identity() == expected,
+                    "Use the same account and drive as the last mount"
+                );
+                graph.select_folder(folder)?;
+            }
+            Ok(Box::new(graph))
         }
     }
 }
@@ -314,6 +352,7 @@ fn main() -> Result<()> {
     // Explicit local test mounts must never inherit a real profile's write access.
     let mut settings = match &cli.command {
         Command::Mount { source, .. }
+        | Command::Verify { source, .. }
         | Command::Sync(source)
         | Command::Cache(CacheCommand::Pin { source, .. })
             if source.local.is_some() =>
@@ -365,6 +404,10 @@ fn main() -> Result<()> {
         return Ok(());
     }
     let use_log = matches!(cli.command, Command::Mount { .. } | Command::Sync(_));
+    ensure!(
+        !matches!(cli.command, Command::Verify { .. }) || cli.log_file.is_none(),
+        "Verification does not accept --log-file. Use --verbose for diagnostics on stderr."
+    );
     onedrive_fuse::logging::init(
         cli.verbose || (use_log && settings.verbose),
         cli.log_file
@@ -372,6 +415,35 @@ fn main() -> Result<()> {
             .or(settings.log_file.as_deref().filter(|_| use_log)),
     )?;
     let state = state_path(cli.state.or_else(|| settings.state.clone()), profile)?;
+    if let Command::Verify {
+        path,
+        details,
+        credential_slot,
+        source,
+    } = cli.command
+    {
+        ensure!(
+            credential_slot.is_none()
+                || ((source.remember || settings.remember) && !source.no_remember),
+            "Using --credential-slot requires --remember or a profile with saved sign-in enabled."
+        );
+        let state = state
+            .canonicalize()
+            .context("No state for this profile. Mount it first.")?;
+        let prompt = SignIn::Verify {
+            writable_profile: credential_slot
+                .as_deref()
+                .map_or(settings.mode != Mode::ReadOnly, |slot| slot == "write"),
+            interactive: !source.non_interactive,
+        };
+        Cache::verification_signals()?;
+        let report = Cache::verify(&state, &path, details, |expected| {
+            source.connect_with(&settings, &state, None, false, prompt, Some(expected))
+        })?;
+        print!("{}", report.text);
+        ensure!(!report.attention, "Verification needs attention.");
+        return Ok(());
+    }
     if let Command::Share(command) = cli.command {
         return command.run(&state, settings.mountpoint.as_deref());
     }
@@ -446,7 +518,7 @@ fn main() -> Result<()> {
         Command::Status { .. } | Command::Cache(CacheCommand::Stats)
     ) {
         // Migrate old databases and recover interrupted edits if unmounted.
-        if let Err(e) = Cache::open(&state, limit)
+        if let Err(e) = Cache::try_open_for_diagnostics(&state, limit)
             && e.downcast_ref::<std::fs::TryLockError>().is_none()
         {
             return Err(e);
@@ -531,7 +603,7 @@ fn main() -> Result<()> {
         | Command::Status { .. }
         | Command::Service(_)
         | Command::Cache(CacheCommand::Stats | CacheCommand::List { .. }) => unreachable!(),
-        Command::Resolve { .. } | Command::Share(_) => unreachable!(),
+        Command::Resolve { .. } | Command::Share(_) | Command::Verify { .. } => unreachable!(),
         Command::CancelMove { path } => cache.cancel_move(&path)?,
         Command::Rescue { path, destination } => {
             cache.rescue(&path, &destination)?;

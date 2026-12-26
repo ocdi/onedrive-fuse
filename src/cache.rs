@@ -14,6 +14,8 @@ use tempfile::{NamedTempFile, TempPath};
 
 mod inventory;
 mod space;
+mod verify;
+pub use verify::VerificationReport;
 
 const BLOCK: u64 = 256 * 1024;
 const SMALL_FILE: u64 = 2 * BLOCK;
@@ -132,7 +134,6 @@ impl Entry {
 /// One caller per path at a time (enforced by the inode lock). The DB lock
 /// serializes pinning against eviction, and never spans a network request.
 pub struct Cache {
-    _lock: File,
     pub(crate) pin_progress: Mutex<Option<activity::PinProgress>>,
     pub(crate) downloads: std::sync::Arc<crate::badges::Downloads>,
     pub(crate) pin_publish: Mutex<()>,
@@ -141,6 +142,20 @@ pub struct Cache {
     pub(crate) lookup: Mutex<Connection>,
     pub(crate) blobs: PathBuf,
     limit: u64,
+    // Fields drop in declaration order. Keep exclusive ownership through
+    // both SQLite closes and any final WAL checkpoint.
+    _lock: File,
+    lifecycle: File,
+}
+
+impl Drop for Cache {
+    fn drop(&mut self) {
+        // Wait only for active verification snapshots, never network or hashing.
+        // The directory descriptor closes after both SQLite connections.
+        if self.lifecycle.lock().is_err() {
+            event!("cache shutdown lock failed");
+        }
+    }
 }
 
 fn now() -> i64 {
@@ -152,6 +167,14 @@ fn now() -> i64 {
 
 impl Cache {
     pub fn open(root: &Path, limit: u64) -> Result<Self> {
+        Self::open_inner(root, limit, true)
+    }
+
+    pub fn try_open_for_diagnostics(root: &Path, limit: u64) -> Result<Self> {
+        Self::open_inner(root, limit, false)
+    }
+
+    fn open_inner(root: &Path, limit: u64, wait: bool) -> Result<Self> {
         fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
@@ -165,6 +188,16 @@ impl Cache {
             .create(true)
             .append(true)
             .open(root.join("lock"))?;
+        let lifecycle = File::open(root)?;
+        if wait {
+            lifecycle.lock()?;
+        } else {
+            lifecycle.try_lock().inspect_err(|err| {
+                if matches!(err, std::fs::TryLockError::WouldBlock) {
+                    eprintln!("Cache startup, shutdown or verification in progress. Recovery skipped; editing entries may be interrupted saves. Check again when activity settles.");
+                }
+            })?;
+        }
         lock.try_lock().context("State directory already in use")?;
         let blobs = root.join("files");
         fs::create_dir_all(&blobs)?;
@@ -233,17 +266,17 @@ impl Cache {
         if !db.column_exists(None, "ranges", "total")? {
             db.execute("ALTER TABLE ranges ADD COLUMN total INTEGER", [])?;
         }
+        let lookup = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        lifecycle.unlock()?;
         Ok(Self {
             _lock: lock,
+            lifecycle,
             pin_progress: Mutex::default(),
             downloads: Default::default(),
             pin_publish: Mutex::default(),
             scope: Default::default(),
             db: Mutex::new(db),
-            lookup: Mutex::new(Connection::open_with_flags(
-                path,
-                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-            )?),
+            lookup: Mutex::new(lookup),
             blobs,
             limit,
         })

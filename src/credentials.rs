@@ -70,6 +70,20 @@ impl Sessions {
 }
 
 impl Credential {
+    #[cfg(test)]
+    pub(crate) fn malformed_mock() -> Self {
+        let store = Self::mock();
+        store.0.set_secret(b"invalid").unwrap();
+        store
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mock() -> Self {
+        Self(Entry::new_with_credential(Box::new(
+            keyring::mock::MockCredential::default(),
+        )))
+    }
+
     pub fn new(state: &Path, write: bool) -> Result<Self> {
         let state = state
             .to_str()

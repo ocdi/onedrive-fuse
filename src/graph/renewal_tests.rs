@@ -180,6 +180,286 @@ fn upload_fixture() -> Result<(TcpListener, Graph, Value)> {
 }
 
 #[test]
+fn verify_uses_listing_hashes_without_downloading_or_repairing() -> Result<()> {
+    use crate::cache::Cache;
+    let (server, graph, mut row) = upload_fixture()?;
+    let addr = server.local_addr()?;
+    let tmp = tempfile::tempdir()?;
+    let state = tmp.path().join("state");
+    let cache = Cache::open(&state, 0)?;
+    cache.bind(&graph)?;
+    row["parentReference"] = json!({"driveId":"test"});
+    row["file"]["hashes"]["sha1Hash"] = json!("a9993e364706816aba3e25717850c26c9cd0d89d");
+    let mut children = Vec::new();
+    for (name, bytes) in [("good", b"abc"), ("damaged", b"abd"), ("metadata", b"abc")] {
+        let path = format!("/{name}");
+        row["name"] = json!(name);
+        row["id"] = json!(name);
+        if name == "metadata" {
+            row["file"] = json!({});
+        }
+        let entry = item(&row)?;
+        cache
+            .acquire(&graph, &path, Some(&entry), true, true)?
+            .write_all(bytes)?;
+        cache.commit_upload(&path, &entry)?;
+        children.push(row.clone());
+    }
+    std::thread::scope(|s| -> Result<()> {
+        let worker = s.spawn(move || {
+            LOOPBACK.set(Some(addr));
+            Cache::verify(&state, "/", true, |_| Ok(Box::new(graph)))
+        });
+        let list = receive(&server, "GET /v1.0/drives/test/root/children", Some("old"))?;
+        reply(list, 200, &json!({"value":children}).to_string())?;
+        let report = worker.join().unwrap()?;
+        assert!(report.attention);
+        for line in [
+            "Content verified\t\"/good\"",
+            "Size/checksum mismatch\t\"/damaged\"",
+            "Metadata only\t\"/metadata\"",
+        ] {
+            assert!(report.text.contains(line), "{}", report.text);
+        }
+        server.set_nonblocking(true)?;
+        assert_eq!(
+            server.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn verify_missing_login_preserves_saved_sessions_in_recovery_advice() -> Result<()> {
+    let (_, http, _) = setup()?;
+    let other = Credential::mock();
+    other.store("other", "other", "token")?;
+    for credential in [Credential::mock(), Credential::malformed_mock(), other] {
+        let error = Auth::login(
+            &http,
+            "00000000-0000-0000-0000-000000000001".into(),
+            "common",
+            false,
+            &Target::OneDrive,
+            |_| Ok(Some(credential)),
+            SignIn::Verify {
+                writable_profile: true,
+                interactive: false,
+            },
+        )
+        .err()
+        .context("Expected missing login")?;
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("--no-remember")
+                && !message.contains("logout")
+                && !message.contains("service install")
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn verify_reuses_profile_slot_with_read_scopes_and_no_saved_renewals() -> Result<()> {
+    for writable_profile in [false, true] {
+        let (server, http, _) = setup()?;
+        let addr = server.local_addr()?;
+        let app = "00000000-0000-0000-0000-000000000001";
+        let store = Credential::mock();
+        store.store(app, &authority("common")?, "original")?;
+        std::thread::scope(|s| -> Result<()> {
+            let worker = s.spawn(|| -> Result<()> {
+                LOOPBACK.set(Some(addr));
+                let mut auth = Auth::login(
+                    &http,
+                    app.into(),
+                    "common",
+                    false,
+                    &Target::OneDrive,
+                    |slot| {
+                        assert_eq!(slot, writable_profile);
+                        Ok(Some(store))
+                    },
+                    SignIn::Verify {
+                        writable_profile,
+                        interactive: false,
+                    },
+                )?;
+                assert!(auth.credential.is_none());
+                auth.save()?;
+                let _ = auth.authorize(&http, http.get(GRAPH), Some(auth.issued))?;
+                assert!(auth.credential.is_none());
+                Ok(())
+            });
+            for token in ["original", "rotated"] {
+                let (stream, _, data) =
+                    read_request(&server, "POST /common/oauth2/v2.0/token", None)?;
+                let form: std::collections::HashMap<_, _> =
+                    url::form_urlencoded::parse(&data).collect();
+                assert_eq!(form["refresh_token"], token);
+                assert_eq!(form["scope"], "Files.Read offline_access");
+                reply(stream, 200, RENEWED)?;
+            }
+            worker.join().unwrap()
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn verify_rejects_folder_becoming_shortcut_or_file_between_pages() -> Result<()> {
+    for shortcut in [true, false] {
+        let (server, graph, mut folder) = upload_fixture()?;
+        let addr = server.local_addr()?;
+        let tmp = tempfile::tempdir()?;
+        let state = tmp.path().join("state");
+        let cache = crate::cache::Cache::open(&state, 0)?;
+        cache.bind(&graph)?;
+        folder["name"] = json!("docs");
+        folder["file"] = Value::Null;
+        folder["folder"] = json!({});
+        folder["parentReference"] = json!({"driveId":"test"});
+        let alias = json!({"name":"docs","id":"alias","remoteItem":{"id":"b",
+        "parentReference":{"driveId":"owner"},"folder":{}}});
+        let mut replacement = folder.clone();
+        replacement["folder"] = Value::Null;
+        replacement["file"] = json!({});
+        replacement["id"] = json!("other");
+        let second = if shortcut { alias } else { replacement };
+        std::thread::scope(|s| -> Result<()> {
+            let worker = s.spawn(move || {
+                LOOPBACK.set(Some(addr));
+                crate::cache::Cache::verify(&state, "/", false, |_| Ok(Box::new(graph)))
+            });
+            let list = receive(&server, "GET /v1.0/drives/test/root/children", Some("old"))?;
+            reply(
+                list,
+                200,
+                &json!({"value":[folder],"@odata.nextLink":format!("{GRAPH}/page2")}).to_string(),
+            )?;
+            reply(
+                receive(&server, "GET /v1.0/page2", Some("old"))?,
+                200,
+                &json!({"value":[second]}).to_string(),
+            )?;
+            let err = worker
+                .join()
+                .unwrap()
+                .err()
+                .context("Expected inconsistent listing")?;
+            assert!(format!("{err:#}").contains("inconsistent folder listing"));
+            server.set_nonblocking(true)?;
+            assert_eq!(
+                server.accept().unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn shortcut_never_hides_an_ordinary_edit_or_pin() -> Result<()> {
+    for target in ["/", "/docs", "/docs/notes"] {
+        let (server, graph, _) = upload_fixture()?;
+        let addr = server.local_addr()?;
+        let tmp = tempfile::tempdir()?;
+        let state = tmp.path().join("state");
+        let cache = crate::cache::Cache::open(&state, 0)?;
+        cache.bind(&graph)?;
+        cache
+            .acquire(&graph, "/docs/notes", None, true, true)?
+            .write_all(b"saved")?;
+        cache
+            .db
+            .lock()
+            .execute("INSERT INTO pins VALUES('/docs',1)", [])?;
+        let alias = json!({"name":"docs","id":"alias","remoteItem":{"id":"b",
+        "parentReference":{"driveId":"owner"},"folder":{}}});
+        std::thread::scope(|s| -> Result<()> {
+            let worker = s.spawn(move || {
+                LOOPBACK.set(Some(addr));
+                crate::cache::Cache::verify(&state, target, false, |_| Ok(Box::new(graph)))
+            });
+            let list = receive(&server, "GET /v1.0/drives/test/root/children", Some("old"))?;
+            reply(list, 200, &json!({"value":[alias]}).to_string())?;
+            let report = worker.join().unwrap()?;
+            assert!(report.attention);
+            assert!(report.text.contains("Pending edits\t\"/docs/notes\""));
+            assert!(report.text.contains("Pin not listed online\t\"/docs\""));
+            if target != "/" {
+                assert!(
+                    report
+                        .text
+                        .contains("incoming shortcuts cannot be verified")
+                );
+            }
+            assert_eq!(cache.pending()?.len(), 1);
+            server.set_nonblocking(true)?;
+            assert_eq!(
+                server.accept().unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn verify_stops_on_denial_or_long_throttle_without_reporting_absence() -> Result<()> {
+    for status in [403, 429] {
+        let (server, graph, mut folder) = upload_fixture()?;
+        let addr = server.local_addr()?;
+        let tmp = tempfile::tempdir()?;
+        let state = tmp.path().join("state");
+        let cache = crate::cache::Cache::open(&state, 0)?;
+        cache.bind(&graph)?;
+        std::thread::scope(|s| -> Result<()> {
+            let worker = s.spawn(move || {
+                LOOPBACK.set(Some(addr));
+                crate::cache::Cache::verify(&state, "/", false, |_| Ok(Box::new(graph)))
+            });
+            let root = receive(&server, "GET /v1.0/drives/test/root/children", Some("old"))?;
+            folder["name"] = json!("nested");
+            folder["file"] = Value::Null;
+            folder["folder"] = json!({});
+            folder["parentReference"] = json!({"driveId":"test"});
+            reply(root, 200, &json!({"value":[folder]}).to_string())?;
+            let mut list = receive(
+                &server,
+                "GET /v1.0/drives/test/root:/nested:/children",
+                Some("old"),
+            )?;
+            write!(
+                list,
+                "HTTP/1.1 {status} Test\r\nRetry-After: 120\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )?;
+            drop(list);
+            let err = worker
+                .join()
+                .unwrap()
+                .err()
+                .context("Unexpected successful report")?;
+            assert!(err.to_string().contains("Incomplete verification"));
+            assert!(err.to_string().contains("\"/nested\""));
+            if status == 429 {
+                assert!(err.to_string().contains("120 seconds"));
+            }
+            server.set_nonblocking(true)?;
+            assert_eq!(
+                server.accept().unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
 fn delta_retries_short_throttles_before_returning_to_scheduler() -> Result<()> {
     let (server, http, _) = setup()?;
     let url = format!("http://{}/delta", server.local_addr()?);
