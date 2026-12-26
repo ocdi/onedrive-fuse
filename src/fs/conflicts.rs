@@ -376,7 +376,6 @@ impl Review {
         };
         // The backend verifies the path and version after transferring the
         // bytes. Stage and sync the entire file without holding FUSE locks.
-        cache.download_capacity(item.size)?;
         let previous = cache.snapshot(dir)?;
         let staged = cache.stage(&*self.drive, path, Some(&item), false)?;
         {

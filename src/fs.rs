@@ -17,6 +17,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 pub(crate) mod actions;
 mod browse;
+#[cfg(test)]
+mod capacity_tests;
 mod conflicts;
 mod reads;
 pub(crate) mod shared;
@@ -815,6 +817,9 @@ impl Mount {
         }
         let mut guard = n.live.lock();
         let native = self.local.path(&n.path)?;
+        if create || truncate {
+            self.cache.reserve_save(4096)?;
+        }
         if write && native.is_none() && self.cache.move_view(&n.path)?.is_some() {
             bail!(error(libc::EBUSY));
         }
@@ -888,7 +893,7 @@ impl Mount {
             });
         }
         let live = guard.as_mut().unwrap();
-        if truncate && let Err(e) = self.modify(n, live, true, |f| f.set_len(0)) {
+        if truncate && let Err(e) = self.modify(n, live, true, 0, |f| f.set_len(0)) {
             if live.refs == 0 {
                 *guard = None;
                 if native.is_none() {
@@ -907,6 +912,7 @@ impl Mount {
         n: &Node,
         live: &mut Live,
         truncate: bool,
+        bytes: u64,
         op: impl FnOnce(&File) -> io::Result<()>,
     ) -> Result<()> {
         self.writable()?;
@@ -915,6 +921,20 @@ impl Mount {
         }
         let Contents::Complete(file) = &mut live.contents else {
             bail!(error(libc::EBADF));
+        };
+        // Reject before changing a clean copy. If a later chunk fails,
+        // flush/release must never publish a prefix as a successful save.
+        let _reservation = match self.cache.reserve_save(bytes) {
+            Ok(guard) => guard,
+            Err(err) => {
+                if live.dirty && !live.native {
+                    live.failed = true;
+                    if live.working.is_none() {
+                        self.cache.interrupt(&n.path)?;
+                    }
+                }
+                return Err(err);
+            }
         };
         if live.native {
             op(file)?;
@@ -1479,7 +1499,7 @@ impl Mount {
             let _writer = n.writer.lock();
             let mut guard = n.live.lock();
             let live = guard.as_mut().ok_or_else(|| error(libc::EBADF))?;
-            self.modify(n, live, size == 0, |f| f.set_len(size))
+            self.modify(n, live, size == 0, 0, |f| f.set_len(size))
         };
         if fh.is_none() {
             self.finish(n, WRITER, true)?;
@@ -1524,7 +1544,7 @@ impl Filesystem for Mount {
         let result = (|| -> Result<_> {
             let local = crate::drive::space(&self.cache.blobs)?;
             let (total, remaining) = self.drive.quota()?.unwrap_or(local);
-            Ok((total, remaining.min(total), local.1))
+            Ok((total, remaining.min(total), self.cache.writable_bytes()?))
         })();
         match result {
             Ok((total, free, local)) => reply.statfs(
@@ -2149,7 +2169,7 @@ impl Filesystem for Mount {
         if let Some(shared) = &self.shared
             && shared::virtual_ino(ino)
         {
-            return match shared.write(ino, fh, offset, data) {
+            return match shared.write(self, ino, fh, offset, data) {
                 Ok(()) => reply.written(data.len() as u32),
                 Err(e) => reply.error(errno(e)),
             };
@@ -2162,7 +2182,9 @@ impl Filesystem for Mount {
             let _writer = n.writer.lock();
             let mut guard = n.live.lock();
             let live = guard.as_mut().ok_or_else(|| error(libc::EBADF))?;
-            self.modify(&n, live, false, |f| f.write_all_at(data, offset))
+            self.modify(&n, live, false, data.len() as u64, |f| {
+                f.write_all_at(data, offset)
+            })
         });
         match result {
             Ok(()) => reply.written(data.len() as u32),

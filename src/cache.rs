@@ -12,6 +12,7 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tempfile::{NamedTempFile, TempPath};
 
+mod capacity;
 mod inventory;
 mod space;
 mod verify;
@@ -48,7 +49,7 @@ impl Window {
             return Ok(None);
         };
         let mut buf = vec![0; len as usize];
-        e.file.read_exact_at(&mut buf, offset - e.start)?;
+        e.read(&mut buf, offset - e.start)?;
         Ok(Some(buf))
     }
 
@@ -85,10 +86,24 @@ impl Window {
 struct Extent {
     start: u64,
     size: u64,
-    file: File,
+    data: RangeData,
+}
+
+enum RangeData {
+    Disk(File),
+    Memory(Vec<u8>),
 }
 
 impl Extent {
+    fn read(&self, out: &mut [u8], offset: u64) -> io::Result<()> {
+        match &self.data {
+            RangeData::Disk(file) => file.read_exact_at(out, offset),
+            RangeData::Memory(bytes) => {
+                out.copy_from_slice(&bytes[offset as usize..offset as usize + out.len()]);
+                Ok(())
+            }
+        }
+    }
     fn end(&self) -> u64 {
         self.start + self.size
     }
@@ -142,6 +157,7 @@ pub struct Cache {
     pub(crate) lookup: Mutex<Connection>,
     pub(crate) blobs: PathBuf,
     limit: u64,
+    capacity: capacity::Capacity,
     // Fields drop in declaration order. Keep exclusive ownership through
     // both SQLite closes and any final WAL checkpoint.
     _lock: File,
@@ -279,6 +295,7 @@ impl Cache {
             lookup: Mutex::new(lookup),
             blobs,
             limit,
+            capacity: Default::default(),
         })
     }
 
@@ -538,7 +555,10 @@ impl Cache {
             .prefix(".working-")
             .tempfile_in(&self.blobs)?;
         if !truncate {
-            io::copy(&mut File::open(self.blobs.join(entry.blob))?, &mut tmp)?;
+            let mut previous = File::open(self.blobs.join(entry.blob))?;
+            let _reservation =
+                self.reserve(previous.metadata()?.len(), true, Some(tmp.as_file()))?;
+            io::copy(&mut previous, &mut tmp)?;
         }
         Ok(Some(tmp.into_parts()))
     }
@@ -782,7 +802,7 @@ impl Cache {
         if let Some(file) = self.cached(path, remote, write)? {
             return Ok(file);
         }
-        let tmp = self.stage(drive, path, remote, truncate)?;
+        let tmp = self.stage_for(drive, path, remote, truncate, write)?;
         self.install(path, remote, truncate, tmp)
     }
 
@@ -793,9 +813,22 @@ impl Cache {
         remote: Option<&Item>,
         truncate: bool,
     ) -> Result<NamedTempFile> {
+        self.stage_for(drive, path, remote, truncate, false)
+    }
+
+    fn stage_for(
+        &self,
+        drive: &dyn Drive,
+        path: &str,
+        remote: Option<&Item>,
+        truncate: bool,
+        write: bool,
+    ) -> Result<NamedTempFile> {
         let version = remote.and_then(|m| m.version.as_ref());
         let mut tmp = NamedTempFile::new_in(&self.blobs)?;
         let editing = remote.is_none() || truncate;
+        let bytes = if editing { 0 } else { remote.unwrap().size };
+        let _reservation = self.reserve(bytes, write, Some(tmp.as_file()))?;
         event!("cache miss download={}", !editing);
         if !editing {
             activity::MISSES.fetch_add(1, Relaxed);
@@ -970,7 +1003,7 @@ impl Cache {
                         return Ok(Extent {
                             start: base,
                             size: len,
-                            file,
+                            data: RangeData::Disk(file),
                         });
                     }
                     db.execute("DELETE FROM ranges WHERE blob=?", [&blob])?;
@@ -1000,16 +1033,34 @@ impl Cache {
             start,
             &mut bytes,
         )?;
-        let mut tmp = NamedTempFile::new_in(&self.blobs)?;
-        tmp.write_all(&bytes)?;
-        if size > self.limit {
+        // A preview must remain readable even when there is no room to
+        // persist it. Never consume the journal reserve for a temporary range.
+        let reservation = (size <= self.limit).then(|| self.reserve(size, false, None));
+        let Some(Ok(reservation)) = reservation else {
             return Ok(Extent {
                 start,
                 size,
-                file: tmp.into_file(),
+                data: RangeData::Memory(bytes),
             });
-        }
-        tmp.as_file().sync_data()?;
+        };
+        let persisted = (|| -> io::Result<_> {
+            let mut tmp = NamedTempFile::new_in(&self.blobs)?;
+            tmp.write_all(&bytes)?;
+            tmp.as_file().sync_data()?;
+            Ok(tmp)
+        })();
+        drop(reservation);
+        let tmp = match persisted {
+            Ok(tmp) => tmp,
+            Err(e) if matches!(e.raw_os_error(), Some(libc::ENOSPC | libc::EDQUOT)) => {
+                return Ok(Extent {
+                    start,
+                    size,
+                    data: RangeData::Memory(bytes),
+                });
+            }
+            Err(e) => return Err(e.into()),
+        };
         let name = tmp.path().file_name().unwrap().to_str().unwrap();
         let file = {
             let db = self.db.lock();
@@ -1029,7 +1080,11 @@ impl Cache {
             tmp.keep()?.0
         };
         self.evict()?;
-        Ok(Extent { start, size, file })
+        Ok(Extent {
+            start,
+            size,
+            data: RangeData::Disk(file),
+        })
     }
 
     pub fn read_range(
@@ -1070,8 +1125,7 @@ impl Cache {
             }
             let e = window.current.as_ref().unwrap();
             let len = (count - done).min((e.end() - pos) as usize);
-            e.file
-                .read_exact_at(&mut dest[done..done + len], pos - e.start)?;
+            e.read(&mut dest[done..done + len], pos - e.start)?;
             done += len;
         }
         Ok(count)
@@ -1233,38 +1287,94 @@ impl Cache {
     }
 
     pub fn evict(&self) -> Result<()> {
+        let pressure = self.pressure()?;
+        if self.limit == i64::MAX as u64 {
+            return self.reclaim_batches(pressure, 1);
+        }
         let db = self.db.lock();
-        let mut total: i64 = db.query_row(
+        let total: i64 = db.query_row(
             "SELECT (SELECT coalesce(sum(size),0) FROM disposable_files)
                   + (SELECT coalesce(sum(size),0) FROM disposable_ranges)",
             [],
             |r| r.get(0),
         )?;
-        while total > i64::try_from(self.limit)? {
-            let victim: Option<(String, i64, bool)> = db
-                .query_row(
+        drop(db);
+        let excess = u64::try_from(total)?.saturating_sub(self.limit);
+        if excess > 0 {
+            self.reclaim(excess)
+        } else {
+            self.reclaim_batches(pressure, 1)
+        }
+    }
+
+    pub(crate) fn relieve_pressure(&self) -> Result<()> {
+        self.reclaim_batches(self.pressure()?, 1)
+    }
+
+    fn reclaim(&self, bytes: u64) -> Result<()> {
+        self.reclaim_batches(bytes, usize::MAX)
+    }
+
+    fn reclaim_batches(&self, mut bytes: u64, batches: usize) -> Result<()> {
+        for _ in 0..batches {
+            if bytes == 0 {
+                break;
+            }
+            let mut db = self.db.lock();
+            let tx = db.transaction()?;
+            let victims = tx
+                .prepare(
                     "SELECT blob,size,partial FROM (
                    SELECT blob,size,touched,0 AS partial FROM disposable_files
                    UNION ALL SELECT blob,size,touched,1 FROM disposable_ranges
-                 ) ORDER BY touched LIMIT 1",
-                    [],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                )
-                .optional()?;
-            let Some((blob, size, partial)) = victim else {
+                 ) ORDER BY touched LIMIT 32",
+                )?
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, bool>(2)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            if victims.is_empty() {
                 break;
-            };
-            let file = self.blobs.join(&blob);
-            if file.try_exists()? {
-                fs::remove_file(file)?;
             }
-            if partial {
-                db.execute("DELETE FROM ranges WHERE blob=?", [blob])?;
-            } else {
-                db.execute("DELETE FROM files WHERE blob=?", [blob])?;
+            let mut remove = Vec::new();
+            for (blob, size, partial) in victims {
+                ensure!(crate::drive::valid_name(&blob), "Invalid cache blob");
+                let sql = if partial {
+                    "DELETE FROM ranges WHERE blob=?"
+                } else {
+                    "DELETE FROM files WHERE blob=?"
+                };
+                tx.execute(sql, [&blob])?;
+                let size = u64::try_from(size)?;
+                remove.push((blob, size));
+                bytes = bytes.saturating_sub(size);
+                if bytes == 0 {
+                    break;
+                }
             }
-            total -= size;
-            event!("cache evicted bytes={size}");
+            tx.commit()?;
+            drop(db);
+            let mut failure = None;
+            for (blob, size) in remove {
+                if let Err(err) = fs::remove_file(self.blobs.join(blob))
+                    && err.kind() != io::ErrorKind::NotFound
+                {
+                    failure = Some(err);
+                    continue;
+                }
+                #[cfg(test)]
+                if let Some((total, free)) = self.capacity.simulated.lock().as_mut() {
+                    *free = free.saturating_add(size).min(*total);
+                }
+                event!("cache evicted bytes={size}");
+            }
+            if let Some(err) = failure {
+                return Err(err.into());
+            }
         }
         Ok(())
     }
