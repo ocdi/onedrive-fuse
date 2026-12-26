@@ -1357,11 +1357,13 @@ dependencies = [
  "libc",
  "parking_lot",
  "percent-encoding",
+ "quickxorhash",
  "reqwest",
  "rusqlite",
  "rustix",
  "serde",
  "serde_json",
+ "sha1",
  "sha2",
  "tempfile",
  "toml",
@@ -1532,6 +1534,12 @@ checksum = "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9"
 dependencies = [
  "unicode-ident",
 ]
+
+[[package]]
+name = "quickxorhash"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "14d2e01846404baf1fb7339cc2ec5d2dfe592901293ab0c505e8d819d91fe686"
 
 [[package]]
 name = "quinn"

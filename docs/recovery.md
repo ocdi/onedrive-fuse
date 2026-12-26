@@ -16,6 +16,20 @@ upload can block further writes. Some applications ignore errors on close.
    named profile, use e.g. `onedrive-fuse --profile work status` and include
    `--profile work` on every command. Repeat any custom `--state` option.
 
+## Transfer verification
+
+For full downloads and uploads, the client checks the byte count and compares
+SHA-1 and QuickXorHash checksums when supplied by Graph. QuickXorHash is
+checked on 64-bit builds. Upload verification can require an extra local read
+of the entire file, including after resuming a session. Without a supported
+checksum, size and version checks cannot detect same-size corruption. Partial
+reads use range and version checks only.
+
+An upload may already be online when verification fails or the mount stops
+before recording success. Keep the local copy. Check the online file before
+retrying. If `sync` finds the name taken or the version changed, it preserves
+the local edit for conflict review, even if both copies look identical.
+
 ## Read the journal
 
 | State | Meaning and next step |
