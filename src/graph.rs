@@ -756,7 +756,10 @@ fn send_checked(
         #[cfg(test)]
         let authorized = renewal_tests::route(authorized)?;
         let result = authorized.send().map_err(reqwest::Error::without_url);
-        activity::network(result.is_ok());
+        // Optional discovery can fail independently of normal drive access.
+        if operation != "socket_io" {
+            activity::network(result.is_ok());
+        }
         // An explicit 401 means the server refused the request. Never infer
         // that from a transport failure, a permission denial or a signed URL.
         if !retried_auth
@@ -787,7 +790,14 @@ fn send_checked(
             .as_ref()
             .ok()
             .and_then(|r| r.headers().get("retry-after")?.to_str().ok());
+        // Let the delta scheduler publish throttling to discovery immediately,
+        // including short delays normally handled inside this retry loop.
+        let delta_throttled = matches!(operation, "delta" | "delta_root")
+            && result
+                .as_ref()
+                .is_ok_and(|r| matches!(r.status().as_u16(), 429 | 503));
         if retry
+            && !delta_throttled
             && operation != "socket_io"
             && let Some(delay) = retry_delay(attempt, after)
             && let Some(next) = next
@@ -2579,12 +2589,13 @@ mod tests {
             .no_proxy()
             .timeout(Duration::from_secs(5))
             .build()?;
-        for (operation, status) in [
-            ("delta", 429),
-            ("delta_root", 503),
-            ("socket_io", 429),
-            ("list_children", 429),
-            ("download", 503),
+        for (operation, status, seconds) in [
+            ("delta", 429, 600),
+            ("delta", 429, 1),
+            ("delta_root", 503, 5),
+            ("socket_io", 429, 600),
+            ("list_children", 429, 600),
+            ("download", 503, 600),
         ] {
             let err = std::thread::scope(|scope| -> Result<_> {
                 let request = client.get(&url);
@@ -2594,13 +2605,13 @@ mod tests {
                 assert!(stream.read(&mut [0; 1024])? > 0);
                 write!(
                     stream,
-                    "HTTP/1.1 {status} Throttled\r\nRetry-After: 600\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+                    "HTTP/1.1 {status} Throttled\r\nRetry-After: {seconds}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
                 )?;
                 Ok(response.join().unwrap().unwrap_err())
             })?;
             assert_eq!(
                 err.downcast_ref::<crate::drive::RetryAfter>().unwrap().0,
-                Duration::from_secs(600)
+                Duration::from_secs(seconds)
             );
         }
         Ok(())

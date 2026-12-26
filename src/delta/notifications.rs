@@ -24,9 +24,11 @@ impl Wake {
         let mut state = self.state.lock();
         // Close both gaps: changes before subscription and changes in flight
         // when the socket died. Failed discovery alone needs no extra poll.
-        state.pending |= next == Connection::Connected || state.connection == Connection::Connected;
+        if next == Connection::Connected || state.connection == Connection::Connected {
+            state.pending = true;
+            self.changed.notify_all();
+        }
         state.connection = next;
-        self.changed.notify_all();
     }
 
     fn notification(&self) {
@@ -40,7 +42,10 @@ impl Wake {
     fn wait_to_connect(&self, earliest: Duration) -> bool {
         let mut state = self.state.lock();
         while !state.stopping {
-            let left = earliest.max(state.throttled_until).saturating_sub(now());
+            let left = earliest
+                .max(state.throttled_until)
+                .max(state.socket_retry_at)
+                .saturating_sub(now());
             if left.is_zero() {
                 return true;
             }
@@ -157,7 +162,8 @@ async fn connect(url: Url, namespace: String, wake: &Wake) {
                 .and_then(|v| v.to_str().ok())
                 .and_then(crate::graph::retry_after)
                 .unwrap_or(30);
-            wake.throttle(Duration::from_secs(delay));
+            // The socket host is separate from Graph. Keep polling the drive.
+            wake.state.lock().socket_retry_at = now().saturating_add(Duration::from_secs(delay));
         }
         _ => {}
     }
@@ -294,6 +300,39 @@ mod tests {
             secs(300)
         );
         assert!(wake.report().unwrap().contains("disconnected; polling"));
+    }
+
+    #[test]
+    fn socket_throttling_leaves_adaptive_polling_active() {
+        use std::io::{Read, Write};
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = Url::parse(&format!("ws://{}/socket.io/", server.local_addr().unwrap())).unwrap();
+        let wake = Wake::default();
+        let start = now();
+        thread::scope(|s| {
+            s.spawn(|| {
+                let (mut stream, _) = server.accept().unwrap();
+                assert!(stream.read(&mut [0; 4096]).unwrap() > 0);
+                stream
+                    .write_all(
+                        b"HTTP/1.1 429 Busy\r\nRetry-After: 600\r\nContent-Length: 0\r\n\r\n",
+                    )
+                    .unwrap();
+            });
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(run_until_stopped(url, String::new(), &wake));
+        });
+        wake.connection(Connection::Fallback);
+        let mut state = wake.state.lock();
+        assert!(state.socket_retry_at >= start + D::from_secs(600));
+        state.last_request = Some(start);
+        assert_eq!(
+            state.schedule(D::from_secs(30), start, None, start),
+            D::from_secs(5)
+        );
     }
 
     #[test]

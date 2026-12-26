@@ -339,6 +339,7 @@ struct State {
     connection: Connection,
     pending: bool,
     throttled_until: Duration,
+    socket_retry_at: Duration,
     last_request: Option<Duration>,
     stopping: bool,
     last_success: Option<i64>,
