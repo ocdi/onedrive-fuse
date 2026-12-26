@@ -1,7 +1,7 @@
 //! Explicit pins protect complete files independently of temporary open handles.
 use crate::{
     cache::Cache,
-    drive::{Drive, Item, Listing, Replacement, Version, error, space},
+    drive::{Drive, Item, Listing, Replacement, Version, error},
     scope,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -56,7 +56,6 @@ impl Cache {
                         "Resolve outstanding edits before pinning"
                     );
                     if self.cached(name, Some(item), false)?.is_none() {
-                        self.download_capacity(item.size)?;
                         self.acquire(drive, name, Some(item), false, false)?;
                     }
                     self.release(name)?;
@@ -64,14 +63,6 @@ impl Cache {
                 Ok(())
             },
         )
-    }
-
-    pub(crate) fn download_capacity(&self, size: u64) -> Result<()> {
-        ensure!(
-            space(&self.blobs)?.1 >= size.saturating_add(1024 * 1024),
-            "Insufficient local space for download."
-        );
-        Ok(())
     }
 
     /// Both the unmounted CLI and the live mount use the same persistent

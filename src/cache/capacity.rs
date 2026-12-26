@@ -1,0 +1,273 @@
+//! Admission control for the filesystem containing the cache. Never hold
+//! the accounting lock across I/O to Graph, eviction, or an actual write.
+use super::Cache;
+use anyhow::{Context, Result, ensure};
+use parking_lot::Mutex;
+use std::{
+    fs::File,
+    sync::{Arc, Weak},
+    time::Instant,
+};
+
+const MIB: u64 = 1024 * 1024;
+
+#[derive(Default)]
+pub(super) struct Capacity {
+    percent: Option<u8>,
+    active: Mutex<Vec<Weak<Reservation>>>,
+    denied: Mutex<Option<(Instant, bool)>>,
+    #[cfg(test)]
+    pub(super) simulated: Mutex<Option<(u64, u64)>>,
+}
+
+pub(crate) struct Reservation {
+    bytes: u64,
+    // Count only the unwritten part of a long transfer. The filesystem
+    // already accounts for the blocks written by the downloader.
+    staged: Option<File>,
+}
+
+struct Space {
+    available: u64,
+    target: u64,
+    reserve: u64,
+}
+
+impl Cache {
+    #[cfg(test)]
+    pub(crate) fn simulate_space(&self, total: u64, free: u64) {
+        *self.capacity.simulated.lock() = Some((total, free));
+    }
+
+    pub fn with_free_percent(mut self, percent: Option<u8>) -> Result<Self> {
+        if let Some(p) = percent {
+            ensure!((1..=99).contains(&p), "Free space must be 1–99 percent");
+            self.limit = i64::MAX as u64;
+            self.capacity.percent = Some(p);
+        }
+        Ok(self)
+    }
+
+    fn space(&self, active: &mut Vec<Weak<Reservation>>) -> Result<Space> {
+        let mut pending = 0u64;
+        active.retain(|entry| {
+            let Some(entry) = entry.upgrade() else {
+                return false;
+            };
+            let written = entry
+                .staged
+                .as_ref()
+                .and_then(|file| file.metadata().ok())
+                .map_or(0, |m| m.len());
+            pending = pending.saturating_add(entry.bytes.saturating_sub(written));
+            true
+        });
+        let (total, free) = crate::drive::space(&self.blobs)?;
+        #[cfg(test)]
+        let (total, free) = self.capacity.simulated.lock().unwrap_or((total, free));
+        let reserve = (64 * MIB).min(total / 16);
+        let target = self
+            .capacity
+            .percent
+            .map_or(0, |p| {
+                (u128::from(total) * u128::from(p)).div_ceil(100) as u64
+            })
+            .max(reserve + (16 * MIB).min(total / 64));
+        Ok(Space {
+            available: free.saturating_sub(pending),
+            target,
+            reserve,
+        })
+    }
+
+    pub(crate) fn writable_bytes(&self) -> Result<u64> {
+        let space = self.space(&mut self.capacity.active.lock())?;
+        Ok(space.available.saturating_sub(space.reserve))
+    }
+
+    pub(crate) fn pressure(&self) -> Result<u64> {
+        let space = self.space(&mut self.capacity.active.lock())?;
+        Ok(space.target.saturating_sub(space.available))
+    }
+
+    pub(crate) fn space_report(&self) -> Result<String> {
+        let s = self.space(&mut self.capacity.active.lock())?;
+        let mode = self.capacity.percent.map_or_else(
+            || format!("{} MiB limit", self.limit / MIB),
+            |p| format!("keep {p}% free"),
+        );
+        // A large pin can fail even with more than the target currently
+        // free. Leave the reason visible across a tray refresh.
+        let denied = self
+            .capacity
+            .denied
+            .lock()
+            .filter(|(at, _)| at.elapsed().as_secs() < 30);
+        let warning = if s.available <= s.reserve || denied.is_some_and(|(_, save)| save) {
+            "Local space: critical\n"
+        } else if s.available <= s.target || denied.is_some() {
+            "Local space: low\n"
+        } else {
+            ""
+        };
+        Ok(format!(
+            "Local cache: {mode}, {} MiB available, {} MiB reserved for recovery\n{warning}",
+            s.available / MIB,
+            s.reserve / MIB
+        ))
+    }
+
+    pub(crate) fn reserve_save(&self, bytes: u64) -> Result<Arc<Reservation>> {
+        self.reserve(bytes, true, None)
+    }
+
+    pub(crate) fn reserve(
+        &self,
+        bytes: u64,
+        save: bool,
+        staged: Option<&File>,
+    ) -> Result<Arc<Reservation>> {
+        let bytes = bytes.max(1).saturating_add(4095) & !4095;
+        let mut reclaimed = false;
+        loop {
+            let mut active = self.capacity.active.lock();
+            let s = self.space(&mut active)?;
+            let needed = s.target.saturating_add(bytes).saturating_sub(s.available);
+            if needed == 0 || (reclaimed && save && s.available >= s.reserve.saturating_add(bytes))
+            {
+                let token = Arc::new(Reservation {
+                    bytes,
+                    staged: staged.map(File::try_clone).transpose()?,
+                });
+                active.push(Arc::downgrade(&token));
+                return Ok(token);
+            }
+            drop(active);
+            // Give saves priority. Do not force a foreground write to reclaim
+            // an entire deficit caused by an unrelated application.
+            let deficit = if save {
+                s.reserve
+                    .saturating_add(bytes)
+                    .saturating_sub(s.available)
+                    .max(needed.min(MIB))
+            } else {
+                needed
+            };
+            if reclaimed {
+                if save || staged.is_some() {
+                    *self.capacity.denied.lock() = Some((Instant::now(), save));
+                }
+                let reason = if save {
+                    "Low local disk space: preserving recovery space"
+                } else {
+                    "Insufficient local space for download."
+                };
+                return Err(std::io::Error::from_raw_os_error(libc::ENOSPC)).context(reason);
+            }
+            if staged.is_none() {
+                // Foreground reads and small writes must not wait for an
+                // entire background cleanup. Check actual free space again.
+                self.reclaim_batches(deficit, 1)?;
+            } else {
+                self.reclaim(deficit)?;
+            }
+            reclaimed = true;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        cache::Window,
+        drive::{Drive, Local},
+    };
+    use std::{fs, io::Write};
+
+    const TOTAL: u64 = 2000 * MIB;
+
+    #[test]
+    fn simultaneous_downloads_reserve_room_but_saves_have_priority() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let cache = Cache::open(&tmp.path().join("state"), 0)?.with_free_percent(Some(10))?;
+        cache.simulate_space(TOTAL, 240 * MIB);
+        let file = tempfile::tempfile()?;
+        let first = cache.reserve(40 * MIB, false, Some(&file))?;
+        assert!(cache.reserve(1, false, None).is_err());
+        let save = cache.reserve_save(136 * MIB)?;
+        assert_eq!(cache.writable_bytes()?, 0);
+        let e = cache.reserve_save(1).err().unwrap();
+        assert_eq!(
+            e.downcast_ref::<std::io::Error>().unwrap().raw_os_error(),
+            Some(libc::ENOSPC)
+        );
+        assert!(cache.space_report()?.contains("Local space: critical"));
+        drop((first, save));
+        assert_eq!(cache.writable_bytes()?, 176 * MIB);
+        assert!(cache.reserve(40 * MIB, false, None).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn pressure_reclaims_oldest_clean_data_and_keeps_protected_copies() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let drive = Local(tmp.path().join("remote"));
+        fs::create_dir(&drive.0)?;
+        for name in ["old", "new", "open", "pin", "preview"] {
+            fs::write(drive.0.join(name), vec![42; 4096])?;
+        }
+        let cache = Cache::open(&tmp.path().join("state"), 0)?.with_free_percent(Some(10))?;
+        cache.simulate_space(TOTAL, TOTAL);
+        cache.bind(&drive)?;
+        let listing = drive.list("/")?;
+        for name in ["old", "new"] {
+            let path = format!("/{name}");
+            cache.acquire(&drive, &path, listing.get(name), false, false)?;
+            cache.release(&path)?;
+        }
+        let _open = cache.acquire(&drive, "/open", listing.get("open"), false, false)?;
+        cache.pin(&drive, "/pin")?;
+        let mut file = cache.acquire(&drive, "/edit", None, true, true)?;
+        file.write_all(b"unsynced")?;
+        cache.enqueue("/edit", &file, None)?;
+        cache.release("/edit")?;
+        let key = |path| -> Result<bool> { Ok(Cache::get(&cache.db.lock(), path)?.is_some()) };
+        cache.simulate_space(TOTAL, 200 * MIB);
+        let token = cache.reserve(4096, false, None)?;
+        assert!(!key("/old")? && key("/new")?);
+        drop(token);
+        cache.simulate_space(TOTAL, 120 * MIB);
+        cache.evict()?;
+        assert!(!key("/new")? && key("/open")? && key("/pin")?);
+        assert_eq!(
+            fs::read(cache.blobs.join(cache.queued("/edit")?.unwrap().blob))?,
+            b"unsynced"
+        );
+        let mut out = [0; 10];
+        cache.read_range(
+            &drive,
+            "/preview",
+            &listing["preview"],
+            &mut Window::default(),
+            0,
+            &mut out,
+        )?;
+        assert_eq!(out, [42; 10]);
+        assert!(
+            !cache
+                .db
+                .lock()
+                .prepare("SELECT 1 FROM ranges")?
+                .exists([])?
+        );
+        assert!(cache.pin(&drive, "/preview").is_err());
+        assert!(!key("/preview")?);
+        assert!(cache.space_report()?.contains("Local space: low"));
+        assert!(cache.reserve_save(1024).is_ok());
+        cache.simulate_space(TOTAL, 300 * MIB);
+        cache.pin(&drive, "/preview")?;
+        assert!(key("/preview")?);
+        Ok(())
+    }
+}

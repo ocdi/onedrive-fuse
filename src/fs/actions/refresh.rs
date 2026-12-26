@@ -272,6 +272,13 @@ impl Actions {
                         Err(e) if e.is::<RetryAfter>() || e.is::<reqwest::Error>() => {
                             return Err(e);
                         }
+                        Err(e)
+                            if e.downcast_ref::<std::io::Error>()
+                                .and_then(|e| e.raw_os_error())
+                                == Some(libc::ENOSPC) =>
+                        {
+                            return Err(e);
+                        }
                         Err(_) => {
                             retry.dirs.insert(dir.clone());
                         }

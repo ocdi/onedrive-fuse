@@ -136,13 +136,23 @@ impl Server {
         let worker = thread::Builder::new()
             .name("onedrive-stats".into())
             .spawn(move || {
+                let mut last_check = Instant::now();
                 while matches!(
                     rx.recv_timeout(Duration::from_millis(200)),
                     Err(mpsc::RecvTimeoutError::Timeout)
                 ) {
+                    if last_check.elapsed() >= Duration::from_secs(5) {
+                        last_check = Instant::now();
+                        if cache.relieve_pressure().is_err() {
+                            event!("local cache pressure check failed");
+                        }
+                    }
                     if let Ok((mut client, _)) = listener.accept() {
                         let _ = client.set_nonblocking(true);
                         let mut report = snapshot(delta.as_deref());
+                        if let Ok(space) = cache.space_report() {
+                            report.push_str(&space);
+                        }
                         if let Some(p) = cache.pin_progress.lock().as_ref() {
                             report.push_str(&format!(
                                 "Pin: {} {} {} {}\n",

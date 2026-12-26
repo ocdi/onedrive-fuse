@@ -362,7 +362,6 @@ impl Actions {
                     return self.cache.release_handle(path);
                 }
             }
-            self.cache.download_capacity(item.size)?;
             let downloading = self.cache.downloads.start(path);
             staged = Some((
                 self.cache.stage(&*self.drive, path, Some(item), false)?,

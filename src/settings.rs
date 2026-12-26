@@ -22,6 +22,9 @@ pub struct Settings {
     pub remember: bool,
     pub mode: Mode,
     pub cache_mib: u32,
+    // Profiles written before percentage mode retain their fixed limit.
+    #[serde(default)]
+    pub cache_free_percent: Option<u8>,
     pub ttl: u64,
     pub delta_interval: u64,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -49,6 +52,7 @@ impl Default for Settings {
             remember: false,
             mode: Mode::ReadOnly,
             cache_mib: 1024,
+            cache_free_percent: Some(10),
             ttl: 15,
             delta_interval: 30,
             polling_only: false,
@@ -114,6 +118,12 @@ impl Settings {
         );
         let mut config: Self = toml::from_str(&io::read_to_string(file)?)
             .with_context(|| format!("Invalid configuration in {}", path.display()))?;
+        ensure!(
+            config
+                .cache_free_percent
+                .is_none_or(|p| (1..=99).contains(&p)),
+            "cache_free_percent must be 1–99"
+        );
         for p in [
             &mut config.mountpoint,
             &mut config.log_file,
@@ -244,9 +254,23 @@ impl Settings {
             "Remember sign-in in the desktop keyring",
             !path.exists() || self.remember,
         )?;
-        self.cache_mib = ask("Clean cache limit in MiB", &self.cache_mib.to_string())?
-            .parse()
-            .context("Expected a nonnegative cache size")?;
+        let default = self
+            .cache_free_percent
+            .map_or_else(|| self.cache_mib.to_string(), |p| format!("{p}%"));
+        let answer = ask(
+            "Local space to keep free (e.g. 10%) or fixed clean cache limit in MiB",
+            &default,
+        )?;
+        self.cache_free_percent = if let Some(percent) = answer.strip_suffix('%') {
+            let p: u8 = percent.trim().parse().context("Expected 1–99%")?;
+            ensure!((1..=99).contains(&p), "Expected 1–99%");
+            Some(p)
+        } else {
+            self.cache_mib = answer
+                .parse()
+                .context("Expected a percentage or nonnegative cache size")?;
+            None
+        };
         let log = ask(
             "Log file (or - to disable)",
             &self
