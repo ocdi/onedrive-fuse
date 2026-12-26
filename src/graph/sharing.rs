@@ -1,5 +1,5 @@
 use super::*;
-use crate::sharing::{Grant, Permission, Removal, Reply};
+use crate::sharing::{Grant, Permission, Removal, Reply, Section};
 
 fn sharing_url(value: &Value) -> Option<String> {
     let raw = value.as_str()?;
@@ -66,58 +66,107 @@ fn recipient(user: &Value) -> Option<&str> {
 
 fn permission(row: &Value, work: bool) -> Permission {
     let link = &row["link"];
-    let mut parts = Vec::new();
-    if link.is_object() {
-        parts.push(
-            match link["scope"].as_str() {
-                Some("anonymous") => "Anyone with the link",
-                Some("organization") => "Organization link",
-                Some("users") => "Specific people link",
-                Some("existingAccess") => "Existing access link",
-                _ => "Sharing link (audience unknown)",
-            }
-            .to_string(),
-        );
-    }
-    if let Some(user) = identity(&row["grantedToV2"])
+    let mut identities: Vec<_> = identity(&row["grantedToV2"])
         .or_else(|| identity(&row["grantedTo"]))
         .or_else(|| display(&row["invitation"]["email"]))
-    {
-        parts.push(user);
-    }
+        .into_iter()
+        .collect();
     let users = row["grantedToIdentitiesV2"]
         .as_array()
         .or_else(|| row["grantedToIdentities"].as_array())
         .map(Vec::as_slice)
         .unwrap_or_default();
-    if !users.is_empty() {
-        parts.extend(users.iter().filter_map(identity));
-    }
-    if parts.is_empty() {
-        parts.push("Unidentified recipient".into())
-    }
-    let roles: Vec<_> = row["roles"]
+    identities.extend(users.iter().filter_map(identity));
+    let mut roles: Vec<_> = row["roles"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(display)
         .collect();
+    // Personal can attach a URL without a recognizable audience to a
+    // named permission, including the owner's. This doesn't tell us how
+    // that person acquired access. Don't offer that URL for redistribution.
+    let audience = match link["scope"].as_str() {
+        Some("anonymous") => Some("Anyone with the link"),
+        Some("organization") => Some("Organization link"),
+        Some("users") => Some("Specific people link"),
+        Some("existingAccess") => Some("Existing access link"),
+        _ => None,
+    };
+    let owner = roles.iter().any(|r| r == "owner");
+    let section =
+        if !owner && link.is_object() && (audience.is_some() || work || identities.is_empty()) {
+            Section::Links
+        } else if [&row["grantedToV2"], &row["grantedTo"]]
+            .into_iter()
+            .chain(users)
+            .any(|v| v["group"].is_object() || v["siteGroup"].is_object())
+        {
+            Section::Groups
+        } else if !identities.is_empty() || owner {
+            Section::People
+        } else {
+            Section::Other
+        };
+    let mut parts = Vec::new();
+    if section == Section::Links {
+        parts.push(
+            audience
+                .unwrap_or("Sharing link (audience unknown)")
+                .to_string(),
+        );
+    }
+    if section != Section::Links
+        || !matches!(link["scope"].as_str(), Some("anonymous" | "organization"))
+    {
+        parts.extend(identities.iter().cloned());
+    }
+    if parts.is_empty() {
+        parts.push("Unidentified recipient".into());
+    }
+    if roles.is_empty()
+        && let Some(kind) = display(&link["type"])
+    {
+        roles.push(kind);
+    }
     parts.push(if roles.is_empty() {
-        display(&link["type"]).unwrap_or_else(|| "Role unknown".into())
+        "Role unknown".into()
     } else {
-        roles.join(", ")
+        roles
+            .iter()
+            .map(|role| match role.as_str() {
+                "owner" => "Owner",
+                "write" | "edit" => "Can edit",
+                "read" | "view" => "Can view",
+                other => other,
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
     });
+    let password_required = row["hasPassword"]
+        .as_bool()
+        .or_else(|| link["hasPassword"].as_bool());
+    if section == Section::Links && password_required == Some(true) {
+        parts.push("Password required".into());
+    }
     if row["inheritedFrom"].is_object() {
         parts.push("Inherited".into())
     }
-    if let Some(date) = display(&row["expirationDateTime"]) {
+    let expiration = display(&row["expirationDateTime"]);
+    if let Some(date) = &expiration
+        && !date.starts_with("0001-01-01T00:00:00")
+    {
         parts.push(format!("Expires {date}"))
     }
     let id = row["id"]
         .as_str()
         .filter(|s| valid_name(s) && s.len() <= 1024 && !s.contains(char::is_control))
         .map(String::from);
-    let url = sharing_url(&link["webUrl"]);
+    let url = if section == Section::Links {
+        sharing_url(&link["webUrl"])
+    } else {
+        None
+    };
     let removable = id.is_some()
         && url.is_some()
         && row["inheritedFrom"].is_null()
@@ -142,6 +191,14 @@ fn permission(row: &Value, work: bool) -> Permission {
         Vec::new()
     };
     Permission {
+        section,
+        associated_identities: if section == Section::Links {
+            identities
+        } else {
+            Vec::new()
+        },
+        password_required,
+        expiration,
         description: parts.join(" · "),
         link: url,
         id,
@@ -245,6 +302,7 @@ impl Graph {
             result.extend(rows.iter().map(|row| permission(row, self.work_drive)));
             ensure!(result.len() <= 5000, "Too many permissions");
             if page["@odata.nextLink"].is_null() {
+                result.sort_by_key(|p| p.section);
                 return Ok(result);
             }
             url = text(&page, "@odata.nextLink")?.into();
@@ -399,18 +457,48 @@ mod tests {
     }
 
     #[test]
+    fn personal_named_permissions_and_password_link_are_separate() {
+        let mut row = json!({"id":"link","roles":["write"],"grantedTo":{"user":{"displayName":"Sam"}},
+            "hasPassword":true,"link":{"type":"edit","scope":"anonymous","webUrl":"https://1drv.ms/f/example"}});
+        let link = permission(&row, false);
+        assert!(link.section == Section::Links && link.removable);
+        assert_eq!(link.associated_identities, ["Sam"]);
+        assert_eq!(link.password_required, Some(true));
+        assert_eq!(
+            link.description,
+            "Anyone with the link · Can edit · Password required"
+        );
+        row["link"]["scope"] = Value::Null;
+        for (role, label) in [("owner", "Owner"), ("write", "Can edit")] {
+            row["roles"] = json!([role]);
+            let person = permission(&row, false);
+            assert!(
+                person.section == Section::People && person.link.is_none() && !person.removable
+            );
+            assert_eq!(person.description, format!("Sam · {label}"));
+        }
+        row["grantedTo"] = json!({"group":{"displayName":"Team"}});
+        assert!(permission(&row, false).section == Section::Groups);
+        row["grantedTo"] = Value::Null;
+        assert!(permission(&row, false).section == Section::Links);
+    }
+
+    #[test]
     fn access_includes_identity_role_inheritance_and_copyable_links_only() {
         let p = permission(
             &json!({"roles":["write"],"grantedToV2":{"user":{"displayName":"Sam","email":"sam@example.org"}},"inheritedFrom":{"id":"123"}}),
             true,
         );
-        assert_eq!(p.description, "Sam <sam@example.org> · write · Inherited");
+        assert_eq!(
+            p.description,
+            "Sam <sam@example.org> · Can edit · Inherited"
+        );
         assert!(p.link.is_none());
         let p = permission(
             &json!({"link":{"scope":"users","type":"view","webUrl":"https://tenant.sharepoint.com/:f:/x?e=demo"},"grantedToIdentities":[{"user":{"displayName":"Jo"}}]}),
             true,
         );
-        assert_eq!(p.description, "Specific people link · Jo · view");
+        assert_eq!(p.description, "Specific people link · Jo · Can view");
         assert!(p.link.is_some());
         for bad in [
             "https://1drv.ms.evil.test/a",

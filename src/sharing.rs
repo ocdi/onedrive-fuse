@@ -152,8 +152,36 @@ impl Grant {
     }
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum Section {
+    People,
+    Groups,
+    Links,
+    #[default]
+    Other,
+}
+
+impl Section {
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::People => "People",
+            Self::Groups => "Groups / family",
+            Self::Links => "Links",
+            Self::Other => "Other permissions",
+        }
+    }
+}
+
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Permission {
+    #[serde(default)]
+    pub section: Section,
+    #[serde(default)]
+    pub associated_identities: Vec<String>,
+    #[serde(default)]
+    pub password_required: Option<bool>,
+    #[serde(default)]
+    pub expiration: Option<String>,
     pub description: String,
     pub link: Option<String>,
     // Keep the permission ID on the mount, bound to the original review.

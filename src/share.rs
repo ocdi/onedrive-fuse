@@ -78,7 +78,12 @@ impl Command {
             if access.permissions.is_empty() {
                 println!("No permissions visible.")
             }
+            let mut section = None;
             for p in access.permissions {
+                if section != Some(p.section) {
+                    println!("{}:", p.section.title());
+                    section = Some(p.section);
+                }
                 println!("{}", p.description);
                 if links && let Some(url) = p.link {
                     println!("  {url}")
