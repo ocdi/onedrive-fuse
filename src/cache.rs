@@ -9,6 +9,7 @@ use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::Relaxed;
+use std::sync::{Arc, atomic::AtomicUsize};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tempfile::{NamedTempFile, TempPath};
 
@@ -91,15 +92,30 @@ struct Extent {
 
 enum RangeData {
     Disk(File),
-    Memory(Vec<u8>),
+    Memory(Preview),
+}
+
+// Bound retained windows across all inodes. Excess windows serve the
+// current read only; the read worker pool bounds those transient buffers.
+struct Preview {
+    bytes: Vec<u8>,
+    budget: Option<Arc<AtomicUsize>>,
+}
+
+impl Drop for Preview {
+    fn drop(&mut self) {
+        if let Some(budget) = &self.budget {
+            budget.fetch_sub(self.bytes.capacity(), Relaxed);
+        }
+    }
 }
 
 impl Extent {
     fn read(&self, out: &mut [u8], offset: u64) -> io::Result<()> {
         match &self.data {
             RangeData::Disk(file) => file.read_exact_at(out, offset),
-            RangeData::Memory(bytes) => {
-                out.copy_from_slice(&bytes[offset as usize..offset as usize + out.len()]);
+            RangeData::Memory(preview) => {
+                out.copy_from_slice(&preview.bytes[offset as usize..offset as usize + out.len()]);
                 Ok(())
             }
         }
@@ -150,6 +166,8 @@ impl Entry {
 /// serializes pinning against eviction, and never spans a network request.
 pub struct Cache {
     pub(crate) pin_progress: Mutex<Option<activity::PinProgress>>,
+    preview_bytes: Arc<AtomicUsize>,
+    pub(crate) deferred_space: Mutex<std::collections::HashSet<String>>,
     pub(crate) downloads: std::sync::Arc<crate::badges::Downloads>,
     pub(crate) pin_publish: Mutex<()>,
     pub(crate) scope: std::sync::OnceLock<String>,
@@ -267,6 +285,7 @@ impl Cache {
             CREATE TRIGGER IF NOT EXISTS clear_pin_failure AFTER UPDATE OF complete ON pins
                 WHEN new.complete=1 BEGIN DELETE FROM pin_failures WHERE path=new.path; END;
             CREATE TABLE IF NOT EXISTS local_dirs(path TEXT PRIMARY KEY, dir TEXT NOT NULL UNIQUE);
+            CREATE TABLE IF NOT EXISTS evicted_blobs(blob TEXT PRIMARY KEY);
             CREATE VIEW IF NOT EXISTS disposable_ranges AS SELECT * FROM ranges r
                 WHERE NOT EXISTS(SELECT 1 FROM pending_moves m WHERE m.path=r.path);
             CREATE VIEW IF NOT EXISTS disposable_files AS SELECT * FROM files f
@@ -282,12 +301,35 @@ impl Cache {
         if !db.column_exists(None, "ranges", "total")? {
             db.execute("ALTER TABLE ranges ADD COLUMN total INTEGER", [])?;
         }
+        // Only recover names recorded by committed eviction transactions.
+        // Never infer disposability from an unrecognized file on disk.
+        let pending = db
+            .prepare(
+                "SELECT blob FROM evicted_blobs e
+            WHERE NOT EXISTS (SELECT 1 FROM files WHERE blob=e.blob)
+              AND NOT EXISTS (SELECT 1 FROM ranges WHERE blob=e.blob)",
+            )?
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for blob in pending {
+            ensure!(crate::drive::valid_name(&blob), "Invalid evicted blob");
+            match fs::remove_file(blobs.join(&blob)) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                    event!("eviction cleanup deferred")
+                }
+                _ => {
+                    db.execute("DELETE FROM evicted_blobs WHERE blob=?", [blob])?;
+                }
+            }
+        }
         let lookup = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         lifecycle.unlock()?;
         Ok(Self {
             _lock: lock,
             lifecycle,
             pin_progress: Mutex::default(),
+            preview_bytes: Default::default(),
+            deferred_space: Default::default(),
             downloads: Default::default(),
             pin_publish: Mutex::default(),
             scope: Default::default(),
@@ -816,7 +858,7 @@ impl Cache {
         self.stage_for(drive, path, remote, truncate, false)
     }
 
-    fn stage_for(
+    pub(crate) fn stage_for(
         &self,
         drive: &dyn Drive,
         path: &str,
@@ -960,6 +1002,18 @@ impl Cache {
     /// Load the extent containing `offset`. Only one version of a path is
     /// indexed at a time. Clip to the gap containing `offset`: a header,
     /// an older mount or a seek may have left an unaligned boundary.
+    fn memory_preview(&self, bytes: Vec<u8>) -> RangeData {
+        let budget = self
+            .preview_bytes
+            .fetch_update(Relaxed, Relaxed, |used| {
+                used.checked_add(bytes.capacity())
+                    .filter(|n| *n <= 32 * 1024 * 1024)
+            })
+            .ok()
+            .map(|_| self.preview_bytes.clone());
+        RangeData::Memory(Preview { bytes, budget })
+    }
+
     fn extent(
         &self,
         fetch: &impl Fn(&str, u64, &mut [u8]) -> Result<()>,
@@ -1043,7 +1097,7 @@ impl Cache {
             return Ok(Extent {
                 start,
                 size,
-                data: RangeData::Memory(bytes),
+                data: self.memory_preview(bytes),
             });
         };
         let persisted = (|| -> io::Result<_> {
@@ -1059,7 +1113,7 @@ impl Cache {
                 return Ok(Extent {
                     start,
                     size,
-                    data: RangeData::Memory(bytes),
+                    data: self.memory_preview(bytes),
                 });
             }
             Err(e) => return Err(e.into()),
@@ -1129,6 +1183,9 @@ impl Cache {
             let e = window.current.as_ref().unwrap();
             let len = (count - done).min((e.end() - pos) as usize);
             e.read(&mut dest[done..done + len], pos - e.start)?;
+            if matches!(&e.data, RangeData::Memory(p) if p.budget.is_none()) {
+                window.current = None;
+            }
             done += len;
         }
         Ok(count)
@@ -1362,6 +1419,7 @@ impl Cache {
                 "DELETE FROM files WHERE blob=?"
             };
             tx.execute(sql, [&blob])?;
+            tx.execute("INSERT OR REPLACE INTO evicted_blobs VALUES(?)", [&blob])?;
             let size = u64::try_from(size)?;
             remove.push((blob, size));
             removed = removed.saturating_add(size);
@@ -1379,6 +1437,7 @@ impl Cache {
         tx.commit()?;
         drop(db);
         let mut failure = None;
+        let mut deleted = Vec::new();
         for (blob, size) in remove {
             if let Err(err) = fs::remove_file(self.blobs.join(&blob))
                 && err.kind() != io::ErrorKind::NotFound
@@ -1393,6 +1452,15 @@ impl Cache {
                 *free = free.saturating_add(size.div_ceil(4096) * 4096).min(*total);
             }
             event!("cache evicted bytes={size}");
+            deleted.push(blob);
+        }
+        if !deleted.is_empty() {
+            let mut db = self.db.lock();
+            let tx = db.transaction()?;
+            for blob in deleted {
+                tx.execute("DELETE FROM evicted_blobs WHERE blob=?", [blob])?;
+            }
+            tx.commit()?;
         }
         if let Some(err) = failure {
             return Err(err.into());

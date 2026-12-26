@@ -260,6 +260,7 @@ impl Profile {
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum DiskSpace {
+    Deferred,
     Low,
     Critical,
 }
@@ -267,6 +268,9 @@ pub enum DiskSpace {
 impl DiskSpace {
     pub fn message(self) -> &'static str {
         match self {
+            Self::Deferred => {
+                "Offline copies may be out of date · Free local disk space to update them"
+            }
             Self::Low => "Low local disk space · Free space to resume offline downloads",
             Self::Critical => "Local disk nearly full · Free space before saving",
         }
@@ -381,6 +385,7 @@ impl Activity {
             auth: lines.clone().find_map(Issue::parse),
             space: lines.clone().find_map(|line| match line {
                 "Local space: low" => Some(DiskSpace::Low),
+                "Local space: deferred" => Some(DiskSpace::Deferred),
                 "Local space: critical" => Some(DiskSpace::Critical),
                 _ => None,
             }),

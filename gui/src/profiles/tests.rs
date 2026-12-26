@@ -126,7 +126,11 @@ fn auth_status_survives_delta_updates_and_distinguishes_connectivity() {
 #[test]
 fn disk_pressure_warns_without_exposing_paths_and_clears_on_recovery() {
     let mut profile = Profile::default();
-    for (level, expected) in [("low", Status::Waiting), ("critical", Status::Error)] {
+    for (level, expected) in [
+        ("low", Status::Waiting),
+        ("critical", Status::Error),
+        ("deferred", Status::Waiting),
+    ] {
         profile.live = Some(Activity::parse(&format!("{REPORT}Local space: {level}\n")).unwrap());
         assert_eq!(profile.status(), expected);
         assert!(profile.description().contains("disk"));

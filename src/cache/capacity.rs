@@ -117,6 +117,8 @@ impl Cache {
             "Local space: critical\n"
         } else if s.available <= s.target {
             "Local space: low\n"
+        } else if !self.deferred_space.lock().is_empty() {
+            "Local space: deferred\n"
         } else {
             ""
         };
@@ -140,6 +142,7 @@ impl Cache {
         let bytes = bytes.max(1).saturating_add(4095) & !4095;
         let mut eviction = None;
         let mut exhausted = false;
+        let mut checked = false;
         loop {
             let mut active = self.capacity.active.lock();
             let s = self.space(&mut active)?;
@@ -176,6 +179,17 @@ impl Cache {
                 exhausted = eviction.is_none();
                 continue;
             }
+            if !save && !preview && !checked {
+                // Avoid flushing unrelated previews for a pin that cannot
+                // fit even after reclaiming all eligible blocks.
+                let reclaimable: f64 = self.db.lock().query_row(
+                    "SELECT total(((size+4095)/4096)*4096) FROM
+                     (SELECT size FROM disposable_files UNION ALL SELECT size FROM disposable_ranges)",
+                    [], |r|r.get(0))?;
+                checked = true;
+                exhausted = reclaimable < deficit as f64;
+                continue;
+            }
             // Unlinked reader windows can still own their blocks. Continue
             // while candidates remain, rechecking actual space each batch.
             exhausted = !self.reclaim_pressure(deficit)? || preview;
@@ -194,6 +208,69 @@ mod tests {
     use std::{fs, io::Write};
 
     const TOTAL: u64 = 2000 * MIB;
+
+    #[test]
+    fn retained_windows_are_bounded_and_release_their_budget() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let drive = Local(tmp.path().join("remote"));
+        fs::create_dir(&drive.0)?;
+        fs::write(drive.0.join("preview"), vec![42; 256 * 1024])?;
+        let listing = drive.list("/")?;
+        for percent in [None, Some(10)] {
+            let cache = Cache::open(&tmp.path().join("state"), 0)?.with_free_percent(percent)?;
+            cache.bind(&drive)?;
+            cache.simulate_space(TOTAL, 200 * MIB);
+            let mut windows = Vec::new();
+            for _ in 0..130 {
+                let mut window = Window::default();
+                let mut out = [0; 1];
+                cache.read_range(
+                    &drive,
+                    "/preview",
+                    &listing["preview"],
+                    &mut window,
+                    0,
+                    &mut out,
+                )?;
+                assert_eq!(out, [42]);
+                windows.push(window);
+            }
+            assert_eq!(windows.iter().filter(|w| w.current.is_some()).count(), 128);
+            drop(windows);
+            assert_eq!(
+                cache
+                    .preview_bytes
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                0
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn restart_finishes_only_recorded_evictions() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let state = tmp.path().join("state");
+        let cache = Cache::open(&state, 0)?;
+        fs::write(cache.blobs.join("evicted"), "clean")?;
+        fs::write(cache.blobs.join("unknown"), "unidentified")?;
+        cache
+            .db
+            .lock()
+            .execute_batch("INSERT INTO evicted_blobs VALUES('evicted'),('already-gone')")?;
+        drop(cache);
+        let cache = Cache::open(&state, 0)?;
+        assert!(!cache.blobs.join("evicted").exists());
+        assert!(cache.blobs.join("unknown").exists());
+        assert!(
+            !cache
+                .db
+                .lock()
+                .prepare("SELECT 1 FROM evicted_blobs")?
+                .exists([])?
+        );
+        Ok(())
+    }
 
     #[test]
     fn open_range_and_small_files_use_actual_space_between_batches() -> Result<()> {
@@ -235,6 +312,13 @@ mod tests {
         );
         assert_eq!(count()?, 4);
         assert!(!cache.space_report()?.contains("Local space: low"));
+        cache.simulate_space(TOTAL, 500 * MIB);
+        assert!(
+            cache
+                .reserve(1000 * MIB, false, Some(&tempfile::tempfile()?))
+                .is_err()
+        );
+        assert_eq!(count()?, 4);
         cache.simulate_space(TOTAL, 64 * MIB);
         let save = cache.reserve_save(4096)?;
         assert_eq!(count()?, 2);
