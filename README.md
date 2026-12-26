@@ -63,7 +63,8 @@ name on every command, for example `onedrive-fuse --profile work status`.
 | I want to… | Read |
 | --- | --- |
 | Connect personal, work or SharePoint accounts | [Microsoft setup and permissions](docs/setup.md) |
-| Browse and edit shared folders added to My files | [Shared shortcuts](docs/sharing.md) |
+| Inspect access, invite people or create a link | [Sharing](docs/sharing.md#inspect-and-add-access) |
+| Browse and edit shared folders added to My files | [Shared shortcuts](docs/sharing.md#incoming-shortcuts) |
 | Use the tray or monitor transfers | [OneDrive Activity](gui/README.md) |
 | Check status, pin files, free space or resolve conflicts in GNOME Files | [Nautilus emblems and menu](docs/nautilus.md) |
 | Configure profiles, credentials and login startup | [Profiles and services](docs/profiles.md) |

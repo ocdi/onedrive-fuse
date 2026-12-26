@@ -1,4 +1,52 @@
-# Shared folders (experimental)
+# Sharing and shared folders (experimental)
+
+## Inspect and add access
+
+On a running online mount, select one synced file or folder in Files and
+choose **OneDrive → Share…**. The dialog lists the people, groups and links
+Microsoft Graph makes visible to your account. **Copy link** copies an
+existing URL without creating new access. Microsoft may hide some grants,
+URLs or inheritance details, especially for non-owners. An empty list does
+not establish that a file is private.
+
+On a writable mount, choose **Specific people** and enter up to 20 email
+addresses separated by commas. Recipients must sign in. You can add an
+invitation message or turn off the email. To create a link instead, choose
+**Anyone in my organization** (work or school only) or **Anyone with the
+link**. The latter allows access without signing in. Your organization can
+restrict either option.
+
+Access defaults to view. Select **Allow editing** only if needed. Choose
+**Review…** and check the item, recipients or audience, and access level
+before **Grant access**. Sharing a folder can expose current and future
+contents. OneDrive may return an existing link. Use **Copy link** to copy it.
+If invitations partly fail or the result is uncertain, refresh permissions
+before trying again. Use OneDrive on the web to revoke or change existing
+permissions.
+
+The CLI uses your running profile and paths relative to the mount. Browse
+the parent directory first so the client can verify the selected version.
+
+```sh
+onedrive-fuse share list /Documents/report.pdf
+onedrive-fuse share invite /Documents/report.pdf
+onedrive-fuse --profile work share link /Documents --organization
+onedrive-fuse share link /Documents/report.pdf --anyone
+```
+
+`invite` prompts for addresses. Use `--no-email` to skip notifications.
+Both `invite` and `link` require confirmation and accept `--edit`. `list`
+omits URLs unless you pass `--links`. Treat link output and clipboard
+contents as sensitive. Anyone links can be forwarded.
+
+These actions use the mount's existing delegated file permissions. They
+exclude mount roots, Trash, local-only items and incoming shortcuts. The
+client checks the item ID and version again before granting access by ID.
+Graph does not guarantee an atomic version check on sharing requests.
+If the item changes, refresh the selection. The one-use review expires
+after ten minutes. Sharing permissions and URLs are not saved to the cache.
+
+## Incoming shortcuts
 
 Use **Add shortcut to My files** on the OneDrive website for a folder
 someone has shared with you. Enable shortcuts in your profile to open

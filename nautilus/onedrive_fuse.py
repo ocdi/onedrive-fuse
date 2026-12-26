@@ -222,8 +222,9 @@ def reload_reviewed(directories):
     return False
 
 
-def review_selection(device, paths, key, directories):
-    error = "Could not open conflict review. Install the matching onedrive-fuse-tray."
+def review_selection(device, paths, key, directories, sharing=False):
+    title = "sharing" if sharing else "conflict review"
+    error = f"Could not open {title}. Install the matching onedrive-fuse-tray."
 
     def finished(proc, result):
         try:
@@ -239,7 +240,7 @@ def review_selection(device, paths, key, directories):
         helper = os.path.join(os.path.dirname(os.path.dirname(__file__)), "onedrive-fuse-tray")
         if not os.access(helper, os.X_OK):
             helper = "onedrive-fuse-tray"
-        proc = Gio.Subprocess.new([helper, "--review-selection"],
+        proc = Gio.Subprocess.new([helper, "--share-selection" if sharing else "--review-selection"],
                                   Gio.SubprocessFlags.STDIN_PIPE | Gio.SubprocessFlags.STDOUT_PIPE)
         proc.communicate_utf8_async(json.dumps([device, paths], ensure_ascii=False),
                                     None, finished)
@@ -360,6 +361,9 @@ def activate(_item, action, mount, selection):
         paths = [relative for _, relative in selection]
         if len(json.dumps([mount[1], paths], ensure_ascii=False).encode()) > 32768:
             notify(key, "Selection too large. Select fewer items and try again.")
+            return
+        if action == "share":
+            review_selection(mount[1], paths, key, set(), sharing=True)
             return
         if action == "review":
             review_selection(mount[1], paths, key,
@@ -605,6 +609,10 @@ class OneDriveStatus(GObject.GObject, Nautilus.InfoProvider, Nautilus.ColumnProv
         if online and can_free:
             add("free", "Free up space", "Remove only verified, unpinned local copies", selection)
         if online and len(selection) == 1:
+            if (hints.get("sharing") is True and not protected
+                    and not any(trash_name(part) for part in selection[0][1].split("/"))):
+                divider(menu, "sharing")
+                add("share", "Share…", "Inspect access, invite people or copy a sharing link", selection)
             divider(menu, "links")
             add("view", "View online", "Open the OneDrive web page in your browser", selection)
             add_recycle_bin(menu, current, directory)

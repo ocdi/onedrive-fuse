@@ -68,6 +68,7 @@ selections can hit a 32 KiB message limit; select the parent folder instead.
 | Always keep on this device | Download and pin files, including nested files. Completed pins [refresh automatically](cache.md#pin-files-for-offline-use) in one-minute batches when delta polling is enabled. Repeat to finish an interrupted pin. |
 | Unpin | Remove the explicit pins you selected. A parent pin still protects its children. Unpinned data is eligible for normal cache eviction. |
 | Free up space | Verify the saved versions online, then discard eligible local file data and partial ranges. This leaves cloud files, directory listings and GNOME thumbnails in place. |
+| Share… | [Inspect access](sharing.md#inspect-and-add-access) and copy existing links for one synced item. On writable mounts, invite people or create a sharing link after review. |
 | View online | Open the current OneDrive or SharePoint item at this path in the default browser. Select one item. No sharing link is created. |
 | View Recycle Bin | Open the full online bin in your browser, where you can select items and choose **Restore**. |
 | Recycle folder… | Confirm moving a single folder **and all its online contents** to the OneDrive Recycle Bin, including unseen and newly added files. |

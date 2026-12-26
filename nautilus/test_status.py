@@ -39,6 +39,28 @@ class File(GObject.GObject):
 
 
 class StatusTests(unittest.TestCase):
+    def test_share_dialog_is_single_selection_online_and_opt_in(self):
+        provider = status.OneDriveStatus()
+        mount = ("1", "0:1")
+        hints = dict(directory="/", sharing=True, local=False, offline=False)
+        provider.cache["/Work"] = (mount, 1, {"edit": "pending"}, hints)
+
+        def menu(*names):
+            items = provider.get_file_items([File("/Work/" + n) for n in names])
+            return {i.props.label: i for i in items[0].props.menu.get_items()} if items else {}
+
+        self.assertNotIn("Share…", menu("a", "b"))
+        self.assertNotIn("Share…", menu("edit"))
+        self.assertNotIn("Share…", menu(".Trash-123"))
+        for opts in [dict(offline=True), dict(sharing=False)]:
+            with patch.dict(hints, opts):
+                self.assertNotIn("Share…", menu("a"))
+        with patch.object(status, "read_mounts", side_effect=lambda done: done({"/Work": mount})), \
+                patch.object(status, "review_selection") as launch:
+            menu("a")["Share…"].activate()
+            self.assertEqual(launch.call_args.args[:2], ("0:1", ["/a"]))
+            self.assertTrue(launch.call_args.kwargs["sharing"])
+
     def test_repin_distinguishes_running_from_incomplete(self):
         mount = ("1", "0:1")
         reply = dict(done=0, skipped=0, bytes=0, running=1)

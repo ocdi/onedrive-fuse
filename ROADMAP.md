@@ -66,9 +66,11 @@ maintenance.
 - [ ] Mount a shared folder from a Microsoft sharing link. Investigate
   discovery for **Shared with me** without the [retired Graph endpoint](https://learn.microsoft.com/graph/api/drive-sharedwithme).
   Detect duplicate shortcuts and loops, and isolate accounts.
-- [ ] Add **Copy sharing link** in Nautilus and the CLI. Show who will
-  have access and let the user choose view or edit. Require confirmation
-  before granting new access and respect the organization's sharing policy.
+- [x] [Inspect permissions, invite people and create or copy links](docs/sharing.md#inspect-and-add-access)
+  through **Share…** in Nautilus and `share` in the CLI. Confirm the
+  audience and view or edit access before granting access.
+- [ ] Verify sharing with disposable Personal and work items, then add
+  permission changes and revocation where supported ([#4](https://github.com/ocdi/onedrive-fuse/issues/4)).
 - [ ] Verify transfers, delta changes, view-only shares, concurrent edits,
   revoked access and recycling with two Microsoft accounts and a disposable
   shared folder. Check that failed saves remain available for

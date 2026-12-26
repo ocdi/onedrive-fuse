@@ -15,8 +15,11 @@ mod profiles;
 mod queue;
 #[path = "../../src/setup_protocol.rs"]
 mod setup_protocol;
+mod share;
 #[path = "../../src/shared_edits.rs"]
 mod shared_edits;
+#[path = "../../src/sharing.rs"]
+mod sharing;
 mod stopping;
 mod tray;
 mod window;
@@ -61,6 +64,13 @@ fn main() -> gtk::glib::ExitCode {
     let mut args = std::env::args().skip(1);
     let show = match (args.next().as_deref(), args.next()) {
         (None, _) => false,
+        (Some("--share-selection"), None) => {
+            return if share::selection().is_ok() {
+                gtk::glib::ExitCode::SUCCESS
+            } else {
+                gtk::glib::ExitCode::FAILURE
+            };
+        }
         (Some("--review-selection"), None) => {
             return match conflicts::selection() {
                 Ok(()) => gtk::glib::ExitCode::SUCCESS,
