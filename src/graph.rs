@@ -25,6 +25,7 @@ mod move_parents;
 #[cfg(test)]
 mod renewal_tests;
 mod shared;
+mod sharing;
 mod target;
 mod transfer;
 pub use target::{Library, Target};
@@ -500,6 +501,7 @@ pub struct Graph {
     shared_writes: bool,
     owner: Option<shared::Binding>,
     drive_id: String,
+    work_drive: bool,
     library_user: Option<String>,
     drive_web_url: Option<String>,
     recycle_bin: Option<String>,
@@ -926,6 +928,7 @@ impl Graph {
             shared_writes: write && !matches!(target, Target::OneDrive),
             owner: None,
             drive_id: String::new(),
+            work_drive: false,
             library_user: None,
             drive_web_url: None,
             recycle_bin: None,
@@ -939,6 +942,10 @@ impl Graph {
         let (drive, user) = target.resolve(|op, url| graph.get(op, url))?;
         *graph.sharepoint.lock() = transfer::SharePoint::from_drive(&drive);
         graph.drive_web_url = web_url(&drive);
+        graph.work_drive = matches!(
+            drive["driveType"].as_str(),
+            Some("business" | "documentLibrary")
+        );
         graph.recycle_bin = recycle_bin_url(&drive);
         graph.library_user = user;
         graph.drive_id = text(&drive, "id")?.into();
@@ -1189,6 +1196,24 @@ fn confirmed_tree(row: &Value, drive: &str, path: &str, expected: &Version) -> R
 }
 
 impl Drive for Graph {
+    fn sharing(&self) -> Option<bool> {
+        self.owner.is_none().then_some(self.work_drive)
+    }
+    fn permissions(
+        &self,
+        path: &str,
+        version: &Version,
+    ) -> Result<Vec<crate::sharing::Permission>> {
+        self.list_access(path, version)
+    }
+    fn grant(
+        &self,
+        path: &str,
+        version: &Version,
+        grant: &crate::sharing::Grant,
+    ) -> Result<crate::sharing::Reply> {
+        self.add_access(path, version, grant)
+    }
     fn auth_issue(&self) -> Option<Issue> {
         self.health.issue()
     }
@@ -1447,6 +1472,7 @@ impl Drive for Graph {
                 folder_id: folder_id.into(),
             }),
             drive_id: link.drive.clone(),
+            work_drive: self.work_drive,
             library_user: None,
             drive_web_url: None,
             recycle_bin: None,

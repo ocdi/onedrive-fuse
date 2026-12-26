@@ -3,6 +3,7 @@ mod mountpoint;
 mod service;
 mod settings;
 mod setup_protocol;
+mod share;
 
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Parser, Subcommand};
@@ -110,6 +111,9 @@ enum Command {
     /// Inspect or clear the profile's cached contents.
     #[command(subcommand)]
     Cache(CacheCommand),
+    /// Inspect permissions or grant access on a mounted profile.
+    #[command(subcommand)]
+    Share(share::Command),
     /// Reconcile queued folders and moves, and retry saved files (unmount first).
     Sync(Source),
     /// Drop a pending move and refresh both locations on next mount. Does not undo a server move.
@@ -365,6 +369,9 @@ fn main() -> Result<()> {
             .or(settings.log_file.as_deref().filter(|_| use_log)),
     )?;
     let state = state_path(cli.state.or_else(|| settings.state.clone()), profile)?;
+    if let Command::Share(command) = cli.command {
+        return command.run(&state, settings.mountpoint.as_deref());
+    }
     if let Command::Resolve {
         path,
         overwrite,
@@ -521,7 +528,7 @@ fn main() -> Result<()> {
         | Command::Status { .. }
         | Command::Service(_)
         | Command::Cache(CacheCommand::Stats | CacheCommand::List { .. }) => unreachable!(),
-        Command::Resolve { .. } => unreachable!(),
+        Command::Resolve { .. } | Command::Share(_) => unreachable!(),
         Command::CancelMove { path } => cache.cancel_move(&path)?,
         Command::Rescue { path, destination } => {
             cache.rescue(&path, &destination)?;

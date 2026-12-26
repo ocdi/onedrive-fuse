@@ -1,0 +1,173 @@
+//! Private sharing protocol, also compiled into the GTK helper. No credentials
+//! leave the mount. Never derive Debug on requests or replies containing links.
+use anyhow::{Context, Result, ensure};
+use rustix::{net::sockopt::socket_peercred, process::getuid};
+use serde::{Deserialize, Serialize};
+use std::{
+    io::{Read, Write},
+    net::Shutdown,
+    os::{
+        linux::net::SocketAddrExt,
+        unix::net::{SocketAddr, UnixStream},
+    },
+    time::Duration,
+};
+
+#[derive(Serialize, Deserialize)]
+pub enum Request {
+    Inspect(String),
+    Add { ticket: String, grant: Grant },
+}
+
+#[derive(Serialize, Deserialize)]
+pub enum Grant {
+    Invite {
+        emails: Vec<String>,
+        edit: bool,
+        notify: bool,
+        message: String,
+    },
+    Link {
+        organization: bool,
+        edit: bool,
+    },
+}
+
+impl Grant {
+    pub fn validate(&self, work: bool) -> Result<()> {
+        match self {
+            Self::Invite {
+                emails,
+                notify,
+                message,
+                ..
+            } => {
+                ensure!(
+                    (1..=20).contains(&emails.len()),
+                    "Enter 1 to 20 email addresses."
+                );
+                for email in emails {
+                    let (user, domain) = email
+                        .split_once('@')
+                        .context("Enter a valid email address.")?;
+                    ensure!(
+                        email.len() <= 254
+                            && !user.is_empty()
+                            && !domain.is_empty()
+                            && user
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b".-_+'%".contains(&b))
+                            && domain.split('.').all(|s| !s.is_empty()
+                                && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')),
+                        "Check the recipient email addresses."
+                    );
+                }
+                ensure!(
+                    (*notify || message.is_empty())
+                        && message.chars().count() <= 500
+                        && !message.chars().any(char::is_control),
+                    "Use a single line of up to 500 characters with email enabled."
+                );
+            }
+            Self::Link { organization, .. } => ensure!(
+                !organization || work,
+                "Organization links require a work or school account."
+            ),
+        }
+        Ok(())
+    }
+
+    pub fn confirmation(&self, path: &str, folder: bool) -> String {
+        let (audience, edit) = match self {
+            Self::Invite {
+                emails,
+                edit,
+                notify,
+                ..
+            } => (
+                format!(
+                    "{} ({})",
+                    emails.join(", "),
+                    if *notify { "send email" } else { "no email" }
+                ),
+                *edit,
+            ),
+            Self::Link { organization, edit } => (
+                if *organization {
+                    "Anyone in your organization with the link"
+                } else {
+                    "Anyone with the link, without signing in"
+                }
+                .to_owned(),
+                *edit,
+            ),
+        };
+        format!(
+            "{path:?}{}\n{audience}\nGrant {} access?{}",
+            if folder {
+                " — including current and future folder contents"
+            } else {
+                ""
+            },
+            if edit { "edit" } else { "view" },
+            if matches!(self, Self::Link { .. }) {
+                " OneDrive may reuse an existing link."
+            } else {
+                ""
+            }
+        )
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Permission {
+    pub description: String,
+    pub link: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Access {
+    pub permissions: Vec<Permission>,
+    pub ticket: Option<String>,
+    pub folder: bool,
+    pub work: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+pub enum Reply {
+    Access(Access),
+    Invited,
+    Link { url: String, created: bool },
+    Partial,
+    Failed(String),
+}
+
+pub fn send(device: &str, pid: Option<i32>, request: &Request) -> Result<Reply> {
+    ensure!(
+        device
+            .split_once(':')
+            .is_some_and(|(a, b)| a.parse::<u32>().is_ok() && b.parse::<u32>().is_ok()),
+        "Invalid mount"
+    );
+    let uid = getuid();
+    let addr = SocketAddr::from_abstract_name(format!(
+        "onedrive-fuse.share.v1.{}.{device}",
+        uid.as_raw()
+    ))?;
+    let mut stream = UnixStream::connect_addr(&addr)
+        .context("Sharing unavailable. Check the mounted profile and client version.")?;
+    let peer = socket_peercred(&stream)?;
+    ensure!(
+        peer.uid == uid && pid.is_none_or(|p| peer.pid.as_raw_pid() == p),
+        "Unexpected mount"
+    );
+    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+    stream.set_read_timeout(Some(Duration::from_secs(120)))?;
+    let data = serde_json::to_vec(request)?;
+    ensure!(data.len() <= 32768, "Selection too large");
+    stream.write_all(&data)?;
+    stream.shutdown(Shutdown::Write)?;
+    let mut data = Vec::new();
+    stream.take(8 * 1024 * 1024).read_to_end(&mut data)?;
+    Ok(serde_json::from_slice(&data)?)
+}

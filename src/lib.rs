@@ -21,6 +21,7 @@ pub mod offline;
 mod online;
 mod scope;
 mod shared_edits;
+pub mod sharing;
 pub mod shutdown;
 mod writeback;
 

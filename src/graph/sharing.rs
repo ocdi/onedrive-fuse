@@ -1,0 +1,356 @@
+use super::*;
+use crate::sharing::{Grant, Permission, Reply};
+
+fn sharing_url(value: &Value) -> Option<String> {
+    let raw = value.as_str()?;
+    if raw.len() > 8192
+        || raw.contains('\\')
+        || raw.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return None;
+    }
+    let url = Url::parse(raw).ok()?;
+    let host = url.host_str()?;
+    (url.scheme() == "https"
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.port().is_none()
+        && (matches!(host, "1drv.ms" | "onedrive.live.com")
+            || target::sharepoint_host(&url).is_some()))
+    .then(|| raw.to_string())
+}
+
+fn display(value: &Value) -> Option<String> {
+    let s = value.as_str()?.trim();
+    (!s.is_empty()).then(|| {
+        s.chars()
+            .filter(|c| {
+                !c.is_control() && !matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')
+            })
+            .take(300)
+            .collect()
+    })
+}
+
+fn identity(row: &Value) -> Option<String> {
+    for kind in ["user", "siteUser", "group", "siteGroup", "application"] {
+        let entry = &row[kind];
+        let email = display(&entry["email"]);
+        if let Some(name) = display(&entry["displayName"]) {
+            return Some(match email {
+                Some(address) if address != name => format!("{name} <{address}>"),
+                _ => name,
+            });
+        }
+        if email.is_some() {
+            return email;
+        }
+    }
+    None
+}
+
+fn permission(row: &Value) -> Permission {
+    let link = &row["link"];
+    let mut parts = Vec::new();
+    if link.is_object() {
+        parts.push(
+            match link["scope"].as_str() {
+                Some("anonymous") => "Anyone with the link",
+                Some("organization") => "Organization link",
+                Some("users") => "Specific people link",
+                Some("existingAccess") => "Existing access link",
+                _ => "Sharing link (audience unknown)",
+            }
+            .to_string(),
+        );
+    }
+    if let Some(user) = identity(&row["grantedToV2"])
+        .or_else(|| identity(&row["grantedTo"]))
+        .or_else(|| display(&row["invitation"]["email"]))
+    {
+        parts.push(user);
+    }
+    if let Some(users) = row["grantedToIdentitiesV2"]
+        .as_array()
+        .or_else(|| row["grantedToIdentities"].as_array())
+    {
+        parts.extend(users.iter().filter_map(identity));
+    }
+    if parts.is_empty() {
+        parts.push("Unidentified recipient".into())
+    }
+    let roles: Vec<_> = row["roles"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(display)
+        .collect();
+    parts.push(if roles.is_empty() {
+        display(&link["type"]).unwrap_or_else(|| "Role unknown".into())
+    } else {
+        roles.join(", ")
+    });
+    if row["inheritedFrom"].is_object() {
+        parts.push("Inherited".into())
+    }
+    if let Some(date) = display(&row["expirationDateTime"]) {
+        parts.push(format!("Expires {date}"))
+    }
+    Permission {
+        description: parts.join(" · "),
+        link: sharing_url(&link["webUrl"]),
+    }
+}
+
+fn payload(grant: &Grant) -> (&'static str, Value) {
+    match grant {
+        Grant::Invite {
+            emails,
+            edit,
+            notify,
+            message,
+        } => {
+            let mut body = json!({
+                "recipients": emails.iter().map(|email|json!({"email":email})).collect::<Vec<_>>(),
+                "roles": [if *edit {"write"} else {"read"}],
+                "sendInvitation": notify,
+                "requireSignIn": true,
+                "retainInheritedPermissions": true
+            });
+            if !message.is_empty() {
+                body["message"] = json!(message)
+            }
+            ("invite", body)
+        }
+        Grant::Link { organization, edit } => (
+            "createLink",
+            json!({
+                "type": if *edit {"edit"} else {"view"},
+                "scope": if *organization {"organization"} else {"anonymous"},
+                "retainInheritedPermissions": true
+            }),
+        ),
+    }
+}
+
+fn added(status: StatusCode, body: &Value, data: &Value) -> Result<Reply> {
+    if status == StatusCode::MULTI_STATUS {
+        return Ok(Reply::Partial);
+    }
+    if let Some(recipients) = data["recipients"].as_array() {
+        let rows = body["value"].as_array().context("Unconfirmed invitation")?;
+        ensure!(!rows.is_empty(), "Unconfirmed invitation");
+        return Ok(
+            if rows.len() < recipients.len()
+                || rows
+                    .iter()
+                    .any(|r| !r["error"].is_null() || !r["id"].is_string())
+            {
+                Reply::Partial
+            } else {
+                Reply::Invited
+            },
+        );
+    }
+    let link = &body["link"];
+    ensure!(
+        link["scope"] == data["scope"] && link["type"] == data["type"],
+        "Different link returned"
+    );
+    Ok(Reply::Link {
+        url: sharing_url(&link["webUrl"]).context("Unexpected link")?,
+        created: status == StatusCode::CREATED,
+    })
+}
+
+fn check_target(row: &Value, drive: &str, path: &str, version: &Version) -> Result<()> {
+    shared::check_member(row, drive, split(path).1)?;
+    ensure!(
+        row["id"] == version.id
+            && row["eTag"] == version.etag
+            && row["root"].is_null()
+            && row["specialFolder"].is_null()
+            && row["package"].is_null()
+            && (row["file"].is_object() || row["folder"].is_object()),
+        "Selection changed"
+    );
+    Ok(())
+}
+
+impl Graph {
+    fn share_target(&self, path: &str, version: &Version) -> Result<String> {
+        ensure!(
+            self.owner.is_none() && path != "/" && single_tag(&version.etag),
+            "Protected item"
+        );
+        let row = self.get("check_share", &endpoint(&self.root, path, ""))?;
+        check_target(&row, &self.drive_id, path, version)?;
+        Ok(self.by_id(&version.id))
+    }
+
+    pub(super) fn list_access(&self, path: &str, version: &Version) -> Result<Vec<Permission>> {
+        let mut url = format!("{}/permissions", self.share_target(path, version)?);
+        let mut result = Vec::new();
+        for _ in 0..100 {
+            let page = self.get("list_permissions", &url)?;
+            let rows = page["value"].as_array().context("Invalid permissions")?;
+            result.extend(rows.iter().map(permission));
+            ensure!(result.len() <= 5000, "Too many permissions");
+            if page["@odata.nextLink"].is_null() {
+                return Ok(result);
+            }
+            url = text(&page, "@odata.nextLink")?.into();
+            ensure!(graph_url(&url), "Unexpected permission page");
+        }
+        bail!("Too many permission pages")
+    }
+
+    pub(super) fn add_access(&self, path: &str, version: &Version, grant: &Grant) -> Result<Reply> {
+        grant.validate(self.work_drive)?;
+        let url = self.share_target(path, version)?;
+        let (operation, body) = payload(grant);
+        // These Graph actions do not promise atomic If-Match semantics.
+        // Check immediately before POST and always address the reviewed ID.
+        let request = self
+            .request(Method::POST, &format!("{url}/{operation}"))?
+            .json(&body);
+        let response = self.send(operation, request)?;
+        added(
+            response.status(),
+            &response
+                .json::<Value>()
+                .map_err(reqwest::Error::without_url)?,
+            &body,
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selection_is_bound_to_the_named_drive_item_and_version() -> Result<()> {
+        let version = Version {
+            id: "123".into(),
+            etag: "v1".into(),
+        };
+        let row = json!({"parentReference":{"driveId":"drive"},"name":"report","id":"123","eTag":"v1","file":{}});
+        let check = |value: &Value| check_target(value, "drive", "/dir/report", &version);
+        check(&row)?;
+        for field in [
+            "name",
+            "id",
+            "eTag",
+            "parentReference",
+            "deleted",
+            "remoteItem",
+            "specialFolder",
+            "root",
+            "package",
+        ] {
+            let mut changed = row.clone();
+            changed[field] = json!("different");
+            assert!(check(&changed).is_err(), "{field}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn access_includes_identity_role_inheritance_and_copyable_links_only() {
+        let p = permission(
+            &json!({"roles":["write"],"grantedToV2":{"user":{"displayName":"Sam","email":"sam@example.org"}},"inheritedFrom":{"id":"123"}}),
+        );
+        assert_eq!(p.description, "Sam <sam@example.org> · write · Inherited");
+        assert!(p.link.is_none());
+        let p = permission(
+            &json!({"link":{"scope":"users","type":"view","webUrl":"https://tenant.sharepoint.com/:f:/x?e=demo"},"grantedToIdentities":[{"user":{"displayName":"Jo"}}]}),
+        );
+        assert_eq!(p.description, "Specific people link · Jo · view");
+        assert!(p.link.is_some());
+        for bad in [
+            "https://1drv.ms.evil.test/a",
+            "http://1drv.ms/a",
+            "https://evil@1drv.ms/a",
+            "https://example.org/",
+            "file:///tmp/link",
+        ] {
+            assert!(sharing_url(&json!(bad)).is_none());
+        }
+    }
+
+    #[test]
+    fn invitations_require_sign_in_and_keep_inherited_access() -> Result<()> {
+        let invite = Grant::Invite {
+            emails: vec!["sam+docs@example.org".into()],
+            edit: false,
+            notify: false,
+            message: String::new(),
+        };
+        invite.validate(false)?;
+        let (op, data) = payload(&invite);
+        assert_eq!(op, "invite");
+        assert_eq!(
+            data,
+            json!({"recipients":[{"email":"sam+docs@example.org"}],"roles":["read"],"sendInvitation":false,"requireSignIn":true,"retainInheritedPermissions":true})
+        );
+        let ok = json!({"value":[{"id":"p1"}]});
+        assert!(matches!(added(StatusCode::OK, &ok, &data)?, Reply::Invited));
+        assert!(matches!(
+            added(StatusCode::MULTI_STATUS, &ok, &data)?,
+            Reply::Partial
+        ));
+        assert!(matches!(
+            added(StatusCode::OK, &json!({"value":[{"error":{}}]}), &data)?,
+            Reply::Partial
+        ));
+        assert!(
+            Grant::Invite {
+                emails: vec!["bad@@test".into()],
+                edit: true,
+                notify: true,
+                message: String::new()
+            }
+            .validate(true)
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn reused_links_must_match_the_reviewed_scope_and_role() -> Result<()> {
+        let grant = Grant::Link {
+            organization: true,
+            edit: true,
+        };
+        assert!(grant.validate(false).is_err());
+        let (op, data) = payload(&grant);
+        assert_eq!(op, "createLink");
+        assert_eq!(
+            data,
+            json!({"type":"edit","scope":"organization","retainInheritedPermissions":true})
+        );
+        let mut body = json!({"link":{"scope":"organization","type":"edit","webUrl":"https://tenant.sharepoint.com/:f:/x"}});
+        assert!(matches!(
+            added(StatusCode::OK, &body, &data)?,
+            Reply::Link { created: false, .. }
+        ));
+        assert!(matches!(
+            added(StatusCode::CREATED, &body, &data)?,
+            Reply::Link { created: true, .. }
+        ));
+        body["link"]["scope"] = json!("anonymous");
+        assert!(added(StatusCode::OK, &body, &data).is_err());
+        let public = Grant::Link {
+            organization: false,
+            edit: false,
+        };
+        assert!(
+            public
+                .confirmation("/folder", true)
+                .contains("without signing in")
+        );
+        assert!(added(StatusCode::OK, &body, &payload(&public).1).is_err());
+        Ok(())
+    }
+}

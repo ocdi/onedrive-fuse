@@ -29,6 +29,9 @@ pub fn run_with_ready(
     fs.shutdown = Some(tx.clone());
     let badges = fs.badges();
     let actions = crate::fs::actions::Actions::new(&fs);
+    let sharing = badges
+        .sharing
+        .then(|| crate::fs::actions::Actions::new(&fs));
     let review = fs.review_listener();
     let cache = fs.cache.clone();
     let notifier = fs.notifier.clone();
@@ -52,6 +55,11 @@ pub fn run_with_ready(
             .inspect_err(|_| event!("desktop status unavailable"))
             .ok()
     });
+    let sharing = sharing.zip(device.as_deref()).and_then(|(s, device)| {
+        s.listen_sharing(device)
+            .inspect_err(|_| event!("desktop sharing unavailable"))
+            .ok()
+    });
     let actions = device.as_deref().and_then(|device| {
         actions
             .listen(device)
@@ -69,6 +77,7 @@ pub fn run_with_ready(
     ready();
     // run() includes dropping the filesystem and joining its upload worker.
     let result = session.run();
+    drop(sharing);
     drop(actions);
     let _ = tx.send(Event::Finished(result.is_ok()));
     monitor

@@ -23,6 +23,7 @@ use std::{
 mod pin;
 mod recycle;
 mod refresh;
+mod sharing;
 pub(super) use refresh::Refresh;
 
 pub(super) enum Fetch<'a> {
@@ -61,6 +62,7 @@ fn is_zero(count: &usize) -> bool {
 }
 
 pub(crate) struct Actions {
+    write: bool,
     recycle_tree: bool,
     shared: Option<Arc<super::shared::Shared>>,
     cache: Arc<Cache>,
@@ -73,6 +75,7 @@ pub(crate) struct Actions {
 impl Actions {
     pub(crate) fn new(mount: &Mount) -> Self {
         Self {
+            write: mount.write,
             recycle_tree: mount.write && mount.drive.can_recycle_tree(),
             shared: mount.shared.clone(),
             cache: mount.cache.clone(),

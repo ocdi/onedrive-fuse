@@ -156,6 +156,25 @@ pub trait Drive: Send + Sync {
     fn item_url(&self, _path: &str) -> Result<String> {
         bail!(error(libc::EOPNOTSUPP))
     }
+    /// None for unsupported backends, otherwise whether organization links apply.
+    fn sharing(&self) -> Option<bool> {
+        None
+    }
+    fn permissions(
+        &self,
+        _path: &str,
+        _version: &Version,
+    ) -> Result<Vec<crate::sharing::Permission>> {
+        bail!(error(libc::EOPNOTSUPP))
+    }
+    fn grant(
+        &self,
+        _path: &str,
+        _version: &Version,
+        _grant: &crate::sharing::Grant,
+    ) -> Result<crate::sharing::Reply> {
+        bail!(error(libc::EOPNOTSUPP))
+    }
     /// Resolve a current or legacy subfolder binding. Reject foreign
     /// identities before sending any request.
     fn folder_chain(&self, _identity: &str) -> Result<Vec<Folder>> {
