@@ -1290,9 +1290,10 @@ impl Cache {
     }
 
     pub fn evict(&self) -> Result<()> {
+        let _eviction = self.capacity.eviction.lock();
         let pressure = self.pressure()?;
         if self.limit == i64::MAX as u64 {
-            return self.reclaim_batches(pressure, 1);
+            return self.reclaim_pressure(pressure).map(drop);
         }
         let db = self.db.lock();
         let total: i64 = db.query_row(
@@ -1302,84 +1303,101 @@ impl Cache {
             |r| r.get(0),
         )?;
         drop(db);
-        let excess = u64::try_from(total)?.saturating_sub(self.limit);
+        let mut excess = u64::try_from(total)?.saturating_sub(self.limit);
         if excess > 0 {
-            self.reclaim(excess)
+            while excess > 0 {
+                let Some(removed) = self.remove_batch(excess, false)? else {
+                    break;
+                };
+                excess = excess.saturating_sub(removed);
+            }
+            Ok(())
         } else {
-            self.reclaim_batches(pressure, 1)
+            self.reclaim_pressure(pressure).map(drop)
         }
     }
 
     pub(crate) fn relieve_pressure(&self) -> Result<()> {
-        self.reclaim_batches(self.pressure()?, 1)
+        let Some(_eviction) = self.capacity.eviction.try_lock() else {
+            return Ok(());
+        };
+        self.reclaim_pressure(self.pressure()?).map(drop)
     }
 
-    fn reclaim(&self, bytes: u64) -> Result<()> {
-        self.reclaim_batches(bytes, usize::MAX)
+    fn reclaim_pressure(&self, bytes: u64) -> Result<bool> {
+        Ok(self.remove_batch(bytes, true)?.is_some())
     }
 
-    fn reclaim_batches(&self, mut bytes: u64, batches: usize) -> Result<()> {
-        for _ in 0..batches {
-            if bytes == 0 {
-                break;
-            }
-            let mut db = self.db.lock();
-            let tx = db.transaction()?;
-            let victims = tx
-                .prepare(
-                    "SELECT blob,size,partial FROM (
+    fn remove_batch(&self, mut bytes: u64, physical: bool) -> Result<Option<u64>> {
+        let mut removed = 0u64;
+        if bytes == 0 {
+            return Ok(None);
+        }
+        let mut db = self.db.lock();
+        let tx = db.transaction()?;
+        let victims = tx
+            .prepare(
+                "SELECT blob,size,partial FROM (
                    SELECT blob,size,touched,0 AS partial FROM disposable_files
                    UNION ALL SELECT blob,size,touched,1 FROM disposable_ranges
                  ) ORDER BY touched LIMIT 32",
-                )?
-                .query_map([], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, i64>(1)?,
-                        r.get::<_, bool>(2)?,
-                    ))
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            if victims.is_empty() {
+            )?
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, bool>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if victims.is_empty() {
+            return Ok(None);
+        }
+        let mut remove = Vec::new();
+        for (blob, size, partial) in victims {
+            ensure!(crate::drive::valid_name(&blob), "Invalid cache blob");
+            let sql = if partial {
+                "DELETE FROM ranges WHERE blob=?"
+            } else {
+                "DELETE FROM files WHERE blob=?"
+            };
+            tx.execute(sql, [&blob])?;
+            let size = u64::try_from(size)?;
+            remove.push((blob, size));
+            removed = removed.saturating_add(size);
+            // Estimate allocated blocks for pressure; fixed limits count
+            // logical bytes. Admission always checks statvfs again.
+            bytes = bytes.saturating_sub(if physical {
+                size.div_ceil(4096) * 4096
+            } else {
+                size
+            });
+            if bytes == 0 {
                 break;
             }
-            let mut remove = Vec::new();
-            for (blob, size, partial) in victims {
-                ensure!(crate::drive::valid_name(&blob), "Invalid cache blob");
-                let sql = if partial {
-                    "DELETE FROM ranges WHERE blob=?"
-                } else {
-                    "DELETE FROM files WHERE blob=?"
-                };
-                tx.execute(sql, [&blob])?;
-                let size = u64::try_from(size)?;
-                remove.push((blob, size));
-                bytes = bytes.saturating_sub(size);
-                if bytes == 0 {
-                    break;
-                }
-            }
-            tx.commit()?;
-            drop(db);
-            let mut failure = None;
-            for (blob, size) in remove {
-                if let Err(err) = fs::remove_file(self.blobs.join(blob))
-                    && err.kind() != io::ErrorKind::NotFound
-                {
-                    failure = Some(err);
-                    continue;
-                }
-                #[cfg(test)]
-                if let Some((total, free)) = self.capacity.simulated.lock().as_mut() {
-                    *free = free.saturating_add(size).min(*total);
-                }
-                event!("cache evicted bytes={size}");
-            }
-            if let Some(err) = failure {
-                return Err(err.into());
-            }
         }
-        Ok(())
+        tx.commit()?;
+        drop(db);
+        let mut failure = None;
+        for (blob, size) in remove {
+            if let Err(err) = fs::remove_file(self.blobs.join(&blob))
+                && err.kind() != io::ErrorKind::NotFound
+            {
+                failure = Some(err);
+                continue;
+            }
+            #[cfg(test)]
+            if let Some((total, free)) = self.capacity.simulated.lock().as_mut()
+                && self.capacity.held_blob.lock().as_ref() != Some(&blob)
+            {
+                *free = free.saturating_add(size.div_ceil(4096) * 4096).min(*total);
+            }
+            event!("cache evicted bytes={size}");
+        }
+        if let Some(err) = failure {
+            return Err(err.into());
+        }
+        Ok(Some(removed))
     }
 }
 

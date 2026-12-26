@@ -15,7 +15,10 @@ const MIB: u64 = 1024 * 1024;
 pub(super) struct Capacity {
     percent: Option<u8>,
     active: Mutex<Vec<Weak<Reservation>>>,
-    denied: Mutex<Option<(Instant, bool)>>,
+    pub(super) eviction: Mutex<()>,
+    save_denied: Mutex<Option<Instant>>,
+    #[cfg(test)]
+    pub(super) held_blob: Mutex<Option<String>>,
     #[cfg(test)]
     pub(super) simulated: Mutex<Option<(u64, u64)>>,
 }
@@ -28,6 +31,7 @@ pub(crate) struct Reservation {
 }
 
 struct Space {
+    total: u64,
     available: u64,
     target: u64,
     reserve: u64,
@@ -74,6 +78,7 @@ impl Cache {
             })
             .max(reserve + (16 * MIB).min(total / 64));
         Ok(Space {
+            total,
             available: free.saturating_sub(pending),
             target,
             reserve,
@@ -101,16 +106,16 @@ impl Cache {
             || format!("{} MiB limit", self.limit / MIB),
             |p| format!("keep {p}% free"),
         );
-        // A large pin can fail even with more than the target currently
-        // free. Leave the reason visible across a tray refresh.
+        // Oversized pins report their own queue errors. Only a denied save
+        // needs to elevate the warning above the current pressure level.
         let denied = self
             .capacity
-            .denied
+            .save_denied
             .lock()
-            .filter(|(at, _)| at.elapsed().as_secs() < 30);
-        let warning = if s.available <= s.reserve || denied.is_some_and(|(_, save)| save) {
+            .filter(|at| at.elapsed().as_secs() < 30);
+        let warning = if s.available <= s.reserve || denied.is_some() {
             "Local space: critical\n"
-        } else if s.available <= s.target || denied.is_some() {
+        } else if s.available <= s.target {
             "Local space: low\n"
         } else {
             ""
@@ -133,7 +138,8 @@ impl Cache {
         staged: Option<&File>,
     ) -> Result<Arc<Reservation>> {
         let bytes = bytes.max(1).saturating_add(4095) & !4095;
-        let mut previous = None;
+        let mut eviction = None;
+        let mut exhausted = false;
         loop {
             let mut active = self.capacity.active.lock();
             let s = self.space(&mut active)?;
@@ -148,11 +154,9 @@ impl Cache {
                 return Ok(token);
             }
             drop(active);
-            // Stop if an eviction pass didn't actually release blocks (open
-            // range readers, sparse files or another process taking space).
-            if previous.is_some_and(|free| s.available <= free || (!save && staged.is_none())) {
-                if save || staged.is_some() {
-                    *self.capacity.denied.lock() = Some((Instant::now(), save));
+            if exhausted || bytes > s.total.saturating_sub(floor) {
+                if save {
+                    *self.capacity.save_denied.lock() = Some(Instant::now());
                 }
                 let reason = if save {
                     "Low local disk space: preserving recovery space"
@@ -161,13 +165,21 @@ impl Cache {
                 };
                 return Err(std::io::Error::from_raw_os_error(libc::ENOSPC)).context(reason);
             }
-            if !save && staged.is_none() {
-                // A preview can fall back to memory after a single batch.
-                self.reclaim_batches(deficit, 1)?;
-            } else {
-                self.reclaim(deficit)?;
+            let preview = !save && staged.is_none();
+            if eviction.is_none() {
+                // Recompute the deficit after another reclaimer finishes.
+                eviction = if preview {
+                    self.capacity.eviction.try_lock()
+                } else {
+                    Some(self.capacity.eviction.lock())
+                };
+                exhausted = eviction.is_none();
+                continue;
             }
-            previous = Some(s.available);
+            // Unlinked reader windows can still own their blocks. Continue
+            // while candidates remain, rechecking actual space each batch.
+            exhausted = !self.reclaim_pressure(deficit)? || preview;
+            eviction.take();
         }
     }
 }
@@ -182,6 +194,60 @@ mod tests {
     use std::{fs, io::Write};
 
     const TOTAL: u64 = 2000 * MIB;
+
+    #[test]
+    fn open_range_and_small_files_use_actual_space_between_batches() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let drive = Local(tmp.path().join("remote"));
+        fs::create_dir(&drive.0)?;
+        for name in ["preview", "a", "b", "c"] {
+            fs::write(drive.0.join(name), [42])?;
+        }
+        let cache = Cache::open(&tmp.path().join("state"), 0)?.with_free_percent(Some(10))?;
+        cache.simulate_space(TOTAL, TOTAL);
+        cache.bind(&drive)?;
+        let listing = drive.list("/")?;
+        let mut window = Window::default();
+        cache.read_range(
+            &drive,
+            "/preview",
+            &listing["preview"],
+            &mut window,
+            0,
+            &mut [0],
+        )?;
+        *cache.capacity.held_blob.lock() = Some(cache.db.lock().query_row(
+            "SELECT blob FROM ranges",
+            [],
+            |r| r.get(0),
+        )?);
+        cache.db.lock().execute("UPDATE ranges SET touched=0", [])?;
+        for name in ["a", "b", "c"] {
+            let path = format!("/{name}");
+            cache.acquire(&drive, &path, listing.get(name), false, false)?;
+            cache.release(&path)?;
+        }
+        let count = || -> Result<usize> { Ok(fs::read_dir(&cache.blobs)?.count()) };
+        assert!(
+            cache
+                .reserve(TOTAL, false, Some(&tempfile::tempfile()?))
+                .is_err()
+        );
+        assert_eq!(count()?, 4);
+        assert!(!cache.space_report()?.contains("Local space: low"));
+        cache.simulate_space(TOTAL, 64 * MIB);
+        let save = cache.reserve_save(4096)?;
+        assert_eq!(count()?, 2);
+        drop(save);
+        cache.simulate_space(TOTAL, 200 * MIB - 4096);
+        std::thread::scope(|scope| -> Result<()> {
+            let other = scope.spawn(|| cache.evict());
+            cache.evict()?;
+            other.join().unwrap()
+        })?;
+        assert_eq!(count()?, 1);
+        Ok(())
+    }
 
     #[test]
     fn save_reclaims_more_than_one_batch() -> Result<()> {
