@@ -126,7 +126,9 @@ fn identity_key(name: &str) -> String {
     use unicode_normalization::UnicodeNormalization;
     let invisible = CodePointSetData::new::<DefaultIgnorableCodePoint>();
     let visible: String = name.chars().filter(|&c| !invisible.contains(c)).collect();
-    visible.trim().nfd().default_case_fold().nfd().collect()
+    // Keep the spaces around legacy separators until after splitting:
+    // an invisible-only first name must remain an empty segment.
+    visible.nfd().default_case_fold().nfd().collect()
 }
 
 fn review_direct(
@@ -159,7 +161,7 @@ fn review_direct(
             continue;
         }
         for name in &p.associated_identities {
-            let key = identity_key(name);
+            let key = identity_key(name).trim().to_owned();
             *counts.entry(key.clone()).or_insert(0usize) += 1;
             if p.associated_identities.len() == 1 && role.allowed(p.can_edit) {
                 candidates.push((index, key));
@@ -526,6 +528,14 @@ mod tests {
         separator.permissions[1].description = "Lee · Sales · Can edit".into();
         separator.permissions[3].description = "Lee ·\u{200b} Sales · Can view".into();
         assert!(review(separator, "1\ny\n").is_err());
+        for role in [Direct::Edit, Direct::Remove] {
+            let mut hidden = access();
+            hidden.permissions = vec![hidden.permissions[3].clone()];
+            hidden.permissions[0].description = "\u{200b} · Can view".into();
+            assert!(
+                review_direct("/docs", role, hidden, &mut &b"1\ny\n"[..], &mut Vec::new()).is_err()
+            );
+        }
         let mut none = access();
         none.permissions.pop();
         assert!(review(none, "1\ny\n").is_err());
