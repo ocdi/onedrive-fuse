@@ -37,6 +37,54 @@ fn failure(error: anyhow::Error, changing: bool) -> Reply {
     Reply::Failed(message.into())
 }
 
+fn encode_reply(mut reply: Reply) -> Result<Vec<u8>> {
+    let bytes = serde_json::to_vec(&reply)?;
+    if bytes.len() > 8 * 1024 * 1024
+        && let Reply::Access(access) = &mut reply
+    {
+        // Keep large inspections compatible with the desktop socket limit.
+        // People descriptions still carry the names, as on older mounts.
+        for p in &mut access.permissions {
+            if p.section == crate::sharing::Section::People {
+                p.associated_identities.clear();
+            }
+        }
+        return Ok(serde_json::to_vec(&reply)?);
+    }
+    Ok(bytes)
+}
+
+#[test]
+fn large_reviews_preserve_descriptions_and_link_details() -> Result<()> {
+    use crate::sharing::Section;
+    let person = Permission {
+        section: Section::People,
+        description: "x".repeat(1000),
+        associated_identities: vec!["x".repeat(1000)],
+        ..Default::default()
+    };
+    let mut permissions = vec![person; 4500];
+    permissions.push(Permission {
+        section: Section::Links,
+        associated_identities: vec!["Sam".into()],
+        ..Default::default()
+    });
+    let bytes = encode_reply(Reply::Access(Access {
+        permissions,
+        ticket: None,
+        folder: false,
+        work: false,
+    }))?;
+    assert!(bytes.len() <= 8 * 1024 * 1024);
+    let Reply::Access(access) = serde_json::from_slice(&bytes)? else {
+        panic!()
+    };
+    assert_eq!(access.permissions[0].description.len(), 1000);
+    assert!(access.permissions[0].associated_identities.is_empty());
+    assert_eq!(access.permissions[4500].associated_identities, ["Sam"]);
+    Ok(())
+}
+
 impl Actions {
     pub(crate) fn listen_sharing(self, device: &str) -> Result<desktop::Server> {
         let mut pending = Tickets::new();
@@ -46,7 +94,7 @@ impl Actions {
             let reply = self
                 .share(request, &mut pending, stop)
                 .unwrap_or_else(|error| failure(error, changing));
-            Ok(serde_json::to_vec(&reply)?)
+            encode_reply(reply)
         })
     }
 

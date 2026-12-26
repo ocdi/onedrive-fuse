@@ -59,7 +59,10 @@ fn prompt(input: &mut impl BufRead, output: &mut impl Write, label: &str) -> Res
     write!(output, "{label}")?;
     output.flush()?;
     let mut line = String::new();
-    input.read_line(&mut line)?;
+    // Enough for twenty maximum-length addresses. Abort on overflow so
+    // the remainder cannot be consumed by the next prompt.
+    let read = io::Read::take(input, 8193).read_line(&mut line)?;
+    ensure!(read <= 8192, "Input too long. No change made.");
     Ok(line.trim().to_owned())
 }
 
@@ -143,16 +146,22 @@ fn review_direct(
         if p.section != Section::People {
             continue;
         }
-        let names = match p.associated_identities.as_slice() {
-            // Older mounts only send a description. Fail closed if a
-            // separator inside the name makes two prefixes identical.
-            [] => vec![p.description.split(" · ").next().unwrap_or_default()],
-            names => names.iter().map(String::as_str).collect(),
-        };
-        for name in &names {
+        if p.associated_identities.is_empty() {
+            // Legacy replies can contain several people in one description.
+            // Count every segment, even if that excludes a name like "Owner".
+            for (part, name) in p.description.split(" · ").enumerate() {
+                let key = identity_key(name);
+                *counts.entry(key.clone()).or_insert(0usize) += 1;
+                if part == 0 && role.allowed(p.can_edit) {
+                    candidates.push((index, key));
+                }
+            }
+            continue;
+        }
+        for name in &p.associated_identities {
             let key = identity_key(name);
             *counts.entry(key.clone()).or_insert(0usize) += 1;
-            if names.len() == 1 && role.allowed(p.can_edit) {
+            if p.associated_identities.len() == 1 && role.allowed(p.can_edit) {
                 candidates.push((index, key));
             }
         }
@@ -510,10 +519,19 @@ mod tests {
         let mut invisible = access();
         invisible.permissions[1].description = "Le\u{200b}e · Can edit".into();
         assert!(review(invisible, "1\ny\n").is_err());
+        let mut legacy = access();
+        legacy.permissions[0].description = "Alex · Lee · Can view".into();
+        assert!(review(legacy, "1\ny\n").is_err());
         let mut none = access();
         none.permissions.pop();
         assert!(review(none, "1\ny\n").is_err());
         Ok(())
+    }
+
+    #[test]
+    fn oversized_prompt_aborts_before_confirmation() {
+        let text = format!("test@example.org\n{}\nyes\n", "a".repeat(9000));
+        assert!(invite(&mut text.as_bytes(), &mut Vec::new(), false, true, true).is_err());
     }
 
     #[test]
