@@ -608,6 +608,10 @@ impl Cache {
         let Some(entry) = self.queued(path)? else {
             return Ok(None);
         };
+        #[cfg(test)]
+        if self.capacity.fail_working_copy.swap(false, Relaxed) {
+            return Err(io::Error::from_raw_os_error(libc::EDQUOT).into());
+        }
         let mut tmp = tempfile::Builder::new()
             .prefix(".working-")
             .tempfile_in(&self.blobs)?;
@@ -618,6 +622,11 @@ impl Cache {
             io::copy(&mut previous, &mut tmp)?;
         }
         Ok(Some(tmp.into_parts()))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn deny_next_working_copy(&self) {
+        self.capacity.fail_working_copy.store(true, Relaxed);
     }
 
     /// fsync the bytes before acknowledging an edit. Subsequent saves swap

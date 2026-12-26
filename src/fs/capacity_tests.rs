@@ -38,6 +38,11 @@ fn rejected_first_chunk_blocks_later_writes_and_resumes_previous_upload() -> Res
     let writer = mount.begin(&node, flags, false)?;
     write(b"accepted")?;
     mount.finish(&node, writer, true)?;
+    // Fail after admission, before a writer handle exists to run release.
+    mount.cache.deny_next_working_copy();
+    let truncate = OpenFlags(libc::O_WRONLY | libc::O_TRUNC);
+    let rejected = mount.begin(&node, truncate, false);
+    assert_eq!(errno(rejected.unwrap_err()), Errno::EDQUOT);
     let writer = mount.begin(&node, flags, false)?;
     mount.cache.simulate_space(2000 << 20, (64 << 20) + 4096);
     // The chunk fits; copying the acknowledged revision does not.

@@ -907,6 +907,11 @@ impl Mount {
         }
         let live = guard.as_mut().unwrap();
         if truncate && let Err(e) = self.modify(n, live, true, None, |f| f.set_len(0)) {
+            // No writer handle will be issued, so finish cannot reset a
+            // pre-mutation failure for readers that keep this inode alive.
+            if !live.dirty {
+                live.failed = false;
+            }
             if live.refs == 0 {
                 *guard = None;
                 if native.is_none() {
