@@ -32,6 +32,8 @@ pub(super) struct Capacity {
     #[cfg(test)]
     pub(crate) fail_download: Mutex<Option<i32>>,
     #[cfg(test)]
+    pub(super) fail_working_copy: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
     pub(super) simulated: Mutex<Option<(u64, u64)>>,
 }
 
