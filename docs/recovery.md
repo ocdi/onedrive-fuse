@@ -30,6 +30,16 @@ before recording success. Keep the local copy. Check the online file before
 retrying. If `sync` finds the name taken or the version changed, it preserves
 the local edit for conflict review, even if both copies look identical.
 
+If a chunk response is lost, the client asks the upload session which
+bytes it accepted before sending more. A missing session does not prove
+whether the last chunk committed. If the journal shows `pending`, check
+the online file and stop the mount before choosing how to recover.
+For an existing file, `sync` checks the original item ID and version again.
+An unchanged destination allows a fresh upload; a changed one stops for
+conflict review. To compare copies manually instead, [rescue the file](#rescue-a-file).
+Rescue removes the edit from the queue, so keep the rescued file and
+copy it back manually if needed.
+
 ## Read the journal
 
 | State | Meaning and next step |
