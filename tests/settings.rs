@@ -36,6 +36,7 @@ fn setup_creates_private_named_profile_and_keeps_existing_settings_on_cancel() -
     assert_eq!(config["mode"].as_str(), Some("write-back"));
     assert_eq!(config["tenant"].as_str(), Some("common"));
     assert_eq!(config["cache_mib"].as_integer(), Some(256));
+    assert!(config.get("cache_free_percent").is_none());
     assert_eq!(config["remember"].as_bool(), Some(true));
     assert!(home.join("Drive With Spaces").is_dir());
     assert!(client(home).arg("status").output()?.status.success());
@@ -45,6 +46,51 @@ fn setup_creates_private_named_profile_and_keeps_existing_settings_on_cancel() -
     );
     assert!(!client(home).arg("setup").output()?.status.success());
     assert_eq!(fs::read_to_string(path)?, original);
+    Ok(())
+}
+
+#[test]
+fn percentage_cache_defaults_and_legacy_profile_overrides() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let home = tmp.path();
+    let path = home.join("config/onedrive-fuse/profiles/personal.toml");
+    let setup = |input: &[u8]| -> Result<toml::Value> {
+        let mut p = client(home)
+            .arg("setup")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()?;
+        p.stdin.take().unwrap().write_all(input)?;
+        assert!(p.wait()?.success());
+        Ok(toml::from_str(&fs::read_to_string(&path)?)?)
+    };
+    let config = setup(b"00001111-aaaa-2222-bbbb-3333cccc4444\n\n\n~/Drive\n\nn\n\n-\n")?;
+    assert_eq!(config["cache_free_percent"].as_integer(), Some(10));
+    let config = setup(b"y\n\n\n\n\n\nn\n17%\n-\n")?;
+    assert_eq!(config["cache_free_percent"].as_integer(), Some(17));
+    let config = setup(b"y\n\n\n\n\n\nn\n128\n-\n")?;
+    assert_eq!(config["cache_mib"].as_integer(), Some(128));
+    let config = setup(b"y\n\n\n\n\n\nn\n\n-\n")?;
+    assert!(config.get("cache_free_percent").is_none());
+    assert_eq!(config["cache_mib"].as_integer(), Some(128));
+    for invalid in ["0", "100", "256"] {
+        assert!(
+            !client(home)
+                .args(["status", "--cache-free-percent", invalid])
+                .output()?
+                .status
+                .success()
+        );
+    }
+    assert!(
+        !client(home)
+            .args(["--cache-mib", "20", "--cache-free-percent", "10", "status"])
+            .output()?
+            .status
+            .success()
+    );
+    fs::write(path, "cache_free_percent = 100\n")?;
+    assert!(!client(home).arg("status").output()?.status.success());
     Ok(())
 }
 

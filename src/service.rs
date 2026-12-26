@@ -180,7 +180,8 @@ WantedBy=default.target
         // Complete any device-code flow here in the terminal and verify that
         // the drive matches the cache before systemd runs unattended.
         {
-            let cache = Cache::open(&state, u64::from(settings.cache_mib) * 1024 * 1024)?;
+            let cache = Cache::open(&state, u64::from(settings.cache_mib) * 1024 * 1024)?
+                .with_free_percent(settings.cache_free_percent)?;
             let state = state.canonicalize()?;
             separate(&mount, &state)?;
             let drive = Source::default().connect(

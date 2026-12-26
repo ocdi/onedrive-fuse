@@ -112,6 +112,8 @@ pub struct Server(
     File,
     Option<mpsc::Sender<()>>,
     Option<thread::JoinHandle<()>>,
+    Option<mpsc::Sender<()>>,
+    Option<thread::JoinHandle<()>>,
 );
 impl Server {
     pub fn start(state: &Path, mount: &crate::fs::Mount) -> Result<Self> {
@@ -133,6 +135,21 @@ impl Server {
         let listener = UnixListener::bind(&path)?;
         listener.set_nonblocking(true)?;
         let (tx, rx) = mpsc::channel();
+        // Never delay a tray request behind cache database writes or unlinks.
+        let (stop, maintenance) = mpsc::channel::<()>();
+        let storage = cache.clone();
+        let cleanup = thread::Builder::new()
+            .name("onedrive-space".into())
+            .spawn(move || {
+                while matches!(
+                    maintenance.recv_timeout(Duration::from_secs(5)),
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                ) {
+                    if storage.relieve_pressure().is_err() {
+                        event!("local cache pressure check failed");
+                    }
+                }
+            })?;
         let worker = thread::Builder::new()
             .name("onedrive-stats".into())
             .spawn(move || {
@@ -143,6 +160,9 @@ impl Server {
                     if let Ok((mut client, _)) = listener.accept() {
                         let _ = client.set_nonblocking(true);
                         let mut report = snapshot(delta.as_deref());
+                        if let Ok(space) = cache.space_report() {
+                            report.push_str(&space);
+                        }
                         if let Some(p) = cache.pin_progress.lock().as_ref() {
                             report.push_str(&format!(
                                 "Pin: {} {} {} {}\n",
@@ -161,13 +181,15 @@ impl Server {
                     }
                 }
             })?;
-        Ok(Self(dir, Some(tx), Some(worker)))
+        Ok(Self(dir, Some(tx), Some(worker), Some(stop), Some(cleanup)))
     }
 }
 impl Drop for Server {
     fn drop(&mut self) {
         self.1.take();
+        self.3.take();
         let _ = self.2.take().unwrap().join();
+        let _ = self.4.take().unwrap().join();
         let _ = fs::remove_file(socket(&self.0));
     }
 }

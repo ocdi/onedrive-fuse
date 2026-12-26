@@ -17,6 +17,8 @@ use tempfile::NamedTempFile;
 pub struct Defaults {
     pub client_id: Option<String>,
     pub cache_mib: u32,
+    #[serde(default)]
+    pub cache_free_percent: Option<u8>,
     pub remember: bool,
     pub no_trash: bool,
 }
@@ -26,9 +28,63 @@ impl Default for Defaults {
         Self {
             client_id: None,
             cache_mib: 1024,
+            cache_free_percent: Some(10),
             remember: true,
             no_trash: false,
         }
+    }
+}
+
+pub struct CacheControls {
+    pub row: gtk::Box,
+    mode: gtk::DropDown,
+    fixed: gtk::SpinButton,
+    percent: gtk::SpinButton,
+}
+
+impl CacheControls {
+    pub fn new(defaults: &Defaults) -> Self {
+        let row = gtk::Box::new(Orientation::Horizontal, 8);
+        let mode = gtk::DropDown::from_strings(&["Keep disk free (%)", "Fixed limit (MiB)"]);
+        mode.set_hexpand(true);
+        let fixed = gtk::SpinButton::with_range(0., u32::MAX as f64, 128.);
+        let percent = gtk::SpinButton::with_range(1., 99., 1.);
+        row.append(&mode);
+        for spin in [&fixed, &percent] {
+            spin.set_numeric(true);
+            row.append(spin);
+        }
+        let controls = Self {
+            row,
+            mode,
+            fixed,
+            percent,
+        };
+        let fixed = controls.fixed.clone();
+        let percent = controls.percent.clone();
+        controls.mode.connect_selected_notify(move |mode| {
+            fixed.set_visible(mode.selected() == 1);
+            percent.set_visible(mode.selected() == 0);
+        });
+        controls.load(defaults.cache_mib, defaults.cache_free_percent);
+        controls
+    }
+
+    pub fn load(&self, mib: u32, percent: Option<u8>) {
+        self.fixed.set_value(mib.into());
+        self.percent.set_value(percent.unwrap_or(10).into());
+        self.fixed.set_visible(percent.is_none());
+        self.percent.set_visible(percent.is_some());
+        self.mode.set_selected(u32::from(percent.is_none()));
+    }
+
+    pub fn values(&self) -> (u32, Option<u8>) {
+        self.fixed.update();
+        self.percent.update();
+        (
+            self.fixed.value() as u32,
+            (self.mode.selected() == 0).then(|| self.percent.value() as u8),
+        )
     }
 }
 
@@ -192,11 +248,9 @@ impl Preferences {
         help.set_wrap(true);
         help.set_max_width_chars(48);
         body.append(&help);
-        body.append(&label("Cache limit per profile (MiB)", "heading"));
-        let cache = gtk::SpinButton::with_range(0., u32::MAX as f64, 128.);
-        cache.set_numeric(true);
-        cache.set_value(f64::from(self.saved.cache_mib));
-        body.append(&cache);
+        body.append(&label("Local cache for new profiles", "heading"));
+        let cache = CacheControls::new(&self.saved);
+        body.append(&cache.row);
         let remember = gtk::CheckButton::with_label("Remember sign-in in the desktop keyring");
         remember.set_active(self.saved.remember);
         body.append(&remember);
@@ -220,11 +274,12 @@ impl Preferences {
         let prefs = std::sync::Arc::new(self);
         glib::spawn_future_local(async move {
             while dialog.run_future().await == ResponseType::Accept {
-                cache.update();
+                let (cache_mib, cache_free_percent) = cache.values();
                 let id = client.text().trim().to_owned();
                 let defaults = Defaults {
                     client_id: (!id.is_empty()).then_some(id),
-                    cache_mib: cache.value() as u32,
+                    cache_mib,
+                    cache_free_percent,
                     remember: remember.is_active(),
                     no_trash: no_trash.is_active(),
                 };
@@ -277,6 +332,7 @@ mod tests {
         assert!(automatic.remember);
         assert!(!automatic.no_trash);
         assert_eq!(automatic.cache_mib, 1024);
+        assert_eq!(automatic.cache_free_percent, Some(10));
         assert!(!prefs.path.exists());
         assert_eq!(
             Preferences::load(root, Some(WORK.into()))?
@@ -288,6 +344,7 @@ mod tests {
         let custom = Defaults {
             client_id: Some(WORK.into()),
             cache_mib: 512,
+            cache_free_percent: None,
             remember: false,
             no_trash: true,
         };
@@ -298,6 +355,7 @@ mod tests {
         assert!(!edited.defaults().remember);
         assert!(edited.defaults().no_trash);
         assert_eq!(edited.defaults().cache_mib, 512);
+        assert_eq!(edited.defaults().cache_free_percent, None);
         assert!(prefs.save(&custom).is_err());
         edited.save(&Defaults::default())?;
         assert_eq!(

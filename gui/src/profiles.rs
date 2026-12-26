@@ -192,6 +192,15 @@ impl Profile {
             return Status::Busy;
         }
         match &self.live {
+            Some(a)
+                if matches!(
+                    a.space,
+                    Some(DiskSpace::Critical | DiskSpace::CriticalDeferred)
+                ) =>
+            {
+                Status::Error
+            }
+            Some(a) if a.space.is_some() => Status::Waiting,
             Some(a) if a.disconnected || a.offline => Status::Waiting,
             Some(a) if a.pin.is_some() || a.uploads > 0 || a.downloads > 0 => Status::Busy,
             Some(_) if self.incomplete_pins > 0 => Status::Waiting,
@@ -226,6 +235,18 @@ impl Profile {
             return format!("{} edits to review", self.conflicts);
         }
         if let Some(a) = &self.live {
+            if let Some(space) = a.space {
+                let mut text = space.message().to_owned();
+                if a.offline {
+                    text.push_str(" · Offline");
+                } else if a.disconnected {
+                    text.push_str(" · Connection failed");
+                }
+                if a.uploads > 0 || a.downloads > 0 {
+                    text.push_str(&format!(" · ↑ {}   ↓ {}", a.uploads, a.downloads));
+                }
+                return text;
+            }
             if a.offline || a.disconnected {
                 return if a.offline {
                     "Offline"
@@ -253,8 +274,34 @@ impl Profile {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub enum DiskSpace {
+    Deferred,
+    LowDeferred,
+    CriticalDeferred,
+    Low,
+    Critical,
+}
+
+impl DiskSpace {
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::LowDeferred => "Low local disk space · Offline copies may be out of date",
+            Self::CriticalDeferred => {
+                "Local disk nearly full · Offline copies may be out of date · Free space before saving"
+            }
+            Self::Deferred => {
+                "Offline copies may be out of date · Free local disk space to update them"
+            }
+            Self::Low => "Low local disk space · Free space to resume offline downloads",
+            Self::Critical => "Local disk nearly full · Free space before saving",
+        }
+    }
+}
+
 #[derive(Clone, Default, PartialEq)]
 pub struct Activity {
+    pub space: Option<DiskSpace>,
     auth: Option<Issue>,
     uploads: u64,
     downloads: u64,
@@ -358,6 +405,25 @@ impl Activity {
             sent,
             received,
             auth: lines.clone().find_map(Issue::parse),
+            space: {
+                let deferred = lines.clone().any(|line| line == "Local space: deferred");
+                lines
+                    .clone()
+                    .find_map(|line| match line {
+                        "Local space: low" => Some(if deferred {
+                            DiskSpace::LowDeferred
+                        } else {
+                            DiskSpace::Low
+                        }),
+                        "Local space: critical" => Some(if deferred {
+                            DiskSpace::CriticalDeferred
+                        } else {
+                            DiskSpace::Critical
+                        }),
+                        _ => None,
+                    })
+                    .or(deferred.then_some(DiskSpace::Deferred))
+            },
             pin: lines.clone().find_map(Pin::parse),
             delta: lines.find_map(delta_caption),
             disconnected: header.contains("Graph: connection failed"),

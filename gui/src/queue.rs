@@ -10,8 +10,29 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use std::{path::Path, time::Duration};
 
 pub fn notify(app: &gtk::Application, old: &Snapshot, new: &Snapshot) {
+    let disk_id = |name: Option<&str>| format!("disk-space:{}", name.unwrap_or(""));
+    for p in &old.profiles {
+        if p.live.as_ref().is_some_and(|a| a.space.is_some())
+            && !new.profiles.iter().any(|n| n.name == p.name)
+        {
+            app.withdraw_notification(&disk_id(p.name.as_deref()));
+        }
+    }
     for p in &new.profiles {
         let previous = old.profiles.iter().find(|o| o.name == p.name);
+        let before = previous.and_then(|p| p.live.as_ref()?.space);
+        let now = p.live.as_ref().and_then(|a| a.space);
+        let id = disk_id(p.name.as_deref());
+        if let Some(space) = now
+            && now != before
+        {
+            let note = gio::Notification::new("OneDrive · Local disk space");
+            note.set_body(Some(&format!("{} · {}", p.label(), space.message())));
+            note.set_default_action("app.show-activity");
+            app.send_notification(Some(&id), &note);
+        } else if before.is_some() && now.is_none() {
+            app.withdraw_notification(&id);
+        }
         if previous.is_some_and(|o| p.cancelled > o.cancelled) {
             let note = gio::Notification::new("OneDrive · Deletion cancelled");
             note.set_body(Some(&format!(
@@ -25,14 +46,21 @@ pub fn notify(app: &gtk::Application, old: &Snapshot, new: &Snapshot) {
 }
 
 fn read(dir: &Path) -> Result<String> {
-    let pin = crate::profiles::Activity::read(&std::fs::File::open(dir)?)
+    let activity = crate::profiles::Activity::read(&std::fs::File::open(dir)?)
         .ok()
-        .flatten()
-        .and_then(|a| a.pin);
-    read_with_pin(dir, pin.as_ref())
+        .flatten();
+    read_with_pin(
+        dir,
+        activity.as_ref().and_then(|a| a.pin.as_ref()),
+        activity.as_ref().and_then(|a| a.space),
+    )
 }
 
-fn read_with_pin(dir: &Path, pin: Option<&crate::profiles::Pin>) -> Result<String> {
+fn read_with_pin(
+    dir: &Path,
+    pin: Option<&crate::profiles::Pin>,
+    space: Option<crate::profiles::DiskSpace>,
+) -> Result<String> {
     let conn = Connection::open_with_flags(
         dir.join("index.sqlite"),
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
@@ -54,6 +82,9 @@ fn read_with_pin(dir: &Path, pin: Option<&crate::profiles::Pin>) -> Result<Strin
             .map(String::from)
     };
     let mut lines = Vec::new();
+    if let Some(space) = space {
+        lines.push(space.message().into());
+    }
     if let Some(p) = pin.filter(|p| p.row == 0) {
         lines.push(p.caption.clone());
     }
@@ -218,7 +249,7 @@ mod tests {
             row: 2,
             caption: "3/8 files ready".into(),
         };
-        let text = read_with_pin(tmp.path(), Some(&pin))?;
+        let text = read_with_pin(tmp.path(), Some(&pin), None)?;
         assert!(
             text.contains("3/8 files ready\n\"/tree\"") && text.contains("\"/\""),
             "{text}"
@@ -229,6 +260,10 @@ mod tests {
         assert!(read(tmp.path())?.contains("Close open files"));
         db.execute("UPDATE pins SET complete=1", [])?;
         assert_eq!(read(tmp.path())?, "No pending operations.");
+        assert!(
+            read_with_pin(tmp.path(), None, Some(crate::profiles::DiskSpace::Deferred))?
+                .contains("out of date")
+        );
         Ok(())
     }
     #[test]

@@ -46,11 +46,44 @@ pinned files, unsynced changes, cached data for pending moves and local-only
 directories. A [move conflict](recovery.md#review-file-conflicts) can require
 space for a full copy even when the clean cache limit is zero.
 
-`cache_mib` in the profile or `--cache-mib` on the CLI sets a soft limit
-on clean content (default 1024 MiB). The client evicts the least recently
-used ranges and closed full files first. A reader can retain its current
-range until its next read or close. Allow extra space for open files,
-temporary downloads, pinned files and [pending writes](filesystem.md#background-uploads).
+## Local disk space
+
+New profiles aim to keep **10% free** on the filesystem holding the cache.
+The target is based on total local capacity and space available to your
+user. It does not refer to your OneDrive quota. The clean cache can grow
+beyond 1 GiB while space is available.
+
+Choose **Keep disk free (%)** or **Fixed limit (MiB)** in the setup wizard.
+In your [profile](profiles.md#profile-settings), `cache_free_percent = 15`
+overrides `cache_mib`. Remove the percentage to restore the fixed limit.
+Existing profiles without a percentage retain their fixed limit (default
+1024 MiB). To override the policy for one mount, use one of:
+
+```sh
+onedrive-fuse mount --cache-free-percent 15
+onedrive-fuse mount --cache-mib 1024
+```
+
+The client removes least recently used preview ranges and closed clean
+files first. Pins, open full copies, pending moves and unsynced edits are
+protected. Readers can keep the current range until the next read or close.
+When there is no room for more cache data, previews can use memory (up to
+32 MiB of retained windows per mount) and offline downloads pause. If an
+update to a pinned file no longer fits, Activity warns that offline copies
+may be out of date until refresh succeeds. Check **Activity**, the sync queue or
+`onedrive-fuse status --details`. See [pin retries](#pin-files-for-offline-use).
+
+Saves can use space below the target. The client aims to leave **64 MiB**
+for journal and recovery work, plus 16 MiB for saves before admitting more
+cache data, even with a fixed limit. On small volumes those amounts are
+capped at 1/16 and 1/64 of capacity. When a write is refused, free space
+outside the state directory, check `status` and [recover any interrupted
+edits](recovery.md) before retrying. A failed write can leave a partial
+working file. It must not be uploaded as a successful save.
+
+These are space checks, not a dedicated disk allocation. Active transfers
+in one mount share a budget. Other profiles, applications, quotas, filesystem
+overhead and in-flight operations can still exhaust space. Keep backups.
 
 The state directory defaults to `~/.local/state/onedrive-fuse`. Each mount
 needs exclusive access to its own state. SQLite records paths, OneDrive
@@ -72,7 +105,7 @@ onedrive-fuse cache stats
 
 Pinning a folder recursively downloads complete files and protects them from
 eviction. Pinning `/` can download the entire selection even if it exceeds
-your cache limit. **Activity → Sync queue…** shows initial download progress
+a fixed cache limit. **Activity → Sync queue…** shows initial download progress
 and incomplete selections. The mounted client downloads up to two files at
 once, with one large file (1 MiB or more) at a time. It continues past busy
 files and protects each completed copy immediately.

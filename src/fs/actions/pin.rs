@@ -2,8 +2,27 @@ use super::{Actions, AtomicBool, Instant, Item, Mutex, Ordering, Result, ensure}
 use crate::{activity::PinProgress, drive::RetryAfter};
 use std::thread;
 
+pub(super) fn allocation_failed(err: &anyhow::Error) -> bool {
+    crate::cache::Cache::allocation_failed(err)
+}
+
+#[test]
+fn real_space_failures_stop_downloads_even_if_statvfs_has_room() {
+    for code in [libc::ENOSPC, libc::EDQUOT] {
+        assert!(allocation_failed(
+            &std::io::Error::from_raw_os_error(code).into()
+        ));
+    }
+    let denied = anyhow::Error::from(std::io::Error::from_raw_os_error(libc::ENOSPC))
+        .context(crate::cache::DownloadLimit);
+    assert!(!allocation_failed(&denied));
+}
+
 // Only fixed categories reach the queue. Graph errors may contain private URLs.
 fn reason(err: &anyhow::Error) -> &'static str {
+    if allocation_failed(err) || err.is::<crate::cache::DownloadLimit>() {
+        return "space";
+    }
     if err.is::<RetryAfter>() || err.is::<reqwest::Error>() {
         return "network";
     }
@@ -11,7 +30,6 @@ fn reason(err: &anyhow::Error) -> &'static str {
         .downcast_ref::<std::io::Error>()
         .and_then(|e| e.raw_os_error())
     {
-        Some(libc::ENOSPC) => "space",
         Some(libc::EBUSY) => "busy",
         _ => match err.to_string().as_str() {
             "Busy" | "In use" | "Listing busy" => "busy",
@@ -148,7 +166,8 @@ impl Actions {
                     Ok(()) => progress.ready += 1,
                     Err(err) => {
                         progress.failed += 1;
-                        if matches!(reason(&err), "network" | "space")
+                        if reason(&err) == "network"
+                            || allocation_failed(&err)
                             || err.to_string() == "Pin removed"
                         {
                             halted.store(true, Ordering::Release);
@@ -194,7 +213,11 @@ impl Actions {
             }
             match self.pin(&path, Some(row), stop) {
                 Ok(Outcome::Complete) => {}
-                Err(err) if err.is::<RetryAfter>() || err.is::<reqwest::Error>() => {
+                Err(err)
+                    if allocation_failed(&err)
+                        || err.is::<RetryAfter>()
+                        || err.is::<reqwest::Error>() =>
+                {
                     return Err(err);
                 }
                 _ => deferred = true,

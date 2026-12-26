@@ -162,6 +162,7 @@ impl Shared {
         path: &str,
     ) -> Result<(tempfile::TempDir, File)> {
         let root = mount.cache.blobs.with_file_name("shared-edits");
+        let _reservation = mount.cache.reserve_save(8192)?;
         fs::create_dir_all(&root)?;
         ensure!(
             root.symlink_metadata()?.is_dir(),
@@ -211,6 +212,7 @@ impl Shared {
         ensure!(current.size == entry.item.size, "Shared file changed");
         let (dir, mut file) = self.stage(mount, &parent, &entry.path)?;
         if !truncate {
+            let _reservation = mount.cache.reserve(current.size, true, Some(&file))?;
             owner.download(&path, &version, &mut file)?;
             file.set_modified(current.modified)?;
             ensure!(
@@ -282,6 +284,7 @@ impl Shared {
 
     pub(in crate::fs) fn write(
         &self,
+        mount: &Mount,
         ino: INodeNo,
         fh: FileHandle,
         offset: u64,
@@ -291,7 +294,12 @@ impl Shared {
             .writers
             .get(ino, fh)
             .ok_or_else(|| error(libc::EBADF))?;
-        writer.edit.lock().change(|f| f.write_all_at(data, offset))
+        let mut edit = writer.edit.lock();
+        let _reservation = mount
+            .cache
+            .reserve_save(crate::cache::Cache::write_span(offset, data.len()))
+            .inspect_err(|_| edit.failed = true)?;
+        edit.change(|f| f.write_all_at(data, offset))
     }
 
     pub(in crate::fs) fn read_edit(
@@ -433,7 +441,14 @@ impl Shared {
                 .writers
                 .get(ino, handle)
                 .ok_or_else(|| error(libc::EBADF))?;
-            let result = writer.edit.lock().change(|f| f.set_len(size));
+            let result = {
+                let mut edit = writer.edit.lock();
+                mount
+                    .cache
+                    .reserve_save(4096)
+                    .inspect_err(|_| edit.failed = true)
+                    .and_then(|_reservation| edit.change(|f| f.set_len(size)))
+            };
             if fh.is_none() {
                 let saved = self.finish(mount, ino, handle, true);
                 result?;
@@ -645,6 +660,9 @@ impl Shared {
             // Editors save by renaming a temporary file over the original.
             // Use the same conditional destination update as the main drive.
             let mut tmp = tempfile::NamedTempFile::new_in(&mount.cache.blobs)?;
+            let _reservation = mount
+                .cache
+                .reserve(file.item.size, true, Some(tmp.as_file()))?;
             owner.checked_file(&a, expected)?;
             owner.download(&a, expected, tmp.as_file_mut())?;
             tmp.as_file().set_modified(file.item.modified)?;

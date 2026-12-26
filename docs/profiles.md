@@ -38,7 +38,7 @@ folder = "/"
 mountpoint = "~/OneDriveMount"
 remember = true
 mode = "read-only"
-cache_mib = 1024
+cache_free_percent = 10
 ttl = 15
 delta_interval = 30
 verbose = false
@@ -62,7 +62,11 @@ again; it rewrites the file after confirmation.
   on online mounts. OneDrive requests delegated `Files.Read.All` for reading
   or `Files.ReadWrite.All` for editing. Shared saves always wait for Microsoft.
   The default is `false`.
-- `cache_mib`, `ttl` and `delta_interval` control [storage and refresh](cache.md).
+- `cache_free_percent` sets the local free-space target (1–99). Remove it
+  to use `cache_mib` as a fixed limit instead. Existing fixed limits are
+  preserved. Upgrade the client and service before adding the new key.
+  See [local disk space](cache.md#local-disk-space).
+- `ttl` and `delta_interval` control [refresh](cache.md#directory-refresh).
   `delta_interval` sets the base for [change checks](cache.md#directory-refresh).
   The default of 30 seconds gives 15-minute reconciliation while WebSocket
   notifications are connected. `polling_only = true` disables notifications

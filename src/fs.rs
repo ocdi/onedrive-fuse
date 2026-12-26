@@ -17,6 +17,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 pub(crate) mod actions;
 mod browse;
+#[cfg(test)]
+mod capacity_tests;
 mod conflicts;
 mod reads;
 pub(crate) mod shared;
@@ -45,7 +47,10 @@ struct Live {
     writer: bool,
     dirty: bool,
     failed: bool,
-    working: Option<tempfile::TempPath>,
+    upload_deferred: bool,
+    // Keep the acknowledged descriptor until the replacement commits so
+    // rollback needs no allocation or reopen under disk pressure.
+    working: Option<(tempfile::TempPath, Arc<File>)>,
 }
 
 struct Node {
@@ -472,7 +477,14 @@ impl Mount {
             let mut live = node.live.lock();
             // The timer may refer to a renamed temp file or a superseded
             // edit. The next successful close/fsync schedules a fresh timer.
-            if live.as_ref().is_some_and(|l| l.dirty || l.failed) || cache.queued(path)?.is_none() {
+            if let Some(l) = live.as_mut()
+                && l.writer
+                && (l.dirty || l.failed)
+            {
+                l.upload_deferred = true;
+                return Ok(());
+            }
+            if cache.queued(path)?.is_none() {
                 return Ok(());
             }
             // Keep this inode stable during the upload. Do not block unrelated
@@ -815,6 +827,11 @@ impl Mount {
         }
         let mut guard = n.live.lock();
         let native = self.local.path(&n.path)?;
+        // Hold admission through installation and truncation. A second
+        // check after installing an empty edit could strand that edit.
+        let _opening = (create || truncate)
+            .then(|| self.cache.reserve_save(4096))
+            .transpose()?;
         if write && native.is_none() && self.cache.move_view(&n.path)?.is_some() {
             bail!(error(libc::EBUSY));
         }
@@ -884,11 +901,17 @@ impl Mount {
                 writer: false,
                 dirty: create,
                 failed: false,
+                upload_deferred: false,
                 working: None,
             });
         }
         let live = guard.as_mut().unwrap();
-        if truncate && let Err(e) = self.modify(n, live, true, |f| f.set_len(0)) {
+        if truncate && let Err(e) = self.modify(n, live, true, None, |f| f.set_len(0)) {
+            // No writer handle will be issued, so finish cannot reset a
+            // pre-mutation failure for readers that keep this inode alive.
+            if !live.dirty {
+                live.failed = false;
+            }
             if live.refs == 0 {
                 *guard = None;
                 if native.is_none() {
@@ -907,6 +930,7 @@ impl Mount {
         n: &Node,
         live: &mut Live,
         truncate: bool,
+        bytes: Option<u64>,
         op: impl FnOnce(&File) -> io::Result<()>,
     ) -> Result<()> {
         self.writable()?;
@@ -916,6 +940,20 @@ impl Mount {
         let Contents::Complete(file) = &mut live.contents else {
             bail!(error(libc::EBADF));
         };
+        // Reject before changing a clean copy. If a later chunk fails,
+        // flush/release must never publish a prefix as a successful save.
+        let _reservation = match bytes.map(|n| self.cache.reserve_save(n)).transpose() {
+            Ok(guard) => guard,
+            Err(err) => {
+                if !live.native {
+                    live.failed = true;
+                    if live.dirty && live.working.is_none() {
+                        self.cache.interrupt(&n.path)?;
+                    }
+                }
+                return Err(err);
+            }
+        };
         if live.native {
             op(file)?;
             live.dirty = true;
@@ -923,12 +961,17 @@ impl Mount {
         }
         if !live.dirty {
             if self.uploads.is_some()
-                && let Some((copy, tmp)) = self.cache.working_copy(&n.path, truncate)?
+                && let Some((copy, tmp)) = self
+                    .cache
+                    .working_copy(&n.path, truncate)
+                    .inspect_err(|_| live.failed = true)?
             {
-                *file = copy.into();
-                live.working = Some(tmp);
+                let previous = std::mem::replace(file, copy.into());
+                live.working = Some((tmp, previous));
             } else {
-                self.cache.start_edit(&n.path)?;
+                self.cache
+                    .start_edit(&n.path)
+                    .inspect_err(|_| live.failed = true)?;
             }
             live.dirty = true;
         }
@@ -967,9 +1010,24 @@ impl Mount {
                 // so an earlier upload timer cannot race this commit. Reacquire
                 // live before scheduling the new timer and clearing dirty.
                 let file = file.clone();
-                let working = live.working.take();
-                MutexGuard::unlocked(guard, || self.cache.enqueue(&n.path, &file, working))
-                    .map(|_| uploads.schedule(&n.path))
+                let result = if let Some((tmp, previous)) = live.working.take() {
+                    let mut published = false;
+                    let result = MutexGuard::unlocked(guard, || {
+                        self.cache
+                            .enqueue_with_publish(&n.path, &file, Some(tmp), || published = true)
+                    });
+                    // A sync or rename failure before publication leaves the
+                    // previous blob in the journal. Keep readers consistent.
+                    if !published {
+                        let live = guard.as_mut().unwrap();
+                        live.contents = Contents::Complete(previous);
+                        live.dirty = false;
+                    }
+                    result
+                } else {
+                    MutexGuard::unlocked(guard, || self.cache.enqueue(&n.path, &file, None))
+                };
+                result.map(|_| uploads.schedule(&n.path))
             } else {
                 self.cache.upload(&*self.drive, &n.path).map(|_| {
                     *self.parent(n).listing.lock() = None;
@@ -1002,6 +1060,28 @@ impl Mount {
             n.released.notify_all();
             if fh == WRITER {
                 live.writer = false;
+                if live.failed
+                    && let Some((_, previous)) = live.working.take()
+                {
+                    live.contents = Contents::Complete(previous);
+                    live.dirty = false;
+                }
+                // Once the writer is gone the worker can safely transfer
+                // the queued blob even if readers retain a failed revision.
+                if live.failed
+                    && live.upload_deferred
+                    && !n.unlinked
+                    && let Some(uploads) = &self.uploads
+                {
+                    uploads.schedule(&n.path);
+                }
+                // A denial before the first mutation belongs to this writer.
+                // Readers still hold the unchanged copy and must not prevent
+                // a fresh writer from retrying once space is available.
+                if !live.dirty {
+                    live.failed = false;
+                }
+                live.upload_deferred = false;
             }
             if live.refs == 0 {
                 let native = live.native;
@@ -1125,7 +1205,7 @@ impl Mount {
             }
             let file = self
                 .cache
-                .acquire(&*self.drive, &n.path, Some(item), false, false)?;
+                .acquire(&*self.drive, &n.path, Some(item), false, true)?;
             live.contents = Contents::Complete(file.into());
         }
         let Contents::Complete(file) = &live.contents else {
@@ -1472,6 +1552,9 @@ impl Mount {
         if fh.is_none() {
             let flags = libc::O_WRONLY | if size == 0 { libc::O_TRUNC } else { 0 };
             self.begin(n, OpenFlags(flags), false)?;
+            if size == 0 {
+                return self.finish(n, WRITER, true);
+            }
         } else if fh != Some(WRITER) {
             bail!(error(libc::EBADF));
         }
@@ -1479,10 +1562,10 @@ impl Mount {
             let _writer = n.writer.lock();
             let mut guard = n.live.lock();
             let live = guard.as_mut().ok_or_else(|| error(libc::EBADF))?;
-            self.modify(n, live, size == 0, |f| f.set_len(size))
+            self.modify(n, live, size == 0, Some(4096), |f| f.set_len(size))
         };
         if fh.is_none() {
-            self.finish(n, WRITER, true)?;
+            return result.and(self.finish(n, WRITER, true));
         }
         result
     }
@@ -1503,10 +1586,16 @@ fn errno(err: anyhow::Error) -> Errno {
     Errno::EIO
 }
 
-fn empty(reply: ReplyEmpty, result: Result<()>) {
-    match result {
-        Ok(()) => reply.ok(),
-        Err(e) => reply.error(errno(e)),
+impl Mount {
+    fn save_errno(&self, err: anyhow::Error) -> Errno {
+        self.cache.record_save_error(&err);
+        errno(err)
+    }
+    fn empty(&self, reply: ReplyEmpty, result: Result<()>) {
+        match result {
+            Ok(()) => reply.ok(),
+            Err(e) => reply.error(self.save_errno(e)),
+        }
     }
 }
 
@@ -1524,7 +1613,7 @@ impl Filesystem for Mount {
         let result = (|| -> Result<_> {
             let local = crate::drive::space(&self.cache.blobs)?;
             let (total, remaining) = self.drive.quota()?.unwrap_or(local);
-            Ok((total, remaining.min(total), local.1))
+            Ok((total, remaining.min(total), self.cache.writable_bytes()?))
         })();
         match result {
             Ok((total, free, local)) => reply.statfs(
@@ -1546,7 +1635,7 @@ impl Filesystem for Mount {
         if let Some(shared) = &self.shared
             && shared::virtual_ino(parent)
         {
-            return empty(reply, shared.remove(self, parent, name, true));
+            return self.empty(reply, shared.remove(self, parent, name, true));
         }
         // An unvisited folder needs one listing so recursive callers know
         // whether to descend. Fetch without holding the namespace lock.
@@ -1572,7 +1661,7 @@ impl Filesystem for Mount {
                 Ok(())
             })();
             if prepare.is_err() {
-                return empty(reply, prepare);
+                return self.empty(reply, prepare);
             }
         }
         let _guard = self.namespace.write();
@@ -1644,7 +1733,7 @@ impl Filesystem for Mount {
             event!("empty directory removed");
             Ok(())
         })();
-        empty(reply, result);
+        self.empty(reply, result);
     }
 
     fn destroy(&self) {
@@ -1785,7 +1874,7 @@ impl Filesystem for Mount {
         {
             return match shared.setattr(self, ino, changes, fh) {
                 Ok(attr) => reply.attr(&Duration::ZERO, &attr),
-                Err(e) => reply.error(errno(e)),
+                Err(e) => reply.error(self.save_errno(e)),
             };
         }
         let _guard = self.namespace.read();
@@ -1822,7 +1911,7 @@ impl Filesystem for Mount {
         });
         match result {
             Ok(attr) => reply.attr(&TTL, &attr),
-            Err(e) => reply.error(errno(e)),
+            Err(e) => reply.error(self.save_errno(e)),
         }
     }
 
@@ -1927,7 +2016,7 @@ impl Filesystem for Mount {
         self.request_activity();
         match self.open_existing(ino, flags) {
             Ok(fh) => reply.opened(fh, DIRECT),
-            Err(e) => reply.error(errno(e)),
+            Err(e) => reply.error(self.save_errno(e)),
         }
     }
 
@@ -1950,7 +2039,7 @@ impl Filesystem for Mount {
         {
             return match shared.create(self, parent, name) {
                 Ok((attr, fh)) => reply.created(&Duration::ZERO, &attr, Generation(0), fh, DIRECT),
-                Err(e) => reply.error(errno(e)),
+                Err(e) => reply.error(self.save_errno(e)),
             };
         }
         let _guard = self.namespace.read();
@@ -1963,7 +2052,7 @@ impl Filesystem for Mount {
         });
         match result {
             Ok((attr, fh)) => reply.created(&TTL, &attr, Generation(0), fh, DIRECT),
-            Err(e) => reply.error(errno(e)),
+            Err(e) => reply.error(self.save_errno(e)),
         }
     }
 
@@ -2082,12 +2171,12 @@ impl Filesystem for Mount {
                 }
                 return reply.error(Errno::EXDEV);
             }
-            return empty(
+            return self.empty(
                 reply,
                 shared.rename(self, (parent, name), (newparent, newname), flags),
             );
         }
-        empty(
+        self.empty(
             reply,
             self.change_name(Some((parent, name, flags)), newparent, newname),
         );
@@ -2098,9 +2187,9 @@ impl Filesystem for Mount {
         if let Some(shared) = &self.shared
             && shared::virtual_ino(parent)
         {
-            return empty(reply, shared.remove(self, parent, name, false));
+            return self.empty(reply, shared.remove(self, parent, name, false));
         }
-        empty(reply, self.change_name(None, parent, name));
+        self.empty(reply, self.change_name(None, parent, name));
     }
 
     fn read(
@@ -2149,9 +2238,9 @@ impl Filesystem for Mount {
         if let Some(shared) = &self.shared
             && shared::virtual_ino(ino)
         {
-            return match shared.write(ino, fh, offset, data) {
+            return match shared.write(self, ino, fh, offset, data) {
                 Ok(()) => reply.written(data.len() as u32),
-                Err(e) => reply.error(errno(e)),
+                Err(e) => reply.error(self.save_errno(e)),
             };
         }
         let _guard = self.namespace.read();
@@ -2162,11 +2251,17 @@ impl Filesystem for Mount {
             let _writer = n.writer.lock();
             let mut guard = n.live.lock();
             let live = guard.as_mut().ok_or_else(|| error(libc::EBADF))?;
-            self.modify(&n, live, false, |f| f.write_all_at(data, offset))
+            self.modify(
+                &n,
+                live,
+                false,
+                Some(Cache::write_span(offset, data.len())),
+                |f| f.write_all_at(data, offset),
+            )
         });
         match result {
             Ok(()) => reply.written(data.len() as u32),
-            Err(e) => reply.error(errno(e)),
+            Err(e) => reply.error(self.save_errno(e)),
         }
     }
 
@@ -2175,7 +2270,7 @@ impl Filesystem for Mount {
         if let Some(shared) = &self.shared
             && shared::virtual_ino(ino)
         {
-            return empty(reply, shared.finish(self, ino, fh, false));
+            return self.empty(reply, shared.finish(self, ino, fh, false));
         }
         // exec closes inherited descriptors even when another thread is
         // reading them. Readers have nothing to commit; RELEASE owns refs.
@@ -2183,7 +2278,7 @@ impl Filesystem for Mount {
             return reply.ok();
         }
         let _guard = self.namespace.read();
-        empty(
+        self.empty(
             reply,
             self.node(ino).and_then(|n| self.finish(&n, fh, false)),
         );
@@ -2194,10 +2289,10 @@ impl Filesystem for Mount {
         if let Some(shared) = &self.shared
             && shared::virtual_ino(ino)
         {
-            return empty(reply, shared.finish(self, ino, fh, false));
+            return self.empty(reply, shared.finish(self, ino, fh, false));
         }
         let _guard = self.namespace.read();
-        empty(
+        self.empty(
             reply,
             self.node(ino).and_then(|n| self.finish(&n, fh, false)),
         );
@@ -2220,11 +2315,11 @@ impl Filesystem for Mount {
             if let Some(reads) = &self.shared_reads {
                 reads.release(fh);
             }
-            return empty(reply, shared.finish(self, ino, fh, true));
+            return self.empty(reply, shared.finish(self, ino, fh, true));
         }
         self.reads.release(ino, fh);
         let _guard = self.namespace.read();
-        empty(
+        self.empty(
             reply,
             self.node(ino).and_then(|n| self.finish(&n, fh, true)),
         );
