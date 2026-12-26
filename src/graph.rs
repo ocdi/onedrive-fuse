@@ -698,7 +698,7 @@ fn graph_error(status: StatusCode, body: &Value) -> anyhow::Error {
     error(code).context(detail)
 }
 
-fn retry_after(s: &str) -> Option<u64> {
+pub(crate) fn retry_after(s: &str) -> Option<u64> {
     s.trim().parse::<u64>().ok().or_else(|| {
         let deadline = chrono::DateTime::parse_from_rfc2822(s).ok()?.timestamp();
         let now = chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now()).timestamp();
@@ -778,7 +778,10 @@ fn send_checked(
         #[cfg(test)]
         let authorized = renewal_tests::route(authorized)?;
         let result = authorized.send().map_err(reqwest::Error::without_url);
-        activity::network(result.is_ok());
+        // Optional discovery can fail independently of normal drive access.
+        if operation != "socket_io" {
+            activity::network(result.is_ok());
+        }
         // An explicit 401 means the server refused the request. Never infer
         // that from a transport failure, a permission denial or a signed URL.
         if !retried_auth
@@ -809,7 +812,10 @@ fn send_checked(
             .as_ref()
             .ok()
             .and_then(|r| r.headers().get("retry-after")?.to_str().ok());
+        // Discovery has its own cancellable backoff. It cannot run during
+        // delta's inline retries, so keep the normal short retry budget there.
         if retry
+            && operation != "socket_io"
             && let Some(delay) = retry_delay(attempt, after)
             && let Some(next) = next
         {
@@ -846,7 +852,9 @@ fn send_checked(
     if status.is_success() || unmodified {
         return Ok(response);
     }
-    if operation == "shared_delta" && matches!(status.as_u16(), 405 | 501) {
+    if (operation == "shared_delta" && matches!(status.as_u16(), 405 | 501))
+        || (operation == "socket_io" && matches!(status.as_u16(), 400 | 403 | 404 | 405 | 501))
+    {
         return Err(error(libc::EOPNOTSUPP));
     }
     let err = graph_error(status, &body);
@@ -859,6 +867,7 @@ fn send_checked(
         "delta"
             | "shared_delta"
             | "delta_root"
+            | "socket_io"
             | "list_children"
             | "download_metadata"
             | "download"
@@ -1461,6 +1470,45 @@ impl Drive for Graph {
             .json()
             .map_err(reqwest::Error::without_url)?;
         Ok(Some(text(&row, "id")?.into()))
+    }
+
+    fn notification_url(&self) -> Result<Option<String>> {
+        let request = self
+            .request(
+                Method::GET,
+                &format!("{}/root/subscriptions/socketIo", self.base),
+            )?
+            .header("Content-Type", "application/json")
+            .timeout(Duration::from_secs(5));
+        // Discovery is optional. Leave token renewal and credential writes to
+        // normal Graph requests so shutdown never waits for a refresh here.
+        let response = send_checked(
+            "socket_io",
+            request,
+            |request, _| {
+                let auth = self.auth.try_lock().context("Authorization in progress")?;
+                ensure!(
+                    !renew_token(auth.issued, auth.tokens.expires_in, None, boottime()),
+                    "Waiting for token renewal"
+                );
+                Ok((request.bearer_auth(&auth.tokens.access_token), None))
+            },
+            || Ok(()),
+        );
+        match response {
+            Ok(response) => {
+                let row = response.json().map_err(reqwest::Error::without_url)?;
+                Ok(Some(text(&row, "notificationUrl")?.into()))
+            }
+            Err(e)
+                if e.downcast_ref::<io::Error>()
+                    .and_then(io::Error::raw_os_error)
+                    == Some(libc::EOPNOTSUPP) =>
+            {
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     fn delta_page(&self, link: Option<&str>) -> Result<DeltaPage> {
@@ -2617,11 +2665,12 @@ mod tests {
             .no_proxy()
             .timeout(Duration::from_secs(5))
             .build()?;
-        for (operation, status) in [
-            ("delta", 429),
-            ("delta_root", 503),
-            ("list_children", 429),
-            ("download", 503),
+        for (operation, status, seconds) in [
+            ("delta", 429, 600),
+            ("delta_root", 503, 600),
+            ("socket_io", 429, 600),
+            ("list_children", 429, 600),
+            ("download", 503, 600),
         ] {
             let err = std::thread::scope(|scope| -> Result<_> {
                 let request = client.get(&url);
@@ -2631,13 +2680,13 @@ mod tests {
                 assert!(stream.read(&mut [0; 1024])? > 0);
                 write!(
                     stream,
-                    "HTTP/1.1 {status} Throttled\r\nRetry-After: 600\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+                    "HTTP/1.1 {status} Throttled\r\nRetry-After: {seconds}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
                 )?;
                 Ok(response.join().unwrap().unwrap_err())
             })?;
             assert_eq!(
                 err.downcast_ref::<crate::drive::RetryAfter>().unwrap().0,
-                Duration::from_secs(600)
+                Duration::from_secs(seconds)
             );
         }
         Ok(())

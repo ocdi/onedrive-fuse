@@ -234,6 +234,10 @@ pub trait Drive: Send + Sync {
     fn delta_root(&self) -> Result<Option<String>> {
         Ok(None)
     }
+    /// Short-lived Socket.IO capability for this drive. Never log this URL.
+    fn notification_url(&self) -> Result<Option<String>> {
+        Ok(None)
+    }
     fn delta_page(&self, _link: Option<&str>) -> Result<DeltaPage> {
         bail!(error(libc::EOPNOTSUPP))
     }

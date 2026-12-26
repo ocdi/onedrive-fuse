@@ -194,9 +194,28 @@ listing: opening its parent alone doesn't populate all the subfolders.
 An uncached folder or a folder known to have been replaced waits for
 Microsoft. Opening file contents and changing files use stricter checks.
 
-Graph mounts check for changes at startup. After each check, the background
-worker adjusts its wait based on the last FUSE request. `delta_interval`
-or `--delta-interval` sets the base in seconds (default 30).
+Graph mounts check for changes at startup. After a successful check, the
+mount asks Graph for the selected drive's [Socket.IO endpoint](https://learn.microsoft.com/graph/api/subscriptions-socketio?view=graph-rest-1.0).
+Microsoft lists delegated `Files.Read` as the minimum for personal and work
+or school accounts. The mount uses the existing login and requests no new
+permissions. Only an outbound secure WebSocket is needed.
+
+Notifications trigger a delta check. Bursts share a pending check, with at
+least one second between completion and the next check. The worker also
+checks on connection, disconnection and resume. To catch missed events, a
+connected mount checks every 30 times the base interval (15 minutes by
+default). That gives four scheduled checks per idle hour instead of twelve,
+excluding startup, discovery, reconnects and retries.
+
+Use `status --details` to see the connection state. If discovery is refused
+or the connection fails, the mount uses adaptive polling. Temporary failures
+retry discovery after 5 seconds, doubling up to 5 minutes. Set `polling_only = true`
+or pass `mount --polling-only` to skip discovery. Offline and local mounts,
+`ttl = 0` and `delta_interval = 0` disable notifications.
+
+During adaptive polling, the worker adjusts its wait based on the last FUSE
+request. `delta_interval` or `--delta-interval` sets the base in seconds
+(default 30).
 
 | Time since last request | Default wait | Wait for a custom base |
 | --- | --- | --- |

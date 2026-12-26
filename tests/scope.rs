@@ -63,6 +63,8 @@ struct View {
     gate: Option<(mpsc::Sender<()>, Mutex<mpsc::Receiver<()>>)>,
     rename_gate: Option<RenameGate>,
     delta_gate: Option<(mpsc::Sender<()>, Mutex<mpsc::Receiver<()>>)>,
+    discovery: Option<mpsc::Sender<()>>,
+    offline: bool,
     locked: Option<Arc<AtomicBool>>,
 }
 
@@ -80,12 +82,23 @@ impl View {
             gate: None,
             rename_gate: None,
             delta_gate: None,
+            discovery: None,
+            offline: false,
             locked: None,
         }
     }
 }
 
 impl Drive for View {
+    fn offline(&self) -> bool {
+        self.offline
+    }
+    fn notification_url(&self) -> Result<Option<String>> {
+        if let Some(tx) = &self.discovery {
+            tx.send(())?;
+        }
+        Ok(None)
+    }
     fn identity(&self) -> String {
         match self.path {
             VIEW => "test/items/b",
@@ -104,7 +117,7 @@ impl Drive for View {
     fn delta_page(&self, link: Option<&str>) -> Result<DeltaPage> {
         let (started, resume) = self.delta_gate.as_ref().unwrap();
         started.send(())?;
-        if link.is_some() {
+        if link.is_some() || self.discovery.is_some() {
             resume
                 .lock()
                 .unwrap()
@@ -229,6 +242,44 @@ impl Drive for View {
     fn remove_dir(&self, path: &str, v: &Version) -> Result<()> {
         self.local.remove_dir(path, v)
     }
+}
+
+#[test]
+fn discovery_follows_delta_and_respects_mount_options() -> Result<()> {
+    for (ttl, interval, offline, polling_only) in [
+        (15, 30, false, false),
+        (15, 30, false, true),
+        (15, 30, true, false),
+        (0, 30, false, false),
+        (15, 0, false, false),
+    ] {
+        let tmp = tempfile::tempdir()?;
+        let mut drive = View::new(tmp.path(), "/");
+        let (started, delta) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        let (found, discovery) = mpsc::channel();
+        drive.delta_gate = Some((started, Mutex::new(resume)));
+        drive.discovery = Some(found);
+        let cache = Cache::open(&tmp.path().join("state"), 0)?;
+        if offline {
+            cache.bind(&drive)?;
+        }
+        drive.offline = offline;
+        let mount = Mount::new(Box::new(drive), cache, false, Duration::from_secs(ttl))?
+            .with_delta_options(Duration::from_secs(interval), polling_only)?;
+        if ttl > 0 && interval > 0 && !offline {
+            delta.recv_timeout(Duration::from_secs(2))?;
+            assert!(discovery.try_recv().is_err());
+            release.send(())?;
+            if !polling_only {
+                discovery.recv_timeout(Duration::from_secs(2))?;
+            }
+        }
+        drop(mount);
+        assert!(delta.try_recv().is_err());
+        assert!(discovery.try_recv().is_err());
+    }
+    Ok(())
 }
 
 fn blobs(state: &Path) -> Result<Vec<String>> {
