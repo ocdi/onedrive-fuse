@@ -31,7 +31,8 @@ before trying again.
 
 ### Change a person's direct access
 
-On a writable mount, open **Manage access → People → Direct access…**.
+On a writable mount, open **Manage access → People** and click the
+**Can edit** or **Can view** pencil button beside the person's name.
 Select **Can edit**, **Can view** or **No direct access**, then **Apply**.
 Removing access requires an additional confirmation. Other permissions,
 including group access and sharing links, still apply. Disabling a sharing

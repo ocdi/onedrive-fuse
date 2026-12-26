@@ -38,6 +38,44 @@ fn row(description: &str, link: Option<String>) -> gtk::Box {
     line
 }
 
+fn person_row(
+    p: &Permission,
+    writable: bool,
+    index: usize,
+    selected: &Rc<Cell<Option<usize>>>,
+) -> gtk::Box {
+    let role = p
+        .can_edit
+        .filter(|_| writable)
+        .map(|edit| if edit { "Can edit" } else { "Can view" });
+    // Older mounts include the role in the description. Keep any expiry
+    // after it, and never strip a matching phrase from the person's name.
+    let description = role
+        .and_then(|label| p.description.rsplit_once(&format!(" · {label}")))
+        .map(|(name, rest)| format!("{name}{rest}"));
+    let line = row(description.as_deref().unwrap_or(&p.description), None);
+    line.prepend(&gtk::Label::new(Some(&initials(&p.description))));
+    if let Some(label) = role {
+        let content = gtk::Box::new(Horizontal, 6);
+        content.append(&gtk::Image::from_icon_name("document-edit-symbolic"));
+        content.append(&gtk::Label::new(Some(label)));
+        let button = gtk::Button::builder()
+            .child(&content)
+            .valign(gtk::Align::Center)
+            .tooltip_text("Change direct access")
+            .build();
+        let person = selected.clone();
+        button.connect_clicked(move |button| {
+            if let Some(parent) = button.root().and_downcast::<gtk::Dialog>() {
+                person.set(Some(index));
+                parent.response(ResponseType::Other(3));
+            }
+        });
+        line.append(&button);
+    }
+    line
+}
+
 async fn exchange(device: &str, request: Request) -> Reply {
     let device = device.to_owned();
     let changing = !matches!(request, Request::Inspect(_));
@@ -448,21 +486,11 @@ async fn run(device: String, path: String) {
                 if list.first_child().is_some() {
                     list.append(&gtk::Separator::new(Horizontal));
                 }
-                let line = row(&p.description, p.link.clone());
-                if section == Section::People {
-                    line.prepend(&gtk::Label::new(Some(&initials(&p.description))));
-                    if ticket.is_some() && p.can_edit.is_some() {
-                        let button = gtk::Button::with_label("Direct access…");
-                        let person = selected_person.clone();
-                        button.connect_clicked(move |button| {
-                            if let Some(parent) = button.root().and_downcast::<gtk::Dialog>() {
-                                person.set(Some(index));
-                                parent.response(ResponseType::Other(3));
-                            }
-                        });
-                        line.append(&button);
-                    }
-                }
+                let line = if section == Section::People {
+                    person_row(p, ticket.is_some(), index, &selected_person)
+                } else {
+                    row(&p.description, p.link.clone())
+                };
                 if section == Section::Links {
                     list.append(&link_details(p));
                 }
@@ -685,6 +713,55 @@ mod tests {
             .into_iter()
             .filter_map(|w| w.downcast::<gtk::Dialog>().ok())
             .find(|d| d.is_visible() && d.title().as_deref() == Some(title))
+    }
+
+    #[gtk::test]
+    #[ignore = "needs a GTK display"]
+    fn person_role_is_shown_once_and_only_actionable_when_writable() {
+        let selection = Rc::new(Cell::new(None));
+        for (edit, label) in [(true, "Can edit"), (false, "Can view")] {
+            let p = Permission {
+                description: format!("Sam · {label} · Expires tomorrow"),
+                can_edit: Some(edit),
+                ..Default::default()
+            };
+            let line = person_row(&p, true, 1, &selection);
+            let button = line
+                .last_child()
+                .unwrap()
+                .downcast::<gtk::Button>()
+                .unwrap();
+            assert_eq!(
+                button
+                    .prev_sibling()
+                    .unwrap()
+                    .downcast::<gtk::Label>()
+                    .unwrap()
+                    .text(),
+                "Sam · Expires tomorrow"
+            );
+            assert_eq!(
+                button
+                    .child()
+                    .unwrap()
+                    .last_child()
+                    .unwrap()
+                    .downcast::<gtk::Label>()
+                    .unwrap()
+                    .text(),
+                label
+            );
+            let readonly = person_row(&p, false, 1, &selection);
+            assert_eq!(
+                readonly
+                    .last_child()
+                    .unwrap()
+                    .downcast::<gtk::Label>()
+                    .unwrap()
+                    .text(),
+                p.description
+            );
+        }
     }
 
     #[gtk::test]
