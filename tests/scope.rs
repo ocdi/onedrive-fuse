@@ -38,6 +38,14 @@ fn verify_rejects_same_folder_id_under_a_renamed_ancestor() -> Result<()> {
     };
     assert!(!check()?.attention);
     let db = Connection::open(state.join("index.sqlite"))?;
+    db.execute("INSERT INTO pins VALUES('/Projects',0)", [])?;
+    let report = check()?;
+    assert!(
+        report.attention
+            && report
+                .text
+                .contains("Incomplete inherited pin (drive path)\t\"/Projects\"")
+    );
     db.execute("UPDATE mount_scope SET path='/Before/α%_'", [])?;
     assert!(
         check()

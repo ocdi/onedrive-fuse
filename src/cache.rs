@@ -146,6 +146,17 @@ pub struct Cache {
     // Fields drop in declaration order. Keep exclusive ownership through
     // both SQLite closes and any final WAL checkpoint.
     _lock: File,
+    lifecycle: File,
+}
+
+impl Drop for Cache {
+    fn drop(&mut self) {
+        // Wait only for active verification snapshots, never network or hashing.
+        // The directory descriptor closes after both SQLite connections.
+        if self.lifecycle.lock().is_err() {
+            event!("cache shutdown lock failed");
+        }
+    }
 }
 
 fn now() -> i64 {
@@ -171,6 +182,8 @@ impl Cache {
             .append(true)
             .open(root.join("lock"))?;
         lock.try_lock().context("State directory already in use")?;
+        let lifecycle = File::open(root)?;
+        lifecycle.lock()?;
         let blobs = root.join("files");
         fs::create_dir_all(&blobs)?;
         // Private working copies of already queued files are never indexed.
@@ -238,18 +251,18 @@ impl Cache {
         if !db.column_exists(None, "ranges", "total")? {
             db.execute("ALTER TABLE ranges ADD COLUMN total INTEGER", [])?;
         }
+        let lookup = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        lifecycle.unlock()?;
         Ok(Self {
             _lock: lock,
+            lifecycle,
             pin_progress: Mutex::default(),
             downloads: Default::default(),
             pin_publish: Mutex::default(),
             retry_pin: Default::default(),
             scope: Default::default(),
             db: Mutex::new(db),
-            lookup: Mutex::new(Connection::open_with_flags(
-                path,
-                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-            )?),
+            lookup: Mutex::new(lookup),
             blobs,
             limit,
         })

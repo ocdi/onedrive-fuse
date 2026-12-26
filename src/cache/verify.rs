@@ -102,6 +102,12 @@ impl Snapshot {
         let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW;
         let index = root.join("index.sqlite");
         let wal = root.join("index.sqlite-wal");
+        // Serialize the live/stopped decision and read with Cache startup
+        // and shutdown. No lock is held during Graph requests or hashing.
+        let lifecycle = File::open(root)?;
+        lifecycle
+            .try_lock_shared()
+            .context("Cache is starting or stopping. Retry verification.")?;
         let lock = File::options()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW)
@@ -138,7 +144,8 @@ impl Snapshot {
                 ensure!(!CANCELLED.load(Relaxed), "Verification cancelled");
                 let tmp = tempfile::Builder::new()
                     .permissions(fs::Permissions::from_mode(0o700))
-                    .tempdir()?;
+                    // TMPDIR can point inside a cloud-synced folder.
+                    .tempdir_in("/var/tmp")?;
                 for name in ["index.sqlite", "index.sqlite-wal"] {
                     let mut src = File::options()
                         .read(true)
@@ -558,7 +565,10 @@ impl Snapshot {
                 if snapshot.pins.contains_key(&absolute) {
                     listed_pins.insert(absolute.clone());
                 }
-                if item.folder && !snapshot.files.contains_key(&key) {
+                if item.folder
+                    && !snapshot.files.contains_key(&key)
+                    && !snapshot.ranges.contains_key(&key)
+                {
                     continue;
                 }
                 let info = snapshot.files.get(&key);
@@ -567,6 +577,7 @@ impl Snapshot {
                 }
                 let status = match info {
                     Some(copy) => inspect(root, copy, Some(&item), listing.hashes.get(&name)),
+                    None if item.folder => Status::Changed,
                     None if snapshot.pinned(&absolute) => Status::Incomplete,
                     None => match snapshot.ranges.get(&key) {
                         Some(versions)
@@ -617,7 +628,16 @@ impl Snapshot {
             writeln!(report.lines, "Journal: {state}\t{key:?}")?;
         }
         for (key, complete) in &snapshot.pins {
-            let pin = scope::relative(&snapshot.selected, key).unwrap_or("/");
+            let Ok(pin) = scope::relative(&snapshot.selected, key) else {
+                if !complete {
+                    report.attention = true;
+                    writeln!(
+                        report.lines,
+                        "Incomplete inherited pin (drive path)\t{key:?} — switch to the original selection to retry pinning."
+                    )?;
+                }
+                continue;
+            };
             if excluded(pin, &snapshot.local) {
                 continue;
             }

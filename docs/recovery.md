@@ -35,7 +35,8 @@ disk. The report shows counts and paths needing attention; `--details`
 includes the other paths too. Treat the output as private.
 Long scans print counts to standard error. If a stopped cache still has
 a SQLite write-ahead log, verification reads the index and log through a
-private temporary copy. Allow temporary space for those two files. Ctrl+C
+private temporary copy under `/var/tmp`, ignoring `TMPDIR` to avoid
+syncing the index. Allow space there for those two files. Ctrl+C
 and normal termination wait for cleanup; a forced kill or system crash can
 leave that private copy behind.
 

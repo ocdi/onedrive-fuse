@@ -8,6 +8,7 @@ use std::{fs, io::Write, path::Path, process::Command};
 fn verify(root: &Path, target: &str, success: bool) -> Result<String> {
     let output = Command::new(env!("CARGO_BIN_EXE_onedrive-fuse"))
         .env("HOME", root)
+        .env("TMPDIR", root.join("remote/nonexistent"))
         .env("XDG_CONFIG_HOME", root.join("config"))
         .arg("--state")
         .arg(root.join("state"))
@@ -66,6 +67,9 @@ fn verifies_scoped_live_and_unmounted_cache_without_recovery() -> Result<()> {
     assert!(report.contains("Ranges only\t\"/Docs/movie\""));
     assert!(report.contains("Online only\t\"/Docs/online\""));
     assert!(!report.contains("Docs2"));
+    fs::remove_file(drive.0.join("Docs/movie"))?;
+    fs::create_dir(drive.0.join("Docs/movie"))?;
+    assert!(verify(root, "/Docs/movie", false)?.contains("Version changed\t\"/Docs/movie\""));
     assert_eq!(touched()?, before);
     assert!(!verify(root, "/Docs/sub/full", true)?.contains("movie"));
     assert!(verify(root, "/Docs/../Docs2", false)?.is_empty());
@@ -144,6 +148,13 @@ fn mount_can_close_between_verification_snapshots() -> Result<()> {
     fs::create_dir(&drive.0)?;
     let cache = Cache::open(&state, 0)?;
     cache.bind(&drive)?;
+    let lifecycle = fs::File::open(&state)?;
+    lifecycle.lock()?;
+    let error = Cache::verify(&state, "/", false, || unreachable!())
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("Retry verification"));
+    lifecycle.unlock()?;
     let report = Cache::verify(&state, "/", false, || {
         drop(cache);
         Ok(Box::new(drive))
