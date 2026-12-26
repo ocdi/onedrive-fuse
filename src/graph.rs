@@ -1092,18 +1092,44 @@ fn empty_folder<'a>(row: &'a Value, children: &Value, expected: &Version) -> Res
     // protects the observed empty contents against a concurrent insertion.
     row["cTag"]
         .as_str()
-        .filter(|tag| {
-            // Allow commas inside a single quoted OneDrive tag, never an
-            // If-Match list, wildcard, weak tag or invalid header value.
-            let inner = tag.strip_prefix('"').and_then(|t| t.strip_suffix('"'));
-            let value = inner.unwrap_or(tag);
-            !value.is_empty()
-                && value != "*"
-                && !value.contains('"')
-                && (inner.is_some() || !value.contains(','))
-                && value.bytes().all(|b| b.is_ascii_graphic())
-        })
+        .filter(|tag| single_tag(tag))
         .ok_or_else(|| error(libc::EOPNOTSUPP))
+}
+
+fn single_tag(tag: &str) -> bool {
+    // Allow commas inside a single quoted OneDrive tag, never an
+    // If-Match list, wildcard, weak tag or invalid header value.
+    let inner = tag.strip_prefix('"').and_then(|t| t.strip_suffix('"'));
+    let value = inner.unwrap_or(tag);
+    !value.is_empty()
+        && value != "*"
+        && !value.contains('"')
+        && (inner.is_some() || !value.contains(','))
+        && value.bytes().all(|b| b.is_ascii_graphic())
+}
+
+fn empty_delete(
+    request: RequestBuilder,
+    row: &Value,
+    children: &Value,
+    expected: &Version,
+) -> Result<RequestBuilder> {
+    Ok(request.header("If-Match", empty_folder(row, children, expected)?))
+}
+
+fn confirmed_tree(row: &Value, drive: &str, path: &str, expected: &Version) -> Result<()> {
+    shared::check_member(row, drive, split(path).1)?;
+    if path == "/"
+        || !row["folder"].is_object()
+        || !row["specialFolder"].is_null()
+        || !row["root"].is_null()
+        || row["id"] != expected.id
+        || row["eTag"] != expected.etag
+        || !single_tag(&expected.etag)
+    {
+        bail!(error(libc::ESTALE));
+    }
+    Ok(())
 }
 
 impl Drive for Graph {
@@ -1122,6 +1148,29 @@ impl Drive for Graph {
         Ok(snapshot.1)
     }
 
+    fn can_recycle_tree(&self) -> bool {
+        self.owner.is_none()
+    }
+
+    fn recycle_tree(&self, path: &str, version: &Version) -> Result<()> {
+        ensure!(self.can_recycle_tree() && path != "/", "Protected folder");
+        let row = self.get("check_tree", &endpoint(&self.root, path, ""))?;
+        confirmed_tree(&row, &self.drive_id, path, version)?;
+        // Explicit consent covers the whole online tree, including arrivals
+        // that leave the folder eTag unchanged. rmdir never takes this path.
+        let delete = self
+            .request(Method::DELETE, &self.by_id(&version.id))?
+            .header("If-Match", &version.etag);
+        let result = self.send("recycle_tree", delete);
+        self.move_parents.forget(path);
+        self.move_parents.listed(path);
+        ensure!(
+            result?.status() == StatusCode::NO_CONTENT,
+            "Unexpected tree recycle response"
+        );
+        Ok(())
+    }
+
     fn remove_dir(&self, path: &str, version: &Version) -> Result<()> {
         // Check raw children including types hidden by the mount. Graph can
         // otherwise recycle an entire tree with a single DELETE.
@@ -1136,10 +1185,12 @@ impl Drive for Graph {
         }
         let url = self.by_id(&version.id);
         let children = self.get("check_empty", &format!("{url}/children?$top=1&$select=id"))?;
-        let content_tag = empty_folder(&row, &children, version)?;
-        let delete = self
-            .request(Method::DELETE, &url)?
-            .header("If-Match", content_tag);
+        let delete = empty_delete(
+            self.request(Method::DELETE, &url)?,
+            &row,
+            &children,
+            version,
+        )?;
         let result = self.send("recycle_folder", delete);
         self.move_parents.forget(path);
         ensure!(
@@ -1955,6 +2006,31 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn explicit_tree_recycle_requires_the_confirmed_folder_on_the_selected_drive() {
+        let row = json!({"id":"folder","name":"tree","parentReference":{"driveId":"drive"},
+            "folder":{"childCount":42},"eTag":"\"{folder},2\""});
+        let version = Version {
+            id: "folder".into(),
+            etag: "\"{folder},2\"".into(),
+        };
+        assert!(confirmed_tree(&row, "drive", "/tree", &version).is_ok());
+        assert!(confirmed_tree(&row, "other", "/tree", &version).is_err());
+        for (key, value) in [
+            ("name", json!("other")),
+            ("id", json!("changed")),
+            ("eTag", json!("new")),
+            ("folder", Value::Null),
+            ("remoteItem", json!({})),
+            ("deleted", json!({})),
+            ("specialFolder", json!({})),
+            ("root", json!({})),
+        ] {
+            let mut other = row.clone();
+            other[key] = value;
+            assert!(confirmed_tree(&other, "drive", "/tree", &version).is_err());
+        }
+    }
     #[test]
     fn folder_deletion_requires_consistent_empty_results() {
         let mut row = json!({"id":"id","eTag":"new","folder":{"childCount":0},"size":0,"lastModifiedDateTime":"2026-01-01T00:00:00Z"});

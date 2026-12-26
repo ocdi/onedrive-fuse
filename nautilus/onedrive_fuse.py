@@ -261,6 +261,79 @@ def open_online(url, key):
         notify(key, "No supported online link. Check the connection and sync status.")
 
 
+def confirm_recycle(path, accepted):
+    gi.require_version("Gtk", "4.0")
+    from gi.repository import Gtk
+    app = Gio.Application.get_default()
+    window = app.get_active_window() if hasattr(app, "get_active_window") else None
+    dialog = Gtk.MessageDialog(
+        transient_for=window, modal=True, destroy_with_parent=True,
+        text="Recycle this entire folder on OneDrive?",
+        secondary_text=(
+            f"{path!r}\n\nThis moves the folder and all its online contents to the "
+            "OneDrive Recycle Bin, including files you haven’t seen and files "
+            "added by others before the request completes. This affects everyone "
+            "using the folder."
+        ),
+    )
+    dialog.add_button("Cancel", Gtk.ResponseType.CANCEL)
+    button = dialog.add_button("Recycle entire folder", Gtk.ResponseType.ACCEPT)
+    button.add_css_class("destructive-action")
+    dialog.set_default_response(Gtk.ResponseType.CANCEL)
+    dialog.get_content_area().set_margin_top(16)
+    row = button.get_parent()
+    if isinstance(row, Gtk.Box):
+        row.set_spacing(8)
+        row.set_margin_start(20)
+        row.set_margin_end(20)
+        row.set_margin_bottom(16)
+
+    def response(widget, choice):
+        widget.destroy()
+        if choice == Gtk.ResponseType.ACCEPT:
+            accepted()
+
+    dialog.connect("response", response)
+    dialog.present()
+
+
+def recycle_folder(mount, entry, key):
+    path, relative = entry
+    directories = {os.path.dirname(path)}
+
+    def prepared(data):
+        try:
+            ticket = json.loads(data)["ticket"]
+            if not isinstance(ticket, str) or not re.fullmatch("[0-9A-F]{32}", ticket):
+                raise ValueError()
+        except (ValueError, TypeError, KeyError, RecursionError):
+            notify(key, "Folder unavailable. Check open files, pins, local folders, shortcuts and pending changes.")
+            return
+
+        def finished(data):
+            try:
+                result = json.loads(data)
+                if result["done"] != 1 or result["skipped"] != 0:
+                    raise ValueError()
+                message = "Folder moved to the OneDrive Recycle Bin."
+            except (ValueError, TypeError, KeyError, RecursionError):
+                message = "Could not confirm recycling. Check OneDrive and the sync queue before retrying."
+            if not reload_reviewed(directories):
+                message += " Press F5 to refresh."
+            notify(key, message)
+
+        def submit(mounts):
+            if locate(mounts, path) != (mount, relative):
+                notify(key, "Mount changed. Select the folder again.")
+                return
+            notify(key, "Recycling folder on OneDrive…")
+            exchange("actions", mount, ["recycle", [relative, ticket]], finished, 300000)
+
+        confirm_recycle(path, lambda: read_mounts(submit))
+
+    exchange("actions", mount, ["preparerecycle", [relative]], prepared, 5000)
+
+
 def activate(_item, action, mount, selection):
     key = f"onedrive-fuse-{GLib.get_monotonic_time()}"
 
@@ -275,6 +348,10 @@ def activate(_item, action, mount, selection):
         if action == "review":
             review_selection(mount[1], paths, key,
                              {os.path.dirname(path) for path, _ in selection})
+            return
+        if action == "recycle":
+            if len(selection) == 1:
+                recycle_folder(mount, selection[0], key)
             return
 
         def progress(*_):
@@ -437,6 +514,12 @@ class OneDriveStatus(GObject.GObject, Nautilus.InfoProvider, Nautilus.ColumnProv
             add("free", "Free up space", "Remove only verified, unpinned local copies", selection)
         if online and len(selection) == 1:
             add("view", "View online", "Open the OneDrive web page in your browser", selection)
+            if (hints.get("recycle_tree") is True and file.is_directory()
+                    and not protected and not pinned and name != ".Trash"
+                    and not name.startswith(".Trash-")):
+                add("recycle", "Recycle folder…",
+                    "Move the entire online folder and its contents to the OneDrive Recycle Bin",
+                    selection)
         if not menu.get_items():
             return []
         root = Nautilus.MenuItem.new("OneDriveFuse::menu", "OneDrive", None, None)

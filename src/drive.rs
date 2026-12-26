@@ -170,6 +170,14 @@ pub trait Drive: Send + Sync {
     fn remove_dir(&self, _path: &str, _version: &Version) -> Result<()> {
         bail!(error(libc::ENETDOWN))
     }
+    /// Only the separately confirmed desktop action may recycle a nonempty
+    /// tree. In particular, never emulate it with recursive local removal.
+    fn can_recycle_tree(&self) -> bool {
+        false
+    }
+    fn recycle_tree(&self, _path: &str, _version: &Version) -> Result<()> {
+        bail!(error(libc::EOPNOTSUPP))
+    }
     fn delta_root(&self) -> Result<Option<String>> {
         Ok(None)
     }

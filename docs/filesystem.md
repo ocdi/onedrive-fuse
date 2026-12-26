@@ -129,6 +129,10 @@ Directory replacement and rename exchange are unsupported.
   write-back restores the folder and synchronous deletion returns “Operation
   not supported”. This can happen on Personal and is expected on Business
   and SharePoint. Inspect the folder online before recycling it manually.
+- To deliberately recycle an entire tree, use **OneDrive → Recycle folder…**
+  in [Nautilus](nautilus.md#right-click-menu). This separate confirmation
+  includes unseen files and late arrivals. Ordinary `rmdir` always retains
+  its empty-folder guard, including when called by Nautilus.
 - Unsynced edits block removal, replacement and moves of containing folders.
   See [pending folder recovery](recovery.md#resolve-a-folder-collision) if
   a directory has yet to sync.

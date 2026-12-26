@@ -12,7 +12,7 @@ pub fn notices(db: &Connection) -> rusqlite::Result<Vec<(String, &'static str)>>
     )?
     .query_map([], |row| {
         let reason = match row.get::<_, String>(1)?.as_str() {
-            "unsupported" => "OneDrive supplied no usable folder content tag. Check the contents and recycle the folder online.",
+            "unsupported" => "OneDrive supplied no usable folder content tag. Check the contents and recycle the folder online, or use OneDrive → Recycle folder… in Files to include the whole tree.",
             "nonempty" => "Folder is no longer empty. Review its contents before retrying.",
             "changed" => "Item changed online. Check the current version before retrying.",
             "denied" => "Access denied. Check sign-in and permissions.",

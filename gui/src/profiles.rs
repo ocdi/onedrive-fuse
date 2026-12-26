@@ -524,7 +524,9 @@ impl Paths {
             unsynced: totals.0,
             cancelled: if tx.table_exists(None, "delete_notices")? {
                 tx.query_row(
-                    "SELECT count(*) FROM delete_notices WHERE at>=unixepoch()-86400",
+                    "SELECT count(*) FROM delete_notices
+                     WHERE at>=unixepoch()-86400 AND instr(path,
+                       coalesce((SELECT rtrim(path,'/') FROM mount_scope LIMIT 1),'')||'/')=1",
                     [],
                     |row| row.get(0),
                 )?

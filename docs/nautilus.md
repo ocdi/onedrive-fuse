@@ -69,7 +69,18 @@ selections can hit a 32 KiB message limit; select the parent folder instead.
 | Unpin | Remove the explicit pins you selected. A parent pin still protects its children. Unpinned data is eligible for normal cache eviction. |
 | Free up space | Verify the saved versions online, then discard eligible local file data and partial ranges. This leaves cloud files, directory listings and GNOME thumbnails in place. |
 | View online | Open the current OneDrive or SharePoint item at this path in the default browser. Select one item. No sharing link is created. |
+| Recycle folder… | Confirm moving a single folder **and all its online contents** to the OneDrive Recycle Bin, including unseen and newly added files. |
 | Resolve conflicts… | **Keep both**, **Overwrite online** with your version, or **Overwrite local** to discard your edit and use the OneDrive version. **Apply to all** covers only the remaining files in that review. Requires an online write-back mount and the matching GTK executable. |
+
+**Recycle folder…** works on a writable, online Microsoft mount. It bypasses
+GNOME Trash regardless of `no_trash`. The client checks the selected folder
+and sends one conditional recycle request for the entire tree. This can
+work even when [ordinary deletion](filesystem.md#remove-files-and-folders)
+cannot recycle an empty directory. A confirmation expires after two minutes.
+Close files and resolve pending changes first. The action refuses the mount
+root, known shortcuts and their ancestors, local-only directories, explicitly
+pinned folders or descendants, and protected Trash paths. If the request
+fails, check the sync queue and OneDrive before trying again.
 
 **Free up space** checks the current online item ID, eTag and size for
 each file. It skips open files, pending edits and moves, conflicts, pins,

@@ -213,6 +213,26 @@ fn reads_activity_from_a_private_profile_socket() {
 }
 
 #[test]
+fn delete_notices_follow_the_mounted_folder_without_inflating_pending_counts() -> Result<()> {
+    let home = tempdir()?;
+    let mut paths = paths(home.path());
+    fs::create_dir_all(&paths.state)?;
+    fs::set_permissions(&paths.state, fs::Permissions::from_mode(0o700))?;
+    let db = Connection::open(paths.state.join("index.sqlite"))?;
+    db.execute_batch(
+        "CREATE TABLE files(state);
+         CREATE TABLE mount_scope(path); INSERT INTO mount_scope VALUES('/A');
+         CREATE TABLE pending_deletes(state); INSERT INTO pending_deletes VALUES('queued'),('recycling');
+         CREATE TABLE delete_notices(path,at);
+         INSERT INTO delete_notices VALUES('/A/kept',unixepoch()),('/AB/other',unixepoch()),('/A/expired',0);"
+    )?;
+    let snapshot = paths.scan();
+    let p = &snapshot.profiles[0];
+    assert_eq!((p.unsynced, p.cancelled, p.conflicts), (2, 1, 0));
+    Ok(())
+}
+
+#[test]
 fn existing_journal_reports_conflicts_without_running_recovery() {
     let home = tempdir().unwrap();
     let mut paths = paths(home.path());

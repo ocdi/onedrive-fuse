@@ -16,6 +16,7 @@ pub(crate) fn init(db: &Connection) -> Result<()> {
             id TEXT NOT NULL, etag TEXT NOT NULL, state TEXT NOT NULL
          );
          CREATE INDEX IF NOT EXISTS delete_parent ON pending_deletes(parent);
+         CREATE INDEX IF NOT EXISTS recycling_paths ON pending_deletes(path) WHERE state='recycling';
          CREATE TABLE IF NOT EXISTS delete_notices (
             path TEXT PRIMARY KEY, reason TEXT NOT NULL, at INTEGER NOT NULL
          );
@@ -24,7 +25,7 @@ pub(crate) fn init(db: &Connection) -> Result<()> {
     // A crash after sending DELETE may have lost the response. Never replay
     // that request against an item the user might have since restored.
     let interrupted = db
-        .prepare("SELECT path FROM pending_deletes WHERE state='deleting'")?
+        .prepare("SELECT path FROM pending_deletes WHERE state IN ('deleting','recycling')")?
         .query_map([], |r| r.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     if !interrupted.is_empty() {
@@ -126,6 +127,22 @@ impl Cache {
     }
 
     pub(crate) fn queue_delete(&self, path: &str, folder: bool, version: &Version) -> Result<()> {
+        self.reserve_delete(path, folder, version, "queued")
+    }
+
+    // Reserve directly in the in-flight state: an explicit whole-tree action
+    // is never eligible for a write-back timer or replay on the next mount.
+    pub(crate) fn reserve_tree(&self, path: &str, version: &Version) -> Result<()> {
+        self.reserve_delete(path, true, version, "recycling")
+    }
+
+    fn reserve_delete(
+        &self,
+        path: &str,
+        folder: bool,
+        version: &Version,
+        state: &str,
+    ) -> Result<()> {
         ensure!(
             self.relative(path)? != "/" && !version.id.is_empty(),
             "Invalid deletion target"
@@ -136,8 +153,8 @@ impl Cache {
         let mut db = self.db.lock();
         let tx = db.transaction()?;
         tx.execute(
-            "INSERT INTO pending_deletes VALUES(?,?,?,?,?,'queued')",
-            params![path, split(path).0, folder, version.id, version.etag],
+            "INSERT INTO pending_deletes VALUES(?,?,?,?,?,?)",
+            params![path, split(path).0, folder, version.id, version.etag, state],
         )?;
         tx.execute("DELETE FROM delete_notices WHERE path=?", [path])?;
         tx.commit()?;
@@ -194,7 +211,7 @@ impl Cache {
         }
         ensure!(
             tx.execute(
-                "DELETE FROM pending_deletes WHERE path=? AND state='deleting'",
+                "DELETE FROM pending_deletes WHERE path=? AND state IN ('deleting','recycling')",
                 [path]
             )? == 1,
             "Missing delete reservation"
@@ -213,9 +230,13 @@ impl Cache {
     }
 
     pub fn sync_deletes(&self, drive: &dyn Drive) -> Result<()> {
+        let pending = self.pending_deletes()?;
+        if pending.is_empty() {
+            return Ok(());
+        }
         self.bind(drive)?;
         let mut failed = false;
-        for entry in self.pending_deletes()? {
+        for entry in pending {
             let path = &entry.path;
             let relative = self.relative(path)?;
             if let Some(job) = self.claim_delete(path)? {

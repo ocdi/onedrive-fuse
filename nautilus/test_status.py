@@ -185,6 +185,53 @@ class StatusTests(unittest.TestCase):
                 status.activate(None, "review", mount, entries)
                 self.assertEqual(review.call_args.args[:2], ("0:1", ["/é"]))
 
+    def test_recycle_requires_a_single_writable_ordinary_folder(self):
+        provider = status.OneDriveStatus()
+        hints = dict(directory="/", local=False, offline=False, recycle_tree=True)
+        badges = {}
+        provider.cache["/Work"] = (("1", "0:1"), 1, badges, hints)
+        folder = File("/Work/Folder")
+        folder.is_directory = lambda: True
+
+        def offered(*files):
+            roots = provider.get_file_items(list(files))
+            return any(item.props.label == "Recycle folder…" for root in roots
+                       for item in root.props.menu.get_items())
+
+        self.assertTrue(offered(folder))
+        self.assertFalse(offered(File("/Work/file")))
+        self.assertFalse(offered(folder, File("/Work/file")))
+        for key, value in [("offline", True), ("recycle_tree", False), ("pins", ["Folder"]),
+                           ("shortcuts", {"links": {"Folder": {"writable": True}}})]:
+            with patch.dict(hints, {key: value}):
+                self.assertFalse(offered(folder))
+        for state in ("pending", "editing", "conflict", "local"):
+            badges["Folder"] = state
+            self.assertFalse(offered(folder))
+
+    def test_recycle_requires_confirmation_and_rechecks_mount_after_dialog(self):
+        mount = ("1", "0:1")
+        table = {"/Work": mount}
+        nonce = "A" * 32
+        with patch.object(status, "exchange") as exchange, \
+                patch.object(status, "confirm_recycle") as dialog, \
+                patch.object(status, "read_mounts", side_effect=lambda done: done(table)), \
+                patch.object(status, "notify"), patch.object(status, "reload_reviewed"):
+            status.activate(None, "recycle", mount, [("/Work/Folder", "/Folder")])
+            self.assertEqual(exchange.call_args.args[2], ["preparerecycle", ["/Folder"]])
+            prepared = exchange.call_args.args[3]
+            prepared(b'{"skipped":1}')
+            dialog.assert_not_called()
+            prepared(json.dumps({"ticket": nonce}))
+            accepted = dialog.call_args.args[1]
+            self.assertEqual(exchange.call_count, 1)
+            table["/Work"] = ("2", "0:1")
+            accepted()
+            self.assertEqual(exchange.call_count, 1)
+            table["/Work"] = mount
+            accepted()
+            self.assertEqual(exchange.call_args.args[2], ["recycle", ["/Folder", nonce]])
+
     def test_only_launch_microsoft_browser_addresses(self):
         with patch.object(Gio.AppInfo, "launch_default_for_uri_async") as launch, \
                 patch.object(status, "notify"):

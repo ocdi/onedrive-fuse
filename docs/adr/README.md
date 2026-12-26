@@ -22,6 +22,7 @@ An accepted design can still have unfinished work.
 | [0014](0014-preview-navigation.md) | Keep preview downloads and repeated shortcut counts off the navigation path | Accepted |
 | [0015](0015-shared-delta.md) | Check incoming folders with separate delta cursors and cache visited listings | Accepted |
 | [0016](0016-auth-recovery.md) | Renew access tokens after suspend and report authentication failures | Accepted |
+| [0017](0017-queued-deletes.md) | Queue child-first deletes and require confirmation for whole trees | Accepted |
 
 ## Adding a decision
 

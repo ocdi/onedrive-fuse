@@ -68,8 +68,53 @@ fn receive(server: &TcpListener, method_path: &str, token: Option<&str>) -> Resu
     } else if method_path.starts_with("PATCH") {
         assert!(headers.contains("\r\nif-match: version\r\n"));
         assert_eq!(body, b"payload");
+    } else if method_path == "DELETE /empty" {
+        assert_eq!(headers.matches("if-match:").count(), 1);
+        assert!(headers.contains("\r\nif-match: \"c:contents,1\"\r\n"));
     }
     Ok(stream)
+}
+
+#[test]
+fn empty_delete_conditions_on_contents_and_stops_on_a_late_arrival() -> Result<()> {
+    let (server, http, auth) = setup()?;
+    let version = Version {
+        id: "folder".into(),
+        etag: "unchanged".into(),
+    };
+    let row = json!({"id":"folder","eTag":"unchanged","cTag":"\"c:contents,1\"",
+        "folder":{"childCount":0},"size":0,"lastModifiedDateTime":"2026-01-01T00:00:00Z"});
+    for status in [204, 412] {
+        let delete = empty_delete(
+            http.delete(format!("http://{}/empty", server.local_addr()?)),
+            &row,
+            &json!({"value":[]}),
+            &version,
+        )?;
+        std::thread::scope(|s| -> Result<()> {
+            let response = s.spawn(|| {
+                send("recycle_folder", delete, |r, t| {
+                    auth.lock().authorize(&http, r, t)
+                })
+            });
+            reply(receive(&server, "DELETE /empty", Some("old"))?, status, "")?;
+            let result = response.join().unwrap();
+            if status == 204 {
+                assert_eq!(result?.status(), StatusCode::NO_CONTENT);
+            } else {
+                assert_eq!(
+                    result
+                        .unwrap_err()
+                        .downcast_ref::<io::Error>()
+                        .unwrap()
+                        .raw_os_error(),
+                    Some(libc::ESTALE)
+                );
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
 }
 
 fn reply(mut stream: TcpStream, code: u16, body: &str) -> Result<()> {

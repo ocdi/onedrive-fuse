@@ -559,6 +559,7 @@ impl Cache {
             "SELECT EXISTS(SELECT 1 FROM files WHERE state!='clean'
                AND (path=?1 OR instr(path,?2)=1)
                UNION ALL SELECT 1 FROM pending_dirs WHERE path=?1 OR instr(path,?2)=1
+               UNION ALL SELECT 1 FROM pending_deletes WHERE state='recycling' AND instr(path,?2)=1
                UNION ALL SELECT 1 FROM pending_moves WHERE path=?1 OR source=?1
                 OR instr(path,?2)=1 OR instr(source,?2)=1)",
             params![path, format!("{}/", path.trim_end_matches('/'))],

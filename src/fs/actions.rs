@@ -20,6 +20,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod recycle;
 mod refresh;
 pub(super) use refresh::Refresh;
 
@@ -30,6 +31,8 @@ enum Action {
     Unpin,
     Free,
     View,
+    PrepareRecycle,
+    Recycle,
 }
 
 #[derive(Default, Serialize)]
@@ -38,9 +41,12 @@ struct Report {
     skipped: usize,
     bytes: u64,
     url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ticket: Option<String>,
 }
 
 pub(crate) struct Actions {
+    recycle_tree: bool,
     shared: Option<Arc<super::shared::Shared>>,
     cache: Arc<Cache>,
     drive: Arc<dyn Drive>,
@@ -52,6 +58,7 @@ pub(crate) struct Actions {
 impl Actions {
     pub(crate) fn new(mount: &Mount) -> Self {
         Self {
+            recycle_tree: mount.write && mount.drive.can_recycle_tree(),
             shared: mount.shared.clone(),
             cache: mount.cache.clone(),
             drive: mount.drive.clone(),
@@ -62,15 +69,28 @@ impl Actions {
     }
 
     pub(crate) fn listen(self, device: &str) -> Result<desktop::Server> {
+        let mut ticket = None;
         desktop::listen("actions", device, move |data, stop| {
             // Never send arbitrary Graph errors, transfer URLs or paths to the desktop.
             let (action, paths): (Action, Vec<String>) = serde_json::from_slice(data)?;
-            let reply = self.run(action, paths, stop)?;
+            let reply = if matches!(action, Action::PrepareRecycle | Action::Recycle) {
+                self.recycle(action, paths, &mut ticket, stop)
+                    .unwrap_or(Report {
+                        skipped: 1,
+                        ..Report::default()
+                    })
+            } else {
+                self.run(action, paths, stop)?
+            };
             Ok(serde_json::to_vec(&reply)?)
         })
     }
 
     fn run(&self, action: Action, paths: Vec<String>, stop: &AtomicBool) -> Result<Report> {
+        ensure!(
+            !matches!(action, Action::PrepareRecycle | Action::Recycle),
+            "Confirmation required"
+        );
         ensure!(!paths.is_empty() && paths.len() <= 256, "Invalid selection");
         if let Some(shared) = &self.shared {
             ensure!(

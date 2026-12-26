@@ -34,6 +34,7 @@ upload can block further writes. Some applications ignore errors on close.
 | `folder-conflict` | A remote item blocks this branch. [Resolve the folder collision](#resolve-a-folder-collision). |
 | `delete-file-queued` / `delete-folder-queued` | Hidden locally. The next online write-back mount or `sync` processes the delete after its children. |
 | `delete-file-deleting` / `delete-folder-deleting` | A worker is verifying or recycling the item. Wait for the result. |
+| `delete-folder-recycling` | The confirmed Nautilus action is recycling the entire online folder. An interrupted request is never replayed automatically. |
 | `delete-cancelled` | No automatic retry. Inspect the online item and Recycle Bin, especially after a lost response or crash. The current contents appear on refresh. |
 
 Cancelled deletes are recent notices, excluded from the unsynced count.
