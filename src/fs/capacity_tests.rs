@@ -27,6 +27,7 @@ fn rejected_first_chunk_blocks_later_writes_and_resumes_previous_upload() -> Res
     };
     let flags = OpenFlags(libc::O_WRONLY);
     mount.cache.simulate_space(2000 << 20, 300 << 20);
+    let reader = mount.begin(&node, OpenFlags(libc::O_RDONLY), false)?;
     let writer = mount.begin(&node, flags, false)?;
     mount.cache.simulate_space(2000 << 20, (64 << 20) + 4096);
     assert_eq!(errno(write(&[0; 8192]).unwrap_err()), Errno::ENOSPC);
@@ -37,7 +38,6 @@ fn rejected_first_chunk_blocks_later_writes_and_resumes_previous_upload() -> Res
     let writer = mount.begin(&node, flags, false)?;
     write(b"accepted")?;
     mount.finish(&node, writer, true)?;
-    let reader = mount.begin(&node, OpenFlags(libc::O_RDONLY), false)?;
     let writer = mount.begin(&node, flags, false)?;
     mount.cache.simulate_space(2000 << 20, (64 << 20) + 4096);
     // The chunk fits; copying the acknowledged revision does not.
@@ -50,6 +50,28 @@ fn rejected_first_chunk_blocks_later_writes_and_resumes_previous_upload() -> Res
     assert!(mount.finish(&node, writer, true).is_err());
     uploads.wait_for_folder("/edit");
     assert_eq!(std::fs::read(remote.join("edit"))?, b"accepted");
+    let writer = mount.begin(&node, flags, false)?;
+    write(b"second save")?;
+    mount.finish(&node, writer, true)?;
+    let writer = mount.begin(&node, OpenFlags(libc::O_WRONLY | libc::O_TRUNC), false)?;
+    write(b"bad")?;
+    mount.cache.simulate_space(2000 << 20, 64 << 20);
+    assert_eq!(errno(write(b"rejected").unwrap_err()), Errno::ENOSPC);
+    uploads.wait_for_folder("/edit");
+    assert!(mount.finish(&node, writer, true).is_err());
+    uploads.wait_for_folder("/edit");
+    let fresh = mount.begin(&node, OpenFlags(libc::O_RDONLY), false)?;
+    {
+        let guard = node.live.lock();
+        let Contents::Complete(file) = &guard.as_ref().unwrap().contents else {
+            panic!()
+        };
+        let mut buf = [0; 11];
+        file.read_exact_at(&mut buf, 0)?;
+        assert_eq!(&buf, b"second save");
+    }
+    assert_eq!(std::fs::read(remote.join("edit"))?, b"second save");
+    mount.finish(&node, fresh, true)?;
     mount.finish(&node, reader, true)?;
     Ok(())
 }

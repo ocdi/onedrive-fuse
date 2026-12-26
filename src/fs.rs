@@ -48,7 +48,9 @@ struct Live {
     dirty: bool,
     failed: bool,
     upload_deferred: bool,
-    working: Option<tempfile::TempPath>,
+    // Keep the acknowledged descriptor until the replacement commits so
+    // rollback needs no allocation or reopen under disk pressure.
+    working: Option<(tempfile::TempPath, Arc<File>)>,
 }
 
 struct Node {
@@ -959,8 +961,8 @@ impl Mount {
                     .working_copy(&n.path, truncate)
                     .inspect_err(|_| live.failed = true)?
             {
-                *file = copy.into();
-                live.working = Some(tmp);
+                let previous = std::mem::replace(file, copy.into());
+                live.working = Some((tmp, previous));
             } else {
                 self.cache
                     .start_edit(&n.path)
@@ -1003,9 +1005,24 @@ impl Mount {
                 // so an earlier upload timer cannot race this commit. Reacquire
                 // live before scheduling the new timer and clearing dirty.
                 let file = file.clone();
-                let working = live.working.take();
-                MutexGuard::unlocked(guard, || self.cache.enqueue(&n.path, &file, working))
-                    .map(|_| uploads.schedule(&n.path))
+                let result = if let Some((tmp, previous)) = live.working.take() {
+                    let mut published = false;
+                    let result = MutexGuard::unlocked(guard, || {
+                        self.cache
+                            .enqueue_with_publish(&n.path, &file, Some(tmp), || published = true)
+                    });
+                    // A sync or rename failure before publication leaves the
+                    // previous blob in the journal. Keep readers consistent.
+                    if !published {
+                        let live = guard.as_mut().unwrap();
+                        live.contents = Contents::Complete(previous);
+                        live.dirty = false;
+                    }
+                    result
+                } else {
+                    MutexGuard::unlocked(guard, || self.cache.enqueue(&n.path, &file, None))
+                };
+                result.map(|_| uploads.schedule(&n.path))
             } else {
                 self.cache.upload(&*self.drive, &n.path).map(|_| {
                     *self.parent(n).listing.lock() = None;
@@ -1038,6 +1055,12 @@ impl Mount {
             n.released.notify_all();
             if fh == WRITER {
                 live.writer = false;
+                if live.failed
+                    && let Some((_, previous)) = live.working.take()
+                {
+                    live.contents = Contents::Complete(previous);
+                    live.dirty = false;
+                }
                 // Once the writer is gone the worker can safely transfer
                 // the queued blob even if readers retain a failed revision.
                 if live.failed
@@ -1047,6 +1070,13 @@ impl Mount {
                 {
                     uploads.schedule(&n.path);
                 }
+                // A denial before the first mutation belongs to this writer.
+                // Readers still hold the unchanged copy and must not prevent
+                // a fresh writer from retrying once space is available.
+                if !live.dirty {
+                    live.failed = false;
+                }
+                live.upload_deferred = false;
             }
             if live.refs == 0 {
                 let native = live.native;
@@ -2216,9 +2246,13 @@ impl Filesystem for Mount {
             let _writer = n.writer.lock();
             let mut guard = n.live.lock();
             let live = guard.as_mut().ok_or_else(|| error(libc::EBADF))?;
-            self.modify(&n, live, false, Some(data.len() as u64), |f| {
-                f.write_all_at(data, offset)
-            })
+            self.modify(
+                &n,
+                live,
+                false,
+                Some(Cache::write_span(offset, data.len())),
+                |f| f.write_all_at(data, offset),
+            )
         });
         match result {
             Ok(()) => reply.written(data.len() as u32),
