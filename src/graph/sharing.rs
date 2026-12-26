@@ -270,7 +270,7 @@ fn classify(row: &Value, work: bool, owner_url: Option<&str>) -> Permission {
         principal,
         can_edit,
         section,
-        associated_identities: if section == Section::Links {
+        associated_identities: if matches!(section, Section::Links | Section::People) {
             identities
         } else {
             Vec::new()
@@ -648,6 +648,7 @@ mod tests {
         row["roles"] = json!(["write"]);
         let p = permission(&row, true);
         assert_eq!(p.can_edit, Some(true));
+        assert_eq!(p.associated_identities, ["Sam"]);
         assert!(!p.removable);
         for (field, value) in [
             ("roles", json!(["owner"])),
@@ -738,6 +739,14 @@ mod tests {
             data,
             json!({"recipients":[{"email":"sam+docs@example.org"}],"roles":["read"],"sendInvitation":false,"requireSignIn":true,"retainInheritedPermissions":true})
         );
+        let (_, emailed) = payload(&Grant::Invite {
+            emails: vec!["test@example.org".into()],
+            edit: false,
+            notify: true,
+            message: "Please review".into(),
+        });
+        assert_eq!(emailed["message"], "Please review");
+        assert_eq!(emailed["sendInvitation"], true);
         let ok = json!({"value":[{"id":"p1"}]});
         assert!(matches!(added(StatusCode::OK, &ok, &data)?, Reply::Invited));
         assert!(matches!(

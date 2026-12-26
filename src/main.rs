@@ -111,7 +111,7 @@ enum Command {
     /// Inspect or clear the profile's cached contents.
     #[command(subcommand)]
     Cache(CacheCommand),
-    /// Inspect permissions or grant access on a mounted profile.
+    /// Inspect and manage permissions on a mounted profile.
     #[command(subcommand)]
     Share(share::Command),
     /// Reconcile queued folders and moves, and retry saved files (unmount first).

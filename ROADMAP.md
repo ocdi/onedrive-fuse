@@ -71,7 +71,8 @@ maintenance.
   audience and view or edit access before granting access.
 - [x] Disable sharing links and remove individual recipients from supported
   work or school links.
-- [x] Change or remove identifiable individual direct permissions in Files.
+- [x] Change or remove identifiable individual direct permissions in Files
+  and the CLI.
 - [ ] Verify sharing with disposable Personal and work items, including
   named permissions with link data ([#4](https://github.com/ocdi/onedrive-fuse/issues/4)).
 - [ ] Verify transfers, delta changes, view-only shares, concurrent edits,
