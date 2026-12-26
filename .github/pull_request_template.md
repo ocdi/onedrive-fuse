@@ -1,3 +1,5 @@
+<!-- PR title: type(scope): message, e.g. fix(sync): keep unrelated folder badges after a save. See AGENTS.md. -->
+
 ## Summary
 
 <!-- What changed and why? Use “Closes #…” for completed issues or “Part of #…” for partial work. -->

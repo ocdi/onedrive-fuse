@@ -1,4 +1,25 @@
-# Pull requests
+# Commits and pull requests
+
+## Commit subjects and PR titles
+
+Use Conventional Commits for every new commit and PR title:
+`type(scope): message`. Use `type(scope)!: message` for a breaking change
+and explain the migration in the body.
+
+- Choose `feat`, `fix`, `perf`, `refactor`, `docs`, `test`, `chore`, `ci`
+  or `build`. Use a lowercase scope with letters, digits or hyphens, such
+  as `cache`, `sync`, `sharing`, `nautilus`, `tray` or `packaging`.
+- Keep the message short and omit emoji. For user-visible changes, describe
+  the outcome so the title can serve as a release note.
+- Keep each commit focused. Use the PR title as the squash commit subject.
+
+Examples:
+
+```text
+fix(sync): preserve unrelated folder badges after a OneDrive change
+feat(sharing): change direct access from the People tab
+perf(cache): reuse cached listings when reopening folders
+```
 
 ## Before opening a PR
 
