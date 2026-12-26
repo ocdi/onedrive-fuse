@@ -181,10 +181,12 @@ class StatusTests(unittest.TestCase):
 
         for names in [[], ["build"], ["/elsewhere"], ["a", "/Personal/file"]]:
             self.assertFalse(menu(*names))
-        self.assertEqual(list(menu("file")), ["Always keep on this device", "Free up space", "View online"])
+        line = "─" * 20
+        self.assertEqual(list(menu("file")), ["Always keep on this device", "Free up space", line, "View online"])
+        self.assertFalse(menu("file")[line].props.sensitive)
         self.assertIn("Unpin", menu("pin"))
         self.assertNotIn("Free up space", menu("pin"))
-        self.assertEqual(list(menu("a")), ["Resolve conflicts…", "View online"])
+        self.assertEqual(list(menu("a")), ["Resolve conflicts…", line, "View online"])
         self.assertEqual(list(menu("sheet")), ["View online"])
         self.assertNotIn("View online", menu("a", "pin"))
         with patch.object(status, "activate") as act:
@@ -229,6 +231,11 @@ class StatusTests(unittest.TestCase):
                        for item in root.props.menu.get_items())
 
         self.assertTrue(offered(folder))
+        with patch.dict(hints, recycle_bin="https://onedrive.live.com/recycle"):
+            items = provider.get_file_items([folder])[0].props.menu.get_items()
+            self.assertEqual([i.props.label if i.props.sensitive else "|" for i in items],
+                             ["Always keep on this device", "Free up space", "|",
+                              "View online", "View Recycle Bin", "|", "Recycle folder…"])
         self.assertFalse(offered(File("/Work/file")))
         self.assertFalse(offered(folder, File("/Work/file")))
         for key, value in [("offline", True), ("recycle_tree", False), ("pins", ["Folder"]),

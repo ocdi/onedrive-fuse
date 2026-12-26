@@ -426,6 +426,15 @@ def add_recycle_bin(menu, current, directory):
     menu.append_item(item)
 
 
+def divider(menu, section):
+    # Nautilus.Menu only accepts MenuItems. Disabled rows have no action.
+    if menu.get_items():
+        line = Nautilus.MenuItem.new("OneDriveFuse::before-" + section,
+                                     "─" * 20, None, None)
+        line.props.sensitive = False
+        menu.append_item(line)
+
+
 def onedrive_menu(menu):
     if not menu.get_items():
         return []
@@ -567,11 +576,13 @@ class OneDriveStatus(GObject.GObject, Nautilus.InfoProvider, Nautilus.ColumnProv
         if online and can_free:
             add("free", "Free up space", "Remove only verified, unpinned local copies", selection)
         if online and len(selection) == 1:
+            divider(menu, "links")
             add("view", "View online", "Open the OneDrive web page in your browser", selection)
             add_recycle_bin(menu, current, directory)
             if (hints.get("recycle_tree") is True and file.is_directory()
                     and not protected and not pinned and name != ".Trash"
                     and not name.startswith(".Trash-")):
+                divider(menu, "recycle")
                 add("recycle", "Recycle folder…",
                     "Move the entire online folder and its contents to the OneDrive Recycle Bin",
                     selection)
