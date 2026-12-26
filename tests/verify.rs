@@ -141,6 +141,39 @@ fn stopped_snapshot_reads_uncheckpointed_writes_without_creating_sidecars() -> R
 }
 
 #[test]
+fn startup_waits_for_stopped_snapshot_then_rejects_duplicate_mount() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let state = tmp.path().join("state");
+    drop(Cache::open(&state, 0)?);
+    for name in ["index.sqlite-wal", "index.sqlite-shm"] {
+        fs::File::options()
+            .append(true)
+            .create(true)
+            .open(state.join(name))?;
+    }
+    let lifecycle = fs::File::open(&state)?;
+    lifecycle.lock_shared()?;
+    let owner = fs::File::open(state.join("lock"))?;
+    owner.lock_shared()?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| -> Result<()> {
+        let startup = scope.spawn(|| {
+            tx.send(()).unwrap();
+            Cache::open(&state, 0)
+        });
+        rx.recv()?;
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let waiting = !startup.is_finished();
+        owner.unlock()?;
+        lifecycle.unlock()?;
+        assert!(waiting);
+        let _cache = startup.join().unwrap()?;
+        assert!(Cache::open(&state, 0).is_err());
+        Ok(())
+    })
+}
+
+#[test]
 fn mount_can_close_between_verification_snapshots() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let state = tmp.path().join("state");

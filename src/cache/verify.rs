@@ -110,8 +110,9 @@ impl Snapshot {
             .context("Cache is starting or stopping. Retry verification.")?;
         let lock = File::options()
             .read(true)
-            .custom_flags(libc::O_NOFOLLOW)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(root.join("lock"))?;
+        ensure!(lock.metadata()?.is_file(), "Invalid cache lock");
         match lock.try_lock_shared() {
             Err(std::fs::TryLockError::WouldBlock) => {
                 // A live mount owns the WAL. Never use immutable mode here.

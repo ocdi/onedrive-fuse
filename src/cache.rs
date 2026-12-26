@@ -181,9 +181,9 @@ impl Cache {
             .create(true)
             .append(true)
             .open(root.join("lock"))?;
-        lock.try_lock().context("State directory already in use")?;
         let lifecycle = File::open(root)?;
         lifecycle.lock()?;
+        lock.try_lock().context("State directory already in use")?;
         let blobs = root.join("files");
         fs::create_dir_all(&blobs)?;
         // Private working copies of already queued files are never indexed.

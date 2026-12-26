@@ -362,6 +362,7 @@ impl Auth {
             event!("auth using saved sign-in");
             Self::refresh(http, &client_id, &saved_authority, scope, refresh)
                 .context(match sign_in {
+                    _ if verify => "Saved sign-in could not be refreshed. Check the selected profile and account, or retry verification with --no-remember in a terminal.",
                     SignIn::Desktop { .. } => "Saved sign-in could not be refreshed. Under Sign-in options, select Sign in again.",
                     _ => "Saved sign-in could not be refreshed. If expired, run logout for this profile and sign in again.",
                 })?
@@ -376,6 +377,7 @@ impl Auth {
                 saved_authority.clone()
             };
             match sign_in {
+                SignIn::Unattended if verify => return Err(anyhow::anyhow!("No saved sign-in for verification. Check the selected profile and account, or retry with --no-remember in a terminal.").context(Issue::SignIn)),
                 SignIn::Unattended => return Err(anyhow::anyhow!("No remembered sign-in for this profile and access mode. Stop the service and run service install in a terminal.").context(Issue::SignIn)),
                 SignIn::Desktop { browser: Some(open), .. } => browser::login(http, &authority, &client_id, scope, open)?,
                 _ => Self::device_login(http, &authority, &client_id, scope, sign_in)?,

@@ -231,6 +231,32 @@ fn verify_uses_listing_hashes_without_downloading_or_repairing() -> Result<()> {
 }
 
 #[test]
+fn verify_missing_login_preserves_saved_sessions_in_recovery_advice() -> Result<()> {
+    let (_, http, _) = setup()?;
+    let error = Auth::login(
+        &http,
+        "00000000-0000-0000-0000-000000000001".into(),
+        "common",
+        false,
+        &Target::OneDrive,
+        |_| Ok(Some(Credential::mock())),
+        SignIn::Verify {
+            writable_profile: true,
+            interactive: false,
+        },
+    )
+    .err()
+    .context("Expected missing login")?;
+    let message = format!("{error:#}");
+    assert!(
+        message.contains("--no-remember")
+            && !message.contains("logout")
+            && !message.contains("service install")
+    );
+    Ok(())
+}
+
+#[test]
 fn verify_reuses_profile_slot_with_read_scopes_and_no_saved_renewals() -> Result<()> {
     for writable_profile in [false, true] {
         let (server, http, _) = setup()?;
