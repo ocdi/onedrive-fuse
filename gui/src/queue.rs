@@ -16,8 +16,7 @@ pub fn notify(app: &gtk::Application, old: &Snapshot, new: &Snapshot) {
         let now = p.live.as_ref().and_then(|a| a.space);
         let id = format!("disk-space:{}", p.label());
         if let Some(space) = now
-            && (before.is_none()
-                || (now != before && space == crate::profiles::DiskSpace::Critical))
+            && now != before
         {
             let note = gio::Notification::new("OneDrive · Local disk space");
             note.set_body(Some(&format!("{} · {}", p.label(), space.message())));

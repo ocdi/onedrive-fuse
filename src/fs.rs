@@ -817,9 +817,11 @@ impl Mount {
         }
         let mut guard = n.live.lock();
         let native = self.local.path(&n.path)?;
-        if create || truncate {
-            self.cache.reserve_save(4096)?;
-        }
+        // Hold admission through installation and truncation. A second
+        // check after installing an empty edit could strand that edit.
+        let _opening = (create || truncate)
+            .then(|| self.cache.reserve_save(4096))
+            .transpose()?;
         if write && native.is_none() && self.cache.move_view(&n.path)?.is_some() {
             bail!(error(libc::EBUSY));
         }
@@ -893,7 +895,7 @@ impl Mount {
             });
         }
         let live = guard.as_mut().unwrap();
-        if truncate && let Err(e) = self.modify(n, live, true, 0, |f| f.set_len(0)) {
+        if truncate && let Err(e) = self.modify(n, live, true, None, |f| f.set_len(0)) {
             if live.refs == 0 {
                 *guard = None;
                 if native.is_none() {
@@ -912,7 +914,7 @@ impl Mount {
         n: &Node,
         live: &mut Live,
         truncate: bool,
-        bytes: u64,
+        bytes: Option<u64>,
         op: impl FnOnce(&File) -> io::Result<()>,
     ) -> Result<()> {
         self.writable()?;
@@ -924,7 +926,7 @@ impl Mount {
         };
         // Reject before changing a clean copy. If a later chunk fails,
         // flush/release must never publish a prefix as a successful save.
-        let _reservation = match self.cache.reserve_save(bytes) {
+        let _reservation = match bytes.map(|n| self.cache.reserve_save(n)).transpose() {
             Ok(guard) => guard,
             Err(err) => {
                 if live.dirty && !live.native {
@@ -1145,7 +1147,7 @@ impl Mount {
             }
             let file = self
                 .cache
-                .acquire(&*self.drive, &n.path, Some(item), false, false)?;
+                .acquire(&*self.drive, &n.path, Some(item), false, true)?;
             live.contents = Contents::Complete(file.into());
         }
         let Contents::Complete(file) = &live.contents else {
@@ -1492,6 +1494,9 @@ impl Mount {
         if fh.is_none() {
             let flags = libc::O_WRONLY | if size == 0 { libc::O_TRUNC } else { 0 };
             self.begin(n, OpenFlags(flags), false)?;
+            if size == 0 {
+                return self.finish(n, WRITER, true);
+            }
         } else if fh != Some(WRITER) {
             bail!(error(libc::EBADF));
         }
@@ -1499,7 +1504,7 @@ impl Mount {
             let _writer = n.writer.lock();
             let mut guard = n.live.lock();
             let live = guard.as_mut().ok_or_else(|| error(libc::EBADF))?;
-            self.modify(n, live, size == 0, 0, |f| f.set_len(size))
+            self.modify(n, live, size == 0, Some(4096), |f| f.set_len(size))
         };
         if fh.is_none() {
             self.finish(n, WRITER, true)?;
@@ -2182,7 +2187,7 @@ impl Filesystem for Mount {
             let _writer = n.writer.lock();
             let mut guard = n.live.lock();
             let live = guard.as_mut().ok_or_else(|| error(libc::EBADF))?;
-            self.modify(&n, live, false, data.len() as u64, |f| {
+            self.modify(&n, live, false, Some(data.len() as u64), |f| {
                 f.write_all_at(data, offset)
             })
         });

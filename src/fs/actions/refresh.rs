@@ -275,7 +275,8 @@ impl Actions {
                         Err(e)
                             if e.downcast_ref::<std::io::Error>()
                                 .and_then(|e| e.raw_os_error())
-                                == Some(libc::ENOSPC) =>
+                                == Some(libc::ENOSPC)
+                                && !self.cache.download_room()? =>
                         {
                             return Err(e);
                         }
@@ -444,6 +445,30 @@ mod tests {
         // Delta can invalidate memory even when the persisted version is current.
         *mount.index.lock().paths["/tree"].listing.lock() = None;
         actions.pin_file("/tree/b", &drive.list("/tree")?["b"], &stop, false)?;
+        Ok(())
+    }
+
+    #[test]
+    fn oversized_pin_defers_without_blocking_smaller_updates() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let drive = Local(tmp.path().join("remote"));
+        fs::create_dir(&drive.0)?;
+        let cache = Cache::open(&tmp.path().join("state"), 0)?.with_free_percent(Some(10))?;
+        cache.simulate_space(2000 << 20, 500 << 20);
+        for name in ["a", "b"] {
+            fs::write(drive.0.join(name), "old")?;
+            cache.pin(&drive, &format!("/{name}"))?;
+        }
+        fs::write(drive.0.join("a"), [0; 8192])?;
+        fs::write(drive.0.join("b"), "updated")?;
+        let listing = drive.list("/")?;
+        cache.store_directory("/", &listing)?;
+        let mount = Mount::new(Box::new(drive), cache, false, BATCH)?;
+        mount.cache.simulate_space(2000 << 20, (200 << 20) + 4096);
+        let retry = Actions::new(&mount).refresh(&changed("/"), &AtomicBool::new(false))?;
+        assert_eq!(retry.dirs, changed("/").dirs);
+        assert!(!mount.cache.current_copy("/a", &listing["a"])?);
+        assert!(mount.cache.current_copy("/b", &listing["b"])?);
         Ok(())
     }
 

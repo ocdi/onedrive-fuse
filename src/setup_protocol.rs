@@ -31,6 +31,8 @@ pub struct Options {
     pub mountpoint: PathBuf,
     pub cache_mib: u32,
     pub cache_free_percent: Option<u8>,
+    #[serde(default)]
+    pub fixed_cache: bool,
     // Missing from older helpers: preserve the profile's existing choice.
     pub no_trash: Option<bool>,
     pub pin: bool,
