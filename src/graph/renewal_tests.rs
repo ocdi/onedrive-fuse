@@ -233,26 +233,30 @@ fn verify_uses_listing_hashes_without_downloading_or_repairing() -> Result<()> {
 #[test]
 fn verify_missing_login_preserves_saved_sessions_in_recovery_advice() -> Result<()> {
     let (_, http, _) = setup()?;
-    let error = Auth::login(
-        &http,
-        "00000000-0000-0000-0000-000000000001".into(),
-        "common",
-        false,
-        &Target::OneDrive,
-        |_| Ok(Some(Credential::mock())),
-        SignIn::Verify {
-            writable_profile: true,
-            interactive: false,
-        },
-    )
-    .err()
-    .context("Expected missing login")?;
-    let message = format!("{error:#}");
-    assert!(
-        message.contains("--no-remember")
-            && !message.contains("logout")
-            && !message.contains("service install")
-    );
+    let other = Credential::mock();
+    other.store("other", "other", "token")?;
+    for credential in [Credential::mock(), Credential::malformed_mock(), other] {
+        let error = Auth::login(
+            &http,
+            "00000000-0000-0000-0000-000000000001".into(),
+            "common",
+            false,
+            &Target::OneDrive,
+            |_| Ok(Some(credential)),
+            SignIn::Verify {
+                writable_profile: true,
+                interactive: false,
+            },
+        )
+        .err()
+        .context("Expected missing login")?;
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("--no-remember")
+                && !message.contains("logout")
+                && !message.contains("service install")
+        );
+    }
     Ok(())
 }
 
@@ -358,40 +362,50 @@ fn verify_rejects_folder_becoming_shortcut_or_file_between_pages() -> Result<()>
 
 #[test]
 fn shortcut_never_hides_an_ordinary_edit_or_pin() -> Result<()> {
-    let (server, graph, _) = upload_fixture()?;
-    let addr = server.local_addr()?;
-    let tmp = tempfile::tempdir()?;
-    let state = tmp.path().join("state");
-    let cache = crate::cache::Cache::open(&state, 0)?;
-    cache.bind(&graph)?;
-    cache
-        .acquire(&graph, "/docs/notes", None, true, true)?
-        .write_all(b"saved")?;
-    cache
-        .db
-        .lock()
-        .execute("INSERT INTO pins VALUES('/docs',1)", [])?;
-    let alias = json!({"name":"docs","id":"alias","remoteItem":{"id":"b",
+    for target in ["/", "/docs", "/docs/notes"] {
+        let (server, graph, _) = upload_fixture()?;
+        let addr = server.local_addr()?;
+        let tmp = tempfile::tempdir()?;
+        let state = tmp.path().join("state");
+        let cache = crate::cache::Cache::open(&state, 0)?;
+        cache.bind(&graph)?;
+        cache
+            .acquire(&graph, "/docs/notes", None, true, true)?
+            .write_all(b"saved")?;
+        cache
+            .db
+            .lock()
+            .execute("INSERT INTO pins VALUES('/docs',1)", [])?;
+        let alias = json!({"name":"docs","id":"alias","remoteItem":{"id":"b",
         "parentReference":{"driveId":"owner"},"folder":{}}});
-    std::thread::scope(|s| -> Result<()> {
-        let worker = s.spawn(move || {
-            LOOPBACK.set(Some(addr));
-            crate::cache::Cache::verify(&state, "/", false, || Ok(Box::new(graph)))
-        });
-        let list = receive(&server, "GET /v1.0/drives/test/root/children", Some("old"))?;
-        reply(list, 200, &json!({"value":[alias]}).to_string())?;
-        let report = worker.join().unwrap()?;
-        assert!(report.attention);
-        assert!(report.text.contains("Pending edits\t\"/docs/notes\""));
-        assert!(report.text.contains("Pin not listed online\t\"/docs\""));
-        assert_eq!(cache.pending()?.len(), 1);
-        server.set_nonblocking(true)?;
-        assert_eq!(
-            server.accept().unwrap_err().kind(),
-            io::ErrorKind::WouldBlock
-        );
-        Ok(())
-    })
+        std::thread::scope(|s| -> Result<()> {
+            let worker = s.spawn(move || {
+                LOOPBACK.set(Some(addr));
+                crate::cache::Cache::verify(&state, target, false, || Ok(Box::new(graph)))
+            });
+            let list = receive(&server, "GET /v1.0/drives/test/root/children", Some("old"))?;
+            reply(list, 200, &json!({"value":[alias]}).to_string())?;
+            let report = worker.join().unwrap()?;
+            assert!(report.attention);
+            assert!(report.text.contains("Pending edits\t\"/docs/notes\""));
+            assert!(report.text.contains("Pin not listed online\t\"/docs\""));
+            if target != "/" {
+                assert!(
+                    report
+                        .text
+                        .contains("incoming shortcuts cannot be verified")
+                );
+            }
+            assert_eq!(cache.pending()?.len(), 1);
+            server.set_nonblocking(true)?;
+            assert_eq!(
+                server.accept().unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+            Ok(())
+        })?;
+    }
+    Ok(())
 }
 
 #[test]

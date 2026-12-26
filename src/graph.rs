@@ -351,7 +351,9 @@ impl Auth {
         let credential = open(slot).context(Issue::Keyring)?;
         let tokens = if let Some(store) = &credential
             && let Some(refresh) = store.load(&client_id, &saved_authority).context(Issue::Keyring).map_err(|e| {
-                if desktop {
+                if verify {
+                    anyhow::anyhow!("Cannot use this saved sign-in. Check the keyring, profile, app and tenant, or retry verification with --no-remember in a terminal.").context(Issue::Keyring)
+                } else if desktop {
                     e.context("Check the desktop keyring or clear Remember sign-in to use this session only.")
                 } else {
                     e

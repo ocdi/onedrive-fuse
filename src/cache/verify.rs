@@ -177,6 +177,9 @@ impl Snapshot {
     }
 
     fn read(db: &mut Connection, path: &str) -> Result<Self> {
+        // SQLite sort spills otherwise follow SQLITE_TMPDIR or TMPDIR,
+        // which may be on a synced volume.
+        db.pragma_update(None, "temp_store", "MEMORY")?;
         let tx = db.transaction()?;
         let (identity, selected) = scope::last_scope(&tx)?.context("Mount this profile first")?;
         let target = scope::absolute(&selected, path)?;
@@ -542,8 +545,14 @@ impl Snapshot {
                 if snapshot.local.contains(&key) {
                     continue;
                 }
-                ensure!(!under(path, &key), "Incoming shortcuts cannot be verified");
-                if under(&key, path) {
+                if under(path, &key) {
+                    report.attention = true;
+                    report.record(
+                        &key,
+                        Status::Skipped,
+                        " — incoming shortcuts cannot be verified",
+                    )?;
+                } else if under(&key, path) {
                     report.record(&key, Status::Skipped, "")?;
                 }
             }
@@ -558,14 +567,14 @@ impl Snapshot {
                 if item.folder {
                     dirs.push(key.clone());
                 }
-                if !under(&key, path) {
-                    continue;
-                }
-                found = true;
                 let absolute = scope::absolute(&snapshot.selected, &key)?;
                 if snapshot.pins.contains_key(&absolute) {
                     listed_pins.insert(absolute.clone());
                 }
+                if !under(&key, path) {
+                    continue;
+                }
+                found = true;
                 if item.folder
                     && !snapshot.files.contains_key(&key)
                     && !snapshot.ranges.contains_key(&key)
@@ -648,7 +657,7 @@ impl Snapshot {
                     report.lines,
                     "Incomplete pin\t{pin:?} — check the sync queue and retry pinning."
                 )?;
-            } else if pin != "/" && under(pin, path) && !listed_pins.contains(key) {
+            } else if pin != "/" && !listed_pins.contains(key) {
                 report.attention = true;
                 writeln!(report.lines, "Pin not listed online\t{pin:?}")?;
             }

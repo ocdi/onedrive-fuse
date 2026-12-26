@@ -155,6 +155,12 @@ fn startup_waits_for_stopped_snapshot_then_rejects_duplicate_mount() -> Result<(
     lifecycle.lock_shared()?;
     let owner = fs::File::open(state.join("lock"))?;
     owner.lock_shared()?;
+    assert!(
+        Cache::try_open_for_diagnostics(&state, 0)
+            .err()
+            .unwrap()
+            .is::<std::fs::TryLockError>()
+    );
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::scope(|scope| -> Result<()> {
         let startup = scope.spawn(|| {

@@ -168,6 +168,14 @@ fn now() -> i64 {
 
 impl Cache {
     pub fn open(root: &Path, limit: u64) -> Result<Self> {
+        Self::open_inner(root, limit, true)
+    }
+
+    pub fn try_open_for_diagnostics(root: &Path, limit: u64) -> Result<Self> {
+        Self::open_inner(root, limit, false)
+    }
+
+    fn open_inner(root: &Path, limit: u64, wait: bool) -> Result<Self> {
         fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
@@ -182,7 +190,11 @@ impl Cache {
             .append(true)
             .open(root.join("lock"))?;
         let lifecycle = File::open(root)?;
-        lifecycle.lock()?;
+        if wait {
+            lifecycle.lock()?;
+        } else {
+            lifecycle.try_lock()?;
+        }
         lock.try_lock().context("State directory already in use")?;
         let blobs = root.join("files");
         fs::create_dir_all(&blobs)?;

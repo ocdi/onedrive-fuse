@@ -490,7 +490,7 @@ fn main() -> Result<()> {
         Command::Status { .. } | Command::Cache(CacheCommand::Stats)
     ) {
         // Migrate old databases and recover interrupted edits if unmounted.
-        if let Err(e) = Cache::open(&state, limit)
+        if let Err(e) = Cache::try_open_for_diagnostics(&state, limit)
             && e.downcast_ref::<std::fs::TryLockError>().is_none()
         {
             return Err(e);
