@@ -297,7 +297,7 @@ impl Shared {
         let mut edit = writer.edit.lock();
         let _reservation = mount
             .cache
-            .reserve_save(data.len() as u64)
+            .reserve_save(crate::cache::Cache::write_span(offset, data.len()))
             .inspect_err(|_| edit.failed = true)?;
         edit.change(|f| f.write_all_at(data, offset))
     }

@@ -50,6 +50,10 @@ struct Space {
 }
 
 impl Cache {
+    pub(crate) fn write_span(offset: u64, len: usize) -> u64 {
+        (offset % 4096).saturating_add(len as u64)
+    }
+
     #[cfg(test)]
     pub(crate) fn simulate_space(&self, total: u64, free: u64) {
         *self.capacity.simulated.lock() = Some((total, free));
@@ -259,6 +263,16 @@ mod tests {
     use std::{fs, io::Write};
 
     const TOTAL: u64 = 2000 * MIB;
+
+    #[test]
+    fn unaligned_write_reserves_both_blocks() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let cache = Cache::open(&tmp.path().join("state"), 0)?;
+        cache.simulate_space(TOTAL, 64 * MIB + 4096);
+        assert!(cache.reserve_save(Cache::write_span(4096, 4096)).is_ok());
+        assert!(cache.reserve_save(Cache::write_span(4097, 4096)).is_err());
+        Ok(())
+    }
 
     #[test]
     fn allocation_failures_warn_even_with_healthy_statvfs() -> Result<()> {

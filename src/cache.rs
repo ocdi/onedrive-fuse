@@ -623,10 +623,21 @@ impl Cache {
     /// fsync the bytes before acknowledging an edit. Subsequent saves swap
     /// the blob in place, keeping the original remote ID and eTag.
     pub(crate) fn enqueue(&self, path: &str, file: &File, working: Option<TempPath>) -> Result<()> {
+        self.enqueue_with_publish(path, file, working, || {})
+    }
+
+    pub(crate) fn enqueue_with_publish(
+        &self,
+        path: &str,
+        file: &File,
+        working: Option<TempPath>,
+        published: impl FnOnce(),
+    ) -> Result<()> {
         file.sync_all()?;
         if let Some(tmp) = working {
             let entry = self.queued(path)?.context("Missing previous save")?;
             tmp.persist(self.blobs.join(entry.blob))?;
+            published();
             File::open(&self.blobs)?.sync_all()?;
         } else {
             let n = self.db.lock().execute(
@@ -1066,10 +1077,13 @@ impl Cache {
                     let file = self.blobs.join(&blob);
                     if file.metadata().is_ok_and(|m| m.len() == len) {
                         let file = File::open(file)?;
-                        db.execute(
+                        if let Err(e) = db.execute(
                             "UPDATE ranges SET touched=? WHERE blob=?",
                             params![now(), blob],
-                        )?;
+                        ) && e.sqlite_error_code() != Some(rusqlite::ErrorCode::DiskFull)
+                        {
+                            return Err(e.into());
+                        }
                         event!("range hit offset={base} bytes={len}");
                         activity::HITS.fetch_add(1, Relaxed);
                         return Ok(Extent {
