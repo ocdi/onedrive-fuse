@@ -151,6 +151,12 @@ enum Command {
 enum CacheCommand {
     /// Show file and range usage, including while mounted.
     Stats,
+    /// List cached files and partial downloads without mounting or going online.
+    List {
+        /// File or folder relative to the most recently mounted folder.
+        #[arg(default_value = "/")]
+        path: String,
+    },
     /// Remove only clean, unpinned contents (unmount first).
     Clear,
     /// Download a complete file or directory tree for offline use (unmount first).
@@ -420,6 +426,10 @@ fn main() -> Result<()> {
         println!("Queued {dest:?}. Check status to confirm sync.");
         return Ok(());
     }
+    if let Command::Cache(CacheCommand::List { path }) = &cli.command {
+        print!("{}", Cache::inventory(&state, path)?);
+        return Ok(());
+    }
     let limit = u64::from(cli.cache_mib.unwrap_or(settings.cache_mib)) * 1024 * 1024;
     if matches!(
         cli.command,
@@ -510,7 +520,7 @@ fn main() -> Result<()> {
         | Command::Preview { .. }
         | Command::Status { .. }
         | Command::Service(_)
-        | Command::Cache(CacheCommand::Stats) => unreachable!(),
+        | Command::Cache(CacheCommand::Stats | CacheCommand::List { .. }) => unreachable!(),
         Command::Resolve { .. } => unreachable!(),
         Command::CancelMove { path } => cache.cancel_move(&path)?,
         Command::Rescue { path, destination } => {

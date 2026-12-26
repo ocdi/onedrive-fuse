@@ -19,6 +19,66 @@ fn ranges(state: &std::path::Path) -> Result<Vec<(u64, u64)>> {
 }
 
 #[test]
+fn inventory_reads_live_and_stopped_cache_without_recovery_or_downloads() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let state = root.join("state");
+    let list = |path: &str| -> Result<String> {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_onedrive-fuse"))
+            .env("HOME", root)
+            .env("XDG_CONFIG_HOME", root.join("config"))
+            .arg("--state")
+            .arg(&state)
+            .args(["cache", "list", path])
+            .output()?;
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Ok(String::from_utf8(out.stdout)?)
+    };
+    assert!(list("/")?.contains("No cache"));
+    assert!(!state.join("index.sqlite").exists());
+    let drive = Local(root.join("remote"));
+    fs::create_dir_all(drive.0.join("Docs"))?;
+    fs::write(drive.0.join("Docs/full"), b"saved")?;
+    fs::File::create(drive.0.join("Docs/movie"))?.set_len(1024 * 1024)?;
+    let cache = Cache::open(&state, 4 * 1024 * 1024)?;
+    cache.bind(&drive)?;
+    let listing = drive.list("/Docs")?;
+    cache.acquire(&drive, "/Docs/full", Some(&listing["full"]), false, false)?;
+    cache.read_range(
+        &drive,
+        "/Docs/movie",
+        &listing["movie"],
+        &mut Window::default(),
+        0,
+        &mut [0; 32],
+    )?;
+    let edit = cache.acquire(&drive, "/Docs2/edit", None, true, true)?;
+    edit.write_all_at(b"edit", 0)?;
+    let docs = list("/Docs")?;
+    assert!(
+        docs.contains("full ") && docs.contains("5 B") && docs.contains("\"/Docs/full\""),
+        "{docs}"
+    );
+    assert!(
+        docs.contains("partial") && docs.contains("16.0 KiB / 1.0 MiB"),
+        "{docs}"
+    );
+    assert!(!docs.contains("Docs2"));
+    drop(cache);
+    let all = list("/")?;
+    assert!(all.contains("editing") && all.contains("4 B"), "{all}");
+    assert_eq!(Cache::live_report(&state)?.files[0].state, "editing");
+    assert_eq!(list("/Docs")?, docs);
+    assert!(!list("/Docs/movie")?.contains("full"));
+    assert!(Cache::inventory(&state, "/../other").is_err());
+    Ok(())
+}
+
+#[test]
 fn small_preview_fetches_header_and_trailer_together_unless_cache_is_too_small() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let state = tmp.path().join("state");

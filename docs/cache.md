@@ -14,6 +14,24 @@ byte ranges, visited directories, available staging space, pins and
 local-only paths. While mounted, use [OneDrive → Free up space](nautilus.md#right-click-menu)
 to check selected versions online before releasing local copies.
 
+To inspect downloads with or without a running mount, use
+`onedrive-fuse cache list` or narrow it to `onedrive-fuse cache list /Documents`.
+Paths are relative to the last mounted folder. For example:
+
+```text
+full         2.3 MiB                  "/Documents/budget.pdf"
+partial      16.0 KiB / 80.0 MiB      "/Documents/film.mp4"
+queued       84 B                     "/Documents/notes.txt"
+```
+
+`full` means a complete cached file. `partial` shows downloaded bytes
+versus the online size recorded at download. `ranges` means all bytes are
+covered by separate chunks or the original size is unknown. A path can
+have both a full copy and preview ranges. Other labels are [write journal
+states](recovery.md). This is a local inventory, not a freshness check.
+It skips online-only entries and does not download files or change eviction
+priority. Use `cache stats` for pins and separate local-only directories.
+
 For a whole-cache cleanup, **unmount first**, then run:
 
 ```sh
