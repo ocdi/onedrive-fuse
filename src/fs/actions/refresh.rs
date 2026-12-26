@@ -23,6 +23,7 @@ const RETRY: Duration = Duration::from_secs(300);
 struct Work {
     initial: bool,
     dirs: BTreeSet<String>,
+    not_before: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -33,8 +34,16 @@ pub(in crate::fs) struct Queue {
 }
 
 impl Queue {
-    pub(super) fn retry(&self) {
-        self.add(true, std::iter::empty(), Instant::now() + RETRY);
+    pub(super) fn retry(&self, after: Option<&RetryAfter>) {
+        let mut pending = self.pending.lock();
+        let now = Instant::now();
+        if let Some(after) = after {
+            let limit = now.checked_add(after.0);
+            pending.1.not_before = pending.1.not_before.max(limit);
+        }
+        pending.1.initial = true;
+        pending.0 = Some(pending.0.unwrap_or(now + RETRY).min(now + RETRY));
+        self.changed.notify_one();
     }
 
     fn add(&self, initial: bool, dirs: impl Iterator<Item = String>, due: Instant) {
@@ -51,7 +60,8 @@ impl Queue {
     fn next(&self, earliest: Instant) -> Option<Work> {
         let mut pending = self.pending.lock();
         while !self.stop.load(Ordering::Acquire) {
-            match pending.0.map(|due| due.max(earliest)) {
+            let limit = pending.1.not_before.unwrap_or(earliest).max(earliest);
+            match pending.0.map(|due| due.max(limit)) {
                 None => self.changed.wait(&mut pending),
                 Some(due) if due <= Instant::now() => return Some(std::mem::take(&mut *pending).1),
                 Some(due) => {
@@ -287,7 +297,20 @@ mod tests {
         Work {
             initial: false,
             dirs: BTreeSet::from([dir.to_owned()]),
+            ..Default::default()
         }
+    }
+
+    #[test]
+    fn manual_pin_throttle_survives_coalescing() {
+        let queue = Queue::default();
+        let now = Instant::now();
+        queue.add(false, ["/a".into()].into_iter(), now + BATCH);
+        queue.retry(Some(&RetryAfter(Duration::from_secs(600))));
+        queue.add(false, ["/b".into()].into_iter(), now);
+        let pending = queue.pending.lock();
+        assert!(pending.1.initial);
+        assert!(pending.1.not_before.unwrap() >= now + Duration::from_secs(600));
     }
 
     #[test]

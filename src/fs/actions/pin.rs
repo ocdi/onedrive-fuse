@@ -117,7 +117,8 @@ impl Actions {
                 "INSERT OR REPLACE INTO pin_failures SELECT path,? FROM pins WHERE path=? AND rowid=? AND complete=0",
                 rusqlite::params![category,path,progress.row])?;
             if resume.is_none() {
-                self.pin_queue.retry();
+                self.pin_queue
+                    .retry(err.downcast_ref::<crate::drive::RetryAfter>());
             }
         }
         result.map(|_| Outcome::Complete)

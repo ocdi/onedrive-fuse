@@ -539,6 +539,8 @@ impl Worker {
                 let mut listener = None;
                 let mut start_listener = !polling_only;
                 loop {
+                    let before = now();
+                    let started = std::time::Instant::now();
                     let result = (|| -> Result<bool> {
                         if root.is_none() {
                             root = drive.delta_root()?;
@@ -551,6 +553,12 @@ impl Worker {
                         apply(root, batch)?;
                         Ok(true)
                     })();
+                    // A response fetched before suspend may be applied on
+                    // resume even if the socket is unavailable.
+                    signal
+                        .state
+                        .lock()
+                        .resumed(now() - before, started.elapsed());
                     if matches!(result, Ok(false)) {
                         signal.state.lock().phase = Phase::Unavailable;
                         return;

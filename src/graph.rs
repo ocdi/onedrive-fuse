@@ -790,14 +790,9 @@ fn send_checked(
             .as_ref()
             .ok()
             .and_then(|r| r.headers().get("retry-after")?.to_str().ok());
-        // Let the delta scheduler publish throttling to discovery immediately,
-        // including short delays normally handled inside this retry loop.
-        let delta_throttled = matches!(operation, "delta" | "delta_root")
-            && result
-                .as_ref()
-                .is_ok_and(|r| matches!(r.status().as_u16(), 429 | 503));
+        // Discovery has its own cancellable backoff. It cannot run during
+        // delta's inline retries, so keep the normal short retry budget there.
         if retry
-            && !delta_throttled
             && operation != "socket_io"
             && let Some(delay) = retry_delay(attempt, after)
             && let Some(next) = next
@@ -2606,8 +2601,7 @@ mod tests {
             .build()?;
         for (operation, status, seconds) in [
             ("delta", 429, 600),
-            ("delta", 429, 1),
-            ("delta_root", 503, 5),
+            ("delta_root", 503, 600),
             ("socket_io", 429, 600),
             ("list_children", 429, 600),
             ("download", 503, 600),

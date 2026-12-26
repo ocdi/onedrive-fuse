@@ -180,6 +180,19 @@ fn upload_fixture() -> Result<(TcpListener, Graph, Value)> {
 }
 
 #[test]
+fn delta_retries_short_throttles_before_returning_to_scheduler() -> Result<()> {
+    let (server, http, _) = setup()?;
+    let url = format!("http://{}/delta", server.local_addr()?);
+    std::thread::scope(|s| -> Result<()> {
+        let worker = s.spawn(|| send("delta", http.get(url), |r, _| Ok((r, None))));
+        receive(&server, "GET /delta", None)?.write_all(b"HTTP/1.1 429 Busy\r\nRetry-After: 1\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")?;
+        reply(receive(&server, "GET /delta", None)?, 200, "{}")?;
+        worker.join().unwrap()?;
+        Ok(())
+    })
+}
+
+#[test]
 fn discovery_leaves_expired_token_renewal_to_delta() -> Result<()> {
     let (server, graph, _) = upload_fixture()?;
     graph.auth.lock().tokens.expires_in = 0;
