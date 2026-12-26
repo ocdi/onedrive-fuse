@@ -90,6 +90,11 @@ impl Cache {
         Ok(space.target.saturating_sub(space.available))
     }
 
+    pub(crate) fn download_room(&self) -> Result<bool> {
+        let s = self.space(&mut self.capacity.active.lock())?;
+        Ok(s.available.saturating_sub(s.target) >= 4096)
+    }
+
     pub(crate) fn space_report(&self) -> Result<String> {
         let s = self.space(&mut self.capacity.active.lock())?;
         let mode = self.capacity.percent.map_or_else(
@@ -128,13 +133,13 @@ impl Cache {
         staged: Option<&File>,
     ) -> Result<Arc<Reservation>> {
         let bytes = bytes.max(1).saturating_add(4095) & !4095;
-        let mut reclaimed = false;
+        let mut previous = None;
         loop {
             let mut active = self.capacity.active.lock();
             let s = self.space(&mut active)?;
-            let needed = s.target.saturating_add(bytes).saturating_sub(s.available);
-            if needed == 0 || (reclaimed && save && s.available >= s.reserve.saturating_add(bytes))
-            {
+            let floor = if save { s.reserve } else { s.target };
+            let deficit = floor.saturating_add(bytes).saturating_sub(s.available);
+            if deficit == 0 {
                 let token = Arc::new(Reservation {
                     bytes,
                     staged: staged.map(File::try_clone).transpose()?,
@@ -143,17 +148,9 @@ impl Cache {
                 return Ok(token);
             }
             drop(active);
-            // Give saves priority. Do not force a foreground write to reclaim
-            // an entire deficit caused by an unrelated application.
-            let deficit = if save {
-                s.reserve
-                    .saturating_add(bytes)
-                    .saturating_sub(s.available)
-                    .max(needed.min(MIB))
-            } else {
-                needed
-            };
-            if reclaimed {
+            // Stop if an eviction pass didn't actually release blocks (open
+            // range readers, sparse files or another process taking space).
+            if previous.is_some_and(|free| s.available <= free || (!save && staged.is_none())) {
                 if save || staged.is_some() {
                     *self.capacity.denied.lock() = Some((Instant::now(), save));
                 }
@@ -164,14 +161,13 @@ impl Cache {
                 };
                 return Err(std::io::Error::from_raw_os_error(libc::ENOSPC)).context(reason);
             }
-            if staged.is_none() {
-                // Foreground reads and small writes must not wait for an
-                // entire background cleanup. Check actual free space again.
+            if !save && staged.is_none() {
+                // A preview can fall back to memory after a single batch.
                 self.reclaim_batches(deficit, 1)?;
             } else {
                 self.reclaim(deficit)?;
             }
-            reclaimed = true;
+            previous = Some(s.available);
         }
     }
 }
@@ -186,6 +182,28 @@ mod tests {
     use std::{fs, io::Write};
 
     const TOTAL: u64 = 2000 * MIB;
+
+    #[test]
+    fn save_reclaims_more_than_one_batch() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let drive = Local(tmp.path().join("remote"));
+        fs::create_dir(&drive.0)?;
+        for n in 0..35 {
+            fs::write(drive.0.join(n.to_string()), [0; 4096])?;
+        }
+        let cache = Cache::open(&tmp.path().join("state"), 0)?.with_free_percent(Some(10))?;
+        cache.simulate_space(TOTAL, TOTAL);
+        cache.bind(&drive)?;
+        for (name, item) in drive.list("/")? {
+            let path = format!("/{name}");
+            cache.acquire(&drive, &path, Some(&item), false, false)?;
+            cache.release(&path)?;
+        }
+        cache.simulate_space(TOTAL, 64 * MIB);
+        let _save = cache.reserve_save(34 * 4096)?;
+        assert_eq!(fs::read_dir(&cache.blobs)?.count(), 1);
+        Ok(())
+    }
 
     #[test]
     fn simultaneous_downloads_reserve_room_but_saves_have_priority() -> Result<()> {

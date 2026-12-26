@@ -399,6 +399,7 @@ impl Form {
             mountpoint,
             cache_mib,
             cache_free_percent,
+            fixed_cache: cache_free_percent.is_none(),
             no_trash: Some(self.no_trash.is_active()),
             pin: self.pin.is_active(),
             login: self.login.is_active(),

@@ -59,6 +59,23 @@ fn finish() -> Value {
 }
 
 #[test]
+fn legacy_edit_preserves_percentage_until_explicit_fixed_choice() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let config = local(tmp.path())?;
+    writeln!(
+        fs::OpenOptions::new().append(true).open(&config)?,
+        "cache_free_percent = 17"
+    )?;
+    run(&mut client(tmp.path()), &[connect(), finish()])?;
+    assert!(fs::read_to_string(&config)?.contains("cache_free_percent = 17"));
+    let mut fixed = finish();
+    fixed["fixed_cache"] = json!(true);
+    run(&mut client(tmp.path()), &[connect(), fixed])?;
+    assert!(!fs::read_to_string(config)?.contains("cache_free_percent"));
+    Ok(())
+}
+
+#[test]
 fn cancelled_or_duplicate_setup_leaves_the_original_profile_alone() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let config = local(tmp.path())?;

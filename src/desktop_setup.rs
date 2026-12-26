@@ -187,6 +187,7 @@ fn session(profile: Option<&str>, create: bool, override_state: Option<PathBuf>)
         mountpoint: settings.mountpoint.clone().unwrap_or_default(),
         cache_mib: settings.cache_mib,
         cache_free_percent: settings.cache_free_percent,
+        fixed_cache: settings.cache_free_percent.is_none(),
         no_trash: Some(settings.no_trash),
         pin: false,
         login: managed,
@@ -269,7 +270,9 @@ fn session(profile: Option<&str>, create: bool, override_state: Option<PathBuf>)
     settings.folder = options.folder;
     settings.mountpoint = Some(mount.clone());
     settings.cache_mib = options.cache_mib;
-    settings.cache_free_percent = options.cache_free_percent;
+    if create || options.fixed_cache || options.cache_free_percent.is_some() {
+        settings.cache_free_percent = options.cache_free_percent;
+    }
     settings.no_trash = options.no_trash.unwrap_or(settings.no_trash);
     let write = settings.mode != Mode::ReadOnly;
     let rules = settings.rules()?;

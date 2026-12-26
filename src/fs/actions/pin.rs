@@ -148,7 +148,8 @@ impl Actions {
                     Ok(()) => progress.ready += 1,
                     Err(err) => {
                         progress.failed += 1;
-                        if matches!(reason(&err), "network" | "space")
+                        if reason(&err) == "network"
+                            || (reason(&err) == "space" && !self.cache.download_room()?)
                             || err.to_string() == "Pin removed"
                         {
                             halted.store(true, Ordering::Release);

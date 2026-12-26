@@ -827,10 +827,13 @@ impl Cache {
         let version = remote.and_then(|m| m.version.as_ref());
         let mut tmp = NamedTempFile::new_in(&self.blobs)?;
         let editing = remote.is_none() || truncate;
-        let bytes = if editing { 0 } else { remote.unwrap().size };
-        let _reservation = self.reserve(bytes, write, Some(tmp.as_file()))?;
         event!("cache miss download={}", !editing);
         if !editing {
+            let _reservation = self.reserve(
+                remote.context("Missing remote metadata")?.size,
+                write,
+                Some(tmp.as_file()),
+            )?;
             activity::MISSES.fetch_add(1, Relaxed);
             let source = self.move_source(path)?;
             drive.download(
