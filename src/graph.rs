@@ -21,6 +21,7 @@ use url::Url;
 
 mod browser;
 mod folders;
+mod integrity;
 mod move_parents;
 #[cfg(test)]
 mod renewal_tests;
@@ -1459,23 +1460,17 @@ impl Drive for Graph {
 
     fn download(&self, path: &str, version: &Version, dest: &mut File) -> Result<()> {
         let row = self.get("download_metadata", &self.by_id(&version.id))?;
-        check(Some(&item(&row)?), Some(version))?;
-        let mut response = self.transfer(
+        let remote = item(&row)?;
+        check(Some(&remote), Some(version))?;
+        let response = self.transfer(
             "download",
             Method::GET,
             text(&row, "@microsoft.graph.downloadUrl")?,
             |r| r,
         )?;
-        let mut progress = activity::DOWNLOAD.start(item(&row)?.size);
-        let mut buf = vec![0; 256 * 1024];
-        loop {
-            let n = response.read(&mut buf).context("Download interrupted")?;
-            if n == 0 {
-                break;
-            }
-            std::io::Write::write_all(dest, &buf[..n])?;
-            progress.advance(n as u64);
-        }
+        let mut progress = activity::DOWNLOAD.start(remote.size);
+        integrity::copy_checked(response, dest, remote.size, &row, |n| progress.advance(n))
+            .context("Download verification failed")?;
         let after = self.get("verify_download", &endpoint(&self.root, path, ""))?;
         check(Some(&item(&after)?), Some(version))
     }
@@ -1562,7 +1557,9 @@ impl Drive for Graph {
                 .send("upload_empty", put)?
                 .json()
                 .map_err(reqwest::Error::without_url)?;
-            return self.upload_result(&row, name, version);
+            let saved = self.upload_result(&row, name, version)?;
+            integrity::check_upload(&mut file, size, &row)?;
+            return Ok(saved);
         }
         let meta = file.metadata()?;
         let key = serde_json::to_string(&(
@@ -1626,11 +1623,10 @@ impl Drive for Graph {
             file.read_exact(&mut bytes)?;
             // Graph accepts If-Match at session creation. Recheck before
             // sending a committing chunk after a multi-part transfer.
-            if end == size
-                && (offset > 0 || failures > 0)
-                && let Some(binding) = &self.owner
-            {
-                binding.verify(self)?;
+            if end == size && (offset > 0 || failures > 0) {
+                if let Some(binding) = &self.owner {
+                    binding.verify(self)?;
+                }
                 if let Some(version) = version {
                     self.checked_file(path, version)?;
                 }
@@ -1675,7 +1671,9 @@ impl Drive for Graph {
                 {
                     event!("could not forget completed upload session");
                 }
-                return self.upload_result(&data, name, version);
+                let saved = self.upload_result(&data, name, version)?;
+                integrity::check_upload(&mut file, size, &data)?;
+                return Ok(saved);
             }
             ensure!(
                 status == StatusCode::ACCEPTED && text_range(&data) == Some(end),
@@ -1861,6 +1859,9 @@ impl Graph {
             .read_exact(dest)
             .context("Incomplete OneDrive range")?;
         ensure!(response.read(&mut [0])? == 0, "Oversized OneDrive range");
+        if offset == 0 && dest.len() as u64 == size {
+            integrity::check_full_range(dest, row)?;
+        }
         progress.advance(dest.len() as u64);
         Ok(())
     }

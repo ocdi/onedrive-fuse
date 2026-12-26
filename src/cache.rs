@@ -1198,6 +1198,45 @@ mod tests {
     use crate::drive::Local;
 
     #[test]
+    fn restart_after_remote_commit_preserves_both_versions() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let state = tmp.path().join("state");
+        let drive = Local(tmp.path().join("remote"));
+        fs::create_dir(&drive.0)?;
+        fs::write(drive.0.join("existing"), b"original")?;
+        {
+            let cache = Cache::open(&state, 0)?;
+            cache.bind(&drive)?;
+            let listing = drive.list("/")?;
+            for name in ["new", "existing"] {
+                let path = format!("/{name}");
+                let file = cache.acquire(&drive, &path, listing.get(name), true, true)?;
+                file.write_all_at(b"my save", 0)?;
+                drop(file);
+                // Stop between the remote commit and the SQLite clean mark.
+                cache.transfer(&drive, &path)?;
+                assert_eq!(fs::read(drive.0.join(name))?, b"my save");
+            }
+        }
+        fs::write(drive.0.join("existing"), b"another edit")?;
+        let cache = Cache::open(&state, 0)?;
+        cache.bind(&drive)?;
+        for name in ["new", "existing"] {
+            let path = format!("/{name}");
+            assert!(cache.upload(&drive, &path).is_err());
+            cache.evict()?;
+            let saved = tmp.path().join(name);
+            cache.rescue(&path, &saved)?;
+            assert_eq!(fs::read(saved)?, b"my save");
+        }
+        assert_eq!(fs::read(drive.0.join("existing"))?, b"another edit");
+        assert_eq!(fs::read(drive.0.join("new"))?, b"my save");
+        assert_eq!(drive.list("/")?.len(), 2);
+        assert!(cache.pending()?.is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn local_overwrite_keeps_the_edit_on_wrong_blob_short_download_or_rollback() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let drive = Local(tmp.path().join("remote"));
