@@ -32,7 +32,7 @@ fn verify_rejects_same_folder_id_under_a_renamed_ancestor() -> Result<()> {
     let cache = Cache::open(&state, LIMIT)?;
     cache.bind(&View::new(&remote, VIEW))?;
     let check = || {
-        Cache::verify(&state, "/", false, || {
+        Cache::verify(&state, "/", false, |_| {
             Ok(Box::new(View::new(&remote, VIEW)))
         })
     };

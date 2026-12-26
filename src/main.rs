@@ -121,7 +121,7 @@ enum Command {
         /// Include matching, partial and online-only files in the output.
         #[arg(long)]
         details: bool,
-        /// Select the saved login used by an overridden mount mode. Verification always requests read access.
+        /// Select a saved login with --remember. Verification always requests read access.
         #[arg(long, value_parser = ["read", "write"])]
         credential_slot: Option<String>,
         #[command(flatten)]
@@ -245,7 +245,7 @@ impl Source {
         write: bool,
     ) -> Result<Box<dyn Drive>> {
         let prompt = SignIn::from(!self.non_interactive);
-        self.connect_with(settings, state, mount, write, prompt)
+        self.connect_with(settings, state, mount, write, prompt, None)
     }
 
     fn connect_with(
@@ -255,6 +255,7 @@ impl Source {
         mount: Option<&Path>,
         write: bool,
         prompt: SignIn,
+        expected_drive: Option<&str>,
     ) -> Result<Box<dyn Drive>> {
         let folder = self.folder.as_deref().unwrap_or(&settings.folder);
         if let Some(local) = self.local.as_ref().or(settings.local.as_ref()) {
@@ -274,7 +275,7 @@ impl Source {
             Ok(Box::new(Local(root)))
         } else {
             let id = self.drive_id.as_deref().or(settings.drive_id.as_deref());
-            Ok(Box::new(Graph::login_target(
+            let mut graph = Graph::login_target(
                 self.client_id
                     .or_else(|| settings.client_id.clone())
                     .context("Run setup or set ONEDRIVE_CLIENT_ID or --client-id")?,
@@ -287,11 +288,23 @@ impl Source {
                     },
                     Target::Library,
                 ),
-                folder,
+                if expected_drive.is_some() {
+                    "/"
+                } else {
+                    folder
+                },
                 write,
                 ((self.remember || settings.remember) && !self.no_remember).then_some(state),
                 prompt,
-            )?))
+            )?;
+            if let Some(expected) = expected_drive {
+                ensure!(
+                    graph.drive_identity() == expected,
+                    "Use the same account and drive as the last mount"
+                );
+                graph.select_folder(folder)?;
+            }
+            Ok(Box::new(graph))
         }
     }
 }
@@ -406,6 +419,11 @@ fn main() -> Result<()> {
         source,
     } = cli.command
     {
+        ensure!(
+            credential_slot.is_none()
+                || ((source.remember || settings.remember) && !source.no_remember),
+            "Using --credential-slot requires --remember or a profile with saved sign-in enabled."
+        );
         let state = state
             .canonicalize()
             .context("No state for this profile. Mount it first.")?;
@@ -416,14 +434,11 @@ fn main() -> Result<()> {
             interactive: !source.non_interactive,
         };
         Cache::verification_signals()?;
-        let report = Cache::verify(&state, &path, details, || {
-            source.connect_with(&settings, &state, None, false, prompt)
+        let report = Cache::verify(&state, &path, details, |expected| {
+            source.connect_with(&settings, &state, None, false, prompt, Some(expected))
         })?;
         print!("{}", report.text);
-        ensure!(
-            !report.attention,
-            "Verification needs attention. No changes made."
-        );
+        ensure!(!report.attention, "Verification needs attention.");
         return Ok(());
     }
     if let Command::Share(command) = cli.command {

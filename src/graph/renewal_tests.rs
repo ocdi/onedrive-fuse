@@ -208,7 +208,7 @@ fn verify_uses_listing_hashes_without_downloading_or_repairing() -> Result<()> {
     std::thread::scope(|s| -> Result<()> {
         let worker = s.spawn(move || {
             LOOPBACK.set(Some(addr));
-            Cache::verify(&state, "/", true, || Ok(Box::new(graph)))
+            Cache::verify(&state, "/", true, |_| Ok(Box::new(graph)))
         });
         let list = receive(&server, "GET /v1.0/drives/test/root/children", Some("old"))?;
         reply(list, 200, &json!({"value":children}).to_string())?;
@@ -330,7 +330,7 @@ fn verify_rejects_folder_becoming_shortcut_or_file_between_pages() -> Result<()>
         std::thread::scope(|s| -> Result<()> {
             let worker = s.spawn(move || {
                 LOOPBACK.set(Some(addr));
-                crate::cache::Cache::verify(&state, "/", false, || Ok(Box::new(graph)))
+                crate::cache::Cache::verify(&state, "/", false, |_| Ok(Box::new(graph)))
             });
             let list = receive(&server, "GET /v1.0/drives/test/root/children", Some("old"))?;
             reply(
@@ -381,7 +381,7 @@ fn shortcut_never_hides_an_ordinary_edit_or_pin() -> Result<()> {
         std::thread::scope(|s| -> Result<()> {
             let worker = s.spawn(move || {
                 LOOPBACK.set(Some(addr));
-                crate::cache::Cache::verify(&state, target, false, || Ok(Box::new(graph)))
+                crate::cache::Cache::verify(&state, target, false, |_| Ok(Box::new(graph)))
             });
             let list = receive(&server, "GET /v1.0/drives/test/root/children", Some("old"))?;
             reply(list, 200, &json!({"value":[alias]}).to_string())?;
@@ -420,7 +420,7 @@ fn verify_stops_on_denial_or_long_throttle_without_reporting_absence() -> Result
         std::thread::scope(|s| -> Result<()> {
             let worker = s.spawn(move || {
                 LOOPBACK.set(Some(addr));
-                crate::cache::Cache::verify(&state, "/", false, || Ok(Box::new(graph)))
+                crate::cache::Cache::verify(&state, "/", false, |_| Ok(Box::new(graph)))
             });
             let root = receive(&server, "GET /v1.0/drives/test/root/children", Some("old"))?;
             folder["name"] = json!("nested");

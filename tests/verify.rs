@@ -158,6 +158,12 @@ fn verification_rejects_log_file_before_opening_it() -> Result<()> {
     assert!(String::from_utf8(output.stderr)?.contains("does not accept --log-file"));
     fs::write(&log, b"keep me")?;
     for slot in ["read", "write"] {
+        let missing = Command::new(env!("CARGO_BIN_EXE_onedrive-fuse"))
+            .env("HOME", tmp.path())
+            .env("XDG_CONFIG_HOME", tmp.path())
+            .args(["verify", "/", "--credential-slot", slot])
+            .output()?;
+        assert!(String::from_utf8(missing.stderr)?.contains("requires --remember"));
         let output = Command::new(env!("CARGO_BIN_EXE_onedrive-fuse"))
             .env("HOME", tmp.path())
             .env("XDG_CONFIG_HOME", tmp.path())
@@ -219,12 +225,13 @@ fn mount_can_close_between_verification_snapshots() -> Result<()> {
     cache.bind(&drive)?;
     let lifecycle = fs::File::open(&state)?;
     lifecycle.lock()?;
-    let error = Cache::verify(&state, "/", false, || unreachable!())
+    let error = Cache::verify(&state, "/", false, |_| unreachable!())
         .err()
         .unwrap();
     assert!(error.to_string().contains("Retry verification"));
     lifecycle.unlock()?;
-    let report = Cache::verify(&state, "/", false, || {
+    let report = Cache::verify(&state, "/", false, |expected| {
+        assert_eq!(expected, drive.drive_identity());
         drop(cache);
         Ok(Box::new(drive))
     })?;
@@ -297,7 +304,7 @@ fn reports_missing_stale_and_damaged_copies_and_rejects_wrong_drive() -> Result<
     let incomplete = verify(root, "/sub/new", false)?;
     assert!(incomplete.contains("Incomplete pin") && incomplete.contains("Missing pinned copy"));
     assert!(
-        Cache::verify(&state, "/", false, || Ok(Box::new(Local(
+        Cache::verify(&state, "/", false, |_| Ok(Box::new(Local(
             root.join("wrong")
         ))))
         .is_err()
@@ -314,7 +321,7 @@ fn verification_rejects_a_changed_journal_and_reports_conflicts() -> Result<()> 
     fs::create_dir(&drive.0)?;
     let cache = Cache::open(&state, 0)?;
     cache.bind(&drive)?;
-    let result = Cache::verify(&state, "/", false, || {
+    let result = Cache::verify(&state, "/", false, |_| {
         cache
             .acquire(&drive, "/new", None, true, true)?
             .write_all(b"local")?;

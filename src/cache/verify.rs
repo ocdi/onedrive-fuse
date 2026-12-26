@@ -177,6 +177,9 @@ impl Snapshot {
     }
 
     fn read(db: &mut Connection, path: &str) -> Result<Self> {
+        // Interrupt long sorts as well as scans while the signal handler
+        // waits for the private WAL copy to be cleaned up.
+        db.progress_handler(1000, Some(|| CANCELLED.load(Relaxed)))?;
         // SQLite sort spills otherwise follow SQLITE_TMPDIR or TMPDIR,
         // which may be on a synced volume.
         db.pragma_update(None, "temp_store", "MEMORY")?;
@@ -196,6 +199,7 @@ impl Snapshot {
             local: BTreeSet::new(),
         };
         let relative = |key: String| -> Result<String> {
+            ensure!(!CANCELLED.load(Relaxed), "Verification cancelled");
             Ok(scope::relative(&snapshot.selected, &key)?.to_owned())
         };
         let mut dirs = tx.prepare("SELECT path FROM local_dirs")?;
@@ -437,7 +441,9 @@ impl Report {
         if self.attention {
             text.push_str("Keep the cache. Compare online copies and protect unsynced edits before replacing anything. See docs/recovery.md.\n");
         }
-        text.push_str("No files changed by verification.\n");
+        text.push_str(
+            "Verification left cached content, journal records and saved credentials unchanged.\n",
+        );
         Ok(VerificationReport {
             text,
             attention: self.attention,
@@ -460,7 +466,7 @@ impl Cache {
         root: &Path,
         path: &str,
         details: bool,
-        connect: impl FnOnce() -> Result<Box<dyn Drive>>,
+        connect: impl FnOnce(&str) -> Result<Box<dyn Drive>>,
     ) -> Result<VerificationReport> {
         let meta = root.metadata()?;
         ensure!(
@@ -482,7 +488,7 @@ impl Cache {
                 "Invalid cache directory"
             );
             progress.phase.store(1, Relaxed);
-            let drive = connect()?;
+            let drive = connect(&snapshot.drive)?;
             ensure!(
                 snapshot.drive == drive.drive_identity() && snapshot.identity == drive.identity(),
                 "Use the same account, drive and folder as the last mount"
