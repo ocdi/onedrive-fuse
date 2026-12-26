@@ -119,7 +119,8 @@ impl Grant {
                 ensure!(
                     (*notify || message.is_empty())
                         && message.chars().count() <= 500
-                        && !message.chars().any(char::is_control),
+                        && !message.chars().any(char::is_control)
+                        && !message.contains(['\u{2028}', '\u{2029}']),
                     "Use a single line of up to 500 characters with email enabled."
                 );
             }

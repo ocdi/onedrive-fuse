@@ -149,8 +149,8 @@ fn review_direct(
         if p.associated_identities.is_empty() {
             // Legacy replies can contain several people in one description.
             // Count every segment, even if that excludes a name like "Owner".
-            for (part, name) in p.description.split(" · ").enumerate() {
-                let key = identity_key(name);
+            for (part, name) in identity_key(&p.description).split(" · ").enumerate() {
+                let key = name.trim().to_owned();
                 *counts.entry(key.clone()).or_insert(0usize) += 1;
                 if part == 0 && role.allowed(p.can_edit) {
                     candidates.push((index, key));
@@ -522,9 +522,41 @@ mod tests {
         let mut legacy = access();
         legacy.permissions[0].description = "Alex · Lee · Can view".into();
         assert!(review(legacy, "1\ny\n").is_err());
+        let mut separator = access();
+        separator.permissions[1].description = "Lee · Sales · Can edit".into();
+        separator.permissions[3].description = "Lee ·\u{200b} Sales · Can view".into();
+        assert!(review(separator, "1\ny\n").is_err());
         let mut none = access();
         none.permissions.pop();
         assert!(review(none, "1\ny\n").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn structured_duplicates_are_hidden_across_roles_owners_and_multiple_people() -> Result<()> {
+        for (names, role) in [
+            (vec!["Sam"], Some(false)),
+            (vec!["Sam"], None),
+            (vec!["Alex", "Sam"], None),
+        ] {
+            let mut list = access();
+            list.permissions[1].associated_identities = vec!["Sam".into()];
+            list.permissions[3].associated_identities = vec!["Lee".into()];
+            list.permissions[0].associated_identities =
+                names.into_iter().map(String::from).collect();
+            list.permissions[0].can_edit = role;
+            let request = review_direct(
+                "/docs",
+                Direct::Remove,
+                list,
+                &mut &b"1\nyes\n"[..],
+                &mut Vec::new(),
+            )?;
+            assert!(matches!(
+                request,
+                Some(Request::ChangeRole { index: 3, .. })
+            ));
+        }
         Ok(())
     }
 
@@ -614,12 +646,14 @@ mod tests {
                 assert_eq!(input, b"yes\n");
             }
         }
-        let text = format!("test@example.org\n{}\n", "x".repeat(501));
-        assert!(
-            invite(&mut text.as_bytes(), &mut Vec::new(), false, true, true)?
-                .validate(false)
-                .is_err()
-        );
+        for message in ["x".repeat(501), "a\u{2028}b".into(), "a\u{2029}b".into()] {
+            let text = format!("test@example.org\n{message}\n");
+            assert!(
+                invite(&mut text.as_bytes(), &mut Vec::new(), false, true, true)?
+                    .validate(false)
+                    .is_err()
+            );
+        }
         Ok(())
     }
 
