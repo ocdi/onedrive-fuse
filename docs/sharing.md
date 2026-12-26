@@ -21,8 +21,22 @@ Access defaults to view. Select **Allow editing** only if needed. Choose
 before **Grant access**. Sharing a folder can expose current and future
 contents. OneDrive may return an existing link. Use **Copy link** to copy it.
 If invitations partly fail or the result is uncertain, refresh permissions
-before trying again. Use OneDrive on the web to revoke or change existing
-permissions.
+before trying again.
+
+### Remove link access
+
+On a writable mount, **Disable link…** stops that link working for **everyone**
+after confirmation. Anyone and organization links cannot exclude just one person.
+For a **Specific people** link on a work or school account, use **Remove
+person…** beside a listed email address to remove only that recipient from
+that link. Other links, group memberships and direct grants can still give
+them access.
+
+The dialog refreshes after a change. If the link is inherited, Microsoft
+hides its details, or you need to change direct permissions, use OneDrive
+on the web.
+
+### CLI
 
 The CLI uses your running profile and paths relative to the mount. Browse
 the parent directory first so the client can verify the selected version.
@@ -30,10 +44,12 @@ the parent directory first so the client can verify the selected version.
 ```sh
 onedrive-fuse share list /Documents/report.pdf
 onedrive-fuse share invite /Documents/report.pdf
+onedrive-fuse share revoke /Documents/report.pdf
 onedrive-fuse --profile work share link /Documents --organization
 onedrive-fuse share link /Documents/report.pdf --anyone
 ```
 
+`revoke` lists available actions by number and asks for confirmation.
 `invite` prompts for addresses. Use `--no-email` to skip notifications.
 Both `invite` and `link` require confirmation and accept `--edit`. `list`
 omits URLs unless you pass `--links`. Treat link output and clipboard

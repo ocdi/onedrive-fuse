@@ -1,7 +1,7 @@
 //! Short-lived helper launched by Files. The selection comes from stdin;
 //! the mount owns all authentication and permission changes.
 use crate::{
-    sharing::{self, Access, Grant, Permission, Reply, Request},
+    sharing::{self, Access, Grant, Removal, Reply, Request},
     window::{dialog_actions, label, padded},
 };
 use anyhow::{Result, ensure};
@@ -10,7 +10,7 @@ use gtk::{
     ResponseType, gio, glib,
     prelude::*,
 };
-use std::io::Read;
+use std::{cell::Cell, io::Read, rc::Rc};
 
 fn text(value: &str, style: &str) -> gtk::Label {
     let line = label(value, style);
@@ -40,14 +40,14 @@ fn row(description: &str, link: Option<String>) -> gtk::Box {
 
 async fn exchange(device: &str, request: Request) -> Reply {
     let device = device.to_owned();
-    let adding = matches!(request, Request::Add { .. });
+    let changing = !matches!(request, Request::Inspect(_));
     gio::spawn_blocking(move || sharing::send(&device, None, &request))
         .await
         .ok()
         .and_then(Result::ok)
         .unwrap_or_else(|| {
             Reply::Failed(
-                if adding {
+                if changing {
                     "Could not confirm the change. Check access again before retrying."
                 } else {
                     "Cannot reach sharing on this mount. Check the service and client version."
@@ -137,26 +137,68 @@ impl Form {
     }
 }
 
-async fn confirm(parent: &gtk::Dialog, description: &str) -> bool {
+async fn confirm(parent: &gtk::Dialog, description: &str, removal: Option<Removal>) -> bool {
+    let title = if removal.is_some() {
+        "Confirm removal"
+    } else {
+        "Confirm sharing"
+    };
     let dialog = gtk::MessageDialog::builder()
         .transient_for(parent)
         .modal(true)
-        .title("Confirm sharing")
-        .text("Confirm sharing")
+        .title(title)
+        .text(title)
         .secondary_text(description)
         .build();
     dialog.add_button("Cancel", ResponseType::Cancel);
-    dialog.add_button("Grant access", ResponseType::Accept);
+    let accept = dialog.add_button(
+        removal.map_or("Grant access", Removal::label),
+        ResponseType::Accept,
+    );
+    if removal.is_some() {
+        accept.add_css_class("destructive-action");
+    }
     dialog_actions(&dialog, ResponseType::Cancel);
     let yes = dialog.run_future().await == ResponseType::Accept;
     dialog.close();
     yes
 }
 
+type Selection = Rc<Cell<Option<(usize, Removal)>>>;
+
+fn removal_button(selection: &Selection, index: usize, action: Removal) -> gtk::Button {
+    let button = gtk::Button::with_label(&format!("{}…", action.label()));
+    button.set_valign(gtk::Align::Center);
+    let selection = selection.clone();
+    button.connect_clicked(move |b| {
+        if let Some(parent) = b.root().and_downcast::<gtk::Dialog>() {
+            selection.set(Some((index, action)));
+            parent.response(ResponseType::Other(1));
+        }
+    });
+    button
+}
+
+fn access_panel(list: &gtk::Box, max_height: i32) -> gtk::ScrolledWindow {
+    // The dialog is already mapped when Graph replies. Natural height alone
+    // lets GTK keep the tiny allocation from the loading state.
+    let (_, natural, _, _) = list.measure(Vertical, 500);
+    gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .overlay_scrolling(false)
+        .has_frame(true)
+        .min_content_height(natural.clamp(64, max_height.min(260)))
+        .propagate_natural_height(true)
+        .max_content_height(max_height)
+        .vexpand(true)
+        .child(list)
+        .build()
+}
+
 async fn run(device: String, path: String) {
     let dialog = gtk::Dialog::builder()
         .title("Share · OneDrive")
-        .default_width(520)
+        .default_width(580)
         .build();
     dialog.add_button("Close", ResponseType::Close);
     dialog.add_button("Refresh", ResponseType::Apply);
@@ -204,25 +246,47 @@ async fn run(device: String, path: String) {
             break;
         };
         status.set_text("Microsoft may show only some permissions or omit inheritance details.");
-        body.append(&text("People and links", "heading"));
-        let list = gtk::Box::new(Vertical, 8);
+        body.append(&text(
+            &format!("People and links ({})", permissions.len()),
+            "heading",
+        ));
+        let list = padded(Vertical, 10, 12);
         if permissions.is_empty() {
             list.append(&text("No visible permissions.", "dim-label"));
         }
-        for Permission { description, link } in permissions {
-            list.append(&row(&description, link));
+        let selection = Selection::default();
+        for (index, p) in permissions.iter().enumerate() {
+            if list.first_child().is_some() {
+                list.append(&gtk::Separator::new(Horizontal));
+            }
+            let line = row(&p.description, p.link.clone());
+            list.append(&line);
+            if ticket.is_some() && p.removable {
+                line.append(&removal_button(&selection, index, Removal::DisableLink));
+                for (person, email) in p.recipients.iter().enumerate() {
+                    let recipient = row(email, None);
+                    recipient.set_margin_start(16);
+                    recipient.append(&removal_button(
+                        &selection,
+                        index,
+                        Removal::Recipient(person),
+                    ));
+                    list.append(&recipient);
+                }
+            }
         }
-        body.append(
-            &gtk::ScrolledWindow::builder()
-                .hscrollbar_policy(gtk::PolicyType::Never)
-                .propagate_natural_height(true)
-                .max_content_height(200)
-                .child(&list)
-                .build(),
-        );
+        // Leave room for the invitation form and confirmation controls on
+        // short or scaled displays. Resizing still expands the list.
+        let max_height = dialog
+            .surface()
+            .and_then(|surface| surface.display().monitor_at_surface(&surface))
+            .map_or(300, |monitor| {
+                (monitor.geometry().height() - 600).clamp(96, 300)
+            });
+        body.append(&access_panel(&list, max_height));
         let Some(ticket) = ticket else {
             body.append(&text(
-                "Read-only mount. A writable mount is required to grant access.",
+                "Read-only mount. A writable mount is required to change access.",
                 "dim-label",
             ));
             if dialog.run_future().await == ResponseType::Apply {
@@ -238,22 +302,43 @@ async fn run(device: String, path: String) {
         body.append(&feedback);
         review.set_visible(true);
         loop {
-            match dialog.run_future().await {
+            let request = match dialog.run_future().await {
                 ResponseType::Apply => continue 'refresh,
-                ResponseType::Accept => {}
+                ResponseType::Other(1) => {
+                    let Some((index, action)) = selection.take() else {
+                        continue;
+                    };
+                    if !confirm(
+                        &dialog,
+                        &action.confirmation(&path, &permissions[index]),
+                        Some(action),
+                    )
+                    .await
+                    {
+                        continue;
+                    }
+                    Request::Revoke {
+                        ticket,
+                        index,
+                        action,
+                    }
+                }
+                ResponseType::Accept => {
+                    let grant = form.grant();
+                    if let Err(e) = grant.validate(work) {
+                        feedback.set_text(&e.to_string());
+                        continue;
+                    }
+                    if !confirm(&dialog, &grant.confirmation(&path, folder), None).await {
+                        continue;
+                    }
+                    Request::Add { ticket, grant }
+                }
                 _ => break 'refresh,
-            }
-            let grant = form.grant();
-            if let Err(e) = grant.validate(work) {
-                feedback.set_text(&e.to_string());
-                continue;
-            }
-            if !confirm(&dialog, &grant.confirmation(&path, folder)).await {
-                continue;
-            }
+            };
             feedback.set_text("Updating access…");
             dialog.set_sensitive(false);
-            let reply = exchange(&device, Request::Add { ticket, grant }).await;
+            let reply = exchange(&device, request).await;
             dialog.set_sensitive(true);
             if !dialog.is_visible() {
                 break 'refresh;
@@ -268,6 +353,7 @@ async fn run(device: String, path: String) {
                     Some(url),
                 ),
                 Reply::Invited => ("Access granted.".into(), None),
+                Reply::Revoked => ("Access through this link was removed.".into(),None),
                 Reply::Partial => (
                     "Some invitations or notifications failed. Check access before retrying.".into(),
                     None,
@@ -300,6 +386,7 @@ pub fn selection() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sharing::Permission;
     use std::{
         os::{
             linux::net::SocketAddrExt,
@@ -328,6 +415,26 @@ mod tests {
 
     #[gtk::test]
     #[ignore = "needs a GTK display"]
+    fn permission_panel_grows_then_scrolls() {
+        let panel = |n| {
+            let list = padded(Vertical, 10, 12);
+            for _ in 0..n {
+                list.append(&row("Example · read", None));
+            }
+            access_panel(&list, 300)
+        };
+        let small = panel(1);
+        let medium = panel(5);
+        let large = panel(50);
+        assert!(small.min_content_height() < medium.min_content_height());
+        assert!(medium.min_content_height() < large.min_content_height());
+        assert_eq!(large.min_content_height(), 260);
+        assert!(!large.is_overlay_scrolling());
+        assert!(large.vexpands());
+    }
+
+    #[gtk::test]
+    #[ignore = "needs a GTK display"]
     async fn sharing_requires_review_and_confirmation_then_reloads() {
         let device = format!("888:{}", std::process::id());
         let addr = SocketAddr::from_abstract_name(format!(
@@ -337,7 +444,7 @@ mod tests {
         .unwrap();
         let listener = UnixListener::bind_addr(&addr).unwrap();
         let server = std::thread::spawn(move || {
-            for n in 0..3 {
+            for n in 0..5 {
                 let (mut stream, _) = listener.accept().unwrap();
                 let request: Request = serde_json::from_reader(&mut stream).unwrap();
                 let reply = if n == 1 {
@@ -348,16 +455,27 @@ mod tests {
                         url: "https://tenant.sharepoint.com/example".into(),
                         created: true,
                     }
+                } else if n == 3 {
+                    assert!(
+                        matches!(request,Request::Revoke{ticket,index:0,action:Removal::DisableLink} if ticket=="two")
+                    );
+                    Reply::Revoked
                 } else {
                     assert!(matches!(request,Request::Inspect(path) if path=="/docs"));
                     Reply::Access(Access {
                         permissions: vec![Permission {
                             description: "Sam · read".into(),
                             link: None,
+                            removable: n == 2,
+                            ..Default::default()
                         }],
                         folder: true,
                         work: true,
-                        ticket: (n == 0).then(|| "one".into()),
+                        ticket: match n {
+                            0 => Some("one".into()),
+                            2 => Some("two".into()),
+                            _ => None,
+                        },
                     })
                 };
                 serde_json::to_writer(stream, &reply).unwrap();
@@ -384,6 +502,32 @@ mod tests {
         for response in [ResponseType::Cancel, ResponseType::Accept] {
             dialog.response(ResponseType::Accept);
             let prompt = wait_for(|| window("Confirm sharing")).await;
+            assert_eq!(
+                prompt.default_widget(),
+                prompt.widget_for_response(ResponseType::Cancel)
+            );
+            prompt.response(response);
+            wait_for(|| (!prompt.is_visible()).then_some(())).await;
+        }
+        fn find_button(w: &gtk::Widget) -> Option<gtk::Button> {
+            if let Some(button) = w.downcast_ref::<gtk::Button>()
+                && button.label().as_deref() == Some("Disable link…")
+            {
+                return Some(button.clone());
+            }
+            let mut child = w.first_child();
+            while let Some(c) = child {
+                if let Some(button) = find_button(&c) {
+                    return Some(button);
+                }
+                child = c.next_sibling();
+            }
+            None
+        }
+        let disable = wait_for(|| find_button(&body)).await;
+        for response in [ResponseType::Cancel, ResponseType::Accept] {
+            disable.emit_clicked();
+            let prompt = wait_for(|| window("Confirm removal")).await;
             assert_eq!(
                 prompt.default_widget(),
                 prompt.widget_for_response(ResponseType::Cancel)

@@ -69,8 +69,10 @@ maintenance.
 - [x] [Inspect permissions, invite people and create or copy links](docs/sharing.md#inspect-and-add-access)
   through **Share…** in Nautilus and `share` in the CLI. Confirm the
   audience and view or edit access before granting access.
+- [x] Disable sharing links and remove individual recipients from supported
+  work or school links.
 - [ ] Verify sharing with disposable Personal and work items, then add
-  permission changes and revocation where supported ([#4](https://github.com/ocdi/onedrive-fuse/issues/4)).
+  role changes and direct permission removal ([#4](https://github.com/ocdi/onedrive-fuse/issues/4)).
 - [ ] Verify transfers, delta changes, view-only shares, concurrent edits,
   revoked access and recycling with two Microsoft accounts and a disposable
   shared folder. Check that failed saves remain available for
