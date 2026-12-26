@@ -37,6 +37,7 @@ fn rejected_first_chunk_blocks_later_writes_and_resumes_previous_upload() -> Res
     let writer = mount.begin(&node, flags, false)?;
     write(b"accepted")?;
     mount.finish(&node, writer, true)?;
+    let reader = mount.begin(&node, OpenFlags(libc::O_RDONLY), false)?;
     let writer = mount.begin(&node, flags, false)?;
     mount.cache.simulate_space(2000 << 20, (64 << 20) + 4096);
     // The chunk fits; copying the acknowledged revision does not.
@@ -49,6 +50,7 @@ fn rejected_first_chunk_blocks_later_writes_and_resumes_previous_upload() -> Res
     assert!(mount.finish(&node, writer, true).is_err());
     uploads.wait_for_folder("/edit");
     assert_eq!(std::fs::read(remote.join("edit"))?, b"accepted");
+    mount.finish(&node, reader, true)?;
     Ok(())
 }
 

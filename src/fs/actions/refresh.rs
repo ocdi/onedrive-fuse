@@ -286,7 +286,7 @@ impl Actions {
                         {
                             self.cache.deferred_space.lock().insert(dir.clone());
                             blocked = true;
-                            if super::pin::quota_exhausted(&e) || !self.cache.download_room()? {
+                            if super::pin::allocation_failed(&e) || !self.cache.download_room()? {
                                 return Err(e);
                             }
                             retry.dirs.insert(dir.clone());
@@ -297,7 +297,7 @@ impl Actions {
                     }
                 }
             }
-            if !blocked {
+            if !blocked && !retry.dirs.contains(&dir) {
                 self.cache.deferred_space.lock().remove(&dir);
             }
         }
@@ -490,6 +490,16 @@ mod tests {
                 .contains("Local space: deferred")
         );
         mount.cache.simulate_space(2000 << 20, 500 << 20);
+        let node = mount.index.lock().register("/a".into());
+        let reader = mount.begin(&node, fuser::OpenFlags(libc::O_RDONLY), false)?;
+        Actions::new(&mount).refresh(&changed("/"), &AtomicBool::new(false))?;
+        assert!(
+            mount
+                .cache
+                .space_report()?
+                .contains("Local space: deferred")
+        );
+        mount.finish(&node, reader, true)?;
         Actions::new(&mount).refresh(&changed("/"), &AtomicBool::new(false))?;
         assert!(mount.cache.current_copy("/a", &listing["a"])?);
         assert!(

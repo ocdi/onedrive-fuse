@@ -476,6 +476,7 @@ impl Mount {
             // The timer may refer to a renamed temp file or a superseded
             // edit. The next successful close/fsync schedules a fresh timer.
             if let Some(l) = live.as_mut()
+                && l.writer
                 && (l.dirty || l.failed)
             {
                 l.upload_deferred = true;
@@ -1037,20 +1038,20 @@ impl Mount {
             n.released.notify_all();
             if fh == WRITER {
                 live.writer = false;
+                // Once the writer is gone the worker can safely transfer
+                // the queued blob even if readers retain a failed revision.
+                if live.failed
+                    && live.upload_deferred
+                    && !n.unlinked
+                    && let Some(uploads) = &self.uploads
+                {
+                    uploads.schedule(&n.path);
+                }
             }
             if live.refs == 0 {
                 let native = live.native;
-                let retry = live.failed && live.upload_deferred;
                 *guard = None;
                 if !n.unlinked && !native {
-                    // A timer consumed during a failed replacement must still
-                    // deliver the last successfully journaled revision.
-                    if retry
-                        && let Some(uploads) = &self.uploads
-                        && self.cache.queued(&n.path)?.is_some()
-                    {
-                        uploads.schedule(&n.path);
-                    }
                     self.cache.release(&n.path)?;
                 }
             }
