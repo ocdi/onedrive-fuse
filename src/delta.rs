@@ -180,13 +180,22 @@ impl Cache {
         let mut edits = HashMap::<String, Vec<&Change>>::new();
         let mut ambiguous = HashSet::new();
         let mut detached = HashSet::new();
-        if batch.reset || batch.changes.contains_key(root) {
-            // A new baseline or a change to the drive root affects all views.
+        let root_change = batch.changes.get(root);
+        let full_refresh = batch.reset || root_change.is_some_and(|c| c.deleted);
+        if full_refresh {
+            // A lost baseline or loss of the root affects all cached views.
             dirty = tx
                 .prepare("SELECT path FROM directories")?
                 .query_map([], |r| r.get(0))?
                 .collect::<rusqlite::Result<_>>()?;
         } else {
+            // Graph may include the drive root alongside a changed descendant
+            // even with deltaExcludeParent. The root has no parent to look up.
+            // Refresh its own listing unless complete file edits patch it;
+            // still process moves, deletions and edits in this same round.
+            if root_change.is_some() {
+                dirty.insert("/".to_owned());
+            }
             let mut members = tx.prepare("SELECT parent,name,folder FROM members WHERE id=?")?;
             // A directly mounted folder and its ancestors need not appear
             // in a previously browsed listing. Keep tracking them even when
@@ -195,6 +204,9 @@ impl Cache {
             let mut descendants =
                 tx.prepare("SELECT path FROM directories WHERE instr(path, ? || '/')=1")?;
             for change in batch.changes.values() {
+                if change.id == root {
+                    continue;
+                }
                 let mut parents = HashSet::new();
                 if let Some(id) = &change.parent {
                     if id == root {
@@ -282,10 +294,11 @@ impl Cache {
         )?;
         tx.commit()?;
         event!(
-            "delta complete changes={} invalidated={} reset={} patched={patched}",
+            "delta complete changes={} invalidated={} reset={} patched={patched} root_changed={} full_refresh={full_refresh}",
             batch.changes.len(),
             dirty.len(),
-            batch.reset
+            batch.reset,
+            root_change.is_some()
         );
         Ok(dirty)
     }
@@ -614,6 +627,80 @@ mod tests {
         }
     }
 
+    fn root_update() -> Change {
+        Change {
+            id: "root".into(),
+            parent: None,
+            name: Some("root".into()),
+            deleted: false,
+            file: None,
+        }
+    }
+
+    #[test]
+    fn root_notification_preserves_unrelated_listings_and_processes_folder_changes() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let drive = Local(tmp.path().join("remote"));
+        for dir in ["changed/sub", "unrelated/sub"] {
+            fs::create_dir_all(drive.0.join(dir))?;
+        }
+        let cache = Cache::open(&tmp.path().join("state"), 0)?;
+        cache.bind(&drive)?;
+        let paths = [
+            "/",
+            "/changed",
+            "/changed/sub",
+            "/unrelated",
+            "/unrelated/sub",
+        ];
+        for path in paths {
+            cache.store_directory(path, &drive.list(path)?)?;
+        }
+        let apply = |other: Option<Change>, reset| {
+            cache.apply_delta(
+                "root",
+                Batch {
+                    changes: std::iter::once(root_update())
+                        .chain(other)
+                        .map(|c| (c.id.clone(), c))
+                        .collect(),
+                    cursor: "next".into(),
+                    reset,
+                },
+            )
+        };
+        let original = cache.snapshot("/unrelated/sub")?;
+        assert_eq!(apply(None, false)?, HashSet::from(["/".into()]));
+        assert!(cache.needs_refresh("/")?);
+        assert!(!cache.needs_refresh("/changed")?);
+        let root = drive.list("/")?;
+        let id = &root["changed"].version.as_ref().unwrap().id;
+        let mut changed = page(id, Some("root"), false).changes.remove(0);
+        changed.name = Some("changed".into());
+        cache.store_directory("/", &root)?;
+        assert_eq!(
+            apply(Some(changed), false)?,
+            HashSet::from(["/".into(), "/changed".into()])
+        );
+        assert!(cache.needs_refresh("/changed")?);
+        assert!(!cache.needs_refresh("/changed/sub")?);
+        assert!(!cache.needs_refresh("/unrelated")?);
+        assert_eq!(cache.snapshot("/unrelated/sub")?, original);
+        // A deletion co-reported with the root must detach the old tree,
+        // not merely leave an expired view available to offline readers.
+        let deleted = page(id, None, false).changes.remove(0);
+        assert_eq!(
+            apply(Some(deleted), false)?,
+            HashSet::from(["/".into(), "/changed".into(), "/changed/sub".into()])
+        );
+        assert!(cache.browse_snapshot("/changed/sub")?.is_none());
+        assert_eq!(cache.snapshot("/unrelated/sub")?, original);
+        assert_eq!(apply(None, true)?.len(), paths.len());
+        assert!(cache.needs_refresh("/unrelated/sub")?);
+        assert!(cache.browse_snapshot("/changed/sub")?.is_none());
+        Ok(())
+    }
+
     #[test]
     fn complete_file_changes_patch_together_and_partial_rounds_expire() -> Result<()> {
         let tmp = tempfile::tempdir()?;
@@ -651,6 +738,7 @@ mod tests {
             )
         };
         assert!(apply(vec![change("edit"), change("old"), change("add")])?.contains("/"));
+        assert!(apply(vec![root_update(), change("edit")])?.contains("/"));
         assert_eq!(cache.snapshot("/")?.unwrap().0, stamp);
         assert_eq!(cache.directory("/", Duration::MAX)?.unwrap().1, after);
         assert_eq!(

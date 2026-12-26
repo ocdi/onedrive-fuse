@@ -218,6 +218,13 @@ additions, updates and deletions directly to complete listings. Partial
 changes, folder moves and older delta cursors that supply fewer fields
 can require a fresh listing. Delta links stay in the private database.
 
+OneDrive can report the drive root alongside an individual change. The
+client checks the root listing and processes each changed item, preserving
+unrelated folder listings and their availability badges. A new delta
+baseline or deletion of the drive root still expires all listings.
+Already stale folders are checked as you browse them or as pins refresh;
+the client doesn't crawl the drive to rebuild badges.
+
 While polling is healthy, unchanged listings are due for a background
 check on access after an hour or a longer `ttl`. If polling fails, `ttl`
 (default 15 seconds) sets that interval. A failed refresh leaves the
