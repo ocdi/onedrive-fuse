@@ -71,8 +71,9 @@ maintenance.
   audience and view or edit access before granting access.
 - [x] Disable sharing links and remove individual recipients from supported
   work or school links.
-- [ ] Verify sharing with disposable Personal and work items, then add
-  role changes and direct permission removal ([#4](https://github.com/ocdi/onedrive-fuse/issues/4)).
+- [x] Change or remove identifiable individual direct permissions in Files.
+- [ ] Verify sharing with disposable Personal and work items, including
+  named permissions with link data ([#4](https://github.com/ocdi/onedrive-fuse/issues/4)).
 - [ ] Verify transfers, delta changes, view-only shares, concurrent edits,
   revoked access and recycling with two Microsoft accounts and a disposable
   shared folder. Check that failed saves remain available for

@@ -1,7 +1,7 @@
 //! Short-lived helper launched by Files. The selection comes from stdin;
 //! the mount owns all authentication and permission changes.
 use crate::{
-    sharing::{self, Access, Grant, Permission, Removal, Reply, Request, Section},
+    sharing::{self, Access, Direct, Grant, Permission, Removal, Reply, Request, Section},
     window::{dialog_actions, label, padded},
 };
 use anyhow::{Result, ensure};
@@ -137,12 +137,13 @@ impl Form {
     }
 }
 
-async fn confirm(parent: &gtk::Dialog, description: &str, removal: Option<Removal>) -> bool {
-    let title = if removal.is_some() {
-        "Confirm removal"
-    } else {
-        "Confirm sharing"
-    };
+async fn confirm(
+    parent: &gtk::Dialog,
+    description: &str,
+    title: &str,
+    action: &str,
+    destructive: bool,
+) -> bool {
     let dialog = gtk::MessageDialog::builder()
         .transient_for(parent)
         .modal(true)
@@ -151,17 +152,77 @@ async fn confirm(parent: &gtk::Dialog, description: &str, removal: Option<Remova
         .secondary_text(description)
         .build();
     dialog.add_button("Cancel", ResponseType::Cancel);
-    let accept = dialog.add_button(
-        removal.map_or("Grant access", Removal::label),
-        ResponseType::Accept,
-    );
-    if removal.is_some() {
+    let accept = dialog.add_button(action, ResponseType::Accept);
+    if destructive {
         accept.add_css_class("destructive-action");
     }
     dialog_actions(&dialog, ResponseType::Cancel);
     let yes = dialog.run_future().await == ResponseType::Accept;
     dialog.close();
     yes
+}
+
+async fn direct_access(
+    parent: &gtk::Dialog,
+    path: &str,
+    p: &Permission,
+    folder: bool,
+) -> Option<Direct> {
+    let editing = p.can_edit?;
+    let dialog = gtk::Dialog::builder()
+        .title("Direct access")
+        .transient_for(parent)
+        .modal(true)
+        .default_width(420)
+        .build();
+    dialog.add_button("Cancel", ResponseType::Cancel);
+    let apply = dialog.add_button("Apply", ResponseType::Accept);
+    dialog_actions(&dialog, ResponseType::Cancel);
+    let body = padded(Vertical, 12, 20);
+    dialog.content_area().append(&body);
+    body.append(&text(&p.description, "heading"));
+    body.append(&text(&format!("{path:?}"), "body"));
+    let edit = gtk::CheckButton::with_label("Can edit");
+    let view = gtk::CheckButton::with_label("Can view");
+    let remove = gtk::CheckButton::with_label("No direct access");
+    view.set_group(Some(&edit));
+    remove.set_group(Some(&edit));
+    for button in [&edit, &view, &remove] {
+        body.append(button);
+    }
+    let current = if editing { &edit } else { &view };
+    current.set_active(true);
+    current
+        .bind_property("active", &apply, "sensitive")
+        .invert_boolean()
+        .sync_create()
+        .build();
+    body.append(&text("This changes only direct access. Links and group membership may still give this person access.","dim-label"));
+    if folder {
+        body.append(&text(
+            "This change can also affect files and subfolders.",
+            "dim-label",
+        ));
+    }
+    let accepted = dialog.run_future().await == ResponseType::Accept;
+    dialog.close();
+    if !accepted {
+        return None;
+    }
+    let role = if remove.is_active() {
+        Direct::Remove
+    } else if edit.is_active() {
+        Direct::Edit
+    } else if view.is_active() {
+        Direct::View
+    } else {
+        return None;
+    };
+    if !role.allowed(p.can_edit) {
+        return None;
+    }
+    if role==Direct::Remove && !confirm(parent,&format!("{path:?}\n{}\n\nRemove this person's direct access? Links and group permissions will remain unchanged.",p.description),"Confirm removal","Remove direct access",true).await{return None;}
+    Some(role)
 }
 
 type Selection = Rc<Cell<Option<(usize, Removal)>>>;
@@ -353,6 +414,7 @@ async fn run(device: String, path: String) {
         }
         manage.append(&text("Manage access", "title-4"));
         let selection = Selection::default();
+        let selected_person = Rc::new(Cell::new(None));
         let tabs = gtk::Stack::new();
         let switcher = gtk::StackSwitcher::builder().stack(&tabs).build();
         manage.append(&switcher);
@@ -389,6 +451,17 @@ async fn run(device: String, path: String) {
                 let line = row(&p.description, p.link.clone());
                 if section == Section::People {
                     line.prepend(&gtk::Label::new(Some(&initials(&p.description))));
+                    if ticket.is_some() && p.can_edit.is_some() {
+                        let button = gtk::Button::with_label("Direct access…");
+                        let person = selected_person.clone();
+                        button.connect_clicked(move |button| {
+                            if let Some(parent) = button.root().and_downcast::<gtk::Dialog>() {
+                                person.set(Some(index));
+                                parent.response(ResponseType::Other(3));
+                            }
+                        });
+                        line.append(&button);
+                    }
                 }
                 if section == Section::Links {
                     list.append(&link_details(p));
@@ -470,6 +543,21 @@ async fn run(device: String, path: String) {
                     active = selected();
                     continue 'refresh;
                 }
+                ResponseType::Other(3) if managing => {
+                    let Some(index) = selected_person.take() else {
+                        continue;
+                    };
+                    let Some(role) =
+                        direct_access(&dialog, &path, &permissions[index], folder).await
+                    else {
+                        continue;
+                    };
+                    Request::ChangeRole {
+                        ticket,
+                        index,
+                        role,
+                    }
+                }
                 ResponseType::Other(1) if managing => {
                     let Some((index, action)) = selection.take() else {
                         continue;
@@ -477,7 +565,9 @@ async fn run(device: String, path: String) {
                     if !confirm(
                         &dialog,
                         &action.confirmation(&path, &permissions[index]),
-                        Some(action),
+                        "Confirm removal",
+                        action.label(),
+                        true,
                     )
                     .await
                     {
@@ -495,7 +585,15 @@ async fn run(device: String, path: String) {
                         feedback.set_text(&e.to_string());
                         continue;
                     }
-                    if !confirm(&dialog, &grant.confirmation(&path, folder), None).await {
+                    if !confirm(
+                        &dialog,
+                        &grant.confirmation(&path, folder),
+                        "Confirm sharing",
+                        "Grant access",
+                        false,
+                    )
+                    .await
+                    {
                         continue;
                     }
                     Request::Add { ticket, grant }
@@ -529,6 +627,7 @@ async fn run(device: String, path: String) {
                     Some(url),
                 ),
                 Reply::Invited => ("Access granted.".into(), None),
+                Reply::RoleChanged=>("Direct access updated.".into(),None),
                 Reply::Revoked => ("Access through this link was removed.".into(),None),
                 Reply::Partial => (
                     "Some invitations or notifications failed. Check access before retrying.".into(),
@@ -586,6 +685,57 @@ mod tests {
             .into_iter()
             .filter_map(|w| w.downcast::<gtk::Dialog>().ok())
             .find(|d| d.is_visible() && d.title().as_deref() == Some(title))
+    }
+
+    #[gtk::test]
+    #[ignore = "needs a GTK display"]
+    async fn direct_access_reviews_changes_and_confirms_removal() {
+        let parent = gtk::Dialog::new();
+        parent.present();
+        for (choice, expected) in [
+            ("Can view", Some(Direct::View)),
+            ("Can edit", Some(Direct::Edit)),
+            ("No direct access", None),
+            ("No direct access", Some(Direct::Remove)),
+        ] {
+            let p = Permission {
+                can_edit: Some(choice != "Can edit"),
+                description: "Example".into(),
+                ..Default::default()
+            };
+            let window_parent = parent.clone();
+            let task = glib::spawn_future_local(async move {
+                direct_access(&window_parent, "/docs", &p, true).await
+            });
+            let dialog = wait_for(|| window("Direct access")).await;
+            let apply = dialog.widget_for_response(ResponseType::Accept).unwrap();
+            assert!(!apply.is_sensitive());
+            let body = dialog.content_area().first_child().unwrap();
+            let button = body
+                .observe_children()
+                .iter::<glib::Object>()
+                .flatten()
+                .filter_map(|w| w.downcast::<gtk::CheckButton>().ok())
+                .find(|b| b.label().as_deref() == Some(choice))
+                .unwrap();
+            button.set_active(true);
+            assert!(apply.is_sensitive());
+            dialog.response(ResponseType::Accept);
+            if choice == "No direct access" {
+                let prompt = wait_for(|| window("Confirm removal")).await;
+                assert_eq!(
+                    prompt.default_widget(),
+                    prompt.widget_for_response(ResponseType::Cancel)
+                );
+                prompt.response(if expected.is_some() {
+                    ResponseType::Accept
+                } else {
+                    ResponseType::Cancel
+                });
+            }
+            assert!(task.await.unwrap() == expected);
+        }
+        parent.close();
     }
 
     #[gtk::test]

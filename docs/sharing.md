@@ -29,6 +29,20 @@ contents. OneDrive may return an existing link. Use **Copy link** to copy it.
 If invitations partly fail or the result is uncertain, refresh permissions
 before trying again.
 
+### Change a person's direct access
+
+On a writable mount, open **Manage access → People → Direct access…**.
+Select **Can edit**, **Can view** or **No direct access**, then **Apply**.
+Removing access requires an additional confirmation. Other permissions,
+including group access and sharing links, still apply. Disabling a sharing
+link also leaves direct permissions in place.
+
+The button appears only for individual read or write permissions that
+Graph identifies separately from links. Owner, inherited and ambiguous
+entries are protected. OneDrive Personal sometimes includes link data
+on a named entry even when the website shows direct access. Use the
+website if the button is unavailable.
+
 ### Remove link access
 
 On a writable mount, **Disable link…** stops that link working for **everyone**
@@ -39,7 +53,7 @@ that link. Other links, group memberships and direct grants can still give
 them access.
 
 The dialog refreshes after a change. If the link is inherited, Microsoft
-hides its details, or you need to change direct permissions, use OneDrive
+hides its details, or you need to change link settings, use OneDrive
 on the web.
 
 ### CLI
