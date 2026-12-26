@@ -1551,10 +1551,16 @@ fn errno(err: anyhow::Error) -> Errno {
     Errno::EIO
 }
 
-fn empty(reply: ReplyEmpty, result: Result<()>) {
-    match result {
-        Ok(()) => reply.ok(),
-        Err(e) => reply.error(errno(e)),
+impl Mount {
+    fn save_errno(&self, err: anyhow::Error) -> Errno {
+        self.cache.record_save_error(&err);
+        errno(err)
+    }
+    fn empty(&self, reply: ReplyEmpty, result: Result<()>) {
+        match result {
+            Ok(()) => reply.ok(),
+            Err(e) => reply.error(self.save_errno(e)),
+        }
     }
 }
 
@@ -1594,7 +1600,7 @@ impl Filesystem for Mount {
         if let Some(shared) = &self.shared
             && shared::virtual_ino(parent)
         {
-            return empty(reply, shared.remove(self, parent, name, true));
+            return self.empty(reply, shared.remove(self, parent, name, true));
         }
         // An unvisited folder needs one listing so recursive callers know
         // whether to descend. Fetch without holding the namespace lock.
@@ -1620,7 +1626,7 @@ impl Filesystem for Mount {
                 Ok(())
             })();
             if prepare.is_err() {
-                return empty(reply, prepare);
+                return self.empty(reply, prepare);
             }
         }
         let _guard = self.namespace.write();
@@ -1692,7 +1698,7 @@ impl Filesystem for Mount {
             event!("empty directory removed");
             Ok(())
         })();
-        empty(reply, result);
+        self.empty(reply, result);
     }
 
     fn destroy(&self) {
@@ -1833,7 +1839,7 @@ impl Filesystem for Mount {
         {
             return match shared.setattr(self, ino, changes, fh) {
                 Ok(attr) => reply.attr(&Duration::ZERO, &attr),
-                Err(e) => reply.error(errno(e)),
+                Err(e) => reply.error(self.save_errno(e)),
             };
         }
         let _guard = self.namespace.read();
@@ -1870,7 +1876,7 @@ impl Filesystem for Mount {
         });
         match result {
             Ok(attr) => reply.attr(&TTL, &attr),
-            Err(e) => reply.error(errno(e)),
+            Err(e) => reply.error(self.save_errno(e)),
         }
     }
 
@@ -1975,7 +1981,7 @@ impl Filesystem for Mount {
         self.request_activity();
         match self.open_existing(ino, flags) {
             Ok(fh) => reply.opened(fh, DIRECT),
-            Err(e) => reply.error(errno(e)),
+            Err(e) => reply.error(self.save_errno(e)),
         }
     }
 
@@ -1998,7 +2004,7 @@ impl Filesystem for Mount {
         {
             return match shared.create(self, parent, name) {
                 Ok((attr, fh)) => reply.created(&Duration::ZERO, &attr, Generation(0), fh, DIRECT),
-                Err(e) => reply.error(errno(e)),
+                Err(e) => reply.error(self.save_errno(e)),
             };
         }
         let _guard = self.namespace.read();
@@ -2011,7 +2017,7 @@ impl Filesystem for Mount {
         });
         match result {
             Ok((attr, fh)) => reply.created(&TTL, &attr, Generation(0), fh, DIRECT),
-            Err(e) => reply.error(errno(e)),
+            Err(e) => reply.error(self.save_errno(e)),
         }
     }
 
@@ -2130,12 +2136,12 @@ impl Filesystem for Mount {
                 }
                 return reply.error(Errno::EXDEV);
             }
-            return empty(
+            return self.empty(
                 reply,
                 shared.rename(self, (parent, name), (newparent, newname), flags),
             );
         }
-        empty(
+        self.empty(
             reply,
             self.change_name(Some((parent, name, flags)), newparent, newname),
         );
@@ -2146,9 +2152,9 @@ impl Filesystem for Mount {
         if let Some(shared) = &self.shared
             && shared::virtual_ino(parent)
         {
-            return empty(reply, shared.remove(self, parent, name, false));
+            return self.empty(reply, shared.remove(self, parent, name, false));
         }
-        empty(reply, self.change_name(None, parent, name));
+        self.empty(reply, self.change_name(None, parent, name));
     }
 
     fn read(
@@ -2199,7 +2205,7 @@ impl Filesystem for Mount {
         {
             return match shared.write(self, ino, fh, offset, data) {
                 Ok(()) => reply.written(data.len() as u32),
-                Err(e) => reply.error(errno(e)),
+                Err(e) => reply.error(self.save_errno(e)),
             };
         }
         let _guard = self.namespace.read();
@@ -2216,7 +2222,7 @@ impl Filesystem for Mount {
         });
         match result {
             Ok(()) => reply.written(data.len() as u32),
-            Err(e) => reply.error(errno(e)),
+            Err(e) => reply.error(self.save_errno(e)),
         }
     }
 
@@ -2225,7 +2231,7 @@ impl Filesystem for Mount {
         if let Some(shared) = &self.shared
             && shared::virtual_ino(ino)
         {
-            return empty(reply, shared.finish(self, ino, fh, false));
+            return self.empty(reply, shared.finish(self, ino, fh, false));
         }
         // exec closes inherited descriptors even when another thread is
         // reading them. Readers have nothing to commit; RELEASE owns refs.
@@ -2233,7 +2239,7 @@ impl Filesystem for Mount {
             return reply.ok();
         }
         let _guard = self.namespace.read();
-        empty(
+        self.empty(
             reply,
             self.node(ino).and_then(|n| self.finish(&n, fh, false)),
         );
@@ -2244,10 +2250,10 @@ impl Filesystem for Mount {
         if let Some(shared) = &self.shared
             && shared::virtual_ino(ino)
         {
-            return empty(reply, shared.finish(self, ino, fh, false));
+            return self.empty(reply, shared.finish(self, ino, fh, false));
         }
         let _guard = self.namespace.read();
-        empty(
+        self.empty(
             reply,
             self.node(ino).and_then(|n| self.finish(&n, fh, false)),
         );
@@ -2270,11 +2276,11 @@ impl Filesystem for Mount {
             if let Some(reads) = &self.shared_reads {
                 reads.release(fh);
             }
-            return empty(reply, shared.finish(self, ino, fh, true));
+            return self.empty(reply, shared.finish(self, ino, fh, true));
         }
         self.reads.release(ino, fh);
         let _guard = self.namespace.read();
-        empty(
+        self.empty(
             reply,
             self.node(ino).and_then(|n| self.finish(&n, fh, true)),
         );

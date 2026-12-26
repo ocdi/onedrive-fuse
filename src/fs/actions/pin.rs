@@ -171,7 +171,6 @@ impl Actions {
                         progress.failed += 1;
                         if reason(&err) == "network"
                             || allocation_failed(&err)
-                            || (reason(&err) == "space" && !self.cache.download_room()?)
                             || err.to_string() == "Pin removed"
                         {
                             halted.store(true, Ordering::Release);

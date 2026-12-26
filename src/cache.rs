@@ -1122,7 +1122,7 @@ impl Cache {
         let name = tmp.path().file_name().unwrap().to_str().unwrap();
         let file = {
             let db = self.db.lock();
-            db.execute(
+            let insertion = db.execute(
                 "INSERT INTO ranges(path,id,etag,start,size,blob,touched,total) VALUES (?,?,?,?,?,?,?,?)",
                 params![
                     path,
@@ -1134,7 +1134,17 @@ impl Cache {
                     now(),
                     i64::try_from(item.size)?
                 ],
-            )?;
+            );
+            if let Err(e) = insertion {
+                if e.sqlite_error_code() == Some(rusqlite::ErrorCode::DiskFull) {
+                    return Ok(Extent {
+                        start,
+                        size,
+                        data: self.memory_preview(bytes),
+                    });
+                }
+                return Err(e.into());
+            }
             tmp.keep()?.0
         };
         self.evict()?;

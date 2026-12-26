@@ -105,9 +105,18 @@ impl Cache {
         Ok(space.target.saturating_sub(space.available))
     }
 
-    pub(crate) fn download_room(&self) -> Result<bool> {
-        let s = self.space(&mut self.capacity.active.lock())?;
-        Ok(s.available.saturating_sub(s.target) >= 4096)
+    pub(crate) fn record_save_error(&self, err: &anyhow::Error) {
+        if matches!(
+            err.downcast_ref::<std::io::Error>()
+                .and_then(|e| e.raw_os_error()),
+            Some(libc::ENOSPC | libc::EDQUOT)
+        ) || err
+            .downcast_ref::<rusqlite::Error>()
+            .and_then(|e| e.sqlite_error_code())
+            == Some(rusqlite::ErrorCode::DiskFull)
+        {
+            *self.capacity.save_denied.lock() = Some(Instant::now());
+        }
     }
 
     pub(crate) fn space_report(&self) -> Result<String> {
@@ -235,6 +244,18 @@ mod tests {
     use std::{fs, io::Write};
 
     const TOTAL: u64 = 2000 * MIB;
+
+    #[test]
+    fn allocation_failures_warn_even_with_healthy_statvfs() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        for code in [libc::EDQUOT, libc::ENOSPC] {
+            let cache = Cache::open(&tmp.path().join("state"), 0)?;
+            cache.simulate_space(TOTAL, TOTAL);
+            cache.record_save_error(&std::io::Error::from_raw_os_error(code).into());
+            assert!(cache.space_report()?.contains("Local space: critical"));
+        }
+        Ok(())
+    }
 
     #[test]
     fn retained_windows_are_bounded_and_release_their_budget() -> Result<()> {
