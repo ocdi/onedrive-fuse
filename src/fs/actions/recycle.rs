@@ -30,10 +30,14 @@ impl Actions {
             self.recycle_tree && !self.drive.offline() && relative != "/",
             "Unavailable"
         );
+        // Allow a whole Trash directory, never its files/ or info/ subtree.
+        // The lookup-only no_trash marker has no versioned folder entry.
+        let (parent, selected) = split(relative);
         ensure!(
-            !relative
-                .split('/')
-                .any(|s| s == ".Trash" || s.starts_with(".Trash-") || s == ".shared-dest"),
+            selected != ".shared-dest"
+                && !parent
+                    .split('/')
+                    .any(|s| s == ".Trash" || s.starts_with(".Trash-") || s == ".shared-dest"),
             "Protected path"
         );
         if let Some(shared) = &self.shared {
@@ -179,11 +183,11 @@ mod tests {
             true
         }
         fn recycle_tree(&self, path: &str, version: &Version) -> Result<()> {
-            assert_eq!(path, "/tree");
+            assert!(path == "/tree" || path.starts_with("/.Trash-"));
             if self.existing_folder(path)?.version.as_ref() != Some(version) {
                 return Err(error(libc::ESTALE));
             }
-            fs::rename(self.0.0.join("tree"), self.0.0.join("bin"))?;
+            fs::rename(self.0.0.join(&path[1..]), self.0.0.join("bin"))?;
             Ok(())
         }
         fn download(&self, _: &str, _: &Version, _: &mut File) -> Result<()> {
@@ -210,6 +214,61 @@ mod tests {
         fn remove_file(&self, _: &str, _: &Version) -> Result<()> {
             unreachable!()
         }
+    }
+
+    #[test]
+    fn confirmed_trash_recycle_requires_a_real_folder_and_keeps_restore_records_together()
+    -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let remote = tmp.path().join("remote");
+        fs::create_dir(&remote)?;
+        let mount = Mount::new(
+            Box::new(RecycleDrive(Local(remote.clone()))),
+            Cache::open(&tmp.path().join("state"), 0)?,
+            true,
+            Duration::from_secs(60),
+        )?
+        .with_no_trash(true);
+        let actions = Actions::new(&mount);
+        let path = mount.trash_probe.as_deref().unwrap();
+        let trash = remote.join(&path[1..]);
+        let refresh = |dir| {
+            actions
+                .cache
+                .store_directory(dir, &actions.drive.list(dir)?)
+        };
+        refresh("/")?;
+        assert!(actions.tree_version(path).is_err());
+        fs::create_dir_all(trash.join("files"))?;
+        fs::create_dir(trash.join("info"))?;
+        fs::write(trash.join("files/a"), "saved")?;
+        fs::write(trash.join("info/a.trashinfo"), "metadata")?;
+        refresh("/")?;
+        refresh(path)?;
+        for name in ["files", "info"] {
+            assert!(actions.tree_version(&format!("{path}/{name}")).is_err());
+        }
+        let mut pending = None;
+        let stop = AtomicBool::new(false);
+        let ticket = actions
+            .recycle(
+                Action::PrepareRecycle,
+                vec![path.into()],
+                &mut pending,
+                &stop,
+            )?
+            .ticket
+            .unwrap();
+        actions.recycle(
+            Action::Recycle,
+            vec![path.into(), ticket],
+            &mut pending,
+            &stop,
+        )?;
+        assert!(actions.tree_version(path).is_err());
+        assert_eq!(fs::read(remote.join("bin/files/a"))?, b"saved");
+        assert_eq!(fs::read(remote.join("bin/info/a.trashinfo"))?, b"metadata");
+        Ok(())
     }
 
     #[test]

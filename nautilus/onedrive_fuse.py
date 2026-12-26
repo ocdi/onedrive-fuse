@@ -261,6 +261,26 @@ def open_online(url, key):
         notify(key, "No supported online link. Check the connection and sync status.")
 
 
+def trash_name(name):
+    return name == ".Trash" or name.startswith(".Trash-")
+
+
+def recycle_message(path):
+    warning = ""
+    if trash_name(os.path.basename(path)):
+        warning = (
+            "This moves the contents of GNOME Trash and their restore records to the "
+            "OneDrive Recycle Bin. They’ll no longer be available in GNOME Trash. "
+            "This may include other users’ items.\n\n"
+        )
+    return (
+        f"{path!r}\n\n{warning}This moves the folder and all its online contents to the "
+        "OneDrive Recycle Bin, including files you haven’t seen and files "
+        "added by others before the request completes. This affects everyone "
+        "using the folder."
+    )
+
+
 def confirm_recycle(path, accepted):
     gi.require_version("Gtk", "4.0")
     from gi.repository import Gtk
@@ -269,12 +289,7 @@ def confirm_recycle(path, accepted):
     dialog = Gtk.MessageDialog(
         transient_for=window, modal=True, destroy_with_parent=True,
         text="Recycle this entire folder on OneDrive?",
-        secondary_text=(
-            f"{path!r}\n\nThis moves the folder and all its online contents to the "
-            "OneDrive Recycle Bin, including files you haven’t seen and files "
-            "added by others before the request completes. This affects everyone "
-            "using the folder."
-        ),
+        secondary_text=recycle_message(path),
     )
     dialog.add_button("Cancel", Gtk.ResponseType.CANCEL)
     button = dialog.add_button("Recycle entire folder", Gtk.ResponseType.ACCEPT)
@@ -580,8 +595,8 @@ class OneDriveStatus(GObject.GObject, Nautilus.InfoProvider, Nautilus.ColumnProv
             add("view", "View online", "Open the OneDrive web page in your browser", selection)
             add_recycle_bin(menu, current, directory)
             if (hints.get("recycle_tree") is True and file.is_directory()
-                    and not protected and not pinned and name != ".Trash"
-                    and not name.startswith(".Trash-")):
+                    and not protected and not pinned
+                    and not any(trash_name(part) for part in relative.split("/"))):
                 divider(menu, "recycle")
                 add("recycle", "Recycle folder…",
                     "Move the entire online folder and its contents to the OneDrive Recycle Bin",

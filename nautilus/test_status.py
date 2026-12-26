@@ -231,6 +231,21 @@ class StatusTests(unittest.TestCase):
                        for item in root.props.menu.get_items())
 
         self.assertTrue(offered(folder))
+        self.assertNotIn("GNOME Trash", status.recycle_message(folder.path))
+        for name in [".Trash", ".Trash-1002"]:
+            trash = File("/Work/" + name)
+            self.assertFalse(offered(trash))
+            trash.is_directory = lambda: True
+            self.assertTrue(offered(trash))
+            message = status.recycle_message(trash.path)
+            self.assertIn("GNOME Trash", message)
+            self.assertIn("OneDrive Recycle Bin", message)
+            self.assertIn("added by others", message)
+            with patch.dict(hints, directory="/" + name):
+                child = File(trash.path + "/files")
+                child.is_directory = lambda: True
+                provider.cache[trash.path] = provider.cache["/Work"]
+                self.assertFalse(offered(child))
         with patch.dict(hints, recycle_bin="https://onedrive.live.com/recycle"):
             items = provider.get_file_items([folder])[0].props.menu.get_items()
             self.assertEqual([i.props.label if i.props.sensitive else "|" for i in items],

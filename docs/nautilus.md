@@ -87,7 +87,10 @@ work even when [ordinary deletion](filesystem.md#remove-files-and-folders)
 cannot recycle an empty directory. A confirmation expires after two minutes.
 Close files and resolve pending changes first. The action refuses the mount
 root, known shortcuts and their ancestors, local-only directories, explicitly
-pinned folders or descendants, and protected Trash paths. If the request
+pinned folders or descendants, and folders inside GNOME Trash. You can
+recycle an entire `.Trash` or `.Trash-<uid>` directory after reviewing an
+extra warning. Its contents and restore records move together to the online
+bin and disappear from GNOME Trash. If the request
 fails, check the sync queue and OneDrive before trying again.
 
 **Free up space** checks the current online item ID, eTag and size for

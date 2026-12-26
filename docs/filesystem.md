@@ -153,8 +153,10 @@ the file. Other file managers may use different checks.
 
 If the mount root already contains your `.Trash-<uid>` directory, Nautilus
 can keep using it. Restore anything you need from Trash first. To stop
-using the directory, move it aside under another name and reopen the
-folder in Files. The mount never clears or hides an existing directory.
+using the directory, move it aside under another name or select the whole
+directory and choose **OneDrive → Recycle folder…** in Files. Press Ctrl+H
+to show hidden folders. Recycling moves the directory and its restore
+records to the online bin. Enabling `no_trash` alone leaves it untouched.
 When the name is free, an exact lookup sees an inaccessible virtual file
 there. It never appears in listings or uploads. See [ADR 0009](adr/0009-gnome-trash.md).
 
