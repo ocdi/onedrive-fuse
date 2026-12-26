@@ -1345,7 +1345,7 @@ impl Mount {
         // Only schedule leaves. Otherwise the upload scheduler would give
         // a directory priority over its children, as it does for mkdir.
         if !item.folder || self.cache.delete_ready(&n.path)? {
-            uploads.schedule(&n.path);
+            uploads.schedule_delete(&n.path);
         }
         Ok(())
     }

@@ -17,6 +17,10 @@ struct State {
     // shared with foreground fsync, especially during a large tree copy.
     deadlines: HashMap<String, Instant>,
     timers: BTreeSet<(Instant, String)>,
+    // Give a foreground recursive delete a short quiet period before the
+    // workers compete for durable SQLite commits. Cap the delay per entry.
+    delete_idle: Option<Instant>,
+    delete_limits: HashMap<String, Instant>,
     // Backoff for explicitly refused uploads only. The journal owns the
     // saved bytes and the locked state across unmounts.
     locks: HashMap<String, Duration>,
@@ -26,6 +30,13 @@ struct State {
 }
 
 impl State {
+    fn schedule_delete(&mut self, path: &str, now: Instant) {
+        self.delete_idle = Some(now + Duration::from_millis(500));
+        self.delete_limits
+            .insert(path.into(), now + Duration::from_secs(30));
+        self.schedule(path.into(), now + DELAY);
+    }
+
     fn schedule(&mut self, path: String, when: Instant) {
         // Saving another revision must not shorten an online lock delay.
         if self.locks.contains_key(&path) && self.deadlines.get(&path).is_some_and(|t| *t >= when) {
@@ -58,6 +69,15 @@ impl State {
                 break;
             }
             let (_, path) = self.timers.pop_first().unwrap();
+            if !self.stopping
+                && let (Some(idle), Some(limit)) = (self.delete_idle, self.delete_limits.get(&path))
+                && idle.min(*limit) > Instant::now()
+            {
+                let next = idle.min(*limit);
+                self.deadlines.insert(path.clone(), next);
+                self.timers.insert((next, path));
+                continue;
+            }
             let parent = crate::drive::split(&path).0;
             // A second save may arrive while this name is still uploading.
             // A child can also become due before its parent finishes.
@@ -67,6 +87,7 @@ impl State {
                 parent
             } else {
                 self.deadlines.remove(&path);
+                self.delete_limits.remove(&path);
                 self.running.insert(path.clone());
                 return Some(path);
             };
@@ -218,6 +239,16 @@ impl WriteBack {
         self.queue.changed.notify_all();
     }
 
+    pub fn schedule_delete(&self, path: &str) {
+        if !self.workers.is_empty() {
+            self.queue
+                .state
+                .lock()
+                .schedule_delete(path, Instant::now());
+            self.queue.changed.notify_one();
+        }
+    }
+
     /// A locked creation was cancelled or renamed. A new item at its old
     /// name can use the normal debounce and shutdown drain again.
     pub fn forget_lock(&self, path: &str) {
@@ -280,6 +311,23 @@ impl Drop for WriteBack {
 mod tests {
     use super::*;
     use std::sync::mpsc;
+
+    #[test]
+    fn delete_bursts_yield_to_foreground_without_starving_uploads_or_shutdown() {
+        let mut state = State::default();
+        let now = Instant::now();
+        state.schedule_delete("/old", now - Duration::from_secs(31));
+        state.schedule_delete("/recent", now - DELAY);
+        state.schedule_delete("/last", now);
+        state.schedule("/upload".into(), now);
+        assert_eq!(state.take_due().as_deref(), Some("/old"));
+        assert_eq!(state.take_due().as_deref(), Some("/upload"));
+        assert!(state.take_due().is_none());
+        state.stopping = true;
+        assert_eq!(state.take_due().as_deref(), Some("/recent"));
+        assert_eq!(state.take_due().as_deref(), Some("/last"));
+        assert!(state.delete_limits.is_empty());
+    }
 
     #[test]
     fn lock_waits_back_off_without_blocking_siblings_or_shutdown() {

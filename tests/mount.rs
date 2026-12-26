@@ -313,6 +313,53 @@ fn write_back_fixture() -> Result<tempfile::TempDir> {
 
 #[test]
 #[ignore = "requires /dev/fuse and fusermount3"]
+fn offline_deletes_survive_remount_and_sync_checks_for_new_children() -> Result<()> {
+    let tmp = write_back_fixture()?;
+    let root = tmp.path();
+    let remote = root.join("remote");
+    let mount = root.join("mnt");
+    fs::create_dir(remote.join("tree"))?;
+    fs::write(remote.join("tree/old"), "old")?;
+    {
+        let _session = start_cached(root)?;
+        assert_eq!(fs::read_dir(mount.join("tree"))?.count(), 1);
+    }
+    let cli = || {
+        let mut cmd = client(root);
+        cmd.arg("--state").arg(root.join("state"));
+        cmd
+    };
+    for first in [true, false] {
+        let mut cmd = cli();
+        cmd.arg("mount")
+            .arg(&mount)
+            .args(["--offline", "--write", "--write-back"]);
+        let _session = start_command(cmd, mount.clone())?;
+        if first {
+            fs::remove_dir_all(mount.join("tree"))?;
+        }
+        assert!(!mount.join("tree").try_exists()?);
+        assert!(remote.join("tree/old").exists());
+        assert!(status(root)?.contains("delete-folder-queued"));
+    }
+    fs::write(remote.join("tree/late"), "new")?;
+    assert!(
+        !cli()
+            .args(["sync", "--local"])
+            .arg(&remote)
+            .status()?
+            .success()
+    );
+    assert!(!remote.join("tree/old").try_exists()?);
+    assert_eq!(fs::read(remote.join("tree/late"))?, b"new");
+    assert!(status(root)?.contains("delete-cancelled"));
+    let _session = start_cached(root)?;
+    assert_eq!(fs::read(mount.join("tree/late"))?, b"new");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires /dev/fuse and fusermount3"]
 fn queued_tree_removal_is_immediate_child_first_and_restores_conflicts() -> Result<()> {
     let tmp = write_back_fixture()?;
     let root = tmp.path();
