@@ -192,6 +192,8 @@ impl Profile {
             return Status::Busy;
         }
         match &self.live {
+            Some(a) if a.space == Some(DiskSpace::Critical) => Status::Error,
+            Some(a) if a.space.is_some() => Status::Waiting,
             Some(a) if a.disconnected || a.offline => Status::Waiting,
             Some(a) if a.pin.is_some() || a.uploads > 0 || a.downloads > 0 => Status::Busy,
             Some(_) if self.incomplete_pins > 0 => Status::Waiting,
@@ -226,6 +228,9 @@ impl Profile {
             return format!("{} edits to review", self.conflicts);
         }
         if let Some(a) = &self.live {
+            if let Some(space) = a.space {
+                return space.message().into();
+            }
             if a.offline || a.disconnected {
                 return if a.offline {
                     "Offline"
@@ -253,8 +258,24 @@ impl Profile {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub enum DiskSpace {
+    Low,
+    Critical,
+}
+
+impl DiskSpace {
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::Low => "Low local disk space · Free space to resume offline downloads",
+            Self::Critical => "Local disk nearly full · Free space before saving",
+        }
+    }
+}
+
 #[derive(Clone, Default, PartialEq)]
 pub struct Activity {
+    pub space: Option<DiskSpace>,
     auth: Option<Issue>,
     uploads: u64,
     downloads: u64,
@@ -358,6 +379,11 @@ impl Activity {
             sent,
             received,
             auth: lines.clone().find_map(Issue::parse),
+            space: lines.clone().find_map(|line| match line {
+                "Local space: low" => Some(DiskSpace::Low),
+                "Local space: critical" => Some(DiskSpace::Critical),
+                _ => None,
+            }),
             pin: lines.clone().find_map(Pin::parse),
             delta: lines.find_map(delta_caption),
             disconnected: header.contains("Graph: connection failed"),

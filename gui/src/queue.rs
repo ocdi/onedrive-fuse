@@ -12,6 +12,20 @@ use std::{path::Path, time::Duration};
 pub fn notify(app: &gtk::Application, old: &Snapshot, new: &Snapshot) {
     for p in &new.profiles {
         let previous = old.profiles.iter().find(|o| o.name == p.name);
+        let before = previous.and_then(|p| p.live.as_ref()?.space);
+        let now = p.live.as_ref().and_then(|a| a.space);
+        let id = format!("disk-space:{}", p.label());
+        if let Some(space) = now
+            && (before.is_none()
+                || (now != before && space == crate::profiles::DiskSpace::Critical))
+        {
+            let note = gio::Notification::new("OneDrive · Local disk space");
+            note.set_body(Some(&format!("{} · {}", p.label(), space.message())));
+            note.set_default_action("app.show-activity");
+            app.send_notification(Some(&id), &note);
+        } else if before.is_some() && now.is_none() {
+            app.withdraw_notification(&id);
+        }
         if previous.is_some_and(|o| p.cancelled > o.cancelled) {
             let note = gio::Notification::new("OneDrive · Deletion cancelled");
             note.set_body(Some(&format!(
