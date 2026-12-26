@@ -31,6 +31,19 @@ maintenance.
    [service updates](docs/profiles.md#upgrade-an-installed-service) and
    an option to [skip GNOME Trash](docs/filesystem.md#skip-gnome-trash).
 
+## v0.4.0
+
+1. [x] [Queue write-back deletions](docs/adr/0017-queued-deletes.md),
+   restore affected branches on conflicts and show pending operations and
+   cancellation advice in **Activity → Sync queue…**.
+2. [x] Add **Recycle folder…** and **View Recycle Bin** to the
+   [Nautilus menu](docs/nautilus.md#right-click-menu) and a Skip Trash
+   default for new profiles.
+3. [x] [Renew tokens after suspend](docs/adr/0016-auth-recovery.md),
+   report sign-in failures and show service startup progress in Activity.
+4. [x] Update the tray and Nautilus extension with `./update.sh` and
+   restart a running tray without closing Files.
+
 ## Everyday Linux desktop use
 
 - [x] Select a SharePoint Online document library by site URL or drive ID.
