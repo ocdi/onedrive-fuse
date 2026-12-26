@@ -325,7 +325,10 @@ fn session(profile: Option<&str>, create: bool, override_state: Option<PathBuf>)
             .with_rules(rules)
             .with_no_trash(settings.no_trash)
             .with_shared_folders(settings.shared_folders)?
-            .with_delta(Duration::from_secs(settings.delta_interval))?;
+            .with_delta_options(
+                Duration::from_secs(settings.delta_interval),
+                settings.polling_only,
+            )?;
         if settings.mode == Mode::WriteBack {
             fs = fs.with_write_back()?;
         }

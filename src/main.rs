@@ -83,9 +83,12 @@ enum Command {
         /// Refresh directory listings on access after this many seconds.
         #[arg(long)]
         ttl: Option<u64>,
-        /// Base seconds for adaptive Graph checks (default 30; 5 active, 300 idle; 0 disables).
+        /// Base seconds for Graph checks (default 30; 0 disables checks and notifications).
         #[arg(long)]
         delta_interval: Option<u64>,
+        /// Use adaptive polling without WebSocket notifications.
+        #[arg(long)]
+        polling_only: bool,
         /// Skip GNOME Trash on writable mounts unless a Trash folder already exists.
         #[arg(long)]
         no_trash: bool,
@@ -576,6 +579,7 @@ fn main() -> Result<()> {
             write_back,
             ttl,
             delta_interval,
+            polling_only,
             no_trash,
             trash,
             shared_folders,
@@ -640,9 +644,10 @@ fn main() -> Result<()> {
             } else if settings.local.is_some() {
                 fs
             } else {
-                fs.with_delta(Duration::from_secs(
-                    delta_interval.unwrap_or(settings.delta_interval),
-                ))?
+                fs.with_delta_options(
+                    Duration::from_secs(delta_interval.unwrap_or(settings.delta_interval)),
+                    polling_only || settings.polling_only,
+                )?
             };
             let fs = if write_back {
                 fs.with_write_back()?

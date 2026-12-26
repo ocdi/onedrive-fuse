@@ -676,7 +676,7 @@ fn graph_error(status: StatusCode, body: &Value) -> anyhow::Error {
     error(code).context(detail)
 }
 
-fn retry_after(s: &str) -> Option<u64> {
+pub(crate) fn retry_after(s: &str) -> Option<u64> {
     s.trim().parse::<u64>().ok().or_else(|| {
         let deadline = chrono::DateTime::parse_from_rfc2822(s).ok()?.timestamp();
         let now = chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now()).timestamp();
@@ -788,6 +788,7 @@ fn send_checked(
             .ok()
             .and_then(|r| r.headers().get("retry-after")?.to_str().ok());
         if retry
+            && operation != "socket_io"
             && let Some(delay) = retry_delay(attempt, after)
             && let Some(next) = next
         {
@@ -824,7 +825,9 @@ fn send_checked(
     if status.is_success() || unmodified {
         return Ok(response);
     }
-    if operation == "shared_delta" && matches!(status.as_u16(), 405 | 501) {
+    if (operation == "shared_delta" && matches!(status.as_u16(), 405 | 501))
+        || (operation == "socket_io" && matches!(status.as_u16(), 400 | 403 | 404 | 405 | 501))
+    {
         return Err(error(libc::EOPNOTSUPP));
     }
     let err = graph_error(status, &body);
@@ -837,6 +840,7 @@ fn send_checked(
         "delta"
             | "shared_delta"
             | "delta_root"
+            | "socket_io"
             | "list_children"
             | "download_metadata"
             | "download"
@@ -1404,6 +1408,30 @@ impl Drive for Graph {
             .json()
             .map_err(reqwest::Error::without_url)?;
         Ok(Some(text(&row, "id")?.into()))
+    }
+
+    fn notification_url(&self) -> Result<Option<String>> {
+        let request = self
+            .request(
+                Method::GET,
+                &format!("{}/root/subscriptions/socketIo", self.base),
+            )?
+            .header("Content-Type", "application/json")
+            .timeout(Duration::from_secs(5));
+        match self.send("socket_io", request) {
+            Ok(response) => {
+                let row = response.json().map_err(reqwest::Error::without_url)?;
+                Ok(Some(text(&row, "notificationUrl")?.into()))
+            }
+            Err(e)
+                if e.downcast_ref::<io::Error>()
+                    .and_then(io::Error::raw_os_error)
+                    == Some(libc::EOPNOTSUPP) =>
+            {
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     fn delta_page(&self, link: Option<&str>) -> Result<DeltaPage> {
@@ -2554,6 +2582,7 @@ mod tests {
         for (operation, status) in [
             ("delta", 429),
             ("delta_root", 503),
+            ("socket_io", 429),
             ("list_children", 429),
             ("download", 503),
         ] {

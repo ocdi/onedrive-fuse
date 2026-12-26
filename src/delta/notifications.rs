@@ -1,0 +1,369 @@
+//! Graph uses Socket.IO v4 over a direct Engine.IO WebSocket. Only the
+//! notification event matters; all file data comes from the delta feed.
+use super::{Connection, Drive, RetryAfter, Wake, now};
+use futures_util::{SinkExt, StreamExt};
+use serde::Deserialize;
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+use tokio::time::timeout;
+use tokio_tungstenite::{
+    WebSocketStream, connect_async_with_config,
+    tungstenite::{Error, Message, protocol::WebSocketConfig},
+};
+use url::Url;
+
+impl Wake {
+    pub(super) fn throttle(&self, delay: Duration) {
+        let mut state = self.state.lock();
+        state.throttled_until = state.throttled_until.max(now().saturating_add(delay));
+        self.changed.notify_all();
+    }
+
+    fn connection(&self, next: Connection) {
+        let mut state = self.state.lock();
+        // Close both gaps: changes before subscription and changes in flight
+        // when the socket died. Failed discovery alone needs no extra poll.
+        state.pending |= next == Connection::Connected || state.connection == Connection::Connected;
+        state.connection = next;
+        self.changed.notify_all();
+    }
+
+    fn notification(&self) {
+        let mut state = self.state.lock();
+        if !state.pending {
+            state.pending = true;
+            self.changed.notify_all();
+        }
+    }
+
+    fn wait_to_connect(&self, earliest: Duration) -> bool {
+        let mut state = self.state.lock();
+        while !state.stopping {
+            let left = earliest.max(state.throttled_until).saturating_sub(now());
+            if left.is_zero() {
+                return true;
+            }
+            self.changed
+                .wait_for(&mut state, left.min(Duration::from_secs(5)));
+        }
+        false
+    }
+}
+
+pub(super) fn start(drive: Arc<dyn Drive>, wake: Arc<Wake>) -> Option<JoinHandle<()>> {
+    let signal = wake.clone();
+    thread::Builder::new()
+        .name("onedrive-notifications".into())
+        .spawn(move || {
+            listen(&*drive, &signal);
+            signal.connection(Connection::Unsupported);
+        })
+        .map_err(|_| wake.connection(Connection::Unsupported))
+        .ok()
+}
+
+fn listen(drive: &dyn Drive, wake: &Wake) {
+    let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    else {
+        return;
+    };
+    let mut delay = Duration::ZERO;
+    while wake.wait_to_connect(now() + delay) {
+        let started = now();
+        match drive.notification_url() {
+            Ok(None) => break,
+            Ok(Some(url)) => {
+                let Some((endpoint, namespace)) = endpoint(&url) else {
+                    break;
+                };
+                // Cancel even a stalled TLS handshake or write on unmount.
+                runtime.block_on(run_until_stopped(endpoint, namespace, wake));
+            }
+            Err(e) => {
+                if let Some(after) = e.downcast_ref::<RetryAfter>() {
+                    wake.throttle(after.0);
+                }
+            }
+        }
+        if wake.state.lock().connection == Connection::Connected
+            && now() - started >= Duration::from_secs(60)
+        {
+            delay = Duration::ZERO;
+        }
+        wake.connection(Connection::Fallback);
+        delay = reconnect_delay(delay);
+    }
+    runtime.shutdown_background();
+}
+
+fn reconnect_delay(previous: Duration) -> Duration {
+    (previous * 2).clamp(Duration::from_secs(5), Duration::from_secs(300))
+}
+
+async fn run_until_stopped(endpoint: Url, namespace: String, wake: &Wake) {
+    let mut session = std::pin::pin!(connect(endpoint, namespace, wake));
+    while !wake.state.lock().stopping {
+        let before = now();
+        if timeout(Duration::from_millis(500), &mut session)
+            .await
+            .is_ok()
+            || now() - before > Duration::from_secs(2)
+        {
+            break;
+        }
+    }
+}
+
+// As in io(notificationUrl), the URL path is the namespace, not the
+// transport path. Preserve the signed query and never forward a Graph bearer.
+fn endpoint(raw: &str) -> Option<(Url, String)> {
+    let mut url = Url::parse(raw).ok()?;
+    if url.scheme() != "https"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.fragment().is_some()
+        || url.path().contains(',')
+    {
+        return None;
+    }
+    let namespace = match url.path() {
+        "/" => String::new(),
+        path => format!("{path},"),
+    };
+    url.set_scheme("wss").ok()?;
+    url.set_path("/socket.io/");
+    url.query_pairs_mut()
+        .append_pair("EIO", "4")
+        .append_pair("transport", "websocket");
+    Some((url, namespace))
+}
+
+async fn connect(url: Url, namespace: String, wake: &Wake) {
+    let config = WebSocketConfig::default()
+        .max_message_size(Some(1024 * 1024))
+        .max_frame_size(Some(1024 * 1024));
+    let open = connect_async_with_config(url.as_str(), Some(config), false);
+    match timeout(Duration::from_secs(10), open).await {
+        Ok(Ok((socket, _))) => {
+            session(socket, &namespace, wake).await;
+        }
+        Ok(Err(Error::Http(response))) if matches!(response.status().as_u16(), 429 | 503) => {
+            let delay = response
+                .headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok())
+                .and_then(crate::graph::retry_after)
+                .unwrap_or(30);
+            wake.throttle(Duration::from_secs(delay));
+        }
+        _ => {}
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Heartbeat {
+    ping_interval: u64,
+    ping_timeout: u64,
+}
+
+async fn session<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    mut socket: WebSocketStream<S>,
+    namespace: &str,
+    wake: &Wake,
+) -> Option<()> {
+    let mut deadline = now() + Duration::from_secs(10);
+    let mut heartbeat = None;
+    let mut connected = false;
+    loop {
+        let remaining = deadline.checked_sub(now())?;
+        let frame = timeout(remaining, socket.next()).await.ok()??.ok()?;
+        let text = match frame {
+            Message::Text(s) => s,
+            Message::Ping(_) | Message::Pong(_) => continue,
+            _ => return None,
+        };
+        if heartbeat.is_none() {
+            let h: Heartbeat = serde_json::from_str(text.strip_prefix('0')?).ok()?;
+            heartbeat = Some(
+                Duration::from_millis(h.ping_interval.checked_add(h.ping_timeout)?)
+                    .min(Duration::from_secs(120)),
+            );
+            timeout(
+                deadline.checked_sub(now())?,
+                socket.send(Message::text(format!("40{namespace}"))),
+            )
+            .await
+            .ok()?
+            .ok()?;
+        } else if text == "2" {
+            timeout(
+                deadline.checked_sub(now())?,
+                socket.send(Message::text("3")),
+            )
+            .await
+            .ok()?
+            .ok()?;
+            if connected {
+                deadline = now() + heartbeat?;
+            }
+        } else if !connected {
+            let ack = text.strip_prefix("40")?.strip_prefix(namespace)?;
+            if !ack.is_empty() && !ack.starts_with('{') {
+                return None;
+            }
+            connected = true;
+            deadline = now() + heartbeat?;
+            wake.connection(Connection::Connected);
+        } else {
+            // Disconnect, expired subscription or protocol error: rediscover.
+            let payload = text.strip_prefix("42")?.strip_prefix(namespace)?;
+            let event: serde_json::Value = serde_json::from_str(payload).ok()?;
+            if event.get(0)?.as_str()? == "notification" {
+                wake.notification();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration as D;
+    use tokio_tungstenite::tungstenite::accept;
+
+    #[test]
+    fn transport_keeps_signed_query_and_uses_namespace() {
+        let (url, ns) = endpoint("https://example.invalid/a/b?key=a%2Fb%3D").unwrap();
+        assert_eq!(
+            url.as_str(),
+            "wss://example.invalid/socket.io/?key=a%2Fb%3D&EIO=4&transport=websocket"
+        );
+        assert_eq!(ns, "/a/b,");
+        assert_eq!(endpoint("https://example.invalid/").unwrap().1, "");
+        assert!(endpoint("http://example.invalid/").is_none());
+        assert!(endpoint("https://user@example.invalid/").is_none());
+    }
+
+    #[test]
+    fn idle_comparison_and_missed_notification_reconciliation() {
+        let secs = D::from_secs;
+        let mut state = super::super::State::default();
+        let poll = state.schedule(secs(30), D::ZERO, None, D::ZERO);
+        state.connection = Connection::Connected;
+        let reconcile = state.schedule(secs(30), D::ZERO, None, D::ZERO);
+        assert_eq!((3600 / poll.as_secs(), 3600 / reconcile.as_secs()), (12, 4));
+        assert_eq!(state.schedule(secs(30), D::ZERO, None, secs(900)), D::ZERO);
+        // An edit one second after a completed check, with immediate delivery.
+        state.pending = true;
+        assert_eq!(state.schedule(secs(30), D::ZERO, None, secs(1)), D::ZERO);
+        assert_eq!(poll - secs(1), secs(299));
+    }
+
+    #[test]
+    fn burst_during_check_survives_retry_and_disconnect_restores_polling() {
+        let secs = D::from_secs;
+        let wake = Wake::default();
+        wake.connection(Connection::Connected);
+        assert!(wake.wait(secs(30), now().saturating_sub(secs(2)), None));
+        for _ in 0..100 {
+            wake.notification();
+        }
+        {
+            let mut state = wake.state.lock();
+            assert_eq!(
+                state.schedule(secs(30), secs(10), Some(secs(60)), secs(11)),
+                secs(59)
+            );
+            state.throttled_until = secs(100);
+            assert_eq!(state.schedule(secs(30), secs(10), None, secs(11)), secs(89));
+            state.throttled_until = D::ZERO;
+        }
+        assert!(wake.wait(secs(30), now().saturating_sub(secs(2)), None));
+        assert!(!wake.state.lock().pending);
+        wake.connection(Connection::Fallback);
+        assert!(wake.state.lock().pending);
+        assert!(wake.wait(secs(30), now().saturating_sub(secs(2)), None));
+        assert_eq!(
+            wake.state
+                .lock()
+                .schedule(secs(30), secs(10), None, secs(10)),
+            secs(300)
+        );
+        assert!(wake.report().unwrap().contains("disconnected; polling"));
+    }
+
+    #[test]
+    fn reconnect_is_bounded_and_shutdown_interrupts_retry_after() {
+        let mut delay = D::ZERO;
+        for seconds in [5, 10, 20, 40, 80, 160, 300, 300] {
+            delay = reconnect_delay(delay);
+            assert_eq!(delay, D::from_secs(seconds));
+        }
+        let wake = Wake::default();
+        wake.throttle(D::from_secs(600));
+        let (tx, rx) = std::sync::mpsc::channel();
+        thread::scope(|scope| {
+            scope.spawn(|| tx.send(wake.wait_to_connect(now())).unwrap());
+            assert!(rx.recv_timeout(D::from_millis(20)).is_err());
+            wake.stop();
+            assert!(!rx.recv_timeout(D::from_secs(1)).unwrap());
+        });
+    }
+
+    #[test]
+    fn loopback_notification_heartbeat_expiry_network_loss_and_shutdown() {
+        for reason in ["expiry", "eof", "stop", "heartbeat"] {
+            let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url =
+                Url::parse(&format!("ws://{}/socket.io/", server.local_addr().unwrap())).unwrap();
+            let wake = Wake::default();
+            thread::scope(|s| {
+                let worker = s.spawn(|| {
+                    let rt = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .unwrap();
+                    rt.block_on(run_until_stopped(url, "/drive,".into(), &wake));
+                });
+                let (tcp, _) = server.accept().unwrap();
+                tcp.set_read_timeout(Some(D::from_secs(3))).unwrap();
+                let mut server = accept(tcp).unwrap();
+                let period = if reason == "heartbeat" { 250 } else { 25000 };
+                server
+                    .send(Message::text(format!(
+                        r#"0{{"pingInterval":{period},"pingTimeout":100}}"#
+                    )))
+                    .unwrap();
+                assert_eq!(server.read().unwrap(), Message::text("40/drive,"));
+                server
+                    .send(Message::text(r#"40/drive,{"sid":"test"}"#))
+                    .unwrap();
+                server.send(Message::text("2")).unwrap();
+                assert_eq!(server.read().unwrap(), Message::text("3"));
+                assert!(wake.report().unwrap().contains("Notifications: connected"));
+                wake.state.lock().pending = false;
+                for _ in 0..10 {
+                    server
+                        .send(Message::text(r#"42/drive,["notification",{}]"#))
+                        .unwrap();
+                }
+                server.send(Message::text("2")).unwrap();
+                assert_eq!(server.read().unwrap(), Message::text("3"));
+                assert!(wake.state.lock().pending);
+                let before = now();
+                match reason {
+                    "expiry" => server.send(Message::text("41/drive,")).unwrap(),
+                    "eof" => drop(server),
+                    "stop" => wake.stop(),
+                    _ => {}
+                }
+                worker.join().unwrap();
+                assert!(now() - before < D::from_secs(2));
+            });
+        }
+    }
+}

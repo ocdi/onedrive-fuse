@@ -180,6 +180,36 @@ fn upload_fixture() -> Result<(TcpListener, Graph, Value)> {
 }
 
 #[test]
+fn notifications_use_selected_drive_and_existing_token() -> Result<()> {
+    for status in [200, 403, 404, 501] {
+        let (server, graph, _) = upload_fixture()?;
+        let addr = server.local_addr()?;
+        std::thread::scope(|s| -> Result<()> {
+            let result = s.spawn(|| {
+                LOOPBACK.set(Some(addr));
+                graph.notification_url()
+            });
+            let request = receive(
+                &server,
+                "GET /v1.0/drives/test/root/subscriptions/socketIo",
+                Some("old"),
+            )?;
+            reply(
+                request,
+                status,
+                r#"{"notificationUrl":"https://example.invalid/channel?key=test"}"#,
+            )?;
+            assert_eq!(
+                result.join().unwrap()?.as_deref(),
+                (status == 200).then_some("https://example.invalid/channel?key=test")
+            );
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
 fn final_put_checks_destination_after_throttle_renewal_and_before_multipart_commit() -> Result<()> {
     for status in [429, 401, 404, 403] {
         let (server, graph, row) = upload_fixture()?;

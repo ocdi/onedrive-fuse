@@ -31,6 +31,7 @@ transfer counters. They reset at each mount.
 | `No live activity report` | Expected when stopped. If mounted, verify the profile and state path, then check the service. |
 | Old directory contents | Refresh the file manager. Check the [polling interval and listing lifetime](cache.md#directory-refresh). |
 | `Delta: last success` | `status --details` shows the last successful check in UTC, plus the current interval, a check in progress, or the delay after a failure. Activity displays the time in your local time zone. |
+| `Notifications` | `status --details` shows whether the drive's WebSocket is connected, connecting, disconnected or unavailable. Polling continues during outages. `polling only` means discovery is disabled. |
 | Missing data offline | Check `cache stats` for incomplete pins. [Refresh the pin online](cache.md#pin-files-for-offline-use) before mounting offline again. |
 
 **If an upload failed, keep the state directory.** It may contain the

@@ -16,6 +16,18 @@ use std::sync::{
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+mod notifications;
+
+#[derive(Default, Clone, Copy, PartialEq)]
+enum Connection {
+    #[default]
+    PollingOnly,
+    Connecting,
+    Connected,
+    Fallback,
+    Unsupported,
+}
+
 pub(crate) struct Batch {
     changes: HashMap<String, Change>,
     cursor: String,
@@ -324,6 +336,9 @@ enum Phase {
 
 #[derive(Default)]
 struct State {
+    connection: Connection,
+    pending: bool,
+    throttled_until: Duration,
     last_request: Option<Duration>,
     stopping: bool,
     last_success: Option<i64>,
@@ -345,11 +360,22 @@ impl State {
             self.phase = Phase::Retry(delay);
             delay
         } else {
-            let delay = poll_interval(base, idle);
+            let delay = if self.pending {
+                Duration::from_secs(1)
+            } else if self.connection == Connection::Connected {
+                base.saturating_mul(30)
+            } else {
+                poll_interval(base, idle)
+            };
             self.phase = Phase::Waiting(delay);
             delay
         };
-        interval.saturating_sub(t - finished)
+        let left = interval.saturating_sub(t - finished);
+        let throttle = self.throttled_until.saturating_sub(t);
+        if throttle > left {
+            self.phase = Phase::Retry(throttle);
+        }
+        left.max(throttle)
     }
 }
 
@@ -361,9 +387,9 @@ pub(crate) struct Wake {
 
 impl Wake {
     pub(crate) fn report(&self) -> Option<String> {
-        let (last, phase) = {
+        let (last, phase, connection) = {
             let state = self.state.lock();
-            (state.last_success, state.phase)
+            (state.last_success, state.phase, state.connection)
         };
         let last = last
             .and_then(|t| chrono::DateTime::from_timestamp(t, 0))
@@ -377,7 +403,16 @@ impl Wake {
             Phase::Retry(d) => format!("retry delay {}s", d.as_secs_f64()),
             Phase::Unavailable => return None,
         };
-        Some(format!("Delta: last success {last} | {status}\n"))
+        let mode = match connection {
+            Connection::PollingOnly => "polling only",
+            Connection::Connecting => "connecting; polling",
+            Connection::Connected => "connected",
+            Connection::Fallback => "disconnected; polling",
+            Connection::Unsupported => "unavailable; polling",
+        };
+        Some(format!(
+            "Delta: last success {last} | {status}\nNotifications: {mode}\n"
+        ))
     }
 
     fn activity(&self) {
@@ -390,13 +425,13 @@ impl Wake {
             .replace(t)
             .is_none_or(|prev| t - prev >= Duration::from_secs(1))
         {
-            self.changed.notify_one();
+            self.changed.notify_all();
         }
     }
 
     fn stop(&self) {
         self.state.lock().stopping = true;
-        self.changed.notify_one();
+        self.changed.notify_all();
     }
 
     fn wait(&self, base: Duration, finished: Duration, retry: Option<Duration>) -> bool {
@@ -406,12 +441,29 @@ impl Wake {
                 chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now()).timestamp(),
             );
         }
+        let mut left = state.schedule(base, finished, retry, now());
         while !state.stopping {
-            let left = state.schedule(base, finished, retry, now());
-            if left.is_zero() || self.changed.wait_for(&mut state, left).timed_out() {
+            if left.is_zero() {
+                state.pending = false;
                 state.phase = Phase::Checking;
-                return !state.stopping;
+                return true;
             }
+            // Condvar timeouts exclude suspend. Recheck the boot clock on resume.
+            let before = now();
+            let started = std::time::Instant::now();
+            let timeout = self
+                .changed
+                .wait_for(&mut state, left.min(Duration::from_secs(5)));
+            let t = now();
+            if t - before > started.elapsed() + Duration::from_secs(1) {
+                state.pending = true;
+            } else if timeout.timed_out() && state.throttled_until <= t {
+                // Heartbeat wakeups must not move an adaptive deadline into
+                // the next inactivity tier before the scheduled check runs.
+                left = left.saturating_sub(t - before);
+                continue;
+            }
+            left = state.schedule(base, finished, retry, t);
         }
         false
     }
@@ -428,6 +480,7 @@ impl Worker {
         drive: Arc<dyn Drive>,
         cache: Arc<Cache>,
         interval: Duration,
+        polling_only: bool,
         mut apply: impl FnMut(&str, Batch) -> Result<()> + Send + 'static,
     ) -> Result<Self> {
         let wake = Arc::new(Wake::default());
@@ -437,7 +490,13 @@ impl Worker {
             .lock()
             .query_row("SELECT checked FROM delta", [], |row| row.get(0))
             .optional()?;
-        wake.state.lock().last_success = last;
+        {
+            let mut state = wake.state.lock();
+            state.last_success = last;
+            if !polling_only {
+                state.connection = Connection::Connecting;
+            }
+        }
         let healthy = Arc::new(AtomicBool::new(last.is_some()));
         let active = healthy.clone();
         let worker = thread::Builder::new()
@@ -445,6 +504,8 @@ impl Worker {
             .spawn(move || {
                 let mut root = None;
                 let mut backoff = Duration::ZERO;
+                let mut listener = None;
+                let mut start_listener = !polling_only;
                 loop {
                     let result = (|| -> Result<bool> {
                         if root.is_none() {
@@ -463,15 +524,21 @@ impl Worker {
                         return;
                     }
                     active.store(result.is_ok(), Ordering::Release);
+                    if result.is_ok() && start_listener {
+                        start_listener = false;
+                        listener = notifications::start(drive.clone(), signal.clone());
+                    }
                     let retry = if let Err(err) = result {
                         backoff = backoff
                             .saturating_mul(2)
                             .min(Duration::from_secs(300))
                             .max(interval)
                             .max(Duration::from_secs(30));
-                        let delay = err
-                            .downcast_ref::<RetryAfter>()
-                            .map_or(backoff, |r| backoff.max(r.0));
+                        let mut delay = backoff;
+                        if let Some(r) = err.downcast_ref::<RetryAfter>() {
+                            signal.throttle(r.0);
+                            delay = delay.max(r.0);
+                        }
                         event!(
                             "delta poll failed; falling back to metadata TTL retry_s={}",
                             delay.as_secs()
@@ -482,6 +549,9 @@ impl Worker {
                         None
                     };
                     if !signal.wait(interval, now(), retry) {
+                        if let Some(thread) = listener {
+                            let _ = thread.join();
+                        }
                         return;
                     }
                 }
@@ -523,7 +593,7 @@ mod tests {
         let wake = Wake::default();
         assert_eq!(
             wake.report().unwrap(),
-            "Delta: last success never | checking\n"
+            "Delta: last success never | checking\nNotifications: polling only\n"
         );
         {
             let mut state = wake.state.lock();
@@ -532,7 +602,7 @@ mod tests {
         }
         assert_eq!(
             wake.report().unwrap(),
-            "Delta: last success 1970-01-01T00:00:01Z | interval 300s\n"
+            "Delta: last success 1970-01-01T00:00:01Z | interval 300s\nNotifications: polling only\n"
         );
         {
             let mut state = wake.state.lock();
@@ -540,13 +610,13 @@ mod tests {
             state.last_request = Some(secs(110));
             state.schedule(secs(30), secs(110), None, secs(110));
         }
-        assert!(wake.report().unwrap().ends_with("interval 5s\n"));
+        assert!(wake.report().unwrap().contains("interval 5s\n"));
         wake.state
             .lock()
             .schedule(secs(30), secs(120), Some(secs(600)), secs(120));
         assert_eq!(
             wake.report().unwrap(),
-            "Delta: last success 1970-01-01T00:00:01Z | retry delay 600s\n"
+            "Delta: last success 1970-01-01T00:00:01Z | retry delay 600s\nNotifications: polling only\n"
         );
         wake.state.lock().phase = Phase::Unavailable;
         assert!(wake.report().is_none());
