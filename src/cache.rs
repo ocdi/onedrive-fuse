@@ -193,7 +193,11 @@ impl Cache {
         if wait {
             lifecycle.lock()?;
         } else {
-            lifecycle.try_lock()?;
+            lifecycle.try_lock().inspect_err(|err| {
+                if matches!(err, std::fs::TryLockError::WouldBlock) {
+                    eprintln!("Cache startup, shutdown or verification in progress. Recovery skipped; editing entries may be interrupted saves. Check again when activity settles.");
+                }
+            })?;
         }
         lock.try_lock().context("State directory already in use")?;
         let blobs = root.join("files");

@@ -210,6 +210,18 @@ impl Snapshot {
                 snapshot.local.insert(relative(key)?);
             }
         }
+        // An ordinary local edit can mask an online ancestor folder.
+        let mut ancestor = tx.prepare("SELECT state FROM files WHERE path=? AND state!='clean'")?;
+        for (i, _) in path.match_indices('/').skip(1) {
+            let parent = &path[..i];
+            let key = scope::absolute(&snapshot.selected, parent)?;
+            if let Some(row) = ancestor.query([key])?.next()? {
+                let state: String = row.get(0)?;
+                snapshot
+                    .jobs
+                    .insert((parent.to_owned(), format!("ancestor file ({state})")));
+            }
+        }
         let mut files =
             tx.prepare("SELECT * FROM files WHERE path=?1 OR (path>=?2 AND path<?3)")?;
         let mut rows = files.query(bounds)?;
@@ -478,8 +490,17 @@ impl Cache {
             let (_guard, stop) = mpsc::channel();
             let progress = &progress;
             scope.spawn(move || {
+                let mut announced_connection = false;
                 progress.watch(stop, Duration::from_secs(3), |phase, folders, entries| {
-                    eprintln!("{phase}: {folders} folders listed, {entries} entries checked");
+                    if phase == "Connecting" {
+                        // Keep the device code visible while waiting for sign-in.
+                        if !announced_connection {
+                            eprintln!("Connecting…");
+                            announced_connection = true;
+                        }
+                    } else {
+                        eprintln!("{phase}: {folders} folders listed, {entries} entries checked");
+                    }
                 })
             });
             let snapshot = Snapshot::load(root, path)?;
@@ -617,6 +638,16 @@ impl Snapshot {
                     _ => String::new(),
                 };
                 report.record(&key, status, &detail)?;
+                if info.is_some()
+                    && snapshot.ranges.get(&key).is_some_and(|versions| {
+                        item.folder
+                            || versions.len() != 1
+                            || item.version.as_ref() != versions.first()
+                    })
+                {
+                    report.attention = true;
+                    writeln!(report.lines, "Preview version changed\t{key:?}")?;
+                }
                 progress.entries.fetch_add(1, Relaxed);
             }
         }

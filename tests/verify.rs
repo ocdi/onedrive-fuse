@@ -67,6 +67,11 @@ fn verifies_scoped_live_and_unmounted_cache_without_recovery() -> Result<()> {
     assert!(report.contains("Ranges only\t\"/Docs/movie\""));
     assert!(report.contains("Online only\t\"/Docs/online\""));
     assert!(!report.contains("Docs2"));
+    db.execute("INSERT INTO ranges(path,id,etag,start,size,blob,touched) VALUES('/Docs/sub/full','old','old',0,1,'stale',0)", [])?;
+    let mixed = verify(root, "/Docs/sub/full", false)?;
+    assert!(mixed.contains("Metadata only\t\"/Docs/sub/full\""));
+    assert!(mixed.contains("Preview version changed\t\"/Docs/sub/full\""));
+    db.execute("DELETE FROM ranges WHERE blob='stale'", [])?;
     db.execute("INSERT INTO ranges(path,id,etag,start,size,blob,touched)
         SELECT path,id,'older',900000,32,'old-range',touched FROM ranges WHERE path='/Docs/movie' LIMIT 1", [])?;
     assert!(verify(root, "/Docs/movie", false)?.contains("Version changed\t\"/Docs/movie\""));
@@ -334,5 +339,9 @@ fn verification_rejects_a_changed_journal_and_reports_conflicts() -> Result<()> 
     assert!(report.contains("Conflicts") && report.contains("occupied"));
     assert_eq!(cache.pending()?[0].state, "conflict");
     assert_eq!(fs::read(drive.0.join("new"))?, b"other");
+    fs::remove_file(drive.0.join("new"))?;
+    fs::create_dir(drive.0.join("new"))?;
+    fs::write(drive.0.join("new/report"), "remote")?;
+    assert!(verify(root, "/new/report", false)?.contains("ancestor file (conflict)\t\"/new\""));
     Ok(())
 }
