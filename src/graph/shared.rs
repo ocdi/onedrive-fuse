@@ -274,6 +274,7 @@ pub(super) fn inspect_children(
             if !valid_name(name) || !row["deleted"].is_null() {
                 continue;
             }
+            observe(name, row);
             if !row["remoteItem"].is_null() {
                 // Do not follow another reference within a target, even to
                 // a third drive. This also cuts all shortcut cycles.
@@ -287,7 +288,6 @@ pub(super) fn inspect_children(
                     bail!(error(libc::ESTALE));
                 }
                 entries.insert(name.into(), item(row)?);
-                observe(name, row);
             }
         }
         match &page["@odata.nextLink"] {

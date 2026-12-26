@@ -12,11 +12,37 @@ use std::{
     fs::{self, File},
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::Path,
+    sync::{
+        atomic::{AtomicUsize, Ordering::Relaxed},
+        mpsc,
+    },
+    time::Duration,
 };
 
 pub struct VerificationReport {
     pub text: String,
     pub attention: bool,
+}
+
+#[derive(Default)]
+struct Progress {
+    folders: AtomicUsize,
+    entries: AtomicUsize,
+}
+
+impl Progress {
+    // Keep reporting while the caller is waiting for a page or hashing a
+    // large file. Dropping the sender wakes the reporter immediately.
+    fn watch(
+        &self,
+        stop: mpsc::Receiver<()>,
+        interval: Duration,
+        mut show: impl FnMut(usize, usize),
+    ) {
+        while stop.recv_timeout(interval) == Err(mpsc::RecvTimeoutError::Timeout) {
+            show(self.folders.load(Relaxed), self.entries.load(Relaxed));
+        }
+    }
 }
 
 #[derive(PartialEq)]
@@ -399,23 +425,43 @@ impl Cache {
             snapshot.drive == drive.drive_identity() && snapshot.identity == drive.identity(),
             "Use the same account, drive and folder as the last mount"
         );
+        let progress = Progress::default();
+        std::thread::scope(|scope| {
+            let (_guard, stop) = mpsc::channel();
+            let progress = &progress;
+            scope.spawn(move || {
+                progress.watch(stop, Duration::from_secs(3), |folders, entries| {
+                    eprintln!("Verifying: {folders} folders listed, {entries} entries checked");
+                })
+            });
+            snapshot.scan(root, path, details, &*drive, progress)
+        })
+    }
+}
+
+impl Snapshot {
+    fn scan(
+        &self,
+        root: &Path,
+        path: &str,
+        details: bool,
+        drive: &dyn Drive,
+        progress: &Progress,
+    ) -> Result<VerificationReport> {
+        let snapshot = self;
         let mut report = Report {
             details,
             ..Default::default()
         };
         let mut seen = BTreeSet::new();
-        let mut skipped = snapshot.local.clone();
         for key in &snapshot.local {
             writeln!(report.lines, "Local-only folder skipped\t{key:?}")?;
         }
-        let mut last_progress = std::time::Instant::now();
-        let mut folders = 0usize;
         let mut found = path == "/";
         let mut listed_pins = BTreeSet::new();
         let mut dirs = vec!["/".to_owned()];
         // Walk ancestors too: a selected path must never traverse a shortcut.
         while let Some(dir) = dirs.pop() {
-            folders += 1;
             let listing = drive.verification_listing(&dir).map_err(|err| {
                 if let Some(crate::drive::RetryAfter(delay)) = err.downcast_ref() {
                     anyhow::anyhow!("Incomplete verification: server busy. Retry in {} seconds.", delay.as_secs())
@@ -423,6 +469,7 @@ impl Cache {
                     err.context("Incomplete verification: could not list online folder. Check connectivity and access, then retry.")
                 }
             })?;
+            progress.folders.fetch_add(1, Relaxed);
             let child = |name: &str| format!("{}/{name}", dir.trim_end_matches('/'));
             for name in listing.shortcuts.keys() {
                 let key = child(name);
@@ -436,17 +483,9 @@ impl Cache {
                 ensure!(!under(path, &key), "Incoming shortcuts cannot be verified");
                 if under(&key, path) {
                     report.record(&key, Status::Skipped, "")?;
-                    skipped.insert(key);
                 }
             }
             for (name, item) in listing.items {
-                if last_progress.elapsed().as_secs() >= 3 {
-                    eprintln!(
-                        "Verifying: {folders} folders listed, {} entries checked",
-                        report.counts.values().sum::<usize>()
-                    );
-                    last_progress = std::time::Instant::now();
-                }
                 let key = child(&name);
                 if snapshot.local.contains(&key) {
                     continue;
@@ -497,10 +536,15 @@ impl Cache {
                     _ => String::new(),
                 };
                 report.record(&key, status, &detail)?;
+                progress.entries.fetch_add(1, Relaxed);
             }
         }
         for key in snapshot.files.keys().chain(snapshot.ranges.keys()) {
-            if excluded(key, &skipped) {
+            // A new shortcut at a previously ordinary path must not hide the
+            // original journal or pins. Only local-only trees are out of scope.
+            if excluded(key, &snapshot.local)
+                && snapshot.files.get(key).is_none_or(|f| f.state == "clean")
+            {
                 continue;
             }
             if seen.insert(key.clone()) {
@@ -520,7 +564,7 @@ impl Cache {
         }
         for (key, complete) in &snapshot.pins {
             let pin = scope::relative(&snapshot.selected, key).unwrap_or("/");
-            if excluded(pin, &skipped) {
+            if excluded(pin, &snapshot.local) {
                 continue;
             }
             if !complete {
@@ -539,9 +583,28 @@ impl Cache {
             "Path not listed online or in the cache"
         );
         ensure!(
-            snapshot == Snapshot::load(root, path)?,
+            *snapshot == Snapshot::load(root, path)?,
             "Cache changed during verification. Retry when activity settles."
         );
         report.finish(path)
     }
+}
+
+#[test]
+fn progress_continues_during_a_stalled_listing() {
+    let progress = Progress::default();
+    let (guard, stop) = mpsc::channel();
+    let (tx, rx) = mpsc::channel();
+    std::thread::scope(|s| {
+        let guard = guard;
+        s.spawn(|| {
+            progress.watch(stop, Duration::from_millis(5), |a, b| {
+                let _ = tx.send((a, b));
+            })
+        });
+        for _ in 0..2 {
+            assert_eq!(rx.recv_timeout(Duration::from_secs(3)).unwrap(), (0, 0));
+        }
+        drop(guard);
+    });
 }

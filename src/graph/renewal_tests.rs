@@ -278,17 +278,73 @@ fn verify_reuses_profile_slot_with_read_scopes_and_no_saved_renewals() -> Result
 }
 
 #[test]
-fn verify_rejects_folder_becoming_shortcut_between_pages() -> Result<()> {
-    let (server, graph, mut folder) = upload_fixture()?;
+fn verify_rejects_folder_becoming_shortcut_or_file_between_pages() -> Result<()> {
+    for shortcut in [true, false] {
+        let (server, graph, mut folder) = upload_fixture()?;
+        let addr = server.local_addr()?;
+        let tmp = tempfile::tempdir()?;
+        let state = tmp.path().join("state");
+        let cache = crate::cache::Cache::open(&state, 0)?;
+        cache.bind(&graph)?;
+        folder["name"] = json!("docs");
+        folder["file"] = Value::Null;
+        folder["folder"] = json!({});
+        folder["parentReference"] = json!({"driveId":"test"});
+        let alias = json!({"name":"docs","id":"alias","remoteItem":{"id":"b",
+        "parentReference":{"driveId":"owner"},"folder":{}}});
+        let mut replacement = folder.clone();
+        replacement["folder"] = Value::Null;
+        replacement["file"] = json!({});
+        replacement["id"] = json!("other");
+        let second = if shortcut { alias } else { replacement };
+        std::thread::scope(|s| -> Result<()> {
+            let worker = s.spawn(move || {
+                LOOPBACK.set(Some(addr));
+                crate::cache::Cache::verify(&state, "/", false, || Ok(Box::new(graph)))
+            });
+            let list = receive(&server, "GET /v1.0/drives/test/root/children", Some("old"))?;
+            reply(
+                list,
+                200,
+                &json!({"value":[folder],"@odata.nextLink":format!("{GRAPH}/page2")}).to_string(),
+            )?;
+            reply(
+                receive(&server, "GET /v1.0/page2", Some("old"))?,
+                200,
+                &json!({"value":[second]}).to_string(),
+            )?;
+            let err = worker
+                .join()
+                .unwrap()
+                .err()
+                .context("Expected inconsistent listing")?;
+            assert!(format!("{err:#}").contains("inconsistent folder listing"));
+            server.set_nonblocking(true)?;
+            assert_eq!(
+                server.accept().unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn shortcut_never_hides_an_ordinary_edit_or_pin() -> Result<()> {
+    let (server, graph, _) = upload_fixture()?;
     let addr = server.local_addr()?;
     let tmp = tempfile::tempdir()?;
     let state = tmp.path().join("state");
     let cache = crate::cache::Cache::open(&state, 0)?;
     cache.bind(&graph)?;
-    folder["name"] = json!("docs");
-    folder["file"] = Value::Null;
-    folder["folder"] = json!({});
-    folder["parentReference"] = json!({"driveId":"test"});
+    cache
+        .acquire(&graph, "/docs/notes", None, true, true)?
+        .write_all(b"saved")?;
+    cache
+        .db
+        .lock()
+        .execute("INSERT INTO pins VALUES('/docs',1)", [])?;
     let alias = json!({"name":"docs","id":"alias","remoteItem":{"id":"b",
         "parentReference":{"driveId":"owner"},"folder":{}}});
     std::thread::scope(|s| -> Result<()> {
@@ -297,22 +353,12 @@ fn verify_rejects_folder_becoming_shortcut_between_pages() -> Result<()> {
             crate::cache::Cache::verify(&state, "/", false, || Ok(Box::new(graph)))
         });
         let list = receive(&server, "GET /v1.0/drives/test/root/children", Some("old"))?;
-        reply(
-            list,
-            200,
-            &json!({"value":[folder],"@odata.nextLink":format!("{GRAPH}/page2")}).to_string(),
-        )?;
-        reply(
-            receive(&server, "GET /v1.0/page2", Some("old"))?,
-            200,
-            &json!({"value":[alias]}).to_string(),
-        )?;
-        let err = worker
-            .join()
-            .unwrap()
-            .err()
-            .context("Expected inconsistent listing")?;
-        assert!(err.to_string().contains("inconsistent folder listing"));
+        reply(list, 200, &json!({"value":[alias]}).to_string())?;
+        let report = worker.join().unwrap()?;
+        assert!(report.attention);
+        assert!(report.text.contains("Pending edits\t\"/docs/notes\""));
+        assert!(report.text.contains("Pin not listed online\t\"/docs\""));
+        assert_eq!(cache.pending()?.len(), 1);
         server.set_nonblocking(true)?;
         assert_eq!(
             server.accept().unwrap_err().kind(),

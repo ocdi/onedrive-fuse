@@ -1499,11 +1499,18 @@ impl Drive for Graph {
 
     fn verification_listing(&self, path: &str) -> Result<crate::drive::VerificationListing> {
         let mut hashes = std::collections::BTreeMap::new();
+        let mut duplicate = false;
         let (items, shortcuts) = self.list_observed(path, |name, row| {
-            if row["file"].is_object() {
-                hashes.insert(name.to_owned(), crate::drive::FileHashes::from_graph(row));
-            }
+            // Include folder and alias names so a changing page cannot
+            // silently replace an earlier entry or hide its descendants.
+            duplicate |= hashes
+                .insert(name.to_owned(), crate::drive::FileHashes::from_graph(row))
+                .is_some();
         })?;
+        ensure!(
+            !duplicate,
+            "Incomplete verification: inconsistent folder listing. Retry."
+        );
         Ok(crate::drive::VerificationListing {
             items,
             shortcuts,
