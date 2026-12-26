@@ -17,6 +17,7 @@ impl Wake {
     pub(super) fn throttle(&self, delay: Duration) {
         let mut state = self.state.lock();
         state.throttled_until = state.throttled_until.max(now().saturating_add(delay));
+        state.pending = true;
         self.changed.notify_all();
     }
 
@@ -42,17 +43,30 @@ impl Wake {
     fn wait_to_connect(&self, earliest: Duration) -> bool {
         let mut state = self.state.lock();
         while !state.stopping {
-            let left = earliest
-                .max(state.throttled_until)
-                .max(state.socket_retry_at)
-                .saturating_sub(now());
+            // Serialize discovery with the whole delta round, including
+            // authorization, HTTP retries and pagination. Only a successful
+            // delta round clears the shared Graph throttle.
+            if matches!(state.phase, super::Phase::Checking) || !state.throttled_until.is_zero() {
+                self.changed.wait(&mut state);
+                continue;
+            }
+            let left = earliest.max(state.socket_retry_at).saturating_sub(now());
             if left.is_zero() {
+                state.discovering = true;
                 return true;
             }
             self.changed
                 .wait_for(&mut state, left.min(Duration::from_secs(5)));
         }
         false
+    }
+
+    fn discovered(&self) {
+        let mut state = self.state.lock();
+        state.discovering = false;
+        if matches!(state.phase, super::Phase::Checking) {
+            self.changed.notify_all();
+        }
     }
 }
 
@@ -96,7 +110,14 @@ fn listen(drive: &dyn Drive, wake: &Wake) {
     let mut delay = Duration::ZERO;
     while wake.wait_to_connect(now() + delay) {
         let started = now();
-        match drive.notification_url() {
+        let result = drive.notification_url();
+        if let Err(e) = &result
+            && let Some(after) = e.downcast_ref::<RetryAfter>()
+        {
+            wake.throttle(after.0);
+        }
+        wake.discovered();
+        match result {
             Ok(None) => break,
             Ok(Some(url)) => {
                 let Some((endpoint, namespace)) = endpoint(&url) else {
@@ -105,11 +126,7 @@ fn listen(drive: &dyn Drive, wake: &Wake) {
                 // Cancel even a stalled TLS handshake or write on unmount.
                 runtime.block_on(run_until_stopped(endpoint, namespace, wake));
             }
-            Err(e) => {
-                if let Some(after) = e.downcast_ref::<RetryAfter>() {
-                    wake.throttle(after.0);
-                }
-            }
+            Err(_) => {}
         }
         if wake.state.lock().connection == Connection::Connected
             && now() - started >= Duration::from_secs(60)
@@ -318,6 +335,35 @@ mod tests {
             secs(300)
         );
         assert!(wake.report().unwrap().contains("disconnected; polling"));
+    }
+
+    #[test]
+    fn discovery_cannot_interrupt_delta_pages_or_replays_after_a_throttle() {
+        let wake = Wake::default();
+        wake.state.lock().phase = super::super::Phase::Waiting(D::from_secs(5));
+        assert!(wake.wait_to_connect(now()));
+        wake.throttle(D::ZERO);
+        wake.discovered();
+        let (tx, rx) = std::sync::mpsc::channel();
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                if wake.wait_to_connect(now()) {
+                    tx.send(()).unwrap();
+                    wake.discovered();
+                    wake.stop();
+                }
+            });
+            assert!(rx.recv_timeout(D::from_millis(20)).is_err());
+            assert!(wake.wait(
+                D::from_secs(30),
+                now().saturating_sub(D::from_secs(2)),
+                Some(D::ZERO)
+            ));
+            // Discovery stays blocked during the entire round.
+            assert!(rx.recv_timeout(D::from_millis(20)).is_err());
+            assert!(!wake.wait(D::from_secs(30), now(), None));
+            rx.try_recv().unwrap();
+        });
     }
 
     #[test]

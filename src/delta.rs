@@ -349,6 +349,7 @@ struct State {
     pending: bool,
     throttled_until: Duration,
     socket_retry_at: Duration,
+    discovering: bool,
     last_request: Option<Duration>,
     stopping: bool,
     last_success: Option<i64>,
@@ -360,6 +361,12 @@ impl State {
         let resumed = boot_elapsed > awake_elapsed + Duration::from_secs(1);
         self.pending |= resumed;
         resumed
+    }
+
+    fn keep_deadline(&self, timed_out: bool, t: Duration) -> bool {
+        // A notification may have arrived after timeout but before the lock
+        // was reacquired. Never leave it pending behind the idle deadline.
+        timed_out && !self.pending && self.throttled_until <= t
     }
 
     fn schedule(
@@ -453,15 +460,24 @@ impl Wake {
     fn wait(&self, base: Duration, finished: Duration, retry: Option<Duration>) -> bool {
         let mut state = self.state.lock();
         if retry.is_none() {
+            // After a shared throttle, give delta a complete successful round
+            // before discovery may try again.
+            state.throttled_until = Duration::ZERO;
             state.last_success = Some(
                 chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now()).timestamp(),
             );
         }
         let mut left = state.schedule(base, finished, retry, now());
+        self.changed.notify_all();
         while !state.stopping {
             if left.is_zero() {
-                state.pending = false;
                 state.phase = Phase::Checking;
+                if state.discovering {
+                    self.changed.wait(&mut state);
+                    left = state.throttled_until.saturating_sub(now());
+                    continue;
+                }
+                state.pending = false;
                 return true;
             }
             // Condvar timeouts exclude suspend. Recheck the boot clock on resume.
@@ -472,8 +488,7 @@ impl Wake {
                 .wait_for(&mut state, left.min(Duration::from_secs(5)));
             let t = now();
             if !state.resumed(t - before, started.elapsed())
-                && timeout.timed_out()
-                && state.throttled_until <= t
+                && state.keep_deadline(timeout.timed_out(), t)
             {
                 // Heartbeat wakeups must not move an adaptive deadline into
                 // the next inactivity tier before the scheduled check runs.
@@ -698,6 +713,22 @@ mod tests {
             assert!(polled.unwrap());
             assert!(!worker.join().unwrap());
         });
+    }
+
+    #[test]
+    fn pending_at_timeout_replaces_the_idle_deadline() {
+        let secs = Duration::from_secs;
+        let mut state = State {
+            connection: Connection::Connected,
+            ..State::default()
+        };
+        assert!(state.keep_deadline(true, secs(5)));
+        state.pending = true;
+        assert!(!state.keep_deadline(true, secs(5)));
+        assert_eq!(
+            state.schedule(secs(30), secs(0), None, secs(5)),
+            Duration::ZERO
+        );
     }
 
     #[test]

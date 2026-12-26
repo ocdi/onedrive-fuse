@@ -136,7 +136,6 @@ pub struct Cache {
     pub(crate) pin_progress: Mutex<Option<activity::PinProgress>>,
     pub(crate) downloads: std::sync::Arc<crate::badges::Downloads>,
     pub(crate) pin_publish: Mutex<()>,
-    pub(crate) retry_pin: std::sync::atomic::AtomicBool,
     pub(crate) scope: std::sync::OnceLock<String>,
     pub(crate) db: Mutex<Connection>,
     pub(crate) lookup: Mutex<Connection>,
@@ -239,7 +238,6 @@ impl Cache {
             pin_progress: Mutex::default(),
             downloads: Default::default(),
             pin_publish: Mutex::default(),
-            retry_pin: Default::default(),
             scope: Default::default(),
             db: Mutex::new(db),
             lookup: Mutex::new(Connection::open_with_flags(

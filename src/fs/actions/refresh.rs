@@ -26,13 +26,17 @@ struct Work {
 }
 
 #[derive(Default)]
-struct Queue {
+pub(in crate::fs) struct Queue {
     pending: Mutex<(Option<Instant>, Work)>,
     changed: Condvar,
     stop: AtomicBool,
 }
 
 impl Queue {
+    pub(super) fn retry(&self) {
+        self.add(true, std::iter::empty(), Instant::now() + RETRY);
+    }
+
     fn add(&self, initial: bool, dirs: impl Iterator<Item = String>, due: Instant) {
         let mut pending = self.pending.lock();
         pending.1.initial |= initial;
@@ -60,7 +64,6 @@ impl Queue {
 }
 
 pub(in crate::fs) struct Refresh {
-    cache: Arc<Cache>,
     queue: Arc<Queue>,
     worker: Option<JoinHandle<()>>,
     initial: bool,
@@ -69,7 +72,7 @@ pub(in crate::fs) struct Refresh {
 impl Refresh {
     pub(in crate::fs) fn start(mount: &Mount) -> Result<Self> {
         let actions = Actions::new(mount);
-        let queue = Arc::new(Queue::default());
+        let queue = mount.pin_queue.clone();
         let jobs = queue.clone();
         let worker = thread::Builder::new()
             .name("onedrive-pins".into())
@@ -105,7 +108,6 @@ impl Refresh {
                 }
             })?;
         Ok(Self {
-            cache: mount.cache.clone(),
             queue,
             worker: Some(worker),
             initial: true,
@@ -113,10 +115,6 @@ impl Refresh {
     }
 
     pub(in crate::fs) fn schedule(&mut self, dirty: &HashSet<String>) {
-        if self.cache.retry_pin.swap(false, Ordering::AcqRel) {
-            self.queue
-                .add(true, std::iter::empty(), Instant::now() + RETRY);
-        }
         if self.initial || !dirty.is_empty() {
             self.queue
                 .add(self.initial, dirty.iter().cloned(), Instant::now() + BATCH);
@@ -375,7 +373,11 @@ mod tests {
             assert!(actions.pin("/tree", None, &stop).is_err());
             let cache = &mount.cache;
             assert!(cache.pin_progress.lock().is_none());
-            assert!(cache.retry_pin.load(Ordering::Acquire));
+            // A failed manual pin schedules its own retry even with no delta.
+            let pending = mount.pin_queue.pending.lock();
+            assert!(pending.1.initial);
+            assert!(pending.0.unwrap() <= Instant::now() + RETRY);
+            drop(pending);
             assert!(cache.current_copy("/tree/b", &drive.list("/tree")?["b"])?);
             assert!(cache.current_copy("/tree/sub/c", &drive.list("/tree/sub")?["c"])?);
             assert!(
