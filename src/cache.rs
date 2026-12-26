@@ -312,6 +312,7 @@ impl Cache {
             )?
             .query_map([], |r| r.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut removed = Vec::new();
         for blob in pending {
             ensure!(crate::drive::valid_name(&blob), "Invalid evicted blob");
             match fs::remove_file(blobs.join(&blob)) {
@@ -319,9 +320,17 @@ impl Cache {
                     event!("eviction cleanup deferred")
                 }
                 _ => {
-                    db.execute("DELETE FROM evicted_blobs WHERE blob=?", [blob])?;
+                    removed.push(blob);
                 }
             }
+        }
+        if !removed.is_empty() {
+            File::open(&blobs)?.sync_all()?;
+            let tx = db.unchecked_transaction()?;
+            for blob in removed {
+                tx.execute("DELETE FROM evicted_blobs WHERE blob=?", [blob])?;
+            }
+            tx.commit()?;
         }
         let lookup = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         lifecycle.unlock()?;
@@ -345,6 +354,11 @@ impl Cache {
     pub fn bind(&self, drive: &dyn Drive) -> Result<()> {
         self.bind_scope(drive)?;
         drive.save_login()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_next_download(&self, code: i32) {
+        *self.capacity.fail_download.lock() = Some(code);
     }
 
     fn get(db: &Connection, path: &str) -> Result<Option<Entry>> {
@@ -1466,6 +1480,7 @@ impl Cache {
             deleted.push(blob);
         }
         if !deleted.is_empty() {
+            File::open(&self.blobs)?.sync_all()?;
             let mut db = self.db.lock();
             let tx = db.transaction()?;
             for blob in deleted {

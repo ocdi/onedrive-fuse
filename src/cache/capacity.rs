@@ -30,6 +30,8 @@ pub(super) struct Capacity {
     #[cfg(test)]
     pub(super) held_blob: Mutex<Option<String>>,
     #[cfg(test)]
+    pub(crate) fail_download: Mutex<Option<i32>>,
+    #[cfg(test)]
     pub(super) simulated: Mutex<Option<(u64, u64)>>,
 }
 
@@ -105,8 +107,11 @@ impl Cache {
         Ok(space.target.saturating_sub(space.available))
     }
 
-    pub(crate) fn record_save_error(&self, err: &anyhow::Error) {
-        if matches!(
+    pub(crate) fn allocation_failed(err: &anyhow::Error) -> bool {
+        if err.is::<crate::graph::RemoteFull>() || err.is::<DownloadLimit>() {
+            return false;
+        }
+        matches!(
             err.downcast_ref::<std::io::Error>()
                 .and_then(|e| e.raw_os_error()),
             Some(libc::ENOSPC | libc::EDQUOT)
@@ -114,7 +119,10 @@ impl Cache {
             .downcast_ref::<rusqlite::Error>()
             .and_then(|e| e.sqlite_error_code())
             == Some(rusqlite::ErrorCode::DiskFull)
-        {
+    }
+
+    pub(crate) fn record_save_error(&self, err: &anyhow::Error) {
+        if Self::allocation_failed(err) {
             *self.capacity.save_denied.lock() = Some(Instant::now());
         }
     }
@@ -161,6 +169,13 @@ impl Cache {
         save: bool,
         staged: Option<&File>,
     ) -> Result<Arc<Reservation>> {
+        #[cfg(test)]
+        if !save
+            && staged.is_some()
+            && let Some(code) = self.capacity.fail_download.lock().take()
+        {
+            return Err(std::io::Error::from_raw_os_error(code).into());
+        }
         let bytes = bytes.max(1).saturating_add(4095) & !4095;
         let mut eviction = None;
         let mut exhausted = false;

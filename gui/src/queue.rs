@@ -10,11 +10,19 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use std::{path::Path, time::Duration};
 
 pub fn notify(app: &gtk::Application, old: &Snapshot, new: &Snapshot) {
+    let disk_id = |name: Option<&str>| format!("disk-space:{}", name.unwrap_or(""));
+    for p in &old.profiles {
+        if p.live.as_ref().is_some_and(|a| a.space.is_some())
+            && !new.profiles.iter().any(|n| n.name == p.name)
+        {
+            app.withdraw_notification(&disk_id(p.name.as_deref()));
+        }
+    }
     for p in &new.profiles {
         let previous = old.profiles.iter().find(|o| o.name == p.name);
         let before = previous.and_then(|p| p.live.as_ref()?.space);
         let now = p.live.as_ref().and_then(|a| a.space);
-        let id = format!("disk-space:{}", p.label());
+        let id = disk_id(p.name.as_deref());
         if let Some(space) = now
             && now != before
         {
