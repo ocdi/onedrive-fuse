@@ -814,6 +814,7 @@ fn send_checked(
         // No HTTP request reached the destination if connection setup
         // failed. Keep timeouts and lost responses on the uncertain path.
         if matches!(operation, "upload_chunk" | "upload_empty")
+            && crate::writeback::queue_retry()
             && result
                 .as_ref()
                 .is_err_and(|e| e.is_connect() && !e.is_timeout())
@@ -950,7 +951,11 @@ fn send_checked(
             .get("retry-after")
             .and_then(|s| s.to_str().ok())
             .and_then(retry_after)
-            .unwrap_or(30);
+            .unwrap_or(if operation == "upload_chunk" && !refused_put {
+                0
+            } else {
+                30
+            });
         let err = err.context(crate::drive::RetryAfter(Duration::from_secs(seconds)));
         return Err(if refused_put {
             before_upload_commit(err)
@@ -1247,8 +1252,15 @@ impl Graph {
         })
     }
 
-    fn resume_offset(&self, url: &str, size: u64) -> Result<u64> {
-        let data = upload_json(self.transfer("upload_status", Method::GET, url, |r| {
+    fn resume_offset(&self, url: &str, size: u64, uncertain: bool) -> Result<u64> {
+        // Only precommit status checks can hand delays to write-back.
+        // Preserve bounded GET retries after a possibly committed PUT.
+        let operation = if uncertain {
+            "confirm_upload"
+        } else {
+            "upload_status"
+        };
+        let data = upload_json(self.transfer(operation, Method::GET, url, |r| {
             r.timeout(Duration::from_secs(15))
         })?)?;
         resume_offset(&data, size)
@@ -2011,7 +2023,7 @@ impl Drive for Graph {
         if let Some(store) = sessions
             && let Some(url) = store.get(&key)?
         {
-            match self.resume_offset(&url, size) {
+            match self.resume_offset(&url, size, false) {
                 Ok(offset) => {
                     event!("upload session resumed offset={offset}");
                     resume = Some((url, offset));
@@ -2097,9 +2109,18 @@ impl Drive for Graph {
                                 == Some(libc::EIO)) =>
                 {
                     // Never blindly repeat a PUT after losing its response.
-                    std::thread::sleep(Duration::from_secs(1 << failures));
+                    let mut wait = Duration::from_secs(1 << failures);
+                    if let Some(after) = e.downcast_ref::<crate::drive::RetryAfter>() {
+                        // An ambiguous final 5xx cannot be requeued. Leave
+                        // long waits pending rather than probing too soon.
+                        if after.0 > Duration::from_secs(30) {
+                            return Err(e);
+                        }
+                        wait = wait.max(after.0);
+                    }
+                    std::thread::sleep(wait);
                     failures += 1;
-                    let confirmed = self.resume_offset(&url, size).map_err(|e| {
+                    let confirmed = self.resume_offset(&url, size, end == size).map_err(|e| {
                         if end < size {
                             before_upload_commit(e)
                         } else {

@@ -185,8 +185,10 @@ fn unsent_puts_and_short_preflight_throttles_return_to_queue() -> Result<()> {
     let address = server.local_addr()?;
     drop(server);
     for op in ["upload_chunk", "upload_empty"] {
-        let err = send(op, http.put(format!("http://{address}")), |r, _| {
-            Ok((r, None))
+        let err = crate::writeback::with_queue_retry(|| {
+            send(op, http.put(format!("http://{address}")), |r, _| {
+                Ok((r, None))
+            })
         })
         .unwrap_err();
         assert!(err.is::<crate::drive::UploadDeferred>(), "{err:#}");
@@ -220,6 +222,64 @@ fn unsent_puts_and_short_preflight_throttles_return_to_queue() -> Result<()> {
         );
         Ok(())
     })
+}
+
+#[test]
+fn uncertain_final_put_retries_only_after_confirmed_offset() -> Result<()> {
+    for long_delay in [false, true] {
+        let (server, graph, row) = upload_fixture()?;
+        let addr = server.local_addr()?;
+        let tmp = tempfile::tempdir()?;
+        let cache = Cache::open(&tmp.path().join("state"), 0)?;
+        cache.bind(&graph)?;
+        let mut file = cache.acquire(&graph, "/file", Some(&item(&row)?), true, true)?;
+        file.write_all(b"new")?;
+        cache.enqueue("/file", &file, None)?;
+        cache.release("/file")?;
+        std::thread::scope(|scope| -> Result<()> {
+            let worker = scope.spawn(|| {
+                LOOPBACK.set(Some(addr));
+                crate::writeback::with_queue_retry(|| cache.upload(&graph, "/file"))
+            });
+            destination(&server, &row)?;
+            session(&server, "last")?;
+            let mut first = chunk(&server, "last", &mut Vec::new(), 3)?;
+            if long_delay {
+                first.write_all(b"HTTP/1.1 503 Busy\r\nRetry-After: 120\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?;
+                drop(first);
+                assert!(
+                    !worker
+                        .join()
+                        .unwrap()
+                        .unwrap_err()
+                        .is::<crate::drive::UploadDeferred>()
+                );
+                assert_eq!(cache.pending()?[0].state, "pending");
+            } else {
+                drop(first);
+                receive(&server,"GET /v1.0/last",None)?.write_all(b"HTTP/1.1 429 Busy\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?;
+                reply(
+                    receive(&server, "GET /v1.0/last", None)?,
+                    200,
+                    r#"{"nextExpectedRanges":["0-"]}"#,
+                )?;
+                destination(&server, &row)?;
+                let mut uploaded = Vec::new();
+                let put = chunk(&server, "last", &mut uploaded, 3)?;
+                assert_eq!(uploaded, b"new");
+                reply(put, 200, &committed(&row, &uploaded).to_string())?;
+                worker.join().unwrap()?;
+                assert!(cache.pending()?.is_empty());
+            }
+            server.set_nonblocking(true)?;
+            assert_eq!(
+                server.accept().unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+            Ok(())
+        })?;
+    }
+    Ok(())
 }
 
 #[test]

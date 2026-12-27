@@ -145,7 +145,8 @@ sign-in warning and confirm you can still open the mounted folder online.
 The client keeps checking if the folder is missing or access was revoked.
 
 You can keep editing queued files. Ordinary mounts can also use previously
-listed folders and complete cached files while reconnecting. Uncached data,
+listed folders and complete cached files while reconnecting. Unlisted folders
+remain unavailable during the pause, even for a write throttle. Uncached data,
 shared shortcuts and operations that require an online check still need
 connectivity. After a successful check, the client uploads the latest saved
 revision, checking for competing edits first. No remount is required.
