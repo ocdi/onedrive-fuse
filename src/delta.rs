@@ -38,10 +38,6 @@ impl Batch {
     pub(crate) fn may_invalidate(&self) -> bool {
         self.reset || !self.changes.is_empty()
     }
-
-    pub(crate) fn resets_listings(&self, root: &str) -> bool {
-        self.reset || self.changes.get(root).is_some_and(|c| c.deleted)
-    }
 }
 
 fn collect(
@@ -206,7 +202,7 @@ impl Cache {
         let mut ambiguous = HashSet::new();
         let mut detached = HashSet::new();
         let root_change = batch.changes.get(root);
-        let full_refresh = batch.resets_listings(root);
+        let full_refresh = batch.reset || root_change.is_some_and(|c| c.deleted);
         if full_refresh {
             // A lost baseline or loss of the root affects all cached views.
             dirty = tx

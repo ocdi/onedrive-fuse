@@ -370,9 +370,10 @@ impl Mount {
                 // An unchanged poll only advances the cursor. Waiting for a
                 // write lock behind a paged listing would stall other readers.
                 let guard = batch.may_invalidate().then(|| namespace.write());
-                let reset = batch.resets_listings(root);
                 let dirty = cache.apply_delta(root, batch)?;
-                if reset {
+                // A cold listing has no membership index yet. Even a single
+                // deletion by ID could belong to the outstanding request.
+                if guard.is_some() {
                     queue.reset_flight();
                 }
                 pins.schedule(&dirty);
@@ -748,8 +749,9 @@ impl Mount {
                 let fetch = || -> Result<_> {
                     if browse
                         && let Some(refresh) = &self.refresh
-                        && let Some((items, links)) = refresh.queue.join(dir)
+                        && let Some(result) = refresh.queue.join(dir)
                     {
+                        let (items, links) = result?;
                         return Ok((items, self.shared.is_some().then_some(links)));
                     }
                     let _foreground = self.refresh.as_ref().map(|r| r.queue.foreground());

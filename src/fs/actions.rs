@@ -249,9 +249,26 @@ impl Actions {
         };
         let relative = self.cache.relative(dir)?;
         let fetched = if let Some((queue, sender)) = flight {
-            let page = self
-                .drive
-                .prefetch_listing(relative, &|| queue.allow_page(&node, generation))?;
+            let cancelled = std::cell::Cell::new(false);
+            let page = self.drive.prefetch_listing(relative, &|| {
+                let allow = queue.allow_page(&node, generation);
+                cancelled.set(!allow);
+                allow
+            });
+            if let Err(err) = page {
+                // Only cancellation should make a joining reader retry.
+                // Preserve Retry-After for the background scheduler too.
+                if cancelled.get() {
+                    return Err(err);
+                }
+                let delay = err.downcast_ref::<crate::drive::RetryAfter>().map(|r| r.0);
+                let _ = sender.send(Err(err));
+                if let Some(delay) = delay {
+                    return Err(anyhow::anyhow!("Prefetch throttled")
+                        .context(crate::drive::RetryAfter(delay)));
+                }
+                anyhow::bail!("Prefetch failed");
+            }
             // Leave the complete result available until a reader or this
             // worker owns the listing lock and can publish it.
             sender
@@ -291,7 +308,7 @@ impl Actions {
             if let Some((_, items)) = cached.as_ref() {
                 return Ok(items.clone());
             }
-            let (items, links) = queue.join(&node).context("Listing unavailable")?;
+            let (items, links) = queue.join(&node).context("Listing unavailable")??;
             (items, self.shared.is_some().then_some(links))
         } else {
             fetched.context("Listing unavailable")?
