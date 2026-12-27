@@ -46,7 +46,7 @@ install -Dm755 "${CARGO_TARGET_DIR:-gui/target}/release/onedrive-fuse-tray" "$st
 strip --strip-unneeded "$stage"/bin/*
 install -Dm644 "gui/$desktop" "$stage/share/applications/$desktop"
 sh nautilus/install.sh "$stage/share"
-for doc in README.md ROADMAP.md docs/*.md docs/adr/*.md gui/README.md packaging/README.md; do
+for doc in LICENSE README.md ROADMAP.md docs/*.md docs/adr/*.md gui/README.md packaging/README.md; do
     install -Dm644 "$doc" "$stage/share/doc/onedrive-fuse/$doc"
 done
 
@@ -77,6 +77,7 @@ for kind in rpm pkg.tar.zst tar.gz; do
 done
 for tree in "$work"/{deb,rpm,pkg.tar.zst}/usr "$work/tar.gz/$stem"; do
     diff -qr "$stage" "$tree"
+    cmp LICENSE "$tree/share/doc/onedrive-fuse/LICENSE"
     "$tree/bin/onedrive-fuse" --version
     "$tree/bin/onedrive-fuse-tray" --help >/dev/null
     desktop-file-validate "$tree/share/applications/$desktop"

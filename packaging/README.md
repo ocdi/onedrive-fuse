@@ -8,6 +8,8 @@ doesn't start a mount or enable a service. For a new installation, see the
 [quick setup guide](../README.md#quick-setup). After an upgrade,
 [refresh any installed user service](../docs/profiles.md#upgrade-an-installed-service).
 Packaged guides are under `/usr/share/doc/onedrive-fuse/docs/`.
+All four formats include the [MIT License](../LICENSE) alongside the packaged
+README at `share/doc/onedrive-fuse/LICENSE` under the installation prefix.
 The [Nautilus extension](../docs/nautilus.md) is included under
 `share/nautilus-python/extensions/`, with colored emblems under
 `share/icons/hicolor/scalable/emblems/`. The Python loader is optional.
@@ -57,6 +59,3 @@ Build on the oldest compatible distribution you intend to support. The
 script derives the minimum glibc version from both executables. The tar
 archive has the same `bin/` and `share/` layout under a versioned directory;
 it still requires the host's runtime libraries and `fusermount3`.
-
-The repository currently declares no license. Package metadata uses
-`NOASSERTION` until the project owner specifies one.
