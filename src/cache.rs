@@ -1302,7 +1302,7 @@ impl Cache {
             entry.queued() || matches!(entry.state.as_str(), "editing" | "pending"),
             "Not eligible for upload"
         );
-        let blob = self.blobs.join(entry.blob);
+        let blob = self.blobs.join(&entry.blob);
         let file = File::open(&blob)?;
         file.sync_all()?;
         self.mark(path, "pending")?;
@@ -1313,7 +1313,11 @@ impl Cache {
                 let code = err
                     .downcast_ref::<io::Error>()
                     .and_then(io::Error::raw_os_error);
-                if err.is::<crate::drive::UploadLocked>() {
+                if entry.queued() && err.is::<crate::drive::UploadDeferred>() {
+                    // Restore only an already acknowledged revision. A
+                    // manual retry of an uncertain commit stays pending.
+                    self.mark(path, &entry.state)?;
+                } else if err.is::<crate::drive::UploadLocked>() {
                     // Preserve the original version and the last acknowledged
                     // blob. A new save can still use a private working copy.
                     self.mark(path, "locked")?;

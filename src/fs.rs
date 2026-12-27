@@ -21,6 +21,8 @@ mod browse;
 mod capacity_tests;
 mod conflicts;
 mod reads;
+#[cfg(test)]
+mod reconnect_tests;
 pub(crate) mod shared;
 
 const TTL: Duration = Duration::from_secs(1);
@@ -213,6 +215,11 @@ pub struct Mount {
 }
 
 impl Mount {
+    pub(crate) fn reconnect_reporter(&self) -> impl Fn() -> bool + use<> {
+        let report = self.uploads.as_ref().map(|u| u.reporter());
+        move || report.as_ref().is_some_and(|f| f())
+    }
+
     pub(crate) fn auth_reporter(&self) -> impl Fn() -> Option<crate::auth_status::Issue> + use<> {
         let drive = self.drive.clone();
         move || drive.auth_issue()
@@ -355,7 +362,9 @@ impl Mount {
         let (drive, cache) = (self.drive.clone(), self.cache.clone());
         let (namespace, index) = (self.namespace.clone(), self.index.clone());
         let notifier = self.notifier.clone();
-        self.uploads = Some(Arc::new(WriteBack::start(move |job| {
+        let check = drive.clone();
+        let probe = move || check.probe_connection();
+        self.uploads = Some(Arc::new(WriteBack::start(probe, move |job| {
             let path = job.path.as_str();
             let names = namespace.read();
             let (dir, name) = split(path);
@@ -502,6 +511,10 @@ impl Mount {
                 Ok(())
             };
             if let Err(err) = publish() {
+                if let Some(deferred) = err.downcast_ref::<crate::drive::UploadDeferred>() {
+                    job.reconnect(deferred.0);
+                    return Ok(());
+                }
                 if let Some(lock) = err.downcast_ref::<crate::drive::UploadLocked>() {
                     job.retry_locked(lock.0);
                     return Ok(());
@@ -511,6 +524,7 @@ impl Mount {
                 }
                 return Err(err);
             }
+            job.uploaded();
             drop(live);
             cache.evict()
         })?));
@@ -589,6 +603,22 @@ impl Mount {
             // There is no confirmed remote listing yet. readdir overlays
             // the file and folder journals, and lookup checks them first.
             return Ok(f(&Listing::new()));
+        }
+        // Reconnecting must not make cached lookups wait on a remote TTL
+        // refresh. Never treat a missing snapshot as an empty directory.
+        if browse
+            && self.shared.is_none()
+            && self.uploads.as_ref().is_some_and(|u| u.reconnecting())
+        {
+            if let Some((_, items)) = cached.as_ref() {
+                return Ok(f(items));
+            }
+            if !self.ttl.is_zero()
+                && let Some(snapshot) = self.cache.browse_snapshot(&dir.path)?
+            {
+                return Ok(f(&snapshot.items));
+            }
+            bail!(error(libc::ENETDOWN));
         }
         let tracked = self.delta.as_ref().is_some_and(|w| w.healthy());
         let ttl = if let Some(shared) = &self.shared
@@ -861,7 +891,11 @@ impl Mount {
                 l.contents = Contents::Complete(file.into());
             }
         } else {
-            let item = self.lookup_item(n)?;
+            // During reconnect, open from the existing view, including
+            // journal overlays. Remote mutations keep their normal checks.
+            let reconnecting =
+                self.shared.is_none() && self.uploads.as_ref().is_some_and(|u| u.reconnecting());
+            let item = self.item(n, reconnecting)?;
             if create && item.is_some() {
                 bail!(error(libc::EEXIST));
             }
@@ -1142,6 +1176,9 @@ impl Mount {
                     && let Some(uploads) = &self.uploads
                     && self.cache.pending_folder(dir)?
                 {
+                    if uploads.reconnecting() {
+                        bail!(error(libc::ENETDOWN));
+                    }
                     // The worker needs the namespace to publish the new folder.
                     // Re-resolve both names and check all guards after waiting.
                     drop(namespace);
@@ -1605,7 +1642,11 @@ impl Filesystem for Mount {
         self.request_activity();
         let result = (|| -> Result<_> {
             let local = crate::drive::space(&self.cache.blobs)?;
-            let (total, remaining) = self.drive.quota()?.unwrap_or(local);
+            let (total, remaining) = if self.uploads.as_ref().is_some_and(|u| u.reconnecting()) {
+                local
+            } else {
+                self.drive.quota()?.unwrap_or(local)
+            };
             Ok((total, remaining.min(total), self.cache.writable_bytes()?))
         })();
         match result {

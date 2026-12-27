@@ -15,6 +15,17 @@ pub fn error(code: i32) -> anyhow::Error {
 #[derive(Debug)]
 pub(crate) struct RetryAfter(pub Duration);
 
+/// The backend knows that this attempt could not have committed file
+/// content. Never infer this from a transport error at the journal layer.
+#[derive(Debug)]
+pub(crate) struct UploadDeferred(pub Duration);
+
+impl std::fmt::Display for UploadDeferred {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Upload waiting for connection")
+    }
+}
+
 impl std::fmt::Display for RetryAfter {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "Retry after {} seconds", self.0.as_secs())
@@ -213,6 +224,10 @@ pub trait Drive: Send + Sync {
     }
     fn offline(&self) -> bool {
         false
+    }
+    /// Lightweight authenticated read before resuming a paused write queue.
+    fn probe_connection(&self) -> Result<()> {
+        Ok(())
     }
     fn auth_issue(&self) -> Option<crate::auth_status::Issue> {
         None

@@ -74,6 +74,105 @@ fn run_upload(
 }
 
 #[test]
+fn reconnect_uses_authenticated_metadata_and_honors_throttling() -> Result<()> {
+    let (server, graph, _) = upload_fixture()?;
+    let addr = server.local_addr()?;
+    std::thread::scope(|scope| -> Result<()> {
+        let worker = scope.spawn(|| {
+            LOOPBACK.set(Some(addr));
+            graph.probe_connection()
+        });
+        let mut get = receive(&server, "GET /v1.0/drives/test/root", Some("old"))?;
+        write!(
+            get,
+            "HTTP/1.1 503 Busy\r\nRetry-After: 77\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )?;
+        drop(get);
+        let err = worker.join().unwrap().unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<crate::drive::RetryAfter>().unwrap().0,
+            Duration::from_secs(77)
+        );
+        let worker = scope.spawn(|| {
+            LOOPBACK.set(Some(addr));
+            graph.probe_connection()
+        });
+        reply(
+            receive(&server, "GET /v1.0/drives/test/root", Some("old"))?,
+            200,
+            r#"{"id":"root"}"#,
+        )?;
+        worker.join().unwrap()
+    })
+}
+
+#[test]
+fn precommit_disconnect_requeues_but_denial_and_unknown_commit_do_not() -> Result<()> {
+    use crate::drive::UploadDeferred;
+    for outcome in ["disconnect", "throttle", "denial", "uncertain"] {
+        let (server, graph, row) = upload_fixture()?;
+        let tmp = tempfile::tempdir()?;
+        let state = tmp.path().join("state");
+        let cache = Cache::open(&state, 0)?;
+        cache.bind(&graph)?;
+        let mut file = cache.acquire(&graph, "/file", Some(&item(&row)?), true, true)?;
+        file.write_all(b"saved bytes")?;
+        cache.enqueue("/file", &file, None)?;
+        cache.release("/file")?;
+        let result = run_upload(&cache, &graph, &server, || {
+            if outcome == "throttle" {
+                let mut get = receive(&server, "GET /v1.0/drives/test/root:/file", Some("old"))?;
+                write!(
+                    get,
+                    "HTTP/1.1 429 Busy\r\nRetry-After: 120\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )?;
+                return Ok(());
+            }
+            if outcome == "denial" {
+                return reply(
+                    receive(&server, "GET /v1.0/drives/test/root:/file", Some("old"))?,
+                    403,
+                    "{}",
+                );
+            }
+            destination(&server, &row)?;
+            if outcome == "disconnect" {
+                drop(receive(
+                    &server,
+                    "POST /v1.0/drives/test/items/abc/createUploadSession",
+                    Some("old"),
+                )?);
+                return Ok(());
+            }
+            session(&server, "commit")?;
+            let mut bytes = Vec::new();
+            drop(chunk(&server, "commit", &mut bytes, 11)?);
+            assert_eq!(bytes, b"saved bytes");
+            reply(receive(&server, "GET /v1.0/commit", None)?, 404, "{}")
+        })?;
+        let err = result.err().context("expected failed upload")?;
+        let retry = matches!(outcome, "disconnect" | "throttle");
+        assert_eq!(err.is::<UploadDeferred>(), retry, "{outcome}: {err:#}");
+        if outcome == "throttle" {
+            assert_eq!(
+                err.downcast_ref::<UploadDeferred>().unwrap().0,
+                Duration::from_secs(120)
+            );
+        }
+        drop(cache);
+        let cache = Cache::open(&state, 0)?;
+        cache.bind(&graph)?;
+        let pending = cache.pending()?;
+        assert_eq!(pending[0].state, if retry { "queued" } else { "pending" });
+        assert_eq!(
+            std::fs::read(cache.blobs.join(&pending[0].blob))?,
+            b"saved bytes"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn lost_chunk_response_resumes_at_confirmed_offset_without_duplicate_bytes() -> Result<()> {
     let (server, graph, row) = upload_fixture()?;
     let tmp = tempfile::tempdir()?;

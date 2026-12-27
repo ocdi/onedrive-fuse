@@ -820,10 +820,9 @@ fn send_checked(
             .as_ref()
             .ok()
             .and_then(|r| r.headers().get("retry-after")?.to_str().ok());
-        // Discovery has its own cancellable backoff. It cannot run during
-        // delta's inline retries, so keep the normal short retry budget there.
+        // Discovery and reconnect already have interruptible backoff.
         if retry
-            && operation != "socket_io"
+            && !matches!(operation, "socket_io" | "reconnect")
             && let Some(delay) = retry_delay(attempt, after)
             && let Some(next) = next
         {
@@ -869,10 +868,15 @@ fn send_checked(
     if authenticated && status == StatusCode::UNAUTHORIZED {
         return Err(err.context(Issue::SignIn));
     }
-    // Preserve server deadlines across delta and pin refresh batches.
+    // Preserve server deadlines across delta, pin and upload retries.
     if matches!(
         operation,
         "delta"
+            | "reconnect"
+            | "check_upload"
+            | CHECK_NEW_UPLOAD
+            | "create_upload_session"
+            | "upload_status"
             | "shared_delta"
             | "delta_root"
             | "socket_io"
@@ -880,7 +884,15 @@ fn send_checked(
             | "download_metadata"
             | "download"
             | "verify_download"
-    ) && matches!(status.as_u16(), 429 | 503)
+    ) && (matches!(status.as_u16(), 429 | 503)
+        || (matches!(
+            operation,
+            "check_upload"
+                | CHECK_NEW_UPLOAD
+                | "create_upload_session"
+                | "reconnect"
+                | "upload_status"
+        ) && matches!(status.as_u16(), 408 | 500 | 502 | 504)))
     {
         let seconds = response
             .headers()
@@ -1121,8 +1133,13 @@ impl Graph {
     }
 
     fn get(&self, operation: &'static str, url: &str) -> Result<Value> {
+        let mut request = self.request(Method::GET, url)?;
+        if matches!(operation, "check_upload" | CHECK_NEW_UPLOAD) {
+            // Metadata must not inherit the large upload body timeout.
+            request = request.timeout(Duration::from_secs(10));
+        }
         Ok(self
-            .send(operation, self.request(Method::GET, url)?)?
+            .send(operation, request)?
             .json()
             .map_err(reqwest::Error::without_url)?)
     }
@@ -1161,7 +1178,9 @@ impl Graph {
 
     fn resume_offset(&self, url: &str, size: u64) -> Result<u64> {
         let data = self
-            .transfer("upload_status", Method::GET, url, |r| r)?
+            .transfer("upload_status", Method::GET, url, |r| {
+                r.timeout(Duration::from_secs(15))
+            })?
             .json()
             .map_err(reqwest::Error::without_url)?;
         resume_offset(&data, size)
@@ -1331,7 +1350,35 @@ impl Graph {
     }
 }
 
+// Only use at stages before a committing PUT. An interrupted response
+// after the final chunk must not make a second upload eligible.
+fn before_upload_commit(err: anyhow::Error) -> anyhow::Error {
+    if let Some(after) = err.downcast_ref::<crate::drive::RetryAfter>() {
+        let delay = after.0;
+        return err.context(crate::drive::UploadDeferred(delay));
+    }
+    if err.downcast_ref::<Issue>() == Some(&Issue::Temporary)
+        || err
+            .downcast_ref::<reqwest::Error>()
+            .is_some_and(|e| e.is_connect() || e.is_timeout() || e.is_request() || e.is_body())
+    {
+        return err.context(crate::drive::UploadDeferred(Duration::ZERO));
+    }
+    err
+}
+
 impl Drive for Graph {
+    fn probe_connection(&self) -> Result<()> {
+        let request = self
+            .request(Method::GET, &format!("{}/root?$select=id", self.base))?
+            .timeout(Duration::from_secs(5));
+        let row = self
+            .send("reconnect", request)?
+            .json()
+            .map_err(reqwest::Error::without_url)?;
+        text(&row, "id")?;
+        Ok(())
+    }
     fn sharing(&self) -> Option<bool> {
         self.owner.is_none().then_some(self.work_drive)
     }
@@ -1805,7 +1852,7 @@ impl Drive for Graph {
             {
                 None
             }
-            Err(e) => return Err(e),
+            Err(e) => return Err(before_upload_commit(e)),
         };
         check(current.as_ref(), version)?;
         let behavior = if version.is_some() { "replace" } else { "fail" };
@@ -1894,7 +1941,7 @@ impl Drive for Graph {
                 {
                     store.update(&key, None)?;
                 }
-                Err(e) => return Err(e),
+                Err(e) => return Err(before_upload_commit(e)),
             }
         }
         let (url, mut offset) = if let Some(saved) = resume {
@@ -1904,8 +1951,10 @@ impl Drive for Graph {
                 .send(
                     "create_upload_session",
                     conditional(Method::POST, "/createUploadSession")?
+                        .timeout(Duration::from_secs(15))
                         .json(&upload_body(behavior, meta.modified()?)),
-                )?
+                )
+                .map_err(before_upload_commit)?
                 .json()
                 .map_err(reqwest::Error::without_url)?;
             let url = text(&session, "uploadUrl")?.to_owned();
@@ -1927,7 +1976,8 @@ impl Drive for Graph {
             // Graph accepts If-Match at session creation. Recheck before
             // sending a committing chunk after a multi-part transfer.
             if end == size && (offset > 0 || failures > 0) {
-                self.check_commit(path, version)?;
+                self.check_commit(path, version)
+                    .map_err(before_upload_commit)?;
             }
             let result = self.transfer_checked(
                 "upload_chunk",
@@ -1962,7 +2012,13 @@ impl Drive for Graph {
                     // Never blindly repeat a PUT after losing its response.
                     std::thread::sleep(Duration::from_secs(1 << failures));
                     failures += 1;
-                    let confirmed = self.resume_offset(&url, size)?;
+                    let confirmed = self.resume_offset(&url, size).map_err(|e| {
+                        if end < size {
+                            before_upload_commit(e)
+                        } else {
+                            e
+                        }
+                    })?;
                     ensure!(
                         confirmed == offset || confirmed == end,
                         "Unexpected remote upload position"
@@ -1977,7 +2033,16 @@ impl Drive for Graph {
             };
             let status = response.status();
             progress.advance(end - offset);
-            let data: Value = response.json().map_err(reqwest::Error::without_url)?;
+            let data: Value = response
+                .json()
+                .map_err(reqwest::Error::without_url)
+                .map_err(|e| {
+                    if end < size {
+                        before_upload_commit(e.into())
+                    } else {
+                        e.into()
+                    }
+                })?;
             if end == size && matches!(status, StatusCode::OK | StatusCode::CREATED) {
                 if let Some(store) = sessions
                     && store.update(&key, None).is_err()

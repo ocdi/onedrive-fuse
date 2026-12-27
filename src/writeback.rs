@@ -26,10 +26,26 @@ struct State {
     locks: HashMap<String, Duration>,
     waiting: HashMap<String, Vec<String>>,
     running: HashSet<String>,
+    // One reconnect deadline and at most one in-flight read per mount.
+    paused: Option<(Instant, Duration)>,
+    probing: bool,
+    backoff: Duration,
     stopping: bool,
 }
 
 impl State {
+    fn pause(&mut self, after: Duration) {
+        if self.paused.is_none() || self.probing {
+            self.backoff =
+                (self.backoff * 2).clamp(Duration::from_secs(2), Duration::from_secs(60));
+        }
+        let now = Instant::now();
+        let remaining = self.paused.map_or(Duration::ZERO, |(start, delay)| {
+            delay.saturating_sub(now.duration_since(start))
+        });
+        self.paused = Some((now, remaining.max(after).max(self.backoff)));
+    }
+
     fn schedule_delete(&mut self, path: &str, now: Instant) {
         self.delete_idle = Some(now + Duration::from_millis(500));
         self.delete_limits
@@ -120,6 +136,23 @@ pub(crate) struct Reservation<'a> {
 }
 
 impl Reservation<'_> {
+    pub fn reconnect(&self, after: Duration) {
+        let mut state = self.queue.state.lock();
+        state.pause(after);
+        if !state.stopping {
+            state.schedule(self.path.clone(), Instant::now());
+        }
+        self.queue.changed.notify_all();
+        self.queue.finished.notify_all();
+    }
+
+    pub fn uploaded(&self) {
+        let mut state = self.queue.state.lock();
+        if state.paused.is_none() {
+            state.backoff = Duration::ZERO;
+        }
+    }
+
     /// The last child has finished. This also runs while draining on unmount,
     /// before releasing the worker that can service the parent.
     pub fn wake_parent(&self, parent: &str) {
@@ -160,9 +193,40 @@ impl Drop for Reservation<'_> {
 }
 
 impl Queue {
-    fn next(&self) -> Option<Reservation<'_>> {
+    fn next(&self, probe: &dyn Fn() -> Result<()>) -> Option<Reservation<'_>> {
         let mut state = self.state.lock();
         loop {
+            if let Some((start, delay)) = state.paused {
+                // Leave unattempted work in SQLite on shutdown. Don't drain
+                // an offline queue by sending a request for every name.
+                if state.stopping {
+                    return None;
+                }
+                if state.probing {
+                    self.changed.wait(&mut state);
+                } else if let Some(remaining) = delay.checked_sub(start.elapsed()) {
+                    // Bound each sleep, never the server's Retry-After.
+                    self.changed
+                        .wait_for(&mut state, remaining.min(Duration::from_secs(3600)));
+                } else {
+                    state.probing = true;
+                    crate::activity::RETRIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let result = parking_lot::MutexGuard::unlocked(&mut state, probe);
+                    if let Err(e) = result {
+                        let after = e
+                            .downcast_ref::<crate::drive::RetryAfter>()
+                            .map_or(Duration::ZERO, |r| r.0);
+                        state.pause(after);
+                        event!("write-back reconnect deferred");
+                    } else if state.paused == Some((start, delay)) && !state.stopping {
+                        state.paused = None;
+                        event!("write-back connection restored");
+                    }
+                    state.probing = false;
+                    self.changed.notify_all();
+                }
+                continue;
+            }
             if let Some(path) = state.take_due() {
                 let backoff = state.locks.remove(&path);
                 if backoff.is_some() {
@@ -198,16 +262,36 @@ pub(crate) struct WriteBack {
 }
 
 impl WriteBack {
+    #[cfg(test)]
+    pub fn wait_for_reconnect(&self) {
+        let until = Instant::now() + Duration::from_secs(5);
+        let mut state = self.queue.state.lock();
+        while state.paused.is_some() {
+            assert!(!self.queue.changed.wait_until(&mut state, until).timed_out());
+        }
+    }
+    pub fn reconnecting(&self) -> bool {
+        self.queue.state.lock().paused.is_some()
+    }
+
+    pub fn reporter(&self) -> impl Fn() -> bool + Send + use<> {
+        let queue = self.queue.clone();
+        move || queue.state.lock().paused.is_some()
+    }
+
     pub fn start(
+        probe: impl Fn() -> Result<()> + Send + Sync + 'static,
         upload: impl Fn(&Reservation<'_>) -> Result<()> + Send + Sync + 'static,
     ) -> Result<Self> {
         let mut pool = Self::default();
         let upload = Arc::new(upload);
+        let probe = Arc::new(probe);
         for i in 0..WORKERS {
+            let probe = probe.clone();
             let queue = pool.queue.clone();
             let upload = upload.clone();
             let worker = thread::Builder::new().name(format!("onedrive-up-{i}")).spawn(move || {
-                while let Some(job) = queue.next() {
+                while let Some(job) = queue.next(&*probe) {
                     if let Err(e) = upload(&job) {
                         let path = &job.path;
                         event!("write-back failed; check status");
@@ -286,7 +370,9 @@ impl WriteBack {
         let mut state = queue.state.lock();
         state.expedite_folder(path);
         queue.changed.notify_all();
-        while state.running.contains(path) || state.deadlines.contains_key(path) {
+        while state.paused.is_none()
+            && (state.running.contains(path) || state.deadlines.contains_key(path))
+        {
             if queue.finished.wait_until(&mut state, until).timed_out() {
                 event!("rename timed out waiting for destination folder");
                 break;
@@ -313,6 +399,54 @@ mod tests {
     use std::sync::mpsc;
 
     #[test]
+    fn reconnect_probe_runs_without_queue_lock_and_cannot_erase_new_pause() {
+        let queue = Queue::default();
+        {
+            let mut state = queue.state.lock();
+            state.schedule("/file".into(), Instant::now());
+            state.paused = Some((Instant::now(), Duration::ZERO));
+        }
+        let job = queue.next(&|| {
+            let mut state = queue.state.try_lock().expect("probe held queue lock");
+            assert!(state.probing);
+            // Another in-flight request has received a throttle while this
+            // probe was outstanding. Shutdown must retain all unsent work.
+            state.pause(Duration::from_secs(120));
+            state.stopping = true;
+            Ok(())
+        });
+        assert!(job.is_none());
+        let state = queue.state.lock();
+        assert!(!state.probing);
+        assert!(state.paused.unwrap().1 >= Duration::from_secs(120));
+        assert!(state.deadlines.contains_key("/file"));
+    }
+
+    #[test]
+    fn reconnect_backoff_preserves_server_delay_and_stops_without_drain() {
+        let queue = Queue::default();
+        let mut state = queue.state.lock();
+        state.schedule("/file".into(), Instant::now());
+        drop(state);
+        let job = queue.next(&|| unreachable!()).unwrap();
+        let now = Instant::now();
+        job.reconnect(Duration::from_secs(120));
+        drop(job);
+        let mut state = queue.state.lock();
+        state.pause(Duration::ZERO);
+        let (start, delay) = state.paused.unwrap();
+        assert!(start + delay >= now + Duration::from_secs(120));
+        state.probing = true;
+        for seconds in [4, 8, 16, 32, 60, 60] {
+            state.pause(Duration::ZERO);
+            assert_eq!(state.backoff, Duration::from_secs(seconds));
+        }
+        state.stopping = true;
+        drop(state);
+        assert!(queue.next(&|| unreachable!()).is_none());
+    }
+
+    #[test]
     fn delete_bursts_yield_to_foreground_without_starving_uploads_or_shutdown() {
         let mut state = State::default();
         let now = Instant::now();
@@ -334,7 +468,7 @@ mod tests {
         let queue = Queue::default();
         let path = "/sheet";
         queue.state.lock().schedule(path.into(), Instant::now());
-        let mut job = queue.next().unwrap();
+        let mut job = queue.next(&|| Ok(())).unwrap();
         for seconds in [10, 20, 40, 80, 120, 120] {
             let start = Instant::now();
             job.retry_locked(Duration::ZERO);
@@ -355,14 +489,14 @@ mod tests {
             state.deadlines.insert(path.into(), now);
             state.timers.insert((now, path.into()));
             drop(state);
-            job = queue.next().unwrap();
+            job = queue.next(&|| Ok(())).unwrap();
         }
         let start = Instant::now();
         job.retry_locked(Duration::from_secs(300));
         drop(job);
         assert!(queue.state.lock().deadlines[path] >= start + Duration::from_secs(300));
         queue.state.lock().stopping = true;
-        assert!(queue.next().is_none());
+        assert!(queue.next(&|| Ok(())).is_none());
     }
 
     #[test]
@@ -413,11 +547,14 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let (release, wait) = mpsc::channel();
         let wait = Mutex::new(wait);
-        let pool = WriteBack::start(move |job| {
-            tx.send(job.path.clone())?;
-            wait.lock().recv_timeout(Duration::from_secs(5))?;
-            Ok(())
-        })?;
+        let pool = WriteBack::start(
+            || Ok(()),
+            move |job| {
+                tx.send(job.path.clone())?;
+                wait.lock().recv_timeout(Duration::from_secs(5))?;
+                Ok(())
+            },
+        )?;
         for path in ["/a", "/b", "/a"] {
             pool.schedule(path);
         }
