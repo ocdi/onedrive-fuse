@@ -235,7 +235,7 @@ impl Cache {
             if is_conflict(err)
                 && let Ok(item) = serde_json::from_slice::<Item>(&bytes)
             {
-                match self.acquire(drive, path, Some(&item), false, false) {
+                match self.acquire(drive, path, Some(&item), false, true) {
                     Ok(_) => {
                         let _ = self.release(path);
                     }

@@ -37,6 +37,9 @@ struct Cli {
     /// Soft limit on clean cached content, in MiB.
     #[arg(long, global = true)]
     cache_mib: Option<u32>,
+    /// Keep this percentage of the local cache filesystem free instead of a fixed cache size.
+    #[arg(long, global = true, conflicts_with = "cache_mib", value_parser = clap::value_parser!(u8).range(1..=99))]
+    cache_free_percent: Option<u8>,
     #[command(subcommand)]
     command: Command,
 }
@@ -361,6 +364,12 @@ fn main() -> Result<()> {
         }
         _ => Settings::load(&path)?,
     };
+    if let Some(mib) = cli.cache_mib {
+        settings.cache_mib = mib;
+        settings.cache_free_percent = None;
+    } else if let Some(p) = cli.cache_free_percent {
+        settings.cache_free_percent = Some(p);
+    }
     if let Command::Preview { paths } = cli.command {
         let rules = settings.rules()?;
         for path in paths {
@@ -512,7 +521,7 @@ fn main() -> Result<()> {
         print!("{}", Cache::inventory(&state, path)?);
         return Ok(());
     }
-    let limit = u64::from(cli.cache_mib.unwrap_or(settings.cache_mib)) * 1024 * 1024;
+    let limit = u64::from(settings.cache_mib) * 1024 * 1024;
     if matches!(
         cli.command,
         Command::Status { .. } | Command::Cache(CacheCommand::Stats)
@@ -579,7 +588,7 @@ fn main() -> Result<()> {
         print!("{}", Cache::stats(&state)?);
         return Ok(());
     }
-    let cache = Cache::open(&state, limit)?;
+    let cache = Cache::open(&state, limit)?.with_free_percent(settings.cache_free_percent)?;
     let state = state.canonicalize()?;
     match cli.command {
         Command::Logout => {

@@ -205,6 +205,7 @@ impl Actions {
             .query_map([], |row| row.get::<_, String>(0))?
             .collect::<rusqlite::Result<HashSet<_>>>()?;
         if pins.is_empty() {
+            self.cache.deferred_space.lock().clear();
             return Ok(retry);
         }
         let covers = |path: &str| {
@@ -231,12 +232,17 @@ impl Actions {
                 || self.cache.relative(&dir).is_err()
                 || self.cache.local_only(&dir)?
             {
+                self.cache.deferred_space.lock().remove(&dir);
                 continue;
             }
             let listing = match self.cache.refresh_listing(&dir)? {
                 Some(listing) => listing,
                 None => match self.list(&dir, start, stop) {
                     Ok(listing) => listing,
+                    Err(e) if super::pin::allocation_failed(&e) => {
+                        self.cache.deferred_space.lock().insert(dir);
+                        return Err(e);
+                    }
                     Err(e) => {
                         if e.is::<RetryAfter>() || e.is::<reqwest::Error>() {
                             return Err(e);
@@ -246,11 +252,14 @@ impl Actions {
                             != Some(libc::ENOENT)
                         {
                             retry.dirs.insert(dir);
+                        } else {
+                            self.cache.deferred_space.lock().remove(&dir);
                         }
                         continue;
                     }
                 },
             };
+            let mut blocked = false;
             for (name, item) in listing {
                 ensure!(!stop.load(Ordering::Acquire), "Stopping");
                 let path = format!("{}/{name}", dir.trim_end_matches('/'));
@@ -272,11 +281,25 @@ impl Actions {
                         Err(e) if e.is::<RetryAfter>() || e.is::<reqwest::Error>() => {
                             return Err(e);
                         }
+                        Err(e)
+                            if super::pin::allocation_failed(&e)
+                                || e.is::<crate::cache::DownloadLimit>() =>
+                        {
+                            self.cache.deferred_space.lock().insert(dir.clone());
+                            blocked = true;
+                            if super::pin::allocation_failed(&e) {
+                                return Err(e);
+                            }
+                            retry.dirs.insert(dir.clone());
+                        }
                         Err(_) => {
                             retry.dirs.insert(dir.clone());
                         }
                     }
                 }
+            }
+            if !blocked && !retry.dirs.contains(&dir) {
+                self.cache.deferred_space.lock().remove(&dir);
             }
         }
         event!(
@@ -437,6 +460,152 @@ mod tests {
         // Delta can invalidate memory even when the persisted version is current.
         *mount.index.lock().paths["/tree"].listing.lock() = None;
         actions.pin_file("/tree/b", &drive.list("/tree")?["b"], &stop, false)?;
+        Ok(())
+    }
+
+    #[test]
+    fn disk_full_storing_listing_stops_refresh_until_retry() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let drive = Local(tmp.path().join("remote"));
+        fs::create_dir_all(drive.0.join("a"))?;
+        fs::create_dir(drive.0.join("b"))?;
+        let cache = Cache::open(&tmp.path().join("state"), 0)?;
+        cache.pin(&drive, "/")?;
+        fs::write(drive.0.join("a/new"), "first")?;
+        fs::write(drive.0.join("b/new"), "second")?;
+        let second = drive.list("/b")?;
+        cache.store_directory("/b", &second)?;
+        let mount = Mount::new(Box::new(drive), cache, false, BATCH)?;
+        let actions = Actions::new(&mount);
+        let cache = &mount.cache;
+        // Force a real SQLITE_FULL in the listing transaction only.
+        cache.db.lock().execute_batch(
+            "UPDATE directories SET checked=-1 WHERE path='/a';
+             CREATE TABLE pressure_test(data BLOB);
+             CREATE TEMP TRIGGER fill_on_listing BEFORE INSERT ON directories
+             WHEN new.path='/a' BEGIN INSERT INTO pressure_test VALUES(zeroblob(1048576)); END;
+             PRAGMA max_page_count=1;",
+        )?;
+        let mut work = changed("/a");
+        work.dirs.insert("/b".into());
+        let stop = AtomicBool::new(false);
+        let err = actions
+            .refresh(&work, &stop)
+            .err()
+            .expect("refresh must stop");
+        assert!(Cache::allocation_failed(&err));
+        assert!(cache.space_report()?.contains("Local space: deferred"));
+        assert!(!cache.current_copy("/b/new", &second["new"])?);
+        cache
+            .db
+            .lock()
+            .execute_batch("PRAGMA max_page_count=100000; DROP TRIGGER fill_on_listing;")?;
+        assert!(actions.refresh(&work, &stop)?.dirs.is_empty());
+        assert!(cache.current_copy("/b/new", &second["new"])?);
+        assert!(!cache.space_report()?.contains("Local space: deferred"));
+        Ok(())
+    }
+
+    #[test]
+    fn allocation_failure_stops_all_pin_selections_until_retry() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let drive = Local(tmp.path().join("remote"));
+        fs::create_dir(&drive.0)?;
+        let cache = Cache::open(&tmp.path().join("state"), 0)?.with_free_percent(Some(10))?;
+        cache.simulate_space(2000 << 20, 500 << 20);
+        for name in ["a", "b", "c"] {
+            fs::write(drive.0.join(name), "old")?;
+        }
+        cache.pin(&drive, "/c")?;
+        cache
+            .db
+            .lock()
+            .execute_batch("INSERT INTO pins VALUES('/a',0),('/b',0)")?;
+        fs::write(drive.0.join("c"), "new version")?;
+        let listing = drive.list("/")?;
+        cache.store_directory("/", &listing)?;
+        let mount = Mount::new(Box::new(drive), cache, false, BATCH)?;
+        let actions = Actions::new(&mount);
+        let work = Work {
+            initial: true,
+            ..Default::default()
+        };
+        let stop = AtomicBool::new(false);
+        mount.cache.fail_next_download(libc::EDQUOT);
+        assert!(actions.refresh(&work, &stop).is_err());
+        for name in ["a", "b", "c"] {
+            assert!(
+                !mount
+                    .cache
+                    .current_copy(&format!("/{name}"), &listing[name])?
+            );
+        }
+        actions.refresh(&work, &stop)?;
+        for name in ["a", "b", "c"] {
+            assert!(
+                mount
+                    .cache
+                    .current_copy(&format!("/{name}"), &listing[name])?
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn oversized_pin_defers_without_blocking_smaller_updates() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let drive = Local(tmp.path().join("remote"));
+        fs::create_dir(&drive.0)?;
+        let cache = Cache::open(&tmp.path().join("state"), 0)?.with_free_percent(Some(10))?;
+        cache.simulate_space(2000 << 20, 500 << 20);
+        for name in ["a", "b"] {
+            fs::write(drive.0.join(name), "old")?;
+            cache.pin(&drive, &format!("/{name}"))?;
+        }
+        fs::write(drive.0.join("a"), [0; 8192])?;
+        fs::write(drive.0.join("b"), "updated")?;
+        fs::write(drive.0.join("disposable"), [0; 4096])?;
+        let listing = drive.list("/")?;
+        cache.acquire(
+            &drive,
+            "/disposable",
+            listing.get("disposable"),
+            false,
+            false,
+        )?;
+        cache.release("/disposable")?;
+        cache.store_directory("/", &listing)?;
+        let mount = Mount::new(Box::new(drive), cache, false, BATCH)?;
+        mount.cache.simulate_space(2000 << 20, 200 << 20);
+        let retry = Actions::new(&mount).refresh(&changed("/"), &AtomicBool::new(false))?;
+        assert_eq!(retry.dirs, changed("/").dirs);
+        assert!(!mount.cache.current_copy("/a", &listing["a"])?);
+        assert!(mount.cache.current_copy("/b", &listing["b"])?);
+        assert!(
+            mount
+                .cache
+                .space_report()?
+                .contains("Local space: deferred")
+        );
+        mount.cache.simulate_space(2000 << 20, 500 << 20);
+        let node = mount.index.lock().register("/a".into());
+        let reader = mount.begin(&node, fuser::OpenFlags(libc::O_RDONLY), false)?;
+        Actions::new(&mount).refresh(&changed("/"), &AtomicBool::new(false))?;
+        assert!(
+            mount
+                .cache
+                .space_report()?
+                .contains("Local space: deferred")
+        );
+        mount.finish(&node, reader, true)?;
+        Actions::new(&mount).refresh(&changed("/"), &AtomicBool::new(false))?;
+        assert!(mount.cache.current_copy("/a", &listing["a"])?);
+        assert!(
+            !mount
+                .cache
+                .space_report()?
+                .contains("Local space: deferred")
+        );
         Ok(())
     }
 

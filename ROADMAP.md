@@ -44,6 +44,20 @@ maintenance.
 4. [x] Update the tray and Nautilus extension with `./update.sh` and
    restart a running tray without closing Files.
 
+## v0.5.0
+
+1. [x] [Verify cached files against OneDrive](docs/recovery.md#verify-a-file-or-folder)
+   without syncing. Check supported checksums on full transfers.
+2. [x] [Manage sharing](docs/sharing.md#inspect-and-add-access) in GNOME Files
+   and the CLI, including invitations, links and individual direct access.
+3. [x] Use [WebSocket notifications](docs/cache.md#directory-refresh) to
+   trigger change checks and fall back to polling when needed.
+4. [x] [Reserve local space for saves](docs/cache.md#local-disk-space),
+   warn about low disk space and resume interrupted offline downloads.
+5. [x] List cached files with `cache list` and preserve file modification
+   times for GNOME Files copies and queued uploads. In a shell, use
+   `cp --preserve=timestamps`.
+
 ## Everyday Linux desktop use
 
 - [x] Select a SharePoint Online document library by site URL or drive ID.
