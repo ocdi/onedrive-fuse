@@ -83,6 +83,10 @@ management actions for that selection. This includes ordinary entries
 when `--ttl 0` disables cached listings.
 
 - **Always keep on this device** downloads an offline snapshot.
+  If a folder listing is interrupted, the current client can resume the
+  request for the original item. Older clients skip these pending requests
+  and may display them as complete. Finish or cancel pending downloads
+  before downgrading.
 - **Unpin** removes explicit pins. A parent pin still applies. This is
   the only management action available on an offline mount.
 - **Free up space** asks the mount to verify saved versions before removing

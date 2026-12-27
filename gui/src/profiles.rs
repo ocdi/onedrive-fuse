@@ -636,7 +636,7 @@ impl Paths {
                 && tx.table_exists(None, "mount_scope")?
             {
                 tx.query_row("WITH selected(root) AS (SELECT coalesce((SELECT path FROM mount_scope LIMIT 1),'/'))
-                SELECT count(*) FROM pins, selected WHERE complete=0
+                SELECT count(*) FROM pins, selected WHERE complete IN (0,2)
                 AND (path=root OR instr(path,rtrim(root,'/')||'/')=1)",[],|row|row.get(0))?
             } else {
                 0

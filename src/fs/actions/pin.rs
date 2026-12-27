@@ -157,6 +157,57 @@ fn repinning_during_resume_reports_progress_without_restarting() -> Result<()> {
     Ok(())
 }
 #[test]
+fn interrupted_checked_walk_resumes_after_reopening_cache() -> Result<()> {
+    use crate::{
+        cache::Cache,
+        drive::{Drive, Local},
+        fs::Mount,
+    };
+    use std::{fs, time::Duration};
+    let tmp = tempfile::tempdir()?;
+    let state = tmp.path().join("state");
+    let drive = Local(tmp.path().join("remote"));
+    fs::create_dir_all(drive.0.join("tree/nested"))?;
+    fs::write(drive.0.join("tree/nested/file"), "original")?;
+    let listing = drive.list("/")?;
+    let target = (listing["tree"].version.as_ref().unwrap().id.clone(), true);
+    {
+        let cache = Cache::open(&state, 0)?;
+        cache.bind(&drive)?;
+        cache.store_directory("/", &listing)?;
+        let result = cache.pin_tree(
+            "/tree",
+            |path, _| {
+                if path == "/tree/nested" {
+                    return Err(crate::drive::error(libc::ENETDOWN));
+                }
+                drive.list(path)
+            },
+            None,
+            Some(&target),
+            |_| panic!("incomplete enumeration"),
+        );
+        assert!(result.is_err());
+    }
+    let mount = Mount::new(
+        Box::new(drive),
+        Cache::open(&state, 0)?,
+        false,
+        Duration::from_secs(60),
+    )?;
+    assert!(!Actions::new(&mount).resume_pins(&AtomicBool::new(false))?);
+    assert!(
+        mount
+            .cache
+            .db
+            .lock()
+            .prepare("SELECT 1 FROM pins WHERE complete=1 AND path='/tree'")?
+            .exists([])?
+    );
+    Ok(())
+}
+
+#[test]
 fn checked_folder_pin_rejects_replacement_during_walk_and_resume() -> Result<()> {
     use crate::{
         cache::Cache,
@@ -212,7 +263,23 @@ fn checked_folder_pin_rejects_replacement_during_walk_and_resume() -> Result<()>
         |_| panic!("replacement reached download"),
     );
     assert!(result.is_err());
-    assert!(!cache.db.lock().prepare("SELECT 1 FROM pins")?.exists([])?);
+    // Simulate a legacy invalidation and the old worker's resume query.
+    cache.db.lock().execute("UPDATE pins SET complete=0", [])?;
+    assert!(
+        !cache
+            .db
+            .lock()
+            .prepare("SELECT path,rowid FROM pins WHERE complete=0")?
+            .exists([])?
+    );
+    assert!(Actions::new(&mount).resume_pins(&AtomicBool::new(false))?);
+    assert!(
+        cache
+            .db
+            .lock()
+            .prepare("SELECT 1 FROM pins JOIN pin_targets USING(path) WHERE complete=2 AND id=?")?
+            .exists([&target.0])?
+    );
     restore()?;
 
     // Change the listing immediately before commit. A retry must retain
@@ -312,7 +379,7 @@ impl Actions {
                 progress.failed
             );
             self.cache.db.lock().execute(
-                "INSERT OR REPLACE INTO pin_failures SELECT path,? FROM pins WHERE path=? AND rowid=? AND complete=0",
+                "INSERT OR REPLACE INTO pin_failures SELECT path,? FROM pins WHERE path=? AND rowid=? AND complete IN (0,2)",
                 rusqlite::params![category,path,progress.row])?;
             if resume.is_none() {
                 self.pin_queue
@@ -382,7 +449,8 @@ impl Actions {
             .cache
             .lookup
             .lock()
-            .prepare("SELECT p.path,p.rowid,t.id,t.folder FROM pins p LEFT JOIN pin_targets t ON t.path=p.path WHERE p.complete=0 ORDER BY p.rowid")?
+            .prepare("SELECT p.path,p.rowid,t.id,t.folder FROM pins p LEFT JOIN pin_targets t ON t.path=p.path
+                WHERE (p.complete=0 AND t.id IS NULL) OR (p.complete=2 AND t.id IS NOT NULL) ORDER BY p.rowid")?
             .query_map([], |r| {
                 let target = match r.get::<_, Option<String>>(2)? {
                     Some(id) => Some((id, r.get(3)?)),

@@ -279,6 +279,13 @@ impl Cache {
             CREATE INDEX IF NOT EXISTS range_age ON ranges(touched);
             CREATE TABLE IF NOT EXISTS pins(path TEXT PRIMARY KEY, complete INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS pin_targets(path TEXT PRIMARY KEY, id TEXT NOT NULL, folder INTEGER NOT NULL);
+            -- 0: path-only pending, 1: complete, 2: pending with identity.
+            -- Older workers only resume state 0. Keep their invalidations
+            -- from converting checked requests to path-only requests.
+            CREATE TRIGGER IF NOT EXISTS preserve_pin_target AFTER UPDATE OF complete ON pins
+                WHEN new.complete=0 AND EXISTS(SELECT 1 FROM pin_targets WHERE path=new.path)
+                BEGIN UPDATE pins SET complete=2 WHERE path=new.path; END;
+            UPDATE pins SET complete=2 WHERE complete=0 AND path IN (SELECT path FROM pin_targets);
             CREATE TRIGGER IF NOT EXISTS forget_pin_target AFTER DELETE ON pins
                 BEGIN DELETE FROM pin_targets WHERE path=old.path; END;
             CREATE TRIGGER IF NOT EXISTS reset_pin_target AFTER INSERT ON pins
@@ -444,7 +451,7 @@ impl Cache {
             poll.as_deref().unwrap_or("never")
         ));
         for pin in db
-            .prepare("SELECT path,complete FROM pins ORDER BY path")?
+            .prepare("SELECT path,complete=1 FROM pins ORDER BY path")?
             .query_map([], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
             })?

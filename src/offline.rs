@@ -143,19 +143,25 @@ impl Cache {
             }
         }
         let (parent, name) = crate::drive::split(&absolute);
-        let begin = || -> Result<i64> {
+        // Persist before walking children so a failed listing or restart
+        // can resume with the same target. Legacy workers only claim 0.
+        let pending_state = if expected.is_some() { 2 } else { 0 };
+        let row = {
             let mut db = self.db.lock();
             let row = if let Some(row) = resume {
                 ensure!(
                     db.prepare("SELECT 1 FROM pins p LEFT JOIN pin_targets t ON t.path=p.path
-                        WHERE p.path=? AND p.rowid=? AND p.complete=0 AND t.id IS ? AND t.folder IS ?")?
-                        .exists(rusqlite::params![absolute, row, expected.map(|t| &t.0), expected.map(|t| t.1)])?,
+                        WHERE p.path=? AND p.rowid=? AND p.complete=? AND t.id IS ? AND t.folder IS ?")?
+                        .exists(rusqlite::params![absolute, row, pending_state, expected.map(|t| &t.0), expected.map(|t| t.1)])?,
                     "Pin changed"
                 );
                 row
             } else {
                 let tx = db.transaction()?;
-                tx.execute("INSERT OR REPLACE INTO pins VALUES(?,0)", [&absolute])?;
+                tx.execute(
+                    "INSERT OR REPLACE INTO pins VALUES(?,?)",
+                    rusqlite::params![absolute, pending_state],
+                )?;
                 let row = tx.last_insert_rowid();
                 if let Some((id, folder)) = expected {
                     tx.execute(
@@ -170,13 +176,7 @@ impl Cache {
             if let Some(p) = self.pin_progress.lock().as_mut() {
                 p.row = row;
             }
-            Ok(row)
-        };
-        // Don't publish a new checked pin until identity-bound enumeration succeeds.
-        let row = if expected.is_none() || resume.is_some() {
-            Some(begin()?)
-        } else {
-            None
+            row
         };
         while let Some((dir, id)) = pending.pop() {
             let listing = list(&dir, id.as_deref())?;
@@ -194,15 +194,11 @@ impl Cache {
                 }
             }
         }
-        let row = match row {
-            Some(row) => row,
-            None => begin()?,
-        };
         let count = files.len();
         save(&files)?;
         ensure!(
             self.db.lock().execute(
-                "UPDATE pins SET complete=1 WHERE path=?1 AND rowid=?2 AND complete=0 AND
+                "UPDATE pins SET complete=1 WHERE path=?1 AND rowid=?2 AND complete=?7 AND
                  (?3 IS NULL OR EXISTS(SELECT 1 FROM members m JOIN pin_targets t
                   ON t.path=?1 AND t.id=m.id AND t.folder=m.folder
                   WHERE m.parent=?4 AND m.name=?5 AND m.id=?3 AND m.folder=?6))",
@@ -212,7 +208,8 @@ impl Cache {
                     expected.map(|t| &t.0),
                     parent,
                     name,
-                    expected.map(|t| t.1)
+                    expected.map(|t| t.1),
+                    pending_state
                 ]
             )? == 1,
             "Pin removed"
