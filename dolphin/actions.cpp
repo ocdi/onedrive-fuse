@@ -6,12 +6,16 @@
 #include <KPluginFactory>
 #include <QApplication>
 #include <QDesktopServices>
+#include <QDialog>
+#include <QDialogButtonBox>
 #include <QJsonDocument>
 #include <QLocale>
 #include <QMenu>
 #include <QMessageBox>
 #include <QPointer>
+#include <QPlainTextEdit>
 #include <QProcess>
+#include <QVBoxLayout>
 
 using namespace OneDrive;
 
@@ -22,6 +26,25 @@ void inform(const QString &message)
     box->setTextFormat(Qt::PlainText);
     box->setAttribute(Qt::WA_DeleteOnClose);
     box->show();
+}
+
+void showStatus(const QStringList &lines)
+{
+    auto dialog = new QDialog;
+    dialog->setAttribute(Qt::WA_DeleteOnClose);
+    dialog->setWindowTitle("OneDrive status");
+    auto layout = new QVBoxLayout(dialog);
+    auto text = new QPlainTextEdit(dialog);
+    text->setReadOnly(true);
+    text->setAccessibleName("File availability");
+    text->setPlainText(lines.join('\n'));
+    layout->addWidget(text);
+    auto buttons = new QDialogButtonBox(QDialogButtonBox::Close, dialog);
+    QObject::connect(buttons, &QDialogButtonBox::rejected, dialog, &QDialog::reject);
+    layout->addWidget(buttons);
+    dialog->resize(520, lines.size() == 1 ? 150 : 360);
+    dialog->show();
+    text->setFocus();
 }
 
 void review(const QString &device, const QJsonArray &paths)
@@ -107,7 +130,7 @@ void populate(QMenu *menu, const Selection &selection, const Status &current)
     const auto caption = lines.size() == 1
         ? "Status: " + label(current.badges.value(selection.paths.first().mid(selection.directory.size() + 1)).toString())
         : QString("Show status for %1 items…").arg(lines.size());
-    menu->addAction(caption, [lines] { inform(lines.join('\n')); });
+    menu->addAction(caption, [lines] { showStatus(lines); });
     const auto available = commands(selection, current);
     if (!available.isEmpty())
         menu->addSeparator();

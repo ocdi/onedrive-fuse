@@ -3,6 +3,7 @@
 #include "overlay.h"
 #include <KAbstractFileItemActionPlugin>
 #include <KFileItem>
+#include <KFileItemActions>
 #include <KFileItemListProperties>
 #include <KPluginFactory>
 #include <KPluginMetaData>
@@ -12,7 +13,9 @@
 #include <QJsonDocument>
 #include <QMenu>
 #include <QMessageBox>
+#include <QPlainTextEdit>
 #include <QPluginLoader>
+#include <QScrollBar>
 #include <QThread>
 #include <atomic>
 #include <sys/socket.h>
@@ -66,6 +69,15 @@ static void selection()
     CHECK(!locate(table, "/Stacked/file"));
     CHECK(!locate(table, "/My Drive/bind/hidden"));
     CHECK(!locate(table, "/My Drive2"));
+    const auto hidden = parseMounts(
+        "1 0 0:1 / / rw - ext4 x rw\n"
+        "2 1 0:2 / /covered/deep rw - fuse onedrive-fuse rw,user_id=" + uid + "\n"
+        "3 1 0:3 / /covered rw - tmpfs x rw\n"
+        "4 3 0:4 / /covered/visible rw - fuse onedrive-fuse rw,user_id=" + uid + "\n"
+        "5 1 0:5 / /bad\xff rw - fuse onedrive-fuse rw,user_id=" + uid + "\n");
+    CHECK(!locate(hidden, "/covered/deep/file"));
+    CHECK(locate(hidden, "/covered/visible/file").device == "0:4");
+    CHECK(!locate(hidden, "/bad\uFFFD/file"));
     CHECK(localPath(QUrl("file://server/share/file")).isEmpty());
     CHECK(localPath(QUrl("file:///Other/../path")).isEmpty());
     CHECK(localPath(QUrl("https://example.invalid/")).isEmpty());
@@ -98,6 +110,12 @@ static void selection()
     CHECK(commands(pick, current).isEmpty());
     pick.paths = {"/My Drive/a"};
     CHECK(commands(pick, current).contains("view"));
+    current.badges.remove("a");
+    CHECK(commands(pick, current).isEmpty());
+    current.badges["a"] = "unrecognized";
+    CHECK(commands(pick, current).isEmpty());
+    current.badges["a"] = "unknown";
+    CHECK(commands(pick, current).contains("pin"));
     for (const auto &state : {"pending", "locked", "editing", "conflict", "interrupted", "downloading"}) {
         current.badges["a"] = state;
         CHECK(!commands(pick, current).contains("pin"));
@@ -196,6 +214,50 @@ static void mounted()
     CHECK(plugin);
     QWidget parent;
     const KFileItemListProperties props(KFileItemList{KFileItem(url, "text/plain", S_IFREG)});
+    // Exercise KIO's MIME filtering as well as direct plugin instantiation.
+    const auto root = QDir::currentPath();
+    CHECK(QDir().mkpath("plugins/kf6/kfileitemaction"));
+    CHECK(QFile::link(dir + "/onedrivefuseactions.so", "plugins/kf6/kfileitemaction/onedrivefuseactions.so"));
+    QCoreApplication::addLibraryPath(root + "/plugins");
+    KFileItemActions discovery;
+    discovery.setParentWidget(&parent);
+    const auto discovered = [&](const KFileItemListProperties &items) {
+        QMenu holder;
+        discovery.setItemListProperties(items);
+        discovery.addActionsTo(&holder, KFileItemActions::MenuActionSource::Plugins);
+        for (auto *action : holder.actions()) {
+            if (action->text() == "OneDrive")
+                return true;
+        }
+        return false;
+    };
+    CHECK(discovered(props));
+    const KFileItem folder(QUrl::fromLocalFile(root + "/mnt/bulk"), "inode/directory", S_IFDIR);
+    CHECK(discovered(KFileItemListProperties(KFileItemList{folder})));
+    const KFileItemListProperties mixed(KFileItemList{props.items().first(), folder});
+    if (!discovered(mixed))
+        CHECK(!mixed.isFile() && mixed.mimeType().isEmpty());
+    KFileItemList bulk;
+    const QDir directory(root + "/mnt/bulk");
+    for (const auto &name : directory.entryList(QDir::Files))
+        bulk.append(KFileItem(QUrl::fromLocalFile(directory.filePath(name)), "text/plain", S_IFREG));
+    CHECK(bulk.size() == 256);
+    const auto list = plugin.plugin->actions(KFileItemListProperties(bulk), &parent);
+    CHECK(list.size() == 1);
+    auto *bulkMenu = list.first()->menu();
+    until([&] { return bulkMenu->actions().first()->text().startsWith("Show status for 256"); });
+    bulkMenu->actions().first()->trigger();
+    until([] {
+        for (auto *window : QApplication::topLevelWidgets()) {
+            if (auto *text = window->findChild<QPlainTextEdit *>(); text && text->isVisible()) {
+                CHECK(text->isReadOnly() && text->blockCount() == 256);
+                CHECK(text->verticalScrollBar()->maximum() > 0);
+                window->close();
+                return true;
+            }
+        }
+        return false;
+    });
     const auto run = [&](const QString &state, const QString &title, const QString &success) {
         until([&] { return overlay->getOverlays(url) == icons(state); });
         const auto actions = plugin.plugin->actions(props, &parent);

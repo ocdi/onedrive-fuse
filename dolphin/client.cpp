@@ -17,6 +17,8 @@ namespace OneDrive {
 Mounts parseMounts(const QByteArray &data)
 {
     Mounts result;
+    struct Node { QByteArray id, parent; };
+    QHash<QString, Node> tree;
     const auto owner = "user_id=" + QByteArray::number(getuid());
     for (const auto &line : data.split('\n')) {
         const auto fields = line.split(' ');
@@ -24,13 +26,36 @@ Mounts parseMounts(const QByteArray &data)
         if (sep < 6 || fields.size() < sep + 4)
             continue;
         auto raw = fields[4];
+        if (!raw.startsWith('/'))
+            continue;
         raw.replace("\\040", " ").replace("\\011", "\t").replace("\\012", "\n").replace("\\134", "\\");
         const auto root = QString::fromUtf8(raw);
         // Keep unrelated, stacked and nested mounts as boundaries.
-        const bool ours = !result.contains(root) && fields[3] == "/" &&
+        const bool unique = root.toUtf8() == raw && !tree.contains(root);
+        tree.insert(root, unique ? Node{fields[0], fields[1]} : Node{});
+        const bool ours = unique && fields[3] == "/" &&
             fields[sep + 1] == "fuse" && fields[sep + 2] == "onedrive-fuse" &&
             fields[sep + 3].split(',').contains(owner);
         result.insert(root, ours ? Mount{fields[0], fields[2], root} : Mount{});
+    }
+    // An overmount can hide an entire subtree while the old mounts still
+    // appear in mountinfo. Every enclosing boundary must be the actual parent.
+    for (auto it = result.begin(); it != result.end(); ++it) {
+        if (!it.value())
+            continue;
+        auto path = it.key();
+        auto node = tree.value(path);
+        while (path != "/") {
+            do {
+                path = parentPath(path);
+            } while (path != "/" && !tree.contains(path));
+            const auto enclosing = tree.value(path);
+            if (enclosing.id.isEmpty() || enclosing.id != node.parent) {
+                it.value() = {};
+                break;
+            }
+            node = enclosing;
+        }
     }
     return result;
 }
@@ -243,7 +268,7 @@ Commands commands(const Selection &selection, const Status &current)
     for (const auto &path : selection.paths) {
         const auto name = path.mid(path.lastIndexOf('/') + 1);
         const auto state = current.badges.value(name).toString();
-        if (state == "local" || shortcuts.value("links").toObject().contains(name) ||
+        if (!badges.contains(state) || state == "local" || shortcuts.value("links").toObject().contains(name) ||
             (name == ".shared-dest" && shortcuts.value("root").toBool()))
             return {};
         const auto relative = current.mount.relative(path);

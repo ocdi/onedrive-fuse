@@ -15,6 +15,9 @@ def main():
         remote = root / "remote"
         remote.mkdir()
         (remote / "notes").write_text("fixture")
+        (remote / "bulk").mkdir()
+        for index in range(256):
+            (remote / "bulk" / (str(index) + "-" + "a" * 180)).write_text("fixture")
         mount = root / "mnt"
         mount.mkdir()
         env = dict(HOME=tmp, XDG_CONFIG_HOME=tmp, PATH=os.environ["PATH"], LANG="C.UTF-8",
@@ -27,6 +30,7 @@ def main():
                     if proc.poll() is not None or time.monotonic() >= deadline:
                         raise RuntimeError("Local fixture did not mount")
                     time.sleep(0.02)
+                assert len(os.listdir(mount / "bulk")) == 256
                 subprocess.run([test, "--fixture"], cwd=root, env=env, check=True, timeout=30)
                 assert (remote / "notes").read_text() == "fixture"
             finally:
