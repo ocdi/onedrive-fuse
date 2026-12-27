@@ -633,9 +633,18 @@ fn prefetch_follows_browsing_without_contacting_shortcut_owners() -> Result<()> 
     let (tmp, access) = fixture()?;
     let home = tmp.path();
     fs::create_dir_all(home.join("mine/Work/first/second"))?;
+    fs::write(home.join("mine/marker"), b"")?;
+    *access.hold_listings.lock() = true;
     let mount =
         mount(home, &access, Duration::from_secs(60))?.with_delta(Duration::from_secs(30))?;
     let m = home.join("mnt");
+    let state = home.join("state");
+    let _stats = activity::Server::start(&state, &mount)?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !activity::read(&state)?.contains("Delta: last success 2") {
+        assert!(Instant::now() < deadline, "no successful baseline");
+        thread::sleep(Duration::from_millis(10));
+    }
     let session = fuser::Session::new(mount, &m, &fuser::Config::default())?.spawn()?;
     let wait = |path: &str| {
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -644,12 +653,24 @@ fn prefetch_follows_browsing_without_contacting_shortcut_owners() -> Result<()> 
             thread::sleep(Duration::from_millis(10));
         }
     };
+    wait("/");
+    // A lookup racing the mount request must share its result and leave
+    // sibling warmup intact even though nobody enumerates the root.
+    let lookup = thread::spawn({
+        let marker = m.join("marker");
+        move || marker.metadata()
+    });
+    thread::sleep(Duration::from_millis(50));
+    *access.hold_listings.lock() = false;
+    access.resume.notify_all();
+    lookup.join().unwrap()?;
     wait("/Work");
     assert!(!access.listings.lock().unwrap().contains_key("/Work/first"));
     fs::read_dir(m.join("Work"))?.collect::<std::io::Result<Vec<_>>>()?;
     wait("/Work/first");
     session.umount_and_join()?;
     let listings = access.listings.lock().unwrap();
+    assert_eq!(listings["/"], 1);
     assert_eq!(listings["/Work"], 1);
     assert_eq!(listings["/Work/first"], 1);
     assert!(!listings.contains_key("/Work/first/second"));

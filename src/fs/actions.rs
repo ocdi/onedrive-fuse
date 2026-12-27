@@ -248,17 +248,21 @@ impl Actions {
             (node, stamp, generation, previous, flight)
         };
         let relative = self.cache.relative(dir)?;
-        let (listing, links) = if let Some((queue, sender)) = flight {
+        let fetched = if let Some((queue, sender)) = flight {
             let page = self
                 .drive
                 .prefetch_listing(relative, &|| queue.allow_page(&node, generation))?;
-            queue.finish(sender, &page);
-            (page.0, self.shared.is_some().then_some(page.1))
+            // Leave the complete result available until a reader or this
+            // worker owns the listing lock and can publish it.
+            sender
+                .send(page)
+                .map_err(|_| anyhow::anyhow!("Listing abandoned"))?;
+            None
         } else if self.shared.is_some() {
             let (items, links) = self.drive.list_with_shortcuts(relative)?;
-            (items, Some(links))
+            Some((items, Some(links)))
         } else {
-            (self.drive.list(relative)?, None)
+            Some((self.drive.list(relative)?, None))
         };
         ensure!(!stop.load(Ordering::Acquire), "Stopping");
         let names = self.namespace.read();
@@ -278,9 +282,22 @@ impl Actions {
             .try_lock_for(Duration::from_millis(50))
             .context("Listing busy")?;
         ensure!(
-            node.invalidations.load(Ordering::Relaxed) == generation
-                && cached.as_ref().and_then(|p| p.0) == stamp
-                && self.cache.snapshot(dir)? == previous,
+            node.invalidations.load(Ordering::Relaxed) == generation,
+            "Folder changed"
+        );
+        let (listing, links) = if let Fetch::Prefetch(_, _, queue) = source {
+            // A lookup that joined the flight may have populated the root
+            // without a readdir. Expand from its current listing.
+            if let Some((_, items)) = cached.as_ref() {
+                return Ok(items.clone());
+            }
+            let (items, links) = queue.join(&node).context("Listing unavailable")?;
+            (items, self.shared.is_some().then_some(links))
+        } else {
+            fetched.context("Listing unavailable")?
+        };
+        ensure!(
+            cached.as_ref().and_then(|p| p.0) == stamp && self.cache.snapshot(dir)? == previous,
             "Listing changed"
         );
         let mut changed = cached.as_ref().is_none_or(|p| p.1 != listing);

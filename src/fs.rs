@@ -370,7 +370,11 @@ impl Mount {
                 // An unchanged poll only advances the cursor. Waiting for a
                 // write lock behind a paged listing would stall other readers.
                 let guard = batch.may_invalidate().then(|| namespace.write());
+                let reset = batch.resets_listings(root);
                 let dirty = cache.apply_delta(root, batch)?;
+                if reset {
+                    queue.reset_flight();
+                }
                 pins.schedule(&dirty);
                 if dirty.is_empty() {
                     return Ok(());

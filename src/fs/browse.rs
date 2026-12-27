@@ -50,7 +50,7 @@ struct State {
 type Page = (Listing, Shortcuts);
 
 struct Flight {
-    ino: fuser::INodeNo,
+    node: Arc<Node>,
     generation: u64,
     receiver: mpsc::Receiver<Page>,
 }
@@ -121,26 +121,30 @@ impl Queue {
 
     // Register under the listing lock. Hand off before reacquiring any
     // filesystem lock: a cold reader may already hold both locks.
-    pub(super) fn begin(&self, node: &Node, generation: u64) -> mpsc::Sender<Page> {
+    pub(super) fn begin(&self, node: &Arc<Node>, generation: u64) -> mpsc::Sender<Page> {
         let (sender, receiver) = mpsc::channel();
         *self.flight.lock() = Some(Flight {
-            ino: node.ino,
+            node: node.clone(),
             generation,
             receiver,
         });
         sender
     }
 
-    pub(super) fn join(&self, node: &Node) -> Option<Page> {
+    pub(super) fn join(&self, node: &Arc<Node>) -> Option<Page> {
         let flight = self.flight.lock().take_if(|f| {
-            f.ino == node.ino && f.generation == node.invalidations.load(Ordering::Relaxed)
+            Arc::ptr_eq(&f.node, node) && f.generation == node.invalidations.load(Ordering::Relaxed)
         })?;
         flight.receiver.recv().ok()
     }
 
-    pub(super) fn finish(&self, sender: mpsc::Sender<Page>, page: &Page) {
-        if self.flight.lock().take().is_none() {
-            let _ = sender.send(page.clone());
+    // Called under the namespace write lock. A cold request has no SQLite
+    // row to expire yet. Readers taking a flight hold a namespace read lock.
+    pub(super) fn reset_flight(&self) {
+        let flight = self.flight.lock().take();
+        if let Some(flight) = flight {
+            flight.node.invalidations.fetch_add(1, Ordering::Relaxed);
+            self.enqueue(&flight.node, Priority::Warm);
         }
     }
 
@@ -276,6 +280,7 @@ impl Refresh {
                         Fetch::Background(&job.node, job.generation)
                     };
                     let result = actions.fetch(&job.node.path, job.queued, &jobs.stop, source);
+                    jobs.flight.lock().take();
                     if speculative
                         && job.node.path == root
                         && let Ok(items) = &result
@@ -394,6 +399,22 @@ mod tests {
     }
 
     #[test]
+    fn renamed_nodes_and_baseline_resets_reject_completed_flights() {
+        let mut index = Index::default();
+        let queue = Queue::default();
+        let old = index.register("/old".into());
+        let sender = queue.begin(&old, 0);
+        sender.send(Page::default()).unwrap();
+        index.relocate("/old", Some("/new"));
+        let new = index.register("/new".into());
+        assert_eq!(old.ino, new.ino);
+        assert!(queue.join(&new).is_none());
+        queue.reset_flight();
+        assert!(queue.join(&old).is_none());
+        assert!(!queue.allow_page(&old, 0));
+    }
+
+    #[test]
     fn foreground_can_take_over_a_matching_flight() {
         let mut index = Index::default();
         let queue = Queue::default();
@@ -409,9 +430,12 @@ mod tests {
                 assert!(Instant::now() < deadline);
                 thread::yield_now();
             }
-            queue.finish(sender, &Page::default());
+            sender.send(Page::default()).unwrap();
             assert!(reader.join().unwrap().is_some());
         });
+        let sender = queue.begin(&node, 0);
+        sender.send(Page::default()).unwrap();
+        assert!(queue.join(&node).is_some());
         let _sender = queue.begin(&node, 0);
         node.invalidations.fetch_add(1, Ordering::Relaxed);
         assert!(queue.join(&node).is_none());
