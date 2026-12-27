@@ -754,6 +754,11 @@ impl Mount {
                 ));
             } else {
                 let relative = self.cache.relative(&dir.path)?;
+                let _probe = self.refresh.as_ref().filter(|_| !browse).map(|r| {
+                    let guard = r.queue.foreground();
+                    r.queue.supersede(dir);
+                    guard
+                });
                 let fetch = || -> Result<_> {
                     if browse
                         && let Some(refresh) = &self.refresh
@@ -762,7 +767,11 @@ impl Mount {
                         let (items, links) = result?;
                         return Ok((items, self.shared.is_some().then_some(links)));
                     }
-                    let _foreground = self.refresh.as_ref().map(|r| r.queue.foreground());
+                    let _foreground = self
+                        .refresh
+                        .as_ref()
+                        .filter(|_| browse)
+                        .map(|r| r.queue.foreground());
                     if self.shared.is_some() {
                         let (items, links) = self.drive.list_with_shortcuts(relative)?;
                         Ok((items, Some(links)))

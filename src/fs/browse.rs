@@ -325,8 +325,11 @@ impl Refresh {
                     }
                     let mut state = jobs.state.lock();
                     state.active = None;
+                    // Give the first foreground lookup time to request an
+                    // expired root refresh before starting cold siblings.
                     if speculative
-                        && (state.attempted
+                        && (job.node.path == root
+                            || state.attempted
                             || result
                                 .as_ref()
                                 .is_err_and(|e| e.is::<super::actions::ListingBusy>()))
@@ -457,25 +460,30 @@ mod tests {
 
     #[test]
     fn explicit_probe_retires_an_older_speculative_response() -> Result<()> {
-        let tmp = tempfile::tempdir()?;
-        let remote = tmp.path().join("remote");
-        std::fs::create_dir(&remote)?;
-        let mut mount = Mount::new(
-            Box::new(Local(remote.clone())),
-            Cache::open(&tmp.path().join("cache"), 0)?,
-            true,
-            Duration::from_secs(60),
-        )?;
-        mount.refresh = Some(Refresh::start(&mount)?);
-        let node = mount.index.lock().nodes[0].clone();
-        let queue = &mount.refresh.as_ref().unwrap().queue;
-        let sender = queue.begin(&node, 0);
-        std::fs::write(remote.join("new"), b"")?;
-        let listing =
-            Actions::new(&mount).fetch("/", Instant::now(), &false.into(), Fetch::Desktop)?;
-        assert!(listing.contains_key("new"));
-        assert!(!queue.allow_page(&node, 0));
-        assert!(sender.send(Ok(Page::default())).is_err());
+        for desktop in [true, false] {
+            let tmp = tempfile::tempdir()?;
+            let remote = tmp.path().join("remote");
+            std::fs::create_dir(&remote)?;
+            let mut mount = Mount::new(
+                Box::new(Local(remote.clone())),
+                Cache::open(&tmp.path().join("cache"), 0)?,
+                true,
+                Duration::from_secs(60),
+            )?;
+            mount.refresh = Some(Refresh::start(&mount)?);
+            let node = mount.index.lock().nodes[0].clone();
+            let queue = &mount.refresh.as_ref().unwrap().queue;
+            let sender = queue.begin(&node, 0);
+            std::fs::write(remote.join("new"), b"")?;
+            let listing = if desktop {
+                Actions::new(&mount).fetch("/", Instant::now(), &false.into(), Fetch::Desktop)?
+            } else {
+                mount.with_listing(&node, false, Clone::clone)?
+            };
+            assert!(listing.contains_key("new"));
+            assert!(!queue.allow_page(&node, 0));
+            assert!(sender.send(Ok(Page::default())).is_err());
+        }
         Ok(())
     }
 
