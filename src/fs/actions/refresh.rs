@@ -239,6 +239,10 @@ impl Actions {
                 Some(listing) => listing,
                 None => match self.list(&dir, start, stop) {
                     Ok(listing) => listing,
+                    Err(e) if super::pin::allocation_failed(&e) => {
+                        self.cache.deferred_space.lock().insert(dir);
+                        return Err(e);
+                    }
                     Err(e) => {
                         if e.is::<RetryAfter>() || e.is::<reqwest::Error>() {
                             return Err(e);
@@ -456,6 +460,49 @@ mod tests {
         // Delta can invalidate memory even when the persisted version is current.
         *mount.index.lock().paths["/tree"].listing.lock() = None;
         actions.pin_file("/tree/b", &drive.list("/tree")?["b"], &stop, false)?;
+        Ok(())
+    }
+
+    #[test]
+    fn disk_full_storing_listing_stops_refresh_until_retry() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let drive = Local(tmp.path().join("remote"));
+        fs::create_dir_all(drive.0.join("a"))?;
+        fs::create_dir(drive.0.join("b"))?;
+        let cache = Cache::open(&tmp.path().join("state"), 0)?;
+        cache.pin(&drive, "/")?;
+        fs::write(drive.0.join("a/new"), "first")?;
+        fs::write(drive.0.join("b/new"), "second")?;
+        let second = drive.list("/b")?;
+        cache.store_directory("/b", &second)?;
+        let mount = Mount::new(Box::new(drive), cache, false, BATCH)?;
+        let actions = Actions::new(&mount);
+        let cache = &mount.cache;
+        // Force a real SQLITE_FULL in the listing transaction only.
+        cache.db.lock().execute_batch(
+            "UPDATE directories SET checked=-1 WHERE path='/a';
+             CREATE TABLE pressure_test(data BLOB);
+             CREATE TEMP TRIGGER fill_on_listing BEFORE INSERT ON directories
+             WHEN new.path='/a' BEGIN INSERT INTO pressure_test VALUES(zeroblob(1048576)); END;
+             PRAGMA max_page_count=1;",
+        )?;
+        let mut work = changed("/a");
+        work.dirs.insert("/b".into());
+        let stop = AtomicBool::new(false);
+        let err = actions
+            .refresh(&work, &stop)
+            .err()
+            .expect("refresh must stop");
+        assert!(Cache::allocation_failed(&err));
+        assert!(cache.space_report()?.contains("Local space: deferred"));
+        assert!(!cache.current_copy("/b/new", &second["new"])?);
+        cache
+            .db
+            .lock()
+            .execute_batch("PRAGMA max_page_count=100000; DROP TRIGGER fill_on_listing;")?;
+        assert!(actions.refresh(&work, &stop)?.dirs.is_empty());
+        assert!(cache.current_copy("/b/new", &second["new"])?);
+        assert!(!cache.space_report()?.contains("Local space: deferred"));
         Ok(())
     }
 
