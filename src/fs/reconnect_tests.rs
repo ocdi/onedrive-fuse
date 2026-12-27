@@ -132,33 +132,44 @@ fn legacy_unbound_creation_waits_for_manual_sync() -> Result<()> {
 
 #[test]
 fn zero_ttl_parent_refresh_detaches_replaced_subtree_before_reconnect() -> Result<()> {
-    let tmp = tempfile::tempdir()?;
-    let root = tmp.path().join("remote");
-    fs::create_dir_all(root.join("folder/child"))?;
-    fs::write(root.join("folder/child/file"), b"old")?;
-    let mount = Mount::new(
-        Box::new(Local(root.clone())),
-        Cache::open(&tmp.path().join("state"), 0)?,
-        true,
-        Duration::ZERO,
-    )?
-    .with_write_back()?;
-    for path in ["/folder", "/folder/child", "/folder/child/file"] {
-        let node = mount.index.lock().register(path.into());
-        mount.lookup_item(&node)?.unwrap();
-    }
-    fs::rename(root.join("folder"), root.join("old"))?;
-    fs::create_dir(root.join("folder"))?;
-    let node = mount.index.lock().register("/folder".into());
-    mount.lookup_item(&node)?.unwrap();
-    mount
-        .uploads
-        .as_ref()
-        .unwrap()
-        .reconnect("/test", Duration::from_secs(120));
-    for path in ["/folder/child", "/folder/child/file"] {
-        let node = mount.index.lock().register(path.into());
-        assert!(mount.item(&node, true).is_err());
+    for desktop in [false, true] {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().join("remote");
+        fs::create_dir_all(root.join("folder/child"))?;
+        fs::write(root.join("folder/child/file"), b"old")?;
+        let mount = Mount::new(
+            Box::new(Local(root.clone())),
+            Cache::open(&tmp.path().join("state"), 0)?,
+            true,
+            Duration::ZERO,
+        )?
+        .with_write_back()?;
+        for path in ["/folder", "/folder/child", "/folder/child/file"] {
+            let node = mount.index.lock().register(path.into());
+            mount.lookup_item(&node)?.unwrap();
+        }
+        fs::rename(root.join("folder"), root.join("old"))?;
+        fs::create_dir(root.join("folder"))?;
+        let node = mount.index.lock().register("/folder".into());
+        if desktop {
+            actions::Actions::new(&mount).fetch(
+                "/",
+                Instant::now(),
+                &Default::default(),
+                actions::Fetch::Desktop,
+            )?;
+        } else {
+            mount.lookup_item(&node)?.unwrap();
+        }
+        mount
+            .uploads
+            .as_ref()
+            .unwrap()
+            .reconnect("/test", Duration::from_secs(120));
+        for path in ["/folder/child", "/folder/child/file"] {
+            let node = mount.index.lock().register(path.into());
+            assert!(mount.item(&node, true).is_err());
+        }
     }
     Ok(())
 }
@@ -218,6 +229,7 @@ fn foreground_throttle_pauses_workers_but_allows_atomic_replacement() -> Result<
     fs::create_dir(&root)?;
     fs::write(root.join("file"), b"original")?;
     fs::write(root.join("target"), b"existing")?;
+    fs::write(root.join("ranged"), b"uncached")?;
     let (probe, _started) = mpsc::channel();
     let (_resume, go) = mpsc::channel();
     let attempts = Arc::new(AtomicU64::default());
@@ -240,6 +252,8 @@ fn foreground_throttle_pauses_workers_but_allows_atomic_replacement() -> Result<
     let temp = mount.index.lock().register("/temp".into());
     let version = mount.lookup_item(&target)?.unwrap().version;
     let item = mount.lookup_item(&node)?;
+    let ranged = mount.index.lock().register("/ranged".into());
+    let reader = mount.begin(&ranged, OpenFlags(libc::O_RDONLY), false)?;
     let _names = mount.namespace.write();
     for (path, original) in [("/file", item.as_ref()), ("/temp", None)] {
         let file = mount
@@ -257,6 +271,16 @@ fn foreground_throttle_pauses_workers_but_allows_atomic_replacement() -> Result<
             .is::<UploadDeferred>()
     );
     assert_eq!(uploads.pause_delay(), Some(delay));
+    assert_eq!(
+        mount
+            .try_local_move(&temp, &ranged, RenameFlags::empty())
+            .unwrap_err()
+            .downcast_ref::<io::Error>()
+            .and_then(io::Error::raw_os_error),
+        Some(libc::ENETDOWN)
+    );
+    assert!(mount.cache.queued("/temp")?.is_some());
+    mount.finish(&ranged, reader, true)?;
     *mount.parent(&target).listing.lock() = None;
     assert!(mount.try_local_move(&temp, &target, RenameFlags::empty())?);
     assert_eq!(mount.cache.queued("/target")?.unwrap().version, version);

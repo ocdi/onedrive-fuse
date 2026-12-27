@@ -1283,9 +1283,16 @@ impl Mount {
             if !removing {
                 return Ok(Some(item.clone()));
             }
-            let file = self
-                .cache
-                .acquire(&*self.drive, &n.path, Some(item), false, true)?;
+            // Preserve the old reader without downloading under the
+            // exclusive namespace lock during a reconnect.
+            let file = if self.uploads.as_ref().is_some_and(|u| u.reconnecting()) {
+                self.cache
+                    .cached(&n.path, Some(item), true)?
+                    .ok_or_else(|| error(libc::ENETDOWN))?
+            } else {
+                self.cache
+                    .acquire(&*self.drive, &n.path, Some(item), false, true)?
+            };
             live.contents = Contents::Complete(file.into());
         }
         let Contents::Complete(file) = &live.contents else {
