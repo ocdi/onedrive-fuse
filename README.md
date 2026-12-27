@@ -40,21 +40,20 @@ and choose **Quit tray** before reopening OneDrive Activity.
 
 ## Quick setup
 
-1. Use the built-in OneDrive Fuse application or [choose a custom Microsoft
-   registration](docs/setup.md#register-a-microsoft-application) if your organization
-   requires one. Review the [privacy policy](https://onedrive-fuse.ocdi.au/privacy) before signing in.
-2. As your regular user, open [**OneDrive Activity → Add profile**](gui/README.md#set-up-a-profile).
-   The wizard opens Microsoft sign-in in your browser and lets you choose a
-   library, folders, permissions, offline downloads and login startup.
-   For terminal setup, run `onedrive-fuse setup`. Choose an empty local
-   folder such as `~/OneDriveMount` and start with `read-only`.
-3. To mount at login, choose remembered sign-in and install the user
-   service. For a foreground mount after terminal setup, skip the service
-   and run `onedrive-fuse mount`. Complete Microsoft sign-in in your browser
-   when prompted.
-4. Open the chosen folder in your file manager. When finished, close files
-   and tabs, then press Ctrl+C in the foreground terminal or run
-   `onedrive-fuse service stop` for a service.
+1. Open [**OneDrive Activity → Add profile**](gui/README.md#set-up-a-profile).
+   Check the empty mount folder and start with **Read only**. Choose whether
+   to remember sign-in and mount at login.
+2. For a subfolder, offline downloads, shared shortcuts or custom registration,
+   expand **Advanced settings**. Otherwise keep the defaults for on-demand
+   access to the whole drive.
+3. Review the [privacy policy](https://onedrive-fuse.ocdi.au/privacy), choose
+   **Sign in with Microsoft** and finish in your browser. Review your choices,
+   select **Finish**, then **Open folder**.
+
+For the terminal, run `onedrive-fuse setup` or `onedrive-fuse setup --advanced`.
+If you skip login startup, run `onedrive-fuse mount` and follow the device-code
+instructions. Close files and tabs before pressing Ctrl+C to unmount or
+running `onedrive-fuse service stop` for a service.
 
 Terminal setup uses the default profile. For a named profile, include its
 name on every command, for example `onedrive-fuse --profile work status`.

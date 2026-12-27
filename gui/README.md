@@ -45,8 +45,8 @@ Leave the application ID blank for automatic detection. The wizard checks
 If neither is available, it reuses an ID only when the named profiles
 with valid IDs agree. Otherwise it uses the built-in OneDrive Fuse
 registration. No sign-in, tenant or file permissions are copied
-from other profiles. Override the ID for a single profile under **Sign-in
-options**, for example when a work account requires a different registration.
+from other profiles. Override the ID for a new profile under **Advanced
+settings**, for example when a work account requires a different registration.
 
 The desktop saves explicit preferences to `~/.config/onedrive-fuse/gui.toml`
 (or `$XDG_CONFIG_HOME/onedrive-fuse/gui.toml`). The detected ID stays in
@@ -58,38 +58,53 @@ Choose **Add profile** in the menu or the Activity window. Both binaries
 must be from the same build. The wizard runs entirely on the desktop and
 uses your default web browser for Microsoft sign-in.
 
-1. Give the profile a unique name. Choose OneDrive Personal, OneDrive for
+1. Choose OneDrive Personal, OneDrive for
    Business or SharePoint Online. For SharePoint, enter the **site** URL,
    for example `https://contoso.sharepoint.com/sites/Design`. Check the
    [SharePoint permissions](../docs/setup.md#sharepoint-online) for site discovery.
-2. Choose file access. To override the suggested registration, enter a public
+2. Check the suggested folder is empty and outside other sync folders.
+   Choose file access, whether to remember sign-in and whether to mount at
+   login. Read-only is the default. The wizard suggests a unique profile
+   name and a folder for each account.
+3. Choose **Sign in with Microsoft**. New profiles using the built-in
+   registration open your system browser. Return to Activity, review the
+   profile and choose **Finish**, then **Open folder**.
+
+### Advanced settings
+
+Expand **Advanced settings** before signing in to change the profile name,
+use a device code, enable shared folders or choose extra steps after sign-in.
+
+- To override the suggested registration, enter a public
    [Application (client) ID](../docs/setup.md#register-a-microsoft-application)
-   under **Sign-in options**. The app registration must allow public client
-   flows. Never enter a password or client secret here. **Sign-in options**
-   lets you set a specific Microsoft tenant. Access defaults to read-only
-   and determines which permissions the browser will ask for.
-   Select **Enable shared folder shortcuts** before signing in to
+   and, if needed, a specific Microsoft tenant. The app registration must
+   allow public client flows. Never enter a password or client secret here.
+- Select **Enable shared folder shortcuts** before signing in to
    [browse or edit shared folders](../docs/sharing.md). Writable access
    requests `Files.ReadWrite.All`. Saves in shared folders wait for Microsoft.
-3. To skip copying a code, choose **Sign-in options → Sign in with browser instead of a device code**.
-   Custom registrations need a [localhost redirect](../docs/setup.md#optional-browser-sign-in).
-   This starts a fresh sign-in for this session. Select **Sign in** when
-   adding a profile or **Continue** when configuring one.
-   With the default device-code method, enter the short code on the Microsoft
+- Clear **Sign in with browser instead of a device code** to use a device code.
+   Custom registrations need a [localhost redirect](../docs/setup.md#optional-browser-sign-in)
+   for browser sign-in. With a device code, enter the short code on the Microsoft
    page the wizard opens. If the browser shows a [redirect error](../docs/diagnostics.md#microsoft-sign-in-errors)
    for a personal account, check the **www.microsoft.com/link** option.
    The wizard continues automatically after sign-in.
    Choose a document library if prompted. An existing profile can reuse its
    saved sign-in. To replace an expired sign-in, select **Sign in again**
    under **Sign-in options**.
-4. Browse the remote folders or enter a path such as `/Documents`. Keep `/`
-   to mount the entire drive or library. Choose an empty local folder.
-5. Set the cache limit and startup options, review your choices and select
+- Select **Choose folders, offline downloads and cache settings** for more
+   steps after sign-in. SharePoint always includes these steps. Browse the
+   remote folders or enter a path such as `/Documents`. Keep `/` to mount
+   the entire drive or library.
+- Set the cache limit and mount options, review your choices and select
    **Finish**. **Download the selected folder for offline use** recursively
    pins its current contents, which can exceed the cache limit. Leave it
    unchecked to fetch files on demand. Existing pins are preserved. Choose
    **Continue in background** during an offline download to close the wizard.
    If you selected **Mount now**, the mount starts when the download finishes.
+
+Use **Back** during sign-in to retry without losing your choices. If consent
+is blocked, ask your administrator to approve the application. If the
+keyring is unavailable, unlock it or clear **Remember sign-in**.
 
 For writable profiles, **Storage and startup** also offers
 [Skip Trash in GNOME Files](../docs/filesystem.md#skip-gnome-trash).

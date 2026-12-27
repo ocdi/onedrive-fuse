@@ -89,7 +89,10 @@ pub enum Reply {
     Progress {
         message: String,
     },
-    Done,
+    Done {
+        /// Validated, canonical destination when a mount was requested.
+        mountpoint: Option<PathBuf>,
+    },
     Error {
         message: String,
     },

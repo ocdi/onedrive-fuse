@@ -179,7 +179,14 @@ impl Settings {
             .unwrap_or_else(|| crate::setup_protocol::DEFAULT_CLIENT_ID.into())
     }
 
-    pub fn setup(&mut self, path: &Path, profile: Option<&str>, site: Option<&str>) -> Result<()> {
+    /// Save the chosen profile and return whether to install its login service.
+    pub fn setup(
+        &mut self,
+        path: &Path,
+        profile: Option<&str>,
+        site: Option<&str>,
+        advanced: bool,
+    ) -> Result<bool> {
         ensure!(
             self.local.is_none(),
             "Edit a local test profile directly: {}",
@@ -191,21 +198,32 @@ impl Settings {
             "{provider} setup: {}\nPress Enter to keep each default.",
             path.display()
         );
-        if path.try_exists()? {
+        let existing = path.try_exists()?;
+        if existing {
             ensure!(
                 confirm("Update this profile (rewrites the TOML file)", false)?,
                 "Setup cancelled"
             );
         }
-        self.client_id = Some(ask("Application (client) ID", &self.setup_client_id())?);
-        self.tenant = ask(
-            if library {
-                "Work or school tenant (organizations or directory ID)"
-            } else {
-                "Tenant (common supports both personal and work accounts)"
-            },
-            &self.tenant,
-        )?;
+        println!("Privacy: https://onedrive-fuse.ocdi.au/privacy");
+        let id = self.setup_client_id();
+        let advanced = advanced || existing || library;
+        if advanced {
+            self.client_id = Some(ask("Application (client) ID", &id)?);
+            self.tenant = ask(
+                if library {
+                    "Work or school tenant (organizations or directory ID)"
+                } else {
+                    "Tenant (common supports both personal and work accounts)"
+                },
+                &self.tenant,
+            )?;
+        } else {
+            self.client_id = Some(id);
+            println!(
+                "Mounting your whole OneDrive on demand. Use setup --advanced for a subfolder, custom sign-in or cache settings."
+            );
+        }
         let target = match site {
             Some(url) => Target::Site {
                 url,
@@ -217,27 +235,33 @@ impl Settings {
                 .map_or(Target::OneDrive, Target::Library),
         };
         target.validate(&self.tenant)?;
-        self.folder = ask(
-            if library {
-                "Folder within the document library"
-            } else {
-                "OneDrive folder"
-            },
-            &self.folder,
-        )?;
+        if advanced {
+            self.folder = ask(
+                if library {
+                    "Folder within the document library"
+                } else {
+                    "OneDrive folder"
+                },
+                &self.folder,
+            )?;
+        }
         validate_settings(
             self.client_id.as_deref().unwrap(),
             &self.tenant,
             &self.folder,
         )?;
-        let default = self
-            .mountpoint
-            .as_deref()
-            .unwrap_or(Path::new("~/OneDriveMount"));
+        let suggested = match profile {
+            Some(name) => PathBuf::from(format!("~/OneDrive - {name}")),
+            None => PathBuf::from("~/OneDriveMount"),
+        };
+        let default = self.mountpoint.as_deref().unwrap_or(&suggested);
         let mount = expand(Path::new(&ask(
             "Local mount directory",
             &default.to_string_lossy(),
         )?))?;
+        println!(
+            "Read-only lets you browse and download. Writable access also allows cloud edits and deletions."
+        );
         self.mode = match ask(
             "Access: read-only, write, or write-back (background uploads)",
             match self.mode {
@@ -255,38 +279,45 @@ impl Settings {
         };
         self.remember = confirm(
             "Remember sign-in in the desktop keyring",
-            !path.exists() || self.remember,
+            !existing || self.remember,
         )?;
-        let default = self
-            .cache_free_percent
-            .map_or_else(|| self.cache_mib.to_string(), |p| format!("{p}%"));
-        let answer = ask(
-            "Local space to keep free (e.g. 10%) or fixed clean cache limit in MiB",
-            &default,
-        )?;
-        self.cache_free_percent = if let Some(percent) = answer.strip_suffix('%') {
-            let p: u8 = percent.trim().parse().context("Expected 1–99%")?;
-            ensure!((1..=99).contains(&p), "Expected 1–99%");
-            Some(p)
-        } else {
-            self.cache_mib = answer
-                .parse()
-                .context("Expected a percentage or nonnegative cache size")?;
-            None
-        };
-        let log = ask(
-            "Log file (or - to disable)",
-            &self
-                .log_file
-                .as_deref()
-                .unwrap_or(Path::new("-"))
-                .to_string_lossy(),
-        )?;
-        self.log_file = if log == "-" {
-            None
-        } else {
-            Some(expand(Path::new(&log))?)
-        };
+        if advanced {
+            let default = self
+                .cache_free_percent
+                .map_or_else(|| self.cache_mib.to_string(), |p| format!("{p}%"));
+            let answer = ask(
+                "Local space to keep free (e.g. 10%) or fixed clean cache limit in MiB",
+                &default,
+            )?;
+            self.cache_free_percent = if let Some(percent) = answer.strip_suffix('%') {
+                let p: u8 = percent.trim().parse().context("Expected 1–99%")?;
+                ensure!((1..=99).contains(&p), "Expected 1–99%");
+                Some(p)
+            } else {
+                self.cache_mib = answer
+                    .parse()
+                    .context("Expected a percentage or nonnegative cache size")?;
+                None
+            };
+            let log = ask(
+                "Log file (or - to disable)",
+                &self
+                    .log_file
+                    .as_deref()
+                    .unwrap_or(Path::new("-"))
+                    .to_string_lossy(),
+            )?;
+            self.log_file = if log == "-" {
+                None
+            } else {
+                Some(expand(Path::new(&log))?)
+            };
+        }
+        let install = self.remember
+            && confirm(
+                "Install a systemd user service to mount now and at login",
+                false,
+            )?;
         if !mount.try_exists()? {
             fs::DirBuilder::new()
                 .recursive(true)
@@ -294,8 +325,10 @@ impl Settings {
                 .create(&mount)?;
         }
         ensure!(mount.is_dir(), "The mountpoint must be a directory");
-        if site.is_some() {
+        if !existing || site.is_some() {
             super::mountpoint::check_empty(&mount.canonicalize()?)?;
+        }
+        if site.is_some() {
             let state = super::state_path(self.state.clone(), profile)?;
             let cache = Cache::open(&state, u64::from(self.cache_mib) * 1024 * 1024)?;
             let state = state.canonicalize()?;
@@ -313,9 +346,9 @@ impl Settings {
             self.drive_id = Some(graph.drive_id().to_owned());
         }
         self.mountpoint = Some(mount);
-        self.save(path, false)?;
+        self.save(path, !existing)?;
         println!("Saved {}", path.display());
-        Ok(())
+        Ok(install)
     }
 }
 

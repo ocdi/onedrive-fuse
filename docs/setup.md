@@ -56,8 +56,8 @@ global Microsoft Graph endpoint and signs in independently of
 
 ## Optional browser sign-in
 
-To skip copying a device code in OneDrive Activity, follow step 3. If you
-manage a custom registration, first configure its redirect URI:
+New desktop profiles using the built-in registration default to browser
+sign-in. To use it with a custom registration, configure its redirect URI:
 
 1. Open **Authentication → Add a platform → Mobile and desktop applications**.
    If that platform is already present, edit its redirect URIs.
@@ -65,9 +65,10 @@ manage a custom registration, first configure its redirect URI:
    The predefined `nativeclient` and LiveSDK addresses serve other clients.
    [Microsoft's desktop guidance](https://learn.microsoft.com/en-us/entra/identity-platform/scenario-desktop-app-configuration#add-a-platform-redirect-uri)
    specifies `http://localhost` for the system browser.
-3. In **Add profile** or **Configure profile**, expand **Sign-in options**,
+3. In **Add profile**, expand **Advanced settings** (for **Configure profile**,
+   use **Sign-in options**),
    check **Sign in with browser instead of a device code**, then select
-   **Sign in** (**Continue** for an existing profile). Choose the account
+   **Sign in with Microsoft** (**Continue** for an existing profile). Choose the account
    on this computer and return to Activity to finish. For an existing
    profile, choose its original account.
 
@@ -77,15 +78,15 @@ and listens only on the local computer, on a free port. The listener closes
 after the callback, on **Back** or **Cancel**, or after five minutes.
 Avoid sharing either browser address. If your browser runs on another
 machine or the registration lacks the callback, leave the option unchecked
-to use the default device-code flow. CLI and service startup are unchanged.
+to use a device code. Terminal sign-in uses device codes.
 
 ## Set up a OneDrive profile
 
-In **OneDrive Activity → Add profile**, leave **Sign-in options** unchanged
+In **OneDrive Activity → Add profile**, leave **Advanced settings** unchanged
 to accept the suggested ID. The [desktop wizard](../gui/README.md#set-up-a-profile)
 can reuse the ID from your default profile. Set a different default in
 [General settings](../gui/README.md#general-settings) or override it for
-one account in **Sign-in options**. Each account signs in separately.
+one account in **Advanced settings**. Each account signs in separately.
 
 For terminal setup, run:
 
@@ -93,9 +94,13 @@ For terminal setup, run:
 onedrive-fuse setup
 ```
 
-The terminal prompts for these choices. Press Enter to accept a default.
+Fresh OneDrive setup mounts the whole drive on demand. Press Enter to
+accept a default. Use `onedrive-fuse setup --advanced` to choose a remote
+folder, registration, cache policy or log file. Existing profiles and
+SharePoint always use the detailed prompts.
 
-- **Client ID and tenant:** press Enter to keep the suggested ID. `common` accepts
+- **Client ID and tenant (advanced):** press Enter to keep the suggested ID
+  or supply `setup --client-id ID --tenant TENANT`. `common` accepts
   both account types with a compatible registration. Use `consumers` for
   personal accounts, `organizations` for work or school, or your directory
   ID for a single-tenant app.

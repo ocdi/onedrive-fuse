@@ -34,6 +34,7 @@ enum Action {
     Refresh,
     Conflicts(Option<String>),
     Open(PathBuf),
+    OpenAfterStartup(PathBuf),
     ViewOnline(Option<String>),
     Add,
     Preferences,

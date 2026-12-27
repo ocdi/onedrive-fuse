@@ -339,7 +339,9 @@ fn session(profile: Option<&str>, create: bool, override_state: Option<PathBuf>)
             fs = fs.with_write_back()?;
         }
         return serve(fs, &mount, &state, write, || {
-            let _ = reply(Reply::Done);
+            let _ = reply(Reply::Done {
+                mountpoint: Some(mount.clone()),
+            });
         })
         .context(if save {
             "Profile saved, but the mount failed"
@@ -347,7 +349,9 @@ fn session(profile: Option<&str>, create: bool, override_state: Option<PathBuf>)
             "Could not mount this profile"
         });
     }
-    reply(Reply::Done)
+    reply(Reply::Done {
+        mountpoint: options.mount.then_some(mount),
+    })
 }
 
 pub fn run(profile: Option<&str>, create: bool, state: Option<PathBuf>) -> Result<()> {

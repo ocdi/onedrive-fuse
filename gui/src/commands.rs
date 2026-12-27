@@ -77,7 +77,7 @@ impl Session {
                 let Some(event) = line.ok().and_then(|s| serde_json::from_str(&s).ok()) else {
                     break;
                 };
-                let done = matches!(event, Reply::Done | Reply::Error { .. });
+                let done = matches!(event, Reply::Done { .. } | Reply::Error { .. });
                 notify(id, event);
                 if done {
                     return;
@@ -123,6 +123,19 @@ impl Drop for Session {
 
 pub fn run(action: Action) -> Result<()> {
     match action {
+        Action::OpenAfterStartup(path) => {
+            // Type=exec returns before the service finishes sign-in and mounts.
+            // This runs on the command worker, never on the GTK thread.
+            for _ in 0..40 {
+                if profiles::mounted_folders().contains(&path) {
+                    return run(Action::Open(path));
+                }
+                thread::sleep(std::time::Duration::from_millis(250));
+            }
+            bail!(
+                "The profile is saved but the folder is not mounted yet. Check OneDrive Activity."
+            )
+        }
         Action::Open(path) => {
             ensure!(
                 profiles::mounted_folders().contains(&path),
