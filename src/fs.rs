@@ -928,6 +928,9 @@ impl Mount {
             && self.cache.deleting(&n.path)?;
         if recreate {
             self.writable()?;
+            // Reject an already claimed delete before reserving disk space.
+            // recreate_lock checks again in the transaction for claim races.
+            ensure!(self.cache.delete_ready(&n.path)?, error(libc::EBUSY));
             if let Some(shared) = &self.shared {
                 shared.guard_mutation(self.cache.relative(&n.path)?, false)?;
             }

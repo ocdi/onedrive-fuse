@@ -331,6 +331,10 @@ fn calc_lock_recreation_syncs_then_releases_with_workers_running() -> Result<()>
         );
         std::thread::sleep(Duration::from_millis(30));
     }
+    // Save again and close before the next upload. Only the original
+    // replacement should have reached the remote.
+    fs::remove_file(&lock)?;
+    File::create_new(&lock)?.write_all(b"short lived")?;
     fs::remove_file(&lock)?;
     let start = Instant::now();
     while remote.try_exists()? {
@@ -340,6 +344,12 @@ fn calc_lock_recreation_syncs_then_releases_with_workers_running() -> Result<()>
         );
         std::thread::sleep(Duration::from_millis(30));
     }
+    assert_eq!(
+        fs::read_to_string(root.join("events.log"))?
+            .matches("upload committed")
+            .count(),
+        1
+    );
     Ok(())
 }
 

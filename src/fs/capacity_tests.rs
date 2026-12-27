@@ -2,6 +2,36 @@ use super::*;
 use crate::drive::Local;
 
 #[test]
+fn claimed_lock_delete_stays_busy_even_when_disk_is_full() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let drive = Local(tmp.path().join("remote"));
+    std::fs::create_dir(&drive.0)?;
+    let name = ".~lock.sheet.xlsx#";
+    std::fs::write(drive.0.join(name), b"original")?;
+    let path = format!("/{name}");
+    let items = drive.list("/")?;
+    let cache = Cache::open(&tmp.path().join("state"), 0)?;
+    cache.bind(&drive)?;
+    let mount =
+        Mount::new(Box::new(drive), cache, true, Duration::from_secs(60))?.with_write_back()?;
+    mount
+        .cache
+        .queue_delete(&path, false, items[name].version.as_ref().unwrap())?;
+    assert!(mount.cache.claim_delete(&path)?.is_some());
+    mount.cache.simulate_space(2000 << 20, 0);
+    let node = mount.index.lock().register(path);
+    assert_eq!(
+        errno(
+            mount
+                .begin(&node, OpenFlags(libc::O_RDWR), true)
+                .unwrap_err()
+        ),
+        Errno::EBUSY
+    );
+    Ok(())
+}
+
+#[test]
 fn offline_write_miss_preserves_other_readable_copies() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let drive = Local(tmp.path().join("remote"));
