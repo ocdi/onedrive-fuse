@@ -40,8 +40,9 @@ Work and school accounts may also be subject to your organization's policies.
 - **Profiles** store settings such as the application ID, tenant, folder,
   mount location and access mode.
 - **Credentials:** Access tokens stay in memory. If you choose to remember
-  sign-in, the client saves refresh tokens in Linux Secret Service, such as
-  GNOME Keyring. Other applications with access to your unlocked keyring
+  sign-in, the client saves refresh tokens and session URLs for resumable
+  multi-chunk uploads in Linux Secret Service, such as GNOME Keyring.
+  Other applications with access to your unlocked keyring
   may be able to read them.
 - **Local files:** The client keeps directory listings, file names, identifiers,
   cached file contents, pending changes and recovery information across
@@ -58,7 +59,9 @@ Work and school accounts may also be subject to your organization's policies.
 ## Sign out and remove data
 
 1. Check `onedrive-fuse status` and [recover any unsynced changes](docs/recovery.md)
-   before removing local data. The state directory may hold your only copy.
+   before removing local data. Even if the queue is empty, run
+   `onedrive-fuse cache stats` and back up any local-only directories.
+   These files have no cloud copy.
 2. Stop the mount and disable any unwanted login service. Run
    `onedrive-fuse logout` to remove saved sign-ins and upload session URLs.
    For a named profile, use `onedrive-fuse --profile NAME logout`.
