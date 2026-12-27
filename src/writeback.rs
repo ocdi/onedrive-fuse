@@ -325,6 +325,10 @@ impl WriteBack {
         move || queue.state.lock().paused.is_some()
     }
 
+    pub fn waiting_on_lock(&self, path: &str) -> bool {
+        self.queue.state.lock().locks.contains_key(path)
+    }
+
     #[cfg(test)]
     pub(crate) fn simulate_locked(&self, path: &str, after: Duration) {
         Reservation {

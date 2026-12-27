@@ -66,6 +66,16 @@ fn recreated_office_lock_respects_retry_after() -> Result<()> {
     let writer = mount.begin(&new, OpenFlags(libc::O_RDWR), true)?;
     mount.finish(&new, writer, true)?;
     assert_eq!(uploads.deadline(path), deadline);
+    let rename = mount.change_name(
+        Some((INodeNo(1), OsStr::new(&path[1..]), RenameFlags::empty())),
+        INodeNo(1),
+        OsStr::new("renamed"),
+    );
+    assert_eq!(errno(rename.unwrap_err()), Errno::EBUSY);
+    assert_eq!(
+        std::fs::read(tmp.path().join("remote").join(&path[1..]))?,
+        b"original"
+    );
     Ok(())
 }
 const WRITER: FileHandle = FileHandle(1);
@@ -1315,7 +1325,7 @@ impl Mount {
             if self.drive.offline() || uploads.reconnecting() {
                 bail!(error(libc::ENETDOWN));
             }
-            if entry.state == "locked" {
+            if entry.state == "locked" || uploads.waiting_on_lock(&n.path) {
                 bail!(error(libc::EBUSY));
             }
             crate::writeback::with_queue_retry(|| self.cache.upload(&*self.drive, &n.path))
