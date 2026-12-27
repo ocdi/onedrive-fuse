@@ -157,6 +157,71 @@ fn repinning_during_resume_reports_progress_without_restarting() -> Result<()> {
     Ok(())
 }
 #[test]
+fn checked_retry_finishes_an_already_downloaded_file() -> Result<()> {
+    use crate::{
+        cache::Cache,
+        drive::{Drive, Local},
+        fs::Mount,
+    };
+    use std::{fs, time::Duration};
+    let tmp = tempfile::tempdir()?;
+    let state = tmp.path().join("state");
+    let drive = Local(tmp.path().join("remote"));
+    fs::create_dir(&drive.0)?;
+    fs::write(drive.0.join("file"), "saved")?;
+    let listing = drive.list("/")?;
+    let target = (listing["file"].version.as_ref().unwrap().id.clone(), false);
+    let blob = {
+        let cache = Cache::open(&state, 0)?;
+        cache.bind(&drive)?;
+        cache.store_directory("/", &listing)?;
+        let result = cache.pin_tree(
+            "/file",
+            |path, _| drive.list(path),
+            None,
+            Some(&target),
+            |files| {
+                cache.acquire(&drive, "/file", Some(&files[0].1), false, false)?;
+                cache.release("/file")?;
+                anyhow::bail!("interrupted before completing the pin")
+            },
+        );
+        assert!(result.is_err());
+        cache
+            .db
+            .lock()
+            .query_row("SELECT blob FROM files WHERE path='/file'", [], |r| {
+                r.get::<_, String>(0)
+            })?
+    };
+    let mount = Mount::new(
+        Box::new(drive),
+        Cache::open(&state, 0)?,
+        false,
+        Duration::from_secs(60),
+    )?;
+    let report = Actions::new(&mount).run(
+        super::Action::Pin,
+        vec!["/file".into()],
+        Some(vec![target]),
+        &AtomicBool::new(false),
+    )?;
+    assert_eq!(report.done, 1);
+    assert!(
+        mount
+            .cache
+            .db
+            .lock()
+            .prepare(
+                "SELECT 1 FROM pins JOIN files USING(path)
+        WHERE path='/file' AND complete=1 AND blob=?"
+            )?
+            .exists([blob])?
+    );
+    Ok(())
+}
+
+#[test]
 fn interrupted_checked_walk_resumes_after_reopening_cache() -> Result<()> {
     use crate::{
         cache::Cache,

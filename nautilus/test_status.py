@@ -227,6 +227,10 @@ class StatusTests(unittest.TestCase):
         self.assertFalse(menu("file")[line].props.sensitive)
         self.assertIn("Unpin", menu("pin"))
         self.assertNotIn("Free up space", menu("pin"))
+        with patch.dict(hints, retry_pins=["pin"], protected_by_pin=True):
+            self.assertNotIn("Always keep on this device", menu("pin"))
+            self.assertIn("Unpin", menu("pin"))
+            self.assertNotIn("Free up space", menu("file"))
         with patch.dict(provider.cache["/Work/docs"][2], {"pin": "downloading"}):
             self.assertNotIn("Always keep on this device", menu("pin"))
             self.assertIn("Unpin", menu("pin"))
@@ -236,6 +240,11 @@ class StatusTests(unittest.TestCase):
         with patch.object(status, "activate") as act:
             menu("a", "pin")["Resolve conflicts…"].activate()
             self.assertEqual(act.call_args.args[1:], ("review", ("1", "0:1"), [("/Work/docs/a", "/docs/a")]))
+            with patch.dict(hints, retry_pins=["pin"]):
+                menu("file", "pin")["Always keep on this device"].activate()
+                self.assertEqual(act.call_args.args[-1], [("/Work/docs/file", "/docs/file")])
+                menu("file", "pin")["Free up space"].activate()
+                self.assertEqual(act.call_args.args[-1], [("/Work/docs/file", "/docs/file")])
         hints["inherited"] = True
         self.assertNotIn("Unpin", menu("file"))
         self.assertNotIn("Free up space", menu("file"))

@@ -112,9 +112,13 @@ files and protects each completed copy immediately.
 
 With [delta polling](#directory-refresh) enabled on an online Graph mount,
 incomplete pins in the selected folder resume automatically, including
-after remounting. Existing matching files are reused. Without polling, retry
-**Always keep on this device** on the original item. For path-only requests
-you can also repeat `cache pin` while unmounted.
+after remounting. Existing matching files are reused. Without polling:
+
+- For a Dolphin request, select the original item in **Dolphin** and choose
+  **Always keep on this device** again, even if a green check is visible.
+  Nautilus and `cache pin` cannot resume a request tied to an item ID.
+- For a path-only request from Nautilus or the CLI, retry **Always keep on
+  this device** in Nautilus or repeat `cache pin` while unmounted.
 
 An interrupted Dolphin download stays associated with the original item.
 If another item takes its place, restore the original at that path to resume.

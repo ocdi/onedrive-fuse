@@ -101,6 +101,12 @@ static void selection()
     CHECK(result.value("unpin") == QJsonArray{"/b"});
     CHECK(result.value("review") == QJsonArray{"/c"});
     CHECK(!result.contains("view"));
+    current.hints["retry_pins"] = QJsonArray{"b"};
+    CHECK(commands(pick, current).value("pin").contains("/b"));
+    current.hints.remove("retry_pins");
+    current.hints["protected_by_pin"] = true;
+    CHECK(!commands(pick, current).contains("free"));
+    current.hints.remove("protected_by_pin");
     current.hints["offline"] = true;
     CHECK(commands(pick, current).keys() == QStringList{"unpin"});
     current.hints["offline"] = false;
@@ -112,6 +118,12 @@ static void selection()
     CHECK(commands(pick, current).contains("view"));
     current.hints["blocked_pins"] = QJsonArray{"a"};
     CHECK(commands(pick, current).keys() == QStringList{"view"});
+    current.hints["inherited"] = false;
+    CHECK(commands(pick, current).keys() == QStringList{"view"});
+    current.hints["replacements"] = QJsonArray{"a"};
+    CHECK(commands(pick, current).value("free") == QJsonArray{"/a"});
+    CHECK(!commands(pick, current).contains("pin"));
+    current.hints.remove("replacements");
     current.hints.remove("blocked_pins");
     current.badges.remove("a");
     CHECK(commands(pick, current).isEmpty());

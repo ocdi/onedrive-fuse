@@ -292,12 +292,13 @@ Commands commands(const Selection &selection, const Status &current)
             result["review"].append(relative);
         if (selection.paths.size() == 1)
             result["view"].append(relative);
-        if (blocked || state == "conflict" || state == "pending" || state == "locked" ||
+        if (state == "conflict" || state == "pending" || state == "locked" ||
             state == "editing" || state == "interrupted" || state == "downloading")
             continue;
-        if (state != "pinned" || folder)
+        if (!blocked && (state != "pinned" || folder || h.value("retry_pins").toArray().contains(name)))
             result["pin"].append(relative);
-        if (!pinned && !h.value("inherited").toBool(true) &&
+        const bool protectedByPin = h.value("protected_by_pin").toBool(h.value("inherited").toBool(true));
+        if (!pinned && !protectedByPin && (!blocked || h.value("replacements").toArray().contains(name)) &&
             (folder || state == "cached" || state == "partial"))
             result["free"].append(relative);
     }

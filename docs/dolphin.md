@@ -85,8 +85,9 @@ when `--ttl 0` disables cached listings.
 - **Always keep on this device** downloads an offline snapshot.
   The mount saves the request after verifying the selected item, before
   listing its children. If an ancestor listing fails before that point,
-  select the folder and retry. For a saved request, [remount online with
-  delta polling](cache.md) to resume the original item.
+  select the folder and retry. For a saved request, choose the same action
+  in Dolphin on the original item or [remount online with delta polling](cache.md).
+  A green check can appear before the mount finishes recording completion.
   Older clients skip these pending requests
   and may display them as complete. Finish or cancel pending downloads
   before downgrading.
