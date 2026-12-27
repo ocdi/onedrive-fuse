@@ -25,7 +25,7 @@ use std::{
 };
 
 pub(super) struct Server {
-    _sync: crate::desktop::Server,
+    _sync: Option<crate::desktop::Server>,
     pub(super) desktop: Arc<OnceLock<UnixListener>>,
     dir: File,
     stop: Option<mpsc::Sender<()>>,
@@ -64,7 +64,9 @@ impl Server {
                 ensure!(request == b"sync-now", "Invalid sync request");
                 Ok(sync_now().to_string().into_bytes())
             },
-        )?;
+        )
+        .inspect_err(|_| event!("sync-now unavailable; continuing automatic uploads"))
+        .ok();
         let mut review = Review {
             cache: mount.cache.clone(),
             drive: mount.drive.clone(),
