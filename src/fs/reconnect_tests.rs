@@ -108,6 +108,39 @@ fn legacy_unbound_creation_waits_for_manual_sync() -> Result<()> {
 }
 
 #[test]
+fn zero_ttl_parent_refresh_detaches_replaced_subtree_before_reconnect() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("remote");
+    fs::create_dir_all(root.join("folder/child"))?;
+    fs::write(root.join("folder/child/file"), b"old")?;
+    let mount = Mount::new(
+        Box::new(Local(root.clone())),
+        Cache::open(&tmp.path().join("state"), 0)?,
+        true,
+        Duration::ZERO,
+    )?
+    .with_write_back()?;
+    for path in ["/folder", "/folder/child", "/folder/child/file"] {
+        let node = mount.index.lock().register(path.into());
+        mount.lookup_item(&node)?.unwrap();
+    }
+    fs::rename(root.join("folder"), root.join("old"))?;
+    fs::create_dir(root.join("folder"))?;
+    let node = mount.index.lock().register("/folder".into());
+    mount.lookup_item(&node)?.unwrap();
+    mount
+        .uploads
+        .as_ref()
+        .unwrap()
+        .reconnect("/test", Duration::from_secs(120));
+    for path in ["/folder/child", "/folder/child/file"] {
+        let node = mount.index.lock().register(path.into());
+        assert!(mount.item(&node, true).is_err());
+    }
+    Ok(())
+}
+
+#[test]
 fn zero_ttl_ignores_folder_identity_from_previous_mount() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let root = tmp.path().join("remote");

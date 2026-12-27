@@ -953,11 +953,13 @@ fn send_checked(
             .get("retry-after")
             .and_then(|s| s.to_str().ok())
             .and_then(retry_after)
-            .unwrap_or(if operation == "upload_chunk" && !refused_put {
-                0
-            } else {
-                30
-            });
+            .unwrap_or(
+                if operation == "reconnect" || operation == "upload_chunk" && !refused_put {
+                    0
+                } else {
+                    30
+                },
+            );
         let err = err.context(crate::drive::RetryAfter(Duration::from_secs(seconds)));
         return Err(if refused_put {
             before_upload_commit(err)
@@ -2054,6 +2056,9 @@ impl Drive for Graph {
             self.identity(),
             path,
             version,
+            // A rename away and back can preserve the blob while the
+            // folder at this path has changed. Sessions target an ID.
+            &create_root,
             size,
             meta.dev(),
             meta.ino(),

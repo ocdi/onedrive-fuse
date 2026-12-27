@@ -720,12 +720,8 @@ impl Mount {
                         .store_browsed(&dir.path, &items, links.as_ref())?;
                     Index::forget(&self.index, &self.cache, self.shared.as_deref(), &detached);
                 } else if self.write {
-                    for (name, item) in items.iter().filter(|(_, item)| item.folder) {
-                        self.cache.remember_folder(
-                            &format!("{}/{name}", dir.path.trim_end_matches('/')),
-                            item,
-                        );
-                    }
+                    let detached = self.cache.observe_folders(&dir.path, &items);
+                    Index::forget(&self.index, &self.cache, self.shared.as_deref(), &detached);
                 }
                 if let (Some(shared), Some(links)) = (&self.shared, &links) {
                     shared.publish(&self.cache, &dir.path, &items, links)?;

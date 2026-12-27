@@ -108,6 +108,29 @@ fn reconnect_uses_authenticated_metadata_and_honors_throttling() -> Result<()> {
                 "GET /v1.0/drives/test/items/restricted",
                 Some("old"),
             )?,
+            503,
+            "{}",
+        )?;
+        assert_eq!(
+            worker
+                .join()
+                .unwrap()
+                .unwrap_err()
+                .downcast_ref::<crate::drive::RetryAfter>()
+                .unwrap()
+                .0,
+            Duration::ZERO
+        );
+        let worker = scope.spawn(|| {
+            LOOPBACK.set(Some(addr));
+            graph.probe_connection()
+        });
+        reply(
+            receive(
+                &server,
+                "GET /v1.0/drives/test/items/restricted",
+                Some("old"),
+            )?,
             200,
             r#"{"id":"root"}"#,
         )?;
@@ -431,6 +454,73 @@ fn queued_creation_rejects_replaced_parent_after_reopen() -> Result<()> {
         );
         Ok(())
     })
+}
+
+#[test]
+fn multipart_retarget_never_reuses_original_folder_session() -> Result<()> {
+    for remembered in [false, true] {
+        let (server, mut graph, _) = upload_fixture()?;
+        graph.sessions = remembered.then(Sessions::mock);
+        let addr = server.local_addr()?;
+        let tmp = tempfile::tempdir()?;
+        let cache = Cache::open(&tmp.path().join("state"), 0)?;
+        cache.bind(&graph)?;
+        cache
+            .db
+            .lock()
+            .execute("INSERT INTO members VALUES('/','nested','original',1)", [])?;
+        let path = "/nested/file";
+        let mut file = cache.acquire(&graph, path, None, true, true)?;
+        file.write_all(&vec![42; CHUNK + 1])?;
+        cache.enqueue(path, &file, None)?;
+        cache.release(path)?;
+        for id in ["original", "replacement"] {
+            if id == "replacement" {
+                cache.retarget(path, "/other", None)?;
+                cache
+                    .db
+                    .lock()
+                    .execute("UPDATE members SET id='replacement'", [])?;
+                cache.retarget("/other", path, None)?;
+            }
+            std::thread::scope(|scope| -> Result<()> {
+                let worker = scope.spawn(|| {
+                    LOOPBACK.set(Some(addr));
+                    crate::writeback::with_queue_retry(|| cache.upload(&graph, path))
+                });
+                reply(
+                    receive(
+                        &server,
+                        "GET /v1.0/drives/test/root:/nested/file",
+                        Some("old"),
+                    )?,
+                    404,
+                    "{}",
+                )?;
+                reply(
+                    receive(&server, "GET /v1.0/drives/test/root:/nested", Some("old"))?,
+                    200,
+                    &json!({"id":id,"name":"nested","folder":{}}).to_string(),
+                )?;
+                let post = receive(
+                    &server,
+                    &format!("POST /v1.0/drives/test/items/{id}:/file:/createUploadSession"),
+                    Some("old"),
+                )?;
+                reply(post,200,&json!({"uploadUrl":format!("{GRAPH}/{id}?sig=test"),"expirationDateTime":"2099-01-01T00:00:00Z"}).to_string())?;
+                drop(chunk(&server, id, &mut Vec::new(), CHUNK + 1)?);
+                assert!(
+                    worker
+                        .join()
+                        .unwrap()
+                        .unwrap_err()
+                        .is::<crate::drive::UploadDeferred>()
+                );
+                Ok(())
+            })?;
+        }
+    }
+    Ok(())
 }
 
 #[test]

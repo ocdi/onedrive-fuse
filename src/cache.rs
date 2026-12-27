@@ -690,6 +690,37 @@ impl Cache {
         Ok(())
     }
 
+    pub(crate) fn observe_folders(&self, dir: &str, items: &Listing) -> Vec<String> {
+        let mut ids = self.fresh_folders.lock();
+        let detached: Vec<_> = ids
+            .iter()
+            .filter_map(|(path, id)| {
+                let (parent, name) = split(path);
+                (parent == dir
+                    && items
+                        .get(name)
+                        .filter(|i| i.folder)
+                        .and_then(|i| i.version.as_ref())
+                        .is_none_or(|v| v.id != *id))
+                .then(|| path.clone())
+            })
+            .collect();
+        if !detached.is_empty() {
+            ids.retain(|path, _| !detached.iter().any(|old| Path::new(path).starts_with(old)));
+        }
+        for (name, item) in items {
+            if item.folder
+                && let Some(v) = &item.version
+            {
+                ids.insert(
+                    format!("{}/{name}", dir.trim_end_matches('/')),
+                    v.id.clone(),
+                );
+            }
+        }
+        detached
+    }
+
     pub(crate) fn remember_folder(&self, path: &str, item: &Item) {
         if !self.use_listing_ids
             && item.folder
