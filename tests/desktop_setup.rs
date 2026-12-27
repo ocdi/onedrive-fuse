@@ -301,12 +301,25 @@ fn login_service_can_be_enabled_without_mounting_now() -> Result<()> {
     login["login"] = json!(true);
     let events = run(
         client(tmp.path()).env("PATH", tmp.path()),
-        &[connect(), login],
+        &[connect(), login.clone()],
     )?;
     assert_eq!(events.last().unwrap()["event"], "done", "{events:?}");
+    assert!(events.last().unwrap()["state"].is_null());
     let calls = fs::read_to_string(tmp.path().join("calls"))?;
     assert!(calls.contains("enable onedrive-fuse@team.service"));
     assert!(!calls.contains("--now"));
+    login["mount"] = json!(true);
+    let events = run(
+        client(tmp.path()).env("PATH", tmp.path()),
+        &[connect(), login],
+    )?;
+    let done = events.last().unwrap();
+    assert_eq!(done["event"], "done", "{events:?}");
+    assert_eq!(done["mountpoint"], json!(tmp.path().join("My Drive")));
+    assert_eq!(
+        done["state"],
+        json!(tmp.path().join(".local/state/onedrive-fuse/profiles/team"))
+    );
     Ok(())
 }
 

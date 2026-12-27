@@ -347,6 +347,7 @@ fn session(profile: Option<&str>, create: bool, override_state: Option<PathBuf>)
         return serve(fs, &mount, &state, write, || {
             let _ = reply(Reply::Done {
                 mountpoint: Some(mount.clone()),
+                state: Some(state.clone()),
             });
         })
         .context(if save {
@@ -357,6 +358,7 @@ fn session(profile: Option<&str>, create: bool, override_state: Option<PathBuf>)
     }
     reply(Reply::Done {
         mountpoint: options.mount.then_some(mount),
+        state: options.mount.then_some(state),
     })
 }
 

@@ -70,7 +70,7 @@ struct Wizard {
     install: bool,
     quick_mount: bool,
     short_review: bool,
-    open_folder: Option<std::path::PathBuf>,
+    open_folder: Option<Action>,
     managed: bool,
     local: bool,
 }
@@ -522,10 +522,17 @@ impl Wizard {
                 }
                 self.status.set_text(&message);
             }
-            Reply::Done { mountpoint } => {
+            Reply::Done { mountpoint, state } => {
                 self.session = None;
                 if self.create {
-                    self.open_folder = mountpoint;
+                    self.open_folder =
+                        mountpoint
+                            .zip(state)
+                            .map(|(path, state)| Action::OpenAfterSetup {
+                                path,
+                                state,
+                                startup: self.form.login.is_active(),
+                            });
                 }
                 self.show(Step::Done);
             }
@@ -636,13 +643,8 @@ pub fn open(
         while let Ok(input) = rx.recv().await {
             if matches!(input, Input::Next)
                 && wizard.step == Step::Done
-                && let Some(path) = wizard.open_folder.take()
+                && let Some(action) = wizard.open_folder.take()
             {
-                let action = if wizard.form.login.is_active() {
-                    Action::OpenAfterStartup(path)
-                } else {
-                    Action::Open(path)
-                };
                 let _ = events.try_send(Event::Action(action));
             }
             match wizard.handle(input) {
@@ -734,6 +736,7 @@ mod tests {
         wizard
             .message(Reply::Done {
                 mountpoint: Some("/example".into()),
+                state: Some("/state".into()),
             })
             .unwrap();
         assert_eq!(wizard.next.label().as_deref(), Some("Open folder"));
