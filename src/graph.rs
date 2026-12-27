@@ -1173,7 +1173,32 @@ impl Graph {
         })
     }
 
-    fn check_commit(&self, path: &str, version: Option<&Version>) -> Result<()> {
+    fn verify_upload_parent(&self, parent: &str, id: &str) -> Result<()> {
+        match self.move_parent(parent, None) {
+            Ok(actual) if actual == id => Ok(()),
+            Ok(_) => Err(error(libc::ESTALE)),
+            Err(e)
+                if matches!(
+                    e.downcast_ref::<io::Error>()
+                        .and_then(io::Error::raw_os_error),
+                    Some(libc::ENOENT | libc::ENOTDIR)
+                ) =>
+            {
+                Err(error(libc::ESTALE))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn check_commit(
+        &self,
+        path: &str,
+        version: Option<&Version>,
+        parent_id: Option<&str>,
+    ) -> Result<()> {
+        if let Some(id) = parent_id {
+            self.verify_upload_parent(split(path).0, id)?;
+        }
         if let Some(binding) = &self.owner {
             binding.verify(self)?;
         }
@@ -1954,20 +1979,20 @@ impl Drive for Graph {
         check(current.as_ref(), version)?;
         let behavior = if version.is_some() { "replace" } else { "fail" };
         let (parent, name) = split(path);
-        let create_root =
-            if (self.shared_writes || parent_id.is_some()) && version.is_none() && parent != "/" {
-                // Fetch afresh, then address the creation by ID so a replacement
-                // between this check and the PUT cannot receive the file.
-                let actual = self
-                    .move_parent(parent, None)
-                    .map_err(before_upload_commit)?;
-                if parent_id.is_some_and(|id| id != actual) {
-                    bail!(error(libc::ESTALE));
-                }
-                Some(self.by_id(&actual))
-            } else {
-                None
-            };
+        let create_root = if let Some(id) = parent_id {
+            self.verify_upload_parent(parent, id)
+                .map_err(before_upload_commit)?;
+            Some(self.by_id(id))
+        } else if self.shared_writes && version.is_none() && parent != "/" {
+            // Fetch afresh, then address the creation by ID so a replacement
+            // between this check and the PUT cannot receive the file.
+            let actual = self
+                .move_parent(parent, None)
+                .map_err(before_upload_commit)?;
+            Some(self.by_id(&actual))
+        } else {
+            None
+        };
         let conditional = |method, action: &str| -> Result<RequestBuilder> {
             if let Some(v) = version {
                 Ok(self
@@ -1992,7 +2017,7 @@ impl Drive for Graph {
                 .body(Vec::new());
             let row = self
                 .send_checked("upload_empty", put, || {
-                    self.check_commit(path, version)
+                    self.check_commit(path, version, parent_id)
                         .map_err(before_upload_commit)
                 })?
                 .json()
@@ -2083,8 +2108,8 @@ impl Drive for Graph {
             file.read_exact(&mut bytes)?;
             // Graph accepts If-Match at session creation. Recheck before
             // sending a committing chunk after a multi-part transfer.
-            if end == size && (offset > 0 || failures > 0) {
-                self.check_commit(path, version)
+            if end == size && (offset > 0 || failures > 0 || parent_id.is_some()) {
+                self.check_commit(path, version, parent_id)
                     .map_err(before_upload_commit)?;
             }
             let result = self.transfer_checked(
@@ -2099,7 +2124,7 @@ impl Drive for Graph {
                 },
                 || {
                     if end == size {
-                        self.check_commit(path, version)
+                        self.check_commit(path, version, parent_id)
                             .context(CommitCheckFailed)?;
                     }
                     Ok(())

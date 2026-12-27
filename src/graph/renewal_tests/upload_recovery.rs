@@ -322,6 +322,32 @@ fn queued_creation_rejects_replaced_parent_after_reopen() -> Result<()> {
         .lock()
         .execute("UPDATE members SET id='replacement'", [])?;
     let path = "/nested/file";
+    let occupied = Version {
+        id: "other".into(),
+        etag: "v1".into(),
+    };
+    assert!(
+        cache
+            .retarget("/nested/temp", path, Some(&occupied))
+            .is_err()
+    );
+    let other = cache.acquire(&graph, "/nested/other", None, true, true)?;
+    cache.enqueue("/nested/other", &other, None)?;
+    cache.release("/nested/other")?;
+    assert!(
+        cache
+            .retarget("/nested/temp", "/nested/other", None)
+            .is_err()
+    );
+    cache
+        .db
+        .lock()
+        .execute("UPDATE members SET id='original'", [])?;
+    assert!(
+        cache
+            .retarget("/nested/temp", "/nested/other", None)
+            .is_err()
+    );
     cache.retarget("/nested/temp", path, None)?;
     drop(cache);
     let cache = Cache::open(&state, 0)?;
@@ -352,6 +378,68 @@ fn queued_creation_rejects_replaced_parent_after_reopen() -> Result<()> {
             std::fs::read(cache.blobs.join(&pending[0].blob))?,
             b"private"
         );
+        server.set_nonblocking(true)?;
+        assert_eq!(
+            server.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn multipart_creation_rechecks_parent_before_final_chunk() -> Result<()> {
+    let (server, graph, _) = upload_fixture()?;
+    let addr = server.local_addr()?;
+    let tmp = tempfile::tempdir()?;
+    let cache = Cache::open(&tmp.path().join("state"), 0)?;
+    cache.bind(&graph)?;
+    cache
+        .db
+        .lock()
+        .execute("INSERT INTO members VALUES('/','nested','original',1)", [])?;
+    let path = "/nested/file";
+    let mut file = cache.acquire(&graph, path, None, true, true)?;
+    file.write_all(&vec![42; CHUNK + 1])?;
+    cache.enqueue(path, &file, None)?;
+    cache.release(path)?;
+    std::thread::scope(|scope| -> Result<()> {
+        let worker = scope.spawn(|| {
+            LOOPBACK.set(Some(addr));
+            crate::writeback::with_queue_retry(|| cache.upload(&graph, path))
+        });
+        reply(
+            receive(
+                &server,
+                "GET /v1.0/drives/test/root:/nested/file",
+                Some("old"),
+            )?,
+            404,
+            "{}",
+        )?;
+        let parent = || receive(&server, "GET /v1.0/drives/test/root:/nested", Some("old"));
+        reply(
+            parent()?,
+            200,
+            r#"{"id":"original","name":"nested","folder":{}}"#,
+        )?;
+        reply(
+            receive(
+                &server,
+                "POST /v1.0/drives/test/items/original:/file:/createUploadSession",
+                Some("old"),
+            )?,
+            200,
+            &json!({"uploadUrl":format!("{GRAPH}/nested?sig=test")}).to_string(),
+        )?;
+        reply(
+            chunk(&server, "nested", &mut Vec::new(), CHUNK + 1)?,
+            202,
+            &json!({"nextExpectedRanges":[format!("{CHUNK}-")]}).to_string(),
+        )?;
+        reply(parent()?, 404, "{}")?;
+        assert!(worker.join().unwrap().is_err());
+        assert_eq!(cache.pending()?[0].state, "conflict");
         server.set_nonblocking(true)?;
         assert_eq!(
             server.accept().unwrap_err().kind(),

@@ -241,7 +241,13 @@ impl Mount {
         source
     }
 
-    pub fn new(drive: Box<dyn Drive>, cache: Cache, write: bool, ttl: Duration) -> Result<Self> {
+    pub fn new(
+        drive: Box<dyn Drive>,
+        mut cache: Cache,
+        write: bool,
+        ttl: Duration,
+    ) -> Result<Self> {
+        cache.use_listing_ids = !ttl.is_zero();
         cache.bind(&*drive)?;
         cache.evict()?;
         event!(
@@ -516,6 +522,9 @@ impl Mount {
             if let Err(err) = publish() {
                 if let Some(deferred) = err.downcast_ref::<crate::drive::UploadDeferred>() {
                     job.reconnect(deferred.0);
+                    if cache.queued(path)?.is_none() {
+                        return Err(err);
+                    }
                     return Ok(());
                 }
                 if let Some(lock) = err.downcast_ref::<crate::drive::UploadLocked>() {

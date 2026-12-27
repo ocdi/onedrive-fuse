@@ -54,6 +54,41 @@ impl Drive for Intermittent {
 }
 
 #[test]
+fn zero_ttl_ignores_folder_identity_from_previous_mount() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("remote");
+    fs::create_dir_all(root.join("nested"))?;
+    let state = tmp.path().join("state");
+    {
+        let mount = Mount::new(
+            Box::new(Local(root.clone())),
+            Cache::open(&state, 0)?,
+            true,
+            Duration::from_secs(60),
+        )?;
+        let folder = mount.index.lock().register("/nested".into());
+        mount.lookup_item(&folder)?.unwrap();
+    }
+    fs::rename(root.join("nested"), root.join("old"))?;
+    fs::create_dir(root.join("nested"))?;
+    let mount = Mount::new(
+        Box::new(Local(root.clone())),
+        Cache::open(&state, 0)?,
+        true,
+        Duration::ZERO,
+    )?;
+    let folder = mount.index.lock().register("/nested".into());
+    mount.lookup_item(&folder)?.unwrap();
+    let path = "/nested/new";
+    let file = mount.cache.acquire(&*mount.drive, path, None, true, true)?;
+    mount.cache.enqueue(path, &file, None)?;
+    mount.cache.release(path)?;
+    mount.cache.upload(&*mount.drive, path)?;
+    assert!(root.join("nested/new").exists());
+    Ok(())
+}
+
+#[test]
 fn foreground_throttle_pauses_workers_but_allows_atomic_replacement() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let root = tmp.path().join("remote");

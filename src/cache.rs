@@ -168,6 +168,7 @@ impl Entry {
 /// One caller per path at a time (enforced by the inode lock). The DB lock
 /// serializes pinning against eviction, and never spans a network request.
 pub struct Cache {
+    pub(crate) use_listing_ids: bool,
     pub(crate) pin_progress: Mutex<Option<activity::PinProgress>>,
     preview_bytes: Arc<AtomicUsize>,
     pub(crate) deferred_space: Mutex<std::collections::HashSet<String>>,
@@ -353,6 +354,7 @@ impl Cache {
             downloads: Default::default(),
             pin_publish: Mutex::default(),
             scope: Default::default(),
+            use_listing_ids: true,
             db: Mutex::new(db),
             lookup: Mutex::new(lookup),
             blobs,
@@ -684,9 +686,9 @@ impl Cache {
         Ok(())
     }
 
-    fn observed_parent(db: &Connection, path: &str) -> Result<Option<String>> {
+    fn observed_parent(&self, db: &Connection, path: &str) -> Result<Option<String>> {
         let parent = split(path).0;
-        if parent == "/" {
+        if !self.use_listing_ids || parent == self.root() {
             return Ok(None);
         }
         let (dir, name) = split(parent);
@@ -714,7 +716,7 @@ impl Cache {
         let parent = split(path).0;
         if parent != self.root()
             && !self.pending_folder(parent)?
-            && Self::observed_parent(&self.lookup.lock(), path)?.is_none()
+            && self.observed_parent(&self.lookup.lock(), path)?.is_none()
         {
             bail!(error(libc::ENETDOWN));
         }
@@ -733,17 +735,17 @@ impl Cache {
         {
             bail!(error(libc::EBUSY));
         }
-        let parent_id = if target.is_none() {
-            let previous = Self::creation_parent(&tx, to)?;
-            let source = if split(from).0 == split(to).0 {
-                Self::creation_parent(&tx, from)?
-            } else {
-                None
-            };
-            previous.or(source).or(Self::observed_parent(&tx, to)?)
-        } else {
-            None
-        };
+        let mut parent_id = self.observed_parent(&tx, to)?;
+        for path in [from, to] {
+            if split(path).0 == split(to).0
+                && let Some(id) = Self::creation_parent(&tx, path)?
+            {
+                if parent_id.as_ref().is_some_and(|old| old != &id) {
+                    bail!(error(libc::ESTALE));
+                }
+                parent_id = Some(id);
+            }
+        }
         self.clear_ranges(&tx, to)?;
         tx.execute("DELETE FROM files WHERE path=?", [to])?;
         // An editor's temporary name can change on every save. The lock
@@ -1051,7 +1053,7 @@ impl Cache {
             ],
         )?;
         if remote.is_none()
-            && let Some(id) = Self::observed_parent(&db, path)?
+            && let Some(id) = self.observed_parent(&db, path)?
         {
             db.execute(
                 "INSERT OR REPLACE INTO creation_parents VALUES(?,?)",
@@ -1375,11 +1377,7 @@ impl Cache {
         let blob = self.blobs.join(&entry.blob);
         let file = File::open(&blob)?;
         file.sync_all()?;
-        let parent_id = if entry.version.is_none() {
-            Self::creation_parent(&self.db.lock(), path)?
-        } else {
-            None
-        };
+        let parent_id = Self::creation_parent(&self.db.lock(), path)?;
         self.mark(path, "pending")?;
         event!("upload pending");
         let item = match drive.upload_in(
