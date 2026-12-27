@@ -21,6 +21,13 @@ It [resumes queued saves](cache.md#connection-lost-during-write-back) when
 the connection returns. Check `status` again for conflicts or uncertain
 operations requiring review.
 
+**Before downgrading**, use the current version to sync outstanding changes
+or [rescue unsynced files](#rescue-a-file). Stop the mount and check
+`onedrive-fuse status` to confirm the queue is empty before letting an older
+version use the same state directory. If a folder was replaced at the same
+path, an older version may upload queued files into the replacement folder
+without detecting the change.
+
 ## Verify a file or folder
 
 ```sh
