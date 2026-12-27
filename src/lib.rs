@@ -10,6 +10,7 @@ mod delete_status;
 pub mod deletes;
 mod delta;
 mod desktop;
+pub use desktop::sync_now;
 pub mod drive;
 mod folders;
 pub mod fs;

@@ -9,9 +9,11 @@ use std::time::{Duration, Instant};
 
 const DELAY: Duration = Duration::from_secs(2);
 const WORKERS: usize = 3;
+mod saves;
 
 #[derive(Default)]
 struct State {
+    saves: saves::Saves,
     // Each scheduled path has one deadline and is either in timers or
     // waiting for a specific job. Avoid scanning the queue under the lock
     // shared with foreground fsync, especially during a large tree copy.
@@ -26,6 +28,9 @@ struct State {
     locks: HashMap<String, Duration>,
     waiting: HashMap<String, Vec<String>>,
     running: HashSet<String>,
+    // A cancelled creation can still have a timer or a reserved worker.
+    // Ignore that job until the reused path schedules its own work.
+    cancelled: HashSet<String>,
     // One reconnect deadline and at most one in-flight read per mount.
     paused: Option<(Instant, Duration)>,
     probing: bool,
@@ -75,6 +80,8 @@ impl State {
     }
 
     fn schedule(&mut self, path: String, when: Instant) {
+        self.cancelled.remove(&path);
+        self.saves.pending.remove(&path);
         // Saving another revision must not shorten an online lock delay.
         if self.locks.contains_key(&path) && self.deadlines.get(&path).is_some_and(|t| *t >= when) {
             return;
@@ -105,7 +112,7 @@ impl State {
             if !self.stopping && *when > Instant::now() {
                 break;
             }
-            let (_, path) = self.timers.pop_first().unwrap();
+            let (when, path) = self.timers.pop_first().unwrap();
             if !self.stopping
                 && let (Some(idle), Some(limit)) = (self.delete_idle, self.delete_limits.get(&path))
                 && idle.min(*limit) > Instant::now()
@@ -124,6 +131,7 @@ impl State {
                 parent
             } else {
                 self.deadlines.remove(&path);
+                self.saves.reserved(&path, when);
                 self.delete_limits.remove(&path);
                 self.running.insert(path.clone());
                 return Some(path);
@@ -135,6 +143,10 @@ impl State {
 
     fn finish(&mut self, path: &str) {
         self.running.remove(path);
+        if !self.deadlines.contains_key(path) {
+            self.cancelled.remove(path);
+            self.saves.pending.remove(path);
+        }
         if let Some(waiters) = self.waiting.remove(path) {
             for waiter in waiters {
                 self.timers.insert((self.deadlines[&waiter], waiter));
@@ -169,6 +181,16 @@ impl Queue {
 }
 
 impl Reservation<'_> {
+    pub fn newer_save_waiting(&self) -> bool {
+        let state = self.queue.state.lock();
+        state.cancelled.contains(&self.path)
+            || (state.locks.contains_key(&self.path) && state.deadlines.contains_key(&self.path))
+            || state.saves.pending.contains_key(&self.path)
+                && state
+                    .deadlines
+                    .get(&self.path)
+                    .is_some_and(|when| *when > Instant::now())
+    }
     pub fn reconnect(&self, after: Duration) {
         self.queue.reconnect(&self.path, after);
     }
@@ -177,6 +199,9 @@ impl Reservation<'_> {
     // was waiting for the namespace or the inode.
     pub fn yield_if_paused(&self) -> bool {
         let mut state = self.queue.state.lock();
+        if state.cancelled.contains(&self.path) {
+            return true;
+        }
         if state.paused.is_none() {
             return false;
         }
@@ -186,9 +211,24 @@ impl Reservation<'_> {
 
     pub fn uploaded(&self) {
         let mut state = self.queue.state.lock();
+        state.locks.remove(&self.path);
+        // Publication still owns the inode, so a save scheduled between
+        // reservation and inode acquisition was included in this upload.
+        // A duplicate timer can already be waiting on this reservation.
+        if state.saves.pending.remove(&self.path).is_some()
+            && let Some(when) = state.deadlines.remove(&self.path)
+            && !state.timers.remove(&(when, self.path.clone()))
+            && let Some(waiters) = state.waiting.get_mut(&self.path)
+        {
+            waiters.retain(|waiter| waiter != &self.path);
+        }
         if state.paused.is_none() {
             state.backoff = Duration::ZERO;
         }
+    }
+
+    pub fn clear_lock(&self) {
+        self.queue.state.lock().locks.remove(&self.path);
     }
 
     // A foreground unlink can replace a scheduled upload while the worker
@@ -210,11 +250,17 @@ impl Reservation<'_> {
     /// Schedule while the caller still owns the inode, then release the
     /// worker and inode for other work throughout the wait.
     pub fn retry_locked(&self, after: Duration) {
-        let mut state = self.queue.state.lock();
+        self.queue.retry_locked(&self.path, self.backoff, after);
+    }
+}
+
+impl Queue {
+    fn retry_locked(&self, path: &str, previous: Option<Duration>, after: Duration) {
+        let mut state = self.state.lock();
         if state.stopping {
             return;
         }
-        let backoff = self.backoff.map_or(Duration::from_secs(10), |old| {
+        let backoff = previous.map_or(Duration::from_secs(10), |old| {
             (old * 2).min(Duration::from_secs(120))
         });
         let delay = backoff.max(after);
@@ -222,8 +268,9 @@ impl Reservation<'_> {
             event!("upload lock retry delay out of range; edit retained");
             return;
         };
-        state.locks.insert(self.path.clone(), backoff);
-        state.schedule(self.path.clone(), when);
+        state.schedule(path.into(), when);
+        state.locks.insert(path.into(), backoff);
+        self.changed.notify_all();
         event!("write-back locked retry_delay_s={}", delay.as_secs());
     }
 }
@@ -272,7 +319,9 @@ impl Queue {
                 continue;
             }
             if let Some(path) = state.take_due() {
-                let backoff = state.locks.remove(&path);
+                // A replacement can commit between reservation and inode
+                // acquisition. Keep retry history through any handoff.
+                let backoff = state.locks.get(&path).copied();
                 if backoff.is_some() {
                     // Don't force a retry during shutdown or wait for a lock
                     // held by another client. The next mount resumes it.
@@ -335,14 +384,8 @@ impl WriteBack {
         self.queue.state.lock().locks.contains_key(path)
     }
 
-    #[cfg(test)]
-    pub(crate) fn simulate_locked(&self, path: &str, after: Duration) {
-        Reservation {
-            queue: &self.queue,
-            path: path.into(),
-            backoff: None,
-        }
-        .retry_locked(after);
+    pub(crate) fn foreground_locked(&self, path: &str, after: Duration) {
+        self.queue.retry_locked(path, None, after);
     }
 
     #[cfg(test)]
@@ -404,10 +447,15 @@ impl WriteBack {
         }
     }
 
-    /// A locked creation was cancelled or renamed. A new item at its old
-    /// name can use the normal debounce and shutdown drain again.
+    /// A creation was cancelled, renamed or published in the foreground.
+    /// A new item at its old name starts with its own timer.
     pub fn forget_lock(&self, path: &str) {
-        self.queue.state.lock().locks.remove(path);
+        let mut state = self.queue.state.lock();
+        state.locks.remove(path);
+        state.saves.pending.remove(path);
+        if state.deadlines.contains_key(path) || state.running.contains(path) {
+            state.cancelled.insert(path.into());
+        }
     }
 
     pub fn rescheduler(&self) -> impl Fn(&str) + Send + 'static + use<> {

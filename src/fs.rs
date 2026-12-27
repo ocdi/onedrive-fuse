@@ -37,6 +37,50 @@ fn office_lock(path: &str) -> bool {
 }
 
 #[test]
+fn dirty_writer_retries_at_next_commit_after_timer_expires() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let drive = Local(tmp.path().join("remote"));
+    std::fs::create_dir(&drive.0)?;
+    let remote = drive.0.join("document");
+    std::fs::write(&remote, b"original")?;
+    let state = tmp.path().join("state");
+    let mount = Mount::new(
+        Box::new(drive),
+        Cache::open(&state, 0)?,
+        true,
+        Duration::from_secs(60),
+    )?
+    .with_write_back()?;
+    let node = mount.index.lock().register("/document".into());
+    let writer = mount.begin(&node, OpenFlags(libc::O_WRONLY | libc::O_TRUNC), false)?;
+    let uploads = mount.uploads.as_ref().unwrap();
+    {
+        let mut guard = node.live.lock();
+        mount.commit(&node, &mut guard)?;
+        mount.modify(&node, guard.as_mut().unwrap(), false, Some(5), |file| {
+            file.write_all_at(b"saved", 0)
+        })?;
+    }
+    // Force expiry without waiting a minute. No partial upload is allowed.
+    uploads.wait_for_folder("/document");
+    assert_eq!(std::fs::read(&remote)?, b"original");
+    {
+        let mut guard = node.live.lock();
+        assert!(guard.as_ref().unwrap().upload_deferred);
+        mount.commit(&node, &mut guard)?;
+    }
+    let start = Instant::now();
+    while std::fs::read(&remote)? != b"saved" {
+        ensure!(
+            start.elapsed() < Duration::from_secs(5),
+            "expired batch was delayed again"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    mount.finish(&node, writer, true)
+}
+
+#[test]
 fn recreated_office_lock_respects_retry_after() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let drive = Local(tmp.path().join("remote"));
@@ -59,7 +103,7 @@ fn recreated_office_lock_respects_retry_after() -> Result<()> {
         .db
         .lock()
         .execute("UPDATE files SET state='locked' WHERE path=?", [path])?;
-    uploads.simulate_locked(path, Duration::from_secs(180));
+    uploads.foreground_locked(path, Duration::from_secs(180));
     let deadline = uploads.deadline(path);
     mount.unlink_file(&node)?;
     let new = mount.index.lock().register(path.into());
@@ -94,6 +138,7 @@ enum Contents {
 // We share one cached file among all readers and allow one writer per inode.
 // FUSE supplies the inode on every call, so the handle only needs the access mode.
 struct Live {
+    last_save: Option<Instant>,
     native: bool,
     contents: Contents,
     refs: usize,
@@ -436,6 +481,7 @@ impl Mount {
                 let Some(delete) = cache.claim_delete(path)? else {
                     return Ok(());
                 };
+                job.clear_lock();
                 drop(names);
                 let result = delete.send(&*drive, relative);
                 let guard = namespace.write();
@@ -547,6 +593,11 @@ impl Mount {
                 (index.register(path.into()), index.register(dir.into()))
             };
             let mut live = node.live.lock();
+            // A temporary name can be reused while the previous worker
+            // is waiting for the namespace or inode.
+            if job.newer_save_waiting() {
+                return Ok(());
+            }
             // The timer may refer to a renamed temp file or a superseded
             // edit. The next successful close/fsync schedules a fresh timer.
             if let Some(l) = live.as_mut()
@@ -588,6 +639,7 @@ impl Mount {
                 if let Some(live) = live.as_mut() {
                     live.failed = true;
                 }
+                job.clear_lock();
                 return Err(err);
             }
             job.uploaded();
@@ -1037,6 +1089,7 @@ impl Mount {
                 Contents::Ranged(item.ok_or_else(|| error(libc::ENOENT))?, Window::default())
             };
             *guard = Some(Live {
+                last_save: None,
                 native: native.is_some(),
                 contents,
                 refs: 0,
@@ -1064,6 +1117,13 @@ impl Mount {
         }
         live.refs += 1;
         live.writer |= write;
+        if create
+            && !live.native
+            && office_lock(&n.path)
+            && let Some(uploads) = &self.uploads
+        {
+            uploads.office_changed(&n.path, true);
+        }
         Ok(if write { WRITER } else { self.reads.handle() })
     }
 
@@ -1162,7 +1222,11 @@ impl Mount {
                     live.contents = Contents::Complete(previous);
                     live.dirty = false;
                 }
-                result.map(|_| uploads.schedule(&n.path))
+                result.map(|_| {
+                    let live = guard.as_mut().unwrap();
+                    let previous = live.last_save.replace(Instant::now());
+                    uploads.save(&n.path, previous, std::mem::take(&mut live.upload_deferred));
+                })
             } else {
                 self.cache.upload(&*self.drive, &n.path).map(|_| {
                     *self.parent(n).listing.lock() = None;
@@ -1195,6 +1259,12 @@ impl Mount {
             n.released.notify_all();
             if fh == WRITER {
                 live.writer = false;
+                if live.last_save.take().is_some()
+                    && !n.unlinked
+                    && let Some(uploads) = &self.uploads
+                {
+                    uploads.writer_closed(&n.path);
+                }
                 if live.failed
                     && let Some((_, previous)) = live.working.take()
                 {
@@ -1266,14 +1336,26 @@ impl Mount {
             };
             let Some(blocker) = blocker else {
                 let Some((src, mut flags)) = src else {
-                    return self.unlink_file(&dst);
+                    self.unlink_file(&dst)?;
+                    if office_lock(&dst.path)
+                        && let Some(uploads) = &self.uploads
+                    {
+                        uploads.office_changed(&dst.path, false);
+                    }
+                    return Ok(());
                 };
                 if waited_for_parent {
                     // Merging an existing remote folder may have revealed an
                     // occupant the caller never saw. Never replace it implicitly.
                     flags |= RenameFlags::RENAME_NOREPLACE;
                 }
+                let renamed = || {
+                    if let Some(uploads) = &self.uploads {
+                        uploads.renamed(&src.path, &dst.path);
+                    }
+                };
                 if self.try_local_move(&src, &dst, flags)? {
+                    renamed();
                     return Ok(());
                 }
                 if self.drive.offline() {
@@ -1295,7 +1377,9 @@ impl Mount {
                     waited_for_parent = true;
                     continue;
                 }
-                return self.move_remote(&src, &dst, flags);
+                self.move_remote(&src, &dst, flags)?;
+                renamed();
+                return Ok(());
             };
             if Instant::now() >= deadline {
                 event!("namespace change blocked by open handle");
@@ -1338,8 +1422,11 @@ impl Mount {
                 .inspect_err(|err| {
                     if let Some(deferred) = err.downcast_ref::<crate::drive::UploadDeferred>() {
                         uploads.reconnect(&n.path, deferred.0);
+                    } else if let Some(lock) = err.downcast_ref::<crate::drive::UploadLocked>() {
+                        uploads.foreground_locked(&n.path, lock.0);
                     }
                 })?;
+            uploads.forget_lock(&n.path);
             *self.parent(n).listing.lock() = None;
         }
         self.cache.require_clean(&n.path)?;
@@ -1417,7 +1504,7 @@ impl Mount {
         let mut index = self.index.lock();
         index.relocate(to, None);
         index.relocate(from, Some(to));
-        uploads.schedule(to);
+        uploads.save(to, None, false);
         Ok(true)
     }
 
@@ -1970,7 +2057,9 @@ impl Filesystem for Mount {
                 }
             }
             for entry in self.cache.pending().map_err(io::Error::other)? {
-                if entry.queued() {
+                if entry.state == "queued" {
+                    uploads.save(&entry.path, None, false);
+                } else if entry.queued() {
                     uploads.schedule(&entry.path);
                 }
             }
