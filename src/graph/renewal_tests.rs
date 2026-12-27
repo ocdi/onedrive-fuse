@@ -181,6 +181,46 @@ fn upload_fixture() -> Result<(TcpListener, Graph, Value)> {
 }
 
 #[test]
+fn checked_listing_invalidates_moves_and_preserves_folder_throttle() -> Result<()> {
+    let (server, graph, _) = upload_fixture()?;
+    let addr = server.local_addr()?;
+    std::thread::scope(|s| -> Result<()> {
+        let worker = s.spawn(move || -> Result<()> {
+            LOOPBACK.set(Some(addr));
+            let folder = json!({"id":"dest","name":"Docs","folder":{}});
+            graph
+                .move_parents
+                .get("/tree/Docs", Some("dest"), |_| Ok(Some(folder.clone())))?;
+            graph.list_folder_id("/tree", "selected")?;
+            let mut fetched = false;
+            graph.move_parents.get("/tree/Docs", Some("dest"), |_| {
+                fetched = true;
+                Ok(Some(folder.clone()))
+            })?;
+            assert!(fetched, "stale destination reused");
+            let err = graph.verify_folder_id("/tree", "selected").unwrap_err();
+            assert_eq!(
+                err.downcast_ref::<crate::drive::RetryAfter>().unwrap().0,
+                Duration::from_secs(600)
+            );
+            Ok(())
+        });
+        reply(
+            receive(
+                &server,
+                "GET /v1.0/drives/test/items/selected/children",
+                Some("old"),
+            )?,
+            200,
+            r#"{"value":[]}"#,
+        )?;
+        receive(&server, "GET /v1.0/drives/test/root:/tree", Some("old"))?.write_all(
+            b"HTTP/1.1 429 Busy\r\nRetry-After: 600\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")?;
+        worker.join().unwrap()
+    })
+}
+
+#[test]
 fn verify_uses_listing_hashes_without_downloading_or_repairing() -> Result<()> {
     use crate::cache::Cache;
     let (server, graph, mut row) = upload_fixture()?;

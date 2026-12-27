@@ -942,6 +942,7 @@ fn send_checked(
                 | "download_metadata"
                 | "download"
                 | "verify_download"
+                | "verify_folder"
         ) && (matches!(status.as_u16(), 429 | 503)
             || (matches!(
                 operation,
@@ -1464,9 +1465,9 @@ impl Graph {
             },
             observe,
         )?;
-        if folder_id.is_none() {
-            self.move_parents.listed(path);
-        }
+        // A listing by ID can reveal the same descendant moves as a path
+        // listing. Invalidate even if subsequent path verification fails.
+        self.move_parents.listed(path);
         Ok(entries)
     }
 }
