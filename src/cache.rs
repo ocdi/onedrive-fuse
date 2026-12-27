@@ -259,6 +259,11 @@ impl Cache {
                 state TEXT NOT NULL, pinned INTEGER NOT NULL
             );
             CREATE INDEX IF NOT EXISTS by_parent ON files(parent,state);
+            CREATE TABLE IF NOT EXISTS creation_parents(path TEXT PRIMARY KEY,id TEXT NOT NULL);
+            CREATE TRIGGER IF NOT EXISTS clear_creation_parent AFTER DELETE ON files
+                BEGIN DELETE FROM creation_parents WHERE path=old.path; END;
+            CREATE TRIGGER IF NOT EXISTS finish_creation AFTER UPDATE OF id ON files WHEN new.id IS NOT NULL
+                BEGIN DELETE FROM creation_parents WHERE path=old.path; END;
             CREATE INDEX IF NOT EXISTS unsynced_paths ON files(path) WHERE state!='clean';
             CREATE INDEX IF NOT EXISTS by_age ON files(touched) WHERE state='clean' AND pinned=0;
             CREATE TABLE IF NOT EXISTS ranges (
@@ -679,6 +684,43 @@ impl Cache {
         Ok(())
     }
 
+    fn observed_parent(db: &Connection, path: &str) -> Result<Option<String>> {
+        let parent = split(path).0;
+        if parent == "/" {
+            return Ok(None);
+        }
+        let (dir, name) = split(parent);
+        Ok(db
+            .query_row(
+                "SELECT id FROM members WHERE parent=? AND name=? AND folder=1
+             AND NOT EXISTS(SELECT 1 FROM pending_dirs WHERE path=?)",
+                params![dir, name, parent],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    fn creation_parent(db: &Connection, path: &str) -> Result<Option<String>> {
+        Ok(db
+            .query_row(
+                "SELECT id FROM creation_parents WHERE path=?",
+                [path],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    pub(crate) fn require_cached_parent(&self, path: &str) -> Result<()> {
+        let parent = split(path).0;
+        if parent != self.root()
+            && !self.pending_folder(parent)?
+            && Self::observed_parent(&self.lookup.lock(), path)?.is_none()
+        {
+            bail!(error(libc::ENETDOWN));
+        }
+        Ok(())
+    }
+
     /// Fold an editor's never-uploaded temporary file into its final name.
     /// Either the old names or the new save survive a crash, never a gap.
     pub(crate) fn retarget(&self, from: &str, to: &str, target: Option<&Version>) -> Result<()> {
@@ -691,6 +733,17 @@ impl Cache {
         {
             bail!(error(libc::EBUSY));
         }
+        let parent_id = if target.is_none() {
+            let previous = Self::creation_parent(&tx, to)?;
+            let source = if split(from).0 == split(to).0 {
+                Self::creation_parent(&tx, from)?
+            } else {
+                None
+            };
+            previous.or(source).or(Self::observed_parent(&tx, to)?)
+        } else {
+            None
+        };
         self.clear_ranges(&tx, to)?;
         tx.execute("DELETE FROM files WHERE path=?", [to])?;
         // An editor's temporary name can change on every save. The lock
@@ -714,6 +767,13 @@ impl Cache {
             ],
         )?;
         ensure!(count == 1, "Missing queued temporary file");
+        tx.execute("DELETE FROM creation_parents WHERE path=?", [from])?;
+        if let Some(id) = parent_id {
+            tx.execute(
+                "INSERT OR REPLACE INTO creation_parents VALUES(?,?)",
+                params![to, id],
+            )?;
+        }
         tx.commit()?;
         if let Some(old) = old {
             let _ = fs::remove_file(self.blobs.join(old.blob));
@@ -969,7 +1029,8 @@ impl Cache {
         let version = remote.and_then(|m| m.version.as_ref());
         let editing = remote.is_none() || truncate;
         let name = tmp.path().file_name().unwrap().to_str().unwrap();
-        let db = self.db.lock();
+        let mut conn = self.db.lock();
+        let db = conn.transaction()?;
         let old = Self::get(&db, path)?;
         ensure!(
             old.as_ref().is_none_or(|e| e.state == "clean"),
@@ -989,6 +1050,15 @@ impl Cache {
                 if editing { "editing" } else { "clean" }
             ],
         )?;
+        if remote.is_none()
+            && let Some(id) = Self::observed_parent(&db, path)?
+        {
+            db.execute(
+                "INSERT OR REPLACE INTO creation_parents VALUES(?,?)",
+                params![path, id],
+            )?;
+        }
+        db.commit()?;
         let (file, _) = tmp.keep()?;
         if let Some(old) = old {
             let _ = fs::remove_file(self.blobs.join(old.blob));
@@ -1305,15 +1375,34 @@ impl Cache {
         let blob = self.blobs.join(&entry.blob);
         let file = File::open(&blob)?;
         file.sync_all()?;
+        let parent_id = if entry.version.is_none() {
+            Self::creation_parent(&self.db.lock(), path)?
+        } else {
+            None
+        };
         self.mark(path, "pending")?;
         event!("upload pending");
-        let item = match drive.upload(relative, entry.version.as_ref(), &blob) {
+        let item = match drive.upload_in(
+            relative,
+            entry.version.as_ref(),
+            &blob,
+            parent_id.as_deref(),
+        ) {
             Ok(item) => item,
             Err(err) => {
                 let code = err
                     .downcast_ref::<io::Error>()
                     .and_then(io::Error::raw_os_error);
                 if entry.queued() && err.is::<crate::drive::UploadDeferred>() {
+                    // Legacy or uncached creations may lack an observed
+                    // folder ID. Never automatically replay one by path.
+                    if crate::writeback::queue_retry()
+                        && entry.version.is_none()
+                        && split(relative).0 != "/"
+                        && parent_id.is_none()
+                    {
+                        bail!("Cannot confirm the original parent folder; check status");
+                    }
                     // Restore only an already acknowledged revision. A
                     // manual retry of an uncertain commit stays pending.
                     self.mark(path, &entry.state)?;

@@ -1917,6 +1917,16 @@ impl Drive for Graph {
     }
 
     fn upload(&self, path: &str, version: Option<&Version>, source: &Path) -> Result<Item> {
+        self.upload_in(path, version, source, None)
+    }
+
+    fn upload_in(
+        &self,
+        path: &str,
+        version: Option<&Version>,
+        source: &Path,
+        parent_id: Option<&str>,
+    ) -> Result<Item> {
         let operation = if version.is_none() {
             CHECK_NEW_UPLOAD
         } else {
@@ -1944,17 +1954,20 @@ impl Drive for Graph {
         check(current.as_ref(), version)?;
         let behavior = if version.is_some() { "replace" } else { "fail" };
         let (parent, name) = split(path);
-        let create_root = if self.shared_writes && version.is_none() && parent != "/" {
-            Some(
-                self.by_id(
-                    &self
-                        .move_parent(parent, None)
-                        .map_err(before_upload_commit)?,
-                ),
-            )
-        } else {
-            None
-        };
+        let create_root =
+            if (self.shared_writes || parent_id.is_some()) && version.is_none() && parent != "/" {
+                // Fetch afresh, then address the creation by ID so a replacement
+                // between this check and the PUT cannot receive the file.
+                let actual = self
+                    .move_parent(parent, None)
+                    .map_err(before_upload_commit)?;
+                if parent_id.is_some_and(|id| id != actual) {
+                    bail!(error(libc::ESTALE));
+                }
+                Some(self.by_id(&actual))
+            } else {
+                None
+            };
         let conditional = |method, action: &str| -> Result<RequestBuilder> {
             if let Some(v) = version {
                 Ok(self
@@ -2098,7 +2111,11 @@ impl Drive for Graph {
                 // the upload session as if its response had been lost.
                 Err(e) if e.is::<CommitCheckFailed>() => return Err(before_upload_commit(e)),
                 Err(e) if e.is::<crate::drive::UploadDeferred>() => return Err(e),
-                Err(e) if end < size && e.is::<crate::drive::RetryAfter>() => {
+                Err(e)
+                    if end < size
+                        && crate::writeback::queue_retry()
+                        && e.is::<crate::drive::RetryAfter>() =>
+                {
                     return Err(before_upload_commit(e));
                 }
                 Err(e)
@@ -2113,7 +2130,9 @@ impl Drive for Graph {
                     if let Some(after) = e.downcast_ref::<crate::drive::RetryAfter>() {
                         // An ambiguous final 5xx cannot be requeued. Leave
                         // long waits pending rather than probing too soon.
-                        if after.0 > Duration::from_secs(30) {
+                        if after.0 > Duration::from_secs(30)
+                            || (crate::writeback::queue_retry() && after.0 > wait)
+                        {
                             return Err(e);
                         }
                         wait = wait.max(after.0);

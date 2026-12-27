@@ -150,6 +150,10 @@ remain unavailable during the pause, even for a write throttle. Uncached data,
 shared shortcuts and operations that require an online check still need
 connectivity. After a successful check, the client uploads the latest saved
 revision, checking for competing edits first. No remount is required.
+New files in cached subfolders retain the observed folder ID. If another
+device replaces the folder at the same path, the upload stops with a
+conflict. A failed creation without a recorded parent ID may require manual
+recovery.
 
 An uncertain final response, denied access, or an operation already in
 flight can still require [manual recovery](recovery.md#read-the-journal).

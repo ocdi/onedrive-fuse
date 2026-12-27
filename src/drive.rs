@@ -329,6 +329,15 @@ pub trait Drive: Send + Sync {
     }
     /// None means create exclusively. Some means replace only this version.
     fn upload(&self, path: &str, version: Option<&Version>, source: &Path) -> Result<Item>;
+    fn upload_in(
+        &self,
+        path: &str,
+        version: Option<&Version>,
+        source: &Path,
+        _parent_id: Option<&str>,
+    ) -> Result<Item> {
+        self.upload(path, version, source)
+    }
     fn set_modified(&self, _path: &str, _version: &Version, _time: SystemTime) -> Result<Item> {
         bail!(error(libc::EOPNOTSUPP))
     }

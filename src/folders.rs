@@ -217,6 +217,9 @@ impl Cache {
         let tx = db.transaction()?;
         Self::store_member(&tx, path, item)?;
         Self::store_listing(&tx, path, children)?;
+        if let Some(v) = &item.version {
+            tx.execute("INSERT OR IGNORE INTO creation_parents SELECT path,? FROM files WHERE parent=? AND id IS NULL",rusqlite::params![v.id,path])?;
+        }
         tx.execute(
             "UPDATE pending_moves SET parent_id=? WHERE parent=? AND parent_id IS NULL",
             rusqlite::params![item.version.as_ref().map(|v| &v.id), path],

@@ -302,6 +302,66 @@ fn temporary_authorization_failure_defers_only_unsent_puts() -> Result<()> {
 }
 
 #[test]
+fn queued_creation_rejects_replaced_parent_after_reopen() -> Result<()> {
+    let (server, graph, _) = upload_fixture()?;
+    let addr = server.local_addr()?;
+    let tmp = tempfile::tempdir()?;
+    let state = tmp.path().join("state");
+    let cache = Cache::open(&state, 0)?;
+    cache.bind(&graph)?;
+    cache
+        .db
+        .lock()
+        .execute("INSERT INTO members VALUES('/','nested','original',1)", [])?;
+    let mut file = cache.acquire(&graph, "/nested/temp", None, true, true)?;
+    file.write_all(b"private")?;
+    cache.enqueue("/nested/temp", &file, None)?;
+    cache.release("/nested/temp")?;
+    cache
+        .db
+        .lock()
+        .execute("UPDATE members SET id='replacement'", [])?;
+    let path = "/nested/file";
+    cache.retarget("/nested/temp", path, None)?;
+    drop(cache);
+    let cache = Cache::open(&state, 0)?;
+    cache.bind(&graph)?;
+    std::thread::scope(|scope| -> Result<()> {
+        let worker = scope.spawn(|| {
+            LOOPBACK.set(Some(addr));
+            crate::writeback::with_queue_retry(|| cache.upload(&graph, path))
+        });
+        reply(
+            receive(
+                &server,
+                "GET /v1.0/drives/test/root:/nested/file",
+                Some("old"),
+            )?,
+            404,
+            "{}",
+        )?;
+        reply(
+            receive(&server, "GET /v1.0/drives/test/root:/nested", Some("old"))?,
+            200,
+            r#"{"id":"replacement","name":"nested","folder":{}}"#,
+        )?;
+        assert!(worker.join().unwrap().is_err());
+        let pending = cache.pending()?;
+        assert_eq!(pending[0].state, "conflict");
+        assert_eq!(
+            std::fs::read(cache.blobs.join(&pending[0].blob))?,
+            b"private"
+        );
+        server.set_nonblocking(true)?;
+        assert_eq!(
+            server.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        Ok(())
+    })
+}
+
+#[test]
 fn nested_create_defers_when_parent_is_throttled() -> Result<()> {
     let (server, mut graph, _) = upload_fixture()?;
     graph.shared_writes = true;
@@ -527,33 +587,40 @@ fn interrupted_bodies_and_multipart_throttles_only_defer_before_commit() -> Resu
 
 #[test]
 fn lost_chunk_response_resumes_at_confirmed_offset_without_duplicate_bytes() -> Result<()> {
-    let (server, graph, row) = upload_fixture()?;
-    let tmp = tempfile::tempdir()?;
-    let cache = Cache::open(&tmp.path().join("state"), 0)?;
-    cache.bind(&graph)?;
-    let mut bytes = vec![42; CHUNK];
-    bytes.extend_from_slice(b"distinct final bytes");
-    cache
-        .acquire(&graph, "/file", Some(&item(&row)?), true, true)?
-        .write_all(&bytes)?;
-    let mut uploaded = Vec::new();
-    let saved = run_upload(&cache, &graph, &server, || {
-        destination(&server, &row)?;
-        session(&server, "first")?;
-        drop(chunk(&server, "first", &mut uploaded, bytes.len())?);
-        let probe = receive(&server, "GET /v1.0/first", None)?;
-        reply(
-            probe,
-            200,
-            &json!({"nextExpectedRanges":[format!("{CHUNK}-")]}).to_string(),
-        )?;
-        destination(&server, &row)?;
-        let put = chunk(&server, "first", &mut uploaded, bytes.len())?;
-        reply(put, 200, &committed(&row, &uploaded).to_string())
-    })??;
-    assert!(uploaded == bytes);
-    assert_eq!(saved.version.unwrap().etag, "saved");
-    assert!(cache.pending()?.is_empty());
+    for unavailable in [false, true] {
+        let (server, graph, row) = upload_fixture()?;
+        let tmp = tempfile::tempdir()?;
+        let cache = Cache::open(&tmp.path().join("state"), 0)?;
+        cache.bind(&graph)?;
+        let mut bytes = vec![42; CHUNK];
+        bytes.extend_from_slice(b"distinct final bytes");
+        cache
+            .acquire(&graph, "/file", Some(&item(&row)?), true, true)?
+            .write_all(&bytes)?;
+        let mut uploaded = Vec::new();
+        let saved = run_upload(&cache, &graph, &server, || {
+            destination(&server, &row)?;
+            session(&server, "first")?;
+            let first = chunk(&server, "first", &mut uploaded, bytes.len())?;
+            if unavailable {
+                reply(first, 503, "{}")?;
+            } else {
+                drop(first);
+            }
+            let probe = receive(&server, "GET /v1.0/first", None)?;
+            reply(
+                probe,
+                200,
+                &json!({"nextExpectedRanges":[format!("{CHUNK}-")]}).to_string(),
+            )?;
+            destination(&server, &row)?;
+            let put = chunk(&server, "first", &mut uploaded, bytes.len())?;
+            reply(put, 200, &committed(&row, &uploaded).to_string())
+        })??;
+        assert!(uploaded == bytes);
+        assert_eq!(saved.version.unwrap().etag, "saved");
+        assert!(cache.pending()?.is_empty());
+    }
     Ok(())
 }
 

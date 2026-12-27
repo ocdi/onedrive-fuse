@@ -903,6 +903,9 @@ impl Mount {
             if create && item.is_some() {
                 bail!(error(libc::EEXIST));
             }
+            if create && reconnecting && native.is_none() {
+                self.cache.require_cached_parent(&n.path)?;
+            }
             if !create && item.is_none() {
                 bail!(error(libc::ENOENT));
             }
@@ -1298,6 +1301,9 @@ impl Mount {
         } else {
             None
         };
+        if target.is_none() && uploads.reconnecting() {
+            self.cache.require_cached_parent(to)?;
+        }
         self.cache.retarget(from, to, target.as_ref())?;
         uploads.forget_lock(from);
         let mut index = self.index.lock();
