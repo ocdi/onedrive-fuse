@@ -888,7 +888,13 @@ fn send_checked(
     let elapsed_ms = start.elapsed().as_millis();
     let unmodified = operation == MOVE_PARENT && status == StatusCode::NOT_MODIFIED;
     let mut body = Value::Null;
-    if !status.is_success() && !unmodified && graph_url(response.url().as_str()) {
+    // A 429 and its deadline are authoritative in the headers. Never wait
+    // for a diagnostic body with the transfer timeout while holding a save.
+    if !status.is_success()
+        && !unmodified
+        && status != StatusCode::TOO_MANY_REQUESTS
+        && graph_url(response.url().as_str())
+    {
         body = serde_json::from_reader(response.by_ref().take(16 * 1024)).unwrap_or_default();
         if expected_absence(operation, status, &body) {
             event!(

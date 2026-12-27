@@ -248,6 +248,14 @@ impl Cache {
         Self::store_member(&tx, path, item)?;
         Self::store_listing(&tx, path, children)?;
         if let Some(v) = &item.version {
+            // The parent may never have been listed (e.g. a zero-TTL
+            // mount queued this folder). Record the confirmed ID without
+            // manufacturing a partial directory snapshot.
+            let (dir, name) = split(path);
+            tx.execute(
+                "INSERT OR REPLACE INTO members VALUES(?,?,?,1)",
+                rusqlite::params![dir, name, v.id],
+            )?;
             tx.execute("INSERT OR IGNORE INTO folder_parents SELECT path,? FROM pending_dirs WHERE parent=?",rusqlite::params![v.id,path])?;
             tx.execute("INSERT OR IGNORE INTO creation_parents SELECT path,? FROM files WHERE parent=? AND id IS NULL",rusqlite::params![v.id,path])?;
         }
@@ -286,6 +294,30 @@ mod tests {
     use super::*;
     use crate::drive::Local;
     use std::fs;
+
+    #[test]
+    fn recovered_folder_binds_later_children_without_a_parent_snapshot() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let drive = Local(tmp.path().join("remote"));
+        fs::create_dir(&drive.0)?;
+        let state = tmp.path().join("state");
+        let mut cache = Cache::open(&state, 0)?;
+        cache.bind(&drive)?;
+        cache.use_listing_ids = false;
+        cache.queue_folder("/new")?;
+        drop(cache);
+        let cache = Cache::open(&state, 0)?;
+        cache.bind(&drive)?;
+        cache.sync_folder(&drive, "/new")?;
+        assert!(cache.browse_snapshot("/")?.is_none());
+        let path = "/new/file";
+        let file = cache.acquire(&drive, path, None, true, true)?;
+        cache.enqueue(path, &file, None)?;
+        cache.release(path)?;
+        crate::writeback::with_queue_retry(|| cache.upload(&drive, path))?;
+        assert!(drive.0.join("new/file").exists());
+        Ok(())
+    }
 
     #[test]
     fn queued_subtree_rejects_replaced_ancestor_before_create_or_merge() -> Result<()> {

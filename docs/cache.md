@@ -148,7 +148,9 @@ You can keep editing queued files. Ordinary mounts can also use previously
 listed folders and complete cached files while reconnecting. Unlisted folders
 remain unavailable during the pause, even for a write throttle. Uncached data,
 shared shortcuts and operations that require an online check still need
-connectivity. Wait for reconnection before creating folders or adding new
+connectivity. With shared shortcuts enabled, the reconnect fallback is disabled
+for the entire mount, so even cached personal files may need an online check.
+Wait for reconnection before creating folders or adding new
 files under an unconfirmed folder. After a successful check, the client uploads the latest saved
 revision, checking for competing edits first. No remount is required.
 New files in cached subfolders retain the observed folder ID. If another

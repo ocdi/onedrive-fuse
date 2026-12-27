@@ -139,6 +139,42 @@ fn reconnect_uses_authenticated_metadata_and_honors_throttling() -> Result<()> {
 }
 
 #[test]
+fn mounted_throttle_does_not_wait_for_unfinished_body() -> Result<()> {
+    let (server, graph, row) = upload_fixture()?;
+    let addr = server.local_addr()?;
+    let tmp = tempfile::tempdir()?;
+    let cache = Cache::open(&tmp.path().join("state"), 0)?;
+    cache.bind(&graph)?;
+    let file = cache.acquire(&graph, "/file", Some(&item(&row)?), true, true)?;
+    cache.enqueue("/file", &file, None)?;
+    cache.release("/file")?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| -> Result<()> {
+        scope.spawn(|| {
+            LOOPBACK.set(Some(addr));
+            let result = crate::writeback::with_queue_retry(|| cache.upload(&graph, "/file"));
+            let _ = tx.send(result);
+        });
+        destination(&server, &row)?;
+        let mut put = receive(
+            &server,
+            "PUT /v1.0/drives/test/items/abc/content",
+            Some("old"),
+        )?;
+        put.write_all(b"HTTP/1.1 429 Busy\r\nRetry-After: 2\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{")?;
+        let err = rx.recv_timeout(Duration::from_secs(2))?.unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<crate::drive::UploadDeferred>()
+                .unwrap()
+                .0,
+            Duration::from_secs(2)
+        );
+        drop(put);
+        Ok(())
+    })
+}
+
+#[test]
 fn memory_only_mount_resumes_after_interrupted_chunk() -> Result<()> {
     let (server, graph, row) = upload_fixture()?;
     let addr = server.local_addr()?;
