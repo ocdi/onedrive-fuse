@@ -367,6 +367,9 @@ impl Mount {
         self.uploads = Some(Arc::new(WriteBack::start(probe, move |job| {
             let path = job.path.as_str();
             let names = namespace.read();
+            if job.yield_if_paused() {
+                return Ok(());
+            }
             let (dir, name) = split(path);
             if cache.deleting(path)? {
                 let relative = cache.relative(path)?;
@@ -500,7 +503,7 @@ impl Mount {
             // names or hold the SQLite or directory lock over the network.
             drop(names);
             let publish = || -> Result<()> {
-                let item = cache.transfer(&*drive, path)?;
+                let item = crate::writeback::with_queue_retry(|| cache.transfer(&*drive, path))?;
                 // Serialize publication with list refreshes and sibling
                 // uploads. Apply only this member to the persistent snapshot.
                 let mut cached = parent.listing.lock();
@@ -1227,8 +1230,7 @@ impl Mount {
             if entry.state == "locked" {
                 bail!(error(libc::EBUSY));
             }
-            self.cache
-                .upload(&*self.drive, &n.path)
+            crate::writeback::with_queue_retry(|| self.cache.upload(&*self.drive, &n.path))
                 .inspect_err(|err| {
                     if let Some(deferred) = err.downcast_ref::<crate::drive::UploadDeferred>() {
                         uploads.reconnect(&n.path, deferred.0);

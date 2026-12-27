@@ -798,6 +798,15 @@ fn send_checked(
         if operation != "socket_io" {
             activity::network(result.is_ok());
         }
+        // No HTTP request reached the destination if connection setup
+        // failed. Keep timeouts and lost responses on the uncertain path.
+        if matches!(operation, "upload_chunk" | "upload_empty")
+            && result
+                .as_ref()
+                .is_err_and(|e| e.is_connect() && !e.is_timeout())
+        {
+            return Err(before_upload_commit(result.unwrap_err().into()));
+        }
         // An explicit 401 means the server refused the request. Never infer
         // that from a transport failure, a permission denial or a signed URL.
         if !retried_auth
@@ -831,6 +840,17 @@ fn send_checked(
         // Discovery and reconnect already have interruptible backoff.
         if retry
             && !matches!(operation, "socket_io" | "reconnect")
+            && !(crate::writeback::queue_retry()
+                && matches!(
+                    operation,
+                    "check_upload"
+                        | CHECK_NEW_UPLOAD
+                        | "check_commit"
+                        | MOVE_PARENT
+                        | "create_upload_session"
+                        | "upload_chunk"
+                        | "upload_empty"
+                ))
             && let Some(delay) = retry_delay(attempt, after)
             && let Some(next) = next
         {

@@ -33,6 +33,27 @@ struct State {
     stopping: bool,
 }
 
+thread_local! {
+    static QUEUE_RETRY: std::cell::Cell<bool> = const {std::cell::Cell::new(false)};
+}
+
+// Graph's blocking upload stack runs on the caller's thread. Only mounted
+// write-back can hand a delay to the queue instead of sleeping inline.
+pub(crate) fn with_queue_retry<T>(upload: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            QUEUE_RETRY.set(self.0);
+        }
+    }
+    let _restore = Restore(QUEUE_RETRY.replace(true));
+    upload()
+}
+
+pub(crate) fn queue_retry() -> bool {
+    QUEUE_RETRY.get()
+}
+
 impl State {
     fn pause(&mut self, after: Duration) {
         if self.paused.is_none() || self.probing {
@@ -422,6 +443,30 @@ impl Drop for WriteBack {
 mod tests {
     use super::*;
     use std::sync::mpsc;
+
+    #[test]
+    fn reserved_work_yields_after_namespace_wait() {
+        let queue = Queue::default();
+        let namespace = parking_lot::RwLock::new(());
+        let guard = namespace.write();
+        let (tx, rx) = mpsc::channel();
+        queue
+            .state
+            .lock()
+            .schedule("/folder".into(), Instant::now());
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                let job = queue.next(&|| unreachable!()).unwrap();
+                tx.send(()).unwrap();
+                let _names = namespace.read();
+                assert!(job.yield_if_paused());
+            });
+            rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            queue.reconnect("/file", Duration::from_secs(120));
+            drop(guard);
+        });
+        assert!(queue.state.lock().deadlines.contains_key("/folder"));
+    }
 
     #[test]
     fn reconnect_probe_runs_without_queue_lock_and_cannot_erase_new_pause() {

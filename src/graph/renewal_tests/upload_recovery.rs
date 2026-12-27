@@ -116,6 +116,49 @@ fn reconnect_uses_authenticated_metadata_and_honors_throttling() -> Result<()> {
 }
 
 #[test]
+fn unsent_puts_and_short_preflight_throttles_return_to_queue() -> Result<()> {
+    let (server, http, _) = setup()?;
+    let address = server.local_addr()?;
+    drop(server);
+    for op in ["upload_chunk", "upload_empty"] {
+        let err = send(op, http.put(format!("http://{address}")), |r, _| {
+            Ok((r, None))
+        })
+        .unwrap_err();
+        assert!(err.is::<crate::drive::UploadDeferred>(), "{err:#}");
+    }
+    let (server, graph, row) = upload_fixture()?;
+    let addr = server.local_addr()?;
+    let tmp = tempfile::tempdir()?;
+    let cache = Cache::open(&tmp.path().join("state"), 0)?;
+    cache.bind(&graph)?;
+    let file = cache.acquire(&graph, "/file", Some(&item(&row)?), true, true)?;
+    cache.enqueue("/file", &file, None)?;
+    cache.release("/file")?;
+    std::thread::scope(|scope| -> Result<()> {
+        let worker = scope.spawn(|| {
+            LOOPBACK.set(Some(addr));
+            crate::writeback::with_queue_retry(|| cache.upload(&graph, "/file"))
+        });
+        receive(&server,"GET /v1.0/drives/test/root:/file",Some("old"))?.write_all(b"HTTP/1.1 429 Busy\r\nRetry-After: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?;
+        let err = worker.join().unwrap().unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<crate::drive::UploadDeferred>()
+                .unwrap()
+                .0,
+            Duration::from_secs(1)
+        );
+        assert_eq!(cache.pending()?[0].state, "queued");
+        server.set_nonblocking(true)?;
+        assert_eq!(
+            server.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        Ok(())
+    })
+}
+
+#[test]
 fn temporary_authorization_failure_defers_only_unsent_puts() -> Result<()> {
     let (server, http, _) = setup()?;
     for operation in ["upload_chunk", "upload_empty"] {
