@@ -911,6 +911,12 @@ impl Mount {
             // journal overlays. Remote mutations keep their normal checks.
             let reconnecting =
                 self.shared.is_none() && self.uploads.as_ref().is_some_and(|u| u.reconnecting());
+            let parent_id = if create && native.is_none() {
+                self.cache
+                    .observed_parent(&self.cache.lookup.lock(), &n.path)?
+            } else {
+                None
+            };
             let item = self.item(n, reconnecting)?;
             if create && item.is_some() {
                 bail!(error(libc::EEXIST));
@@ -934,6 +940,17 @@ impl Mount {
                     .custom_flags(libc::O_NOFOLLOW)
                     .open(path)?;
                 Contents::Complete(file.into())
+            } else if create && write {
+                let staged = self
+                    .cache
+                    .stage_for(&*self.drive, &n.path, None, truncate, true)?;
+                Contents::Complete(Arc::new(self.cache.install_checked(
+                    &n.path,
+                    None,
+                    truncate,
+                    staged,
+                    parent_id.as_deref(),
+                )?))
             } else if write {
                 Contents::Complete(Arc::new(self.cache.acquire(
                     &*self.drive,

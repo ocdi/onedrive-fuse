@@ -54,6 +54,29 @@ impl Drive for Intermittent {
 }
 
 #[test]
+fn replacement_during_create_staging_cannot_rebind_save() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let drive = Local(tmp.path().join("remote"));
+    fs::create_dir_all(drive.0.join("folder"))?;
+    let cache = Cache::open(&tmp.path().join("state"), 0)?;
+    cache.bind(&drive)?;
+    cache.store_directory("/", &drive.list("/")?)?;
+    let path = "/folder/file";
+    let observed = cache.observed_parent(&cache.lookup.lock(), path)?;
+    let staged = cache.stage_for(&drive, path, None, true, true)?;
+    fs::rename(drive.0.join("folder"), drive.0.join("old"))?;
+    fs::create_dir(drive.0.join("folder"))?;
+    cache.store_directory("/", &drive.list("/")?)?;
+    assert!(
+        cache
+            .install_checked(path, None, true, staged, observed.as_deref())
+            .is_err()
+    );
+    assert!(cache.pending()?.is_empty());
+    Ok(())
+}
+
+#[test]
 fn child_save_follows_renamed_folder_without_grandparent_refresh() -> Result<()> {
     for ttl in [Duration::ZERO, Duration::from_secs(60)] {
         let tmp = tempfile::tempdir()?;

@@ -1143,11 +1143,30 @@ impl Cache {
         truncate: bool,
         tmp: NamedTempFile,
     ) -> Result<File> {
+        self.install_checked(path, remote, truncate, tmp, None)
+    }
+
+    pub(crate) fn install_checked(
+        &self,
+        path: &str,
+        remote: Option<&Item>,
+        truncate: bool,
+        tmp: NamedTempFile,
+        expected_parent: Option<&str>,
+    ) -> Result<File> {
         let version = remote.and_then(|m| m.version.as_ref());
         let editing = remote.is_none() || truncate;
         let name = tmp.path().file_name().unwrap().to_str().unwrap();
         let mut conn = self.db.lock();
         let db = conn.transaction()?;
+        let parent_id = if remote.is_none() {
+            self.observed_parent(&db, path)?
+        } else {
+            None
+        };
+        if expected_parent.is_some() && parent_id.as_deref() != expected_parent {
+            bail!(error(libc::ESTALE));
+        }
         let old = Self::get(&db, path)?;
         ensure!(
             old.as_ref().is_none_or(|e| e.state == "clean"),
@@ -1167,9 +1186,7 @@ impl Cache {
                 if editing { "editing" } else { "clean" }
             ],
         )?;
-        if remote.is_none()
-            && let Some(id) = self.observed_parent(&db, path)?
-        {
+        if let Some(id) = parent_id {
             db.execute(
                 "INSERT OR REPLACE INTO creation_parents VALUES(?,?)",
                 params![path, id],

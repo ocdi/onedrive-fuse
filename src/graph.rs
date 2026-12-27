@@ -893,6 +893,7 @@ fn send_checked(
     if !status.is_success()
         && !unmodified
         && status != StatusCode::TOO_MANY_REQUESTS
+        && !(operation == "upload_chunk" && matches!(status.as_u16(), 408 | 500 | 502 | 503 | 504))
         && graph_url(response.url().as_str())
     {
         body = serde_json::from_reader(response.by_ref().take(16 * 1024)).unwrap_or_default();
