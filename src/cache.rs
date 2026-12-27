@@ -595,6 +595,60 @@ impl Cache {
         Ok(())
     }
 
+    // Exchange an unsent delete for an edit of exactly the same version.
+    // claim_delete races this transaction; once claimed, never assume that
+    // the remote file still exists or that the DELETE can be cancelled.
+    pub(crate) fn recreate_lock(&self, path: &str, tmp: NamedTempFile) -> Result<File> {
+        let mut db = self.db.lock();
+        let tx = db.transaction()?;
+        let old = Self::get(&tx, path)?;
+        ensure!(
+            old.as_ref().is_none_or(|e| e.state == "clean"),
+            error(libc::EBUSY)
+        );
+        let name = tmp.path().file_name().unwrap().to_str().unwrap();
+        let changed = tx.execute(
+            "INSERT OR REPLACE INTO files
+            SELECT path,parent,?2,id,etag,0,?3,'editing',1 FROM pending_deletes
+            WHERE path=?1 AND folder=0 AND state='queued'
+            AND NOT EXISTS(SELECT 1 FROM pending_deletes WHERE path=?4)",
+            params![path, name, now(), split(path).0],
+        )?;
+        ensure!(changed == 1, error(libc::EBUSY));
+        tx.execute("DELETE FROM pending_deletes WHERE path=?", [path])?;
+        self.clear_ranges(&tx, path)?;
+        tx.commit()?;
+        let (file, _) = tmp.keep()?;
+        if let Some(old) = old {
+            let _ = fs::remove_file(self.blobs.join(old.blob));
+        }
+        event!("write-back lock recreated locally");
+        Ok(file)
+    }
+
+    // Closing the document before its replacement lock uploads must not
+    // force a synchronous upload just to delete it again.
+    pub(crate) fn unlink_queued_lock(&self, path: &str) -> Result<bool> {
+        let mut db = self.db.lock();
+        let tx = db.transaction()?;
+        let Some(entry) = Self::get(&tx, path)?.filter(|e| e.queued() && e.version.is_some())
+        else {
+            return Ok(false);
+        };
+        let version = entry.version.as_ref().unwrap();
+        ensure!(
+            !version.id.is_empty() && !matches!(version.etag.trim(), "" | "*"),
+            error(libc::ESTALE)
+        );
+        tx.execute("INSERT INTO pending_deletes SELECT path,parent,0,id,etag,'queued' FROM files WHERE path=?",[path])?;
+        tx.execute("DELETE FROM files WHERE path=?", [path])?;
+        tx.execute("DELETE FROM delete_notices WHERE path=?", [path])?;
+        tx.commit()?;
+        let _ = fs::remove_file(self.blobs.join(entry.blob));
+        event!("write-back lock delete queued");
+        Ok(true)
+    }
+
     /// An explicit unlink of an unsubmitted creation cancels it locally.
     /// Never delete a remote file that might have appeared under this name.
     pub(crate) fn cancel_creation(&self, path: &str) -> Result<bool> {

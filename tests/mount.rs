@@ -313,6 +313,49 @@ fn write_back_fixture() -> Result<tempfile::TempDir> {
 
 #[test]
 #[ignore = "requires /dev/fuse and fusermount3"]
+fn calc_lock_recreation_commits_offline_and_respects_remote_changes() -> Result<()> {
+    let tmp = write_back_fixture()?;
+    let root = tmp.path();
+    let mount = root.join("mnt");
+    let name = ".~lock.copy.xlsx#";
+    let lock = mount.join(name);
+    let remote = root.join("remote").join(name);
+    fs::write(&remote, b"original")?;
+    fs::write(root.join("remote/ordinary"), b"data")?;
+    {
+        let _session = start_cached(root)?;
+        assert_eq!(fs::read(&lock)?, b"original");
+    }
+    for pass in 0..2 {
+        let mut cmd = client(root);
+        cmd.arg("--state")
+            .arg(root.join("state"))
+            .arg("mount")
+            .arg(&mount)
+            .args(["--offline", "--write", "--write-back"]);
+        let _session = start_command(cmd, mount.clone())?;
+        if pass == 0 {
+            fs::remove_file(mount.join("ordinary"))?;
+            assert!(File::create_new(mount.join("ordinary")).is_err());
+            for _ in 0..2 {
+                fs::remove_file(&lock)?;
+                assert!(!lock.try_exists()?);
+                File::create_new(&lock)?.write_all(b"replacement")?;
+                assert!(File::create_new(&lock).is_err());
+            }
+        }
+        assert_eq!(fs::read(&lock)?, b"replacement");
+        assert_eq!(fs::read(&remote)?, b"original");
+    }
+    fs::write(&remote, b"another editor")?;
+    drop(start_cached(root)?);
+    assert_eq!(fs::read(remote)?, b"another editor");
+    assert!(status(root)?.contains("conflict"));
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires /dev/fuse and fusermount3"]
 fn queued_timestamp_survives_offline_remount() -> Result<()> {
     let tmp = write_back_fixture()?;
     let root = tmp.path();

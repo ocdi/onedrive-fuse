@@ -27,6 +27,14 @@ pub(crate) mod shared;
 
 const TTL: Duration = Duration::from_secs(1);
 const DIRECT: FopenFlags = FopenFlags::FOPEN_DIRECT_IO;
+
+fn office_lock(path: &str) -> bool {
+    split(path)
+        .1
+        .strip_prefix(".~lock.")
+        .and_then(|s| s.strip_suffix('#'))
+        .is_some_and(|s| !s.is_empty())
+}
 const WRITER: FileHandle = FileHandle(1);
 // Outside the index so a later real file or directory gets its own inode.
 const TRASH_MARKER: INodeNo = INodeNo(u64::MAX - 1);
@@ -868,7 +876,16 @@ impl Mount {
         }
         let truncate = flags.0 & libc::O_TRUNC != 0;
         let write = create || truncate || flags.0 & libc::O_ACCMODE != libc::O_RDONLY;
-        if write {
+        let recreate = create
+            && self.uploads.is_some()
+            && office_lock(&n.path)
+            && self.cache.deleting(&n.path)?;
+        if recreate {
+            self.writable()?;
+            if let Some(shared) = &self.shared {
+                shared.guard_mutation(self.cache.relative(&n.path)?, false)?;
+            }
+        } else if write {
             self.ordinary_write(n, false)?;
         }
         let mut guard = n.live.lock();
@@ -930,7 +947,13 @@ impl Mount {
             if item.as_ref().is_some_and(|i| i.folder) {
                 bail!(error(libc::EISDIR));
             }
-            let contents = if let Some(path) = &native {
+            let contents = if recreate {
+                ensure!(native.is_none(), error(libc::EBUSY));
+                let tmp = self
+                    .cache
+                    .stage_for(&*self.drive, &n.path, None, true, true)?;
+                Contents::Complete(self.cache.recreate_lock(&n.path, tmp)?.into())
+            } else if let Some(path) = &native {
                 use std::os::unix::fs::OpenOptionsExt;
                 let file = File::options()
                     .read(true)
@@ -1527,7 +1550,10 @@ impl Mount {
         self.index.lock().relocate(&n.path, None);
         // Only schedule leaves. Otherwise the upload scheduler would give
         // a directory priority over its children, as it does for mkdir.
-        if !item.folder || self.cache.delete_ready(&n.path)? {
+        if !item.folder && office_lock(&n.path) {
+            // Calc unlinks and recreates its lock around an XLSX save.
+            uploads.schedule(&n.path);
+        } else if !item.folder || self.cache.delete_ready(&n.path)? {
             uploads.schedule_delete(&n.path);
         }
         Ok(())
@@ -1537,6 +1563,16 @@ impl Mount {
         if let Some(path) = self.local.path(&n.path)? {
             std::fs::remove_file(path)?;
             self.index.lock().relocate(&n.path, None);
+            return Ok(());
+        }
+        if let Some(uploads) = &self.uploads
+            && office_lock(&n.path)
+            && n.live.lock().is_none()
+            && self.cache.unlink_queued_lock(&n.path)?
+        {
+            uploads.forget_lock(&n.path);
+            self.index.lock().relocate(&n.path, None);
+            uploads.schedule(&n.path);
             return Ok(());
         }
         if let Some(uploads) = &self.uploads

@@ -119,6 +119,11 @@ Directory replacement and rename exchange are unsupported.
   Open readers and outstanding edits can require a download or upload.
   `rm -rf` and recursive permanent deletion in Files remove children first.
   Workers wait for those deletes before trying their parent.
+- LibreOffice recreates `.~lock.…#` files during saves. While a file deletion
+  is still queued, write-back can replace it locally with an edit bound to
+  the original lock's ID and version. Once deletion is in flight, the name
+  stays busy until the result is known. Synced locks can warn other LibreOffice
+  users, but sync delays mean they cannot guarantee exclusive access.
 - If a file changed or someone added a child, the client cancels that delete
   and any queued parent deletes. Refresh Files to see the current contents.
   **Already recycled children stay in the OneDrive Recycle Bin.** Check
