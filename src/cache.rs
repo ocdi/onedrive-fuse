@@ -171,7 +171,8 @@ pub struct Cache {
     pub(crate) use_listing_ids: bool,
     // Zero-TTL mounts must never bind new edits to a previous mount's
     // listing. Keep only folder identities observed by this mount.
-    fresh_folders: Mutex<std::collections::HashMap<String, String>>,
+    fresh_folders:
+        Mutex<std::collections::BTreeMap<String, std::collections::HashMap<String, String>>>,
     pub(crate) pin_progress: Mutex<Option<activity::PinProgress>>,
     preview_bytes: Arc<AtomicUsize>,
     pub(crate) deferred_space: Mutex<std::collections::HashSet<String>>,
@@ -692,30 +693,25 @@ impl Cache {
 
     pub(crate) fn observe_folders(&self, dir: &str, items: &Listing) -> Vec<String> {
         let mut ids = self.fresh_folders.lock();
-        let detached: Vec<_> = ids
+        let current = items
             .iter()
-            .filter_map(|(path, id)| {
-                let (parent, name) = split(path);
-                (parent == dir
-                    && items
-                        .get(name)
-                        .filter(|i| i.folder)
-                        .and_then(|i| i.version.as_ref())
-                        .is_none_or(|v| v.id != *id))
-                .then(|| path.clone())
-            })
+            .filter(|(_, item)| item.folder)
+            .filter_map(|(name, item)| Some((name.clone(), item.version.as_ref()?.id.clone())))
             .collect();
-        if !detached.is_empty() {
-            ids.retain(|path, _| !detached.iter().any(|old| Path::new(path).starts_with(old)));
-        }
-        for (name, item) in items {
-            if item.folder
-                && let Some(v) = &item.version
-            {
-                ids.insert(
-                    format!("{}/{name}", dir.trim_end_matches('/')),
-                    v.id.clone(),
-                );
+        let previous = ids.insert(dir.into(), current).unwrap_or_default();
+        let detached: Vec<_> = previous
+            .into_iter()
+            .filter(|(name, id)| ids[dir].get(name) != Some(id))
+            .map(|(name, _)| format!("{}/{name}", dir.trim_end_matches('/')))
+            .collect();
+        for path in &detached {
+            ids.remove(path);
+            let descendants: Vec<_> = ids
+                .range(format!("{path}/")..format!("{path}0"))
+                .map(|(key, _)| key.clone())
+                .collect();
+            for key in descendants {
+                ids.remove(&key);
             }
         }
         detached
@@ -726,11 +722,16 @@ impl Cache {
             && item.folder
             && let Some(v) = &item.version
         {
-            self.fresh_folders.lock().insert(path.into(), v.id.clone());
+            let (dir, name) = split(path);
+            self.fresh_folders
+                .lock()
+                .entry(dir.into())
+                .or_default()
+                .insert(name.into(), v.id.clone());
         }
     }
 
-    fn observed_parent(&self, db: &Connection, path: &str) -> Result<Option<String>> {
+    pub(crate) fn observed_parent(&self, db: &Connection, path: &str) -> Result<Option<String>> {
         let parent = split(path).0;
         if parent == self.root() {
             return Ok(None);
@@ -742,7 +743,13 @@ impl Cache {
             {
                 return Ok(None);
             }
-            return Ok(self.fresh_folders.lock().get(parent).cloned());
+            let (dir, name) = split(parent);
+            return Ok(self
+                .fresh_folders
+                .lock()
+                .get(dir)
+                .and_then(|entries| entries.get(name))
+                .cloned());
         }
         let (dir, name) = split(parent);
         Ok(db
@@ -943,6 +950,12 @@ impl Cache {
         tx.commit()?;
         if folder && !self.use_listing_ids {
             let mut ids = self.fresh_folders.lock();
+            let (src, name) = split(from);
+            if let Some(entries) = ids.get_mut(src) {
+                entries.remove(name);
+            }
+            let children = ids.remove(from);
+            ids.remove(to);
             let prefix = format!("{from}/");
             let descendants: Vec<_> = ids
                 .iter()
@@ -956,7 +969,13 @@ impl Cache {
                 path != from && !path.starts_with(&prefix) && !path.starts_with(&dst)
             });
             ids.extend(descendants);
-            ids.insert(to.into(), new.id.clone());
+            if let Some(children) = children {
+                ids.insert(to.into(), children);
+            }
+            let (dir, name) = split(to);
+            ids.entry(dir.into())
+                .or_default()
+                .insert(name.into(), new.id.clone());
         }
         Ok(())
     }

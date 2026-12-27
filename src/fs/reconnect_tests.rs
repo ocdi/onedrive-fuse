@@ -299,6 +299,15 @@ fn reconnect_uploads_latest_save_and_preserves_competing_edit() -> Result<()> {
             Contents::Complete(_)
         ));
         mount.finish(&pinned, reader, true)?;
+        let dest = mount.index.lock().register("/renamed".into());
+        assert_eq!(
+            mount
+                .try_local_move(&pinned, &dest, RenameFlags::empty())
+                .unwrap_err()
+                .downcast_ref::<io::Error>()
+                .and_then(io::Error::raw_os_error),
+            Some(libc::ENETDOWN)
+        );
         save(b"latest bytes")?;
         assert_eq!(
             mount

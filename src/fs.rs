@@ -426,7 +426,7 @@ impl Mount {
                     return Ok(());
                 }
                 drop(names);
-                return cache.reconcile_folder(&*drive, path, |item, children| {
+                return cache.reconcile_folder(&*drive, path, true, |item, children| {
                     // Publish under the two listing locks, in parent-first
                     // order. Unrelated FUSE operations can keep running.
                     let _names = namespace.read();
@@ -1362,6 +1362,9 @@ impl Mount {
         if let Some(uploads) = &self.uploads {
             if self.move_new_save(src, dst, flags, uploads)? {
                 return Ok(true);
+            }
+            if uploads.reconnecting() {
+                bail!(error(libc::ENETDOWN));
             }
             // A plain cross-directory move can return as soon as SQLite
             // owns it. Keep open writers, replacements and directory moves

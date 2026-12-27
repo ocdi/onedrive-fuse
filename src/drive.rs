@@ -342,6 +342,19 @@ pub trait Drive: Send + Sync {
         bail!(error(libc::EOPNOTSUPP))
     }
     fn mkdir(&self, path: &str) -> Result<()>;
+    fn verify_folder(&self, path: &str, id: &str) -> Result<()> {
+        if self
+            .existing_folder(path)?
+            .version
+            .is_none_or(|v| v.id != id)
+        {
+            bail!(error(libc::ESTALE));
+        }
+        Ok(())
+    }
+    fn create_folder_in(&self, path: &str, _parent_id: Option<&str>) -> Result<Item> {
+        self.create_folder(path)
+    }
     /// Create exclusively and return the new directory's identity. Graph can
     /// use the POST response directly, without listing the parent again.
     fn create_folder(&self, path: &str) -> Result<Item> {

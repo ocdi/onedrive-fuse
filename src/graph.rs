@@ -2252,9 +2252,19 @@ impl Drive for Graph {
     }
 
     fn create_folder(&self, path: &str) -> Result<Item> {
+        self.create_folder_in(path, None)
+    }
+
+    fn verify_folder(&self, path: &str, id: &str) -> Result<()> {
+        self.verify_upload_parent(path, id)
+    }
+
+    fn create_folder_in(&self, path: &str, parent_id: Option<&str>) -> Result<Item> {
         let (parent, name) = split(path);
         self.move_parents.forget(path);
-        let url = if self.shared_writes && parent != "/" {
+        let url = if let Some(id) = parent_id {
+            format!("{}/children", self.by_id(id))
+        } else if self.shared_writes && parent != "/" {
             format!("{}/children", self.by_id(&self.move_parent(parent, None)?))
         } else {
             endpoint(&self.root, parent, "/children")
