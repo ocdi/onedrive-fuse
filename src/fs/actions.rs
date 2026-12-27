@@ -72,7 +72,6 @@ fn is_zero(count: &usize) -> bool {
 }
 
 pub(crate) struct Actions {
-    mounted: std::time::SystemTime,
     browse: Option<Arc<super::browse::Queue>>,
     pin_queue: Arc<PinQueue>,
     write: bool,
@@ -88,7 +87,6 @@ pub(crate) struct Actions {
 impl Actions {
     pub(crate) fn new(mount: &Mount) -> Self {
         Self {
-            mounted: mount.started,
             browse: mount.refresh.as_ref().map(|r| r.queue.clone()),
             write: mount.write,
             pin_queue: mount.pin_queue.clone(),
@@ -243,8 +241,10 @@ impl Actions {
                 if cached.is_some() {
                     return Ok(Listing::new());
                 }
-                let db = self.cache.lookup.lock();
-                if db
+                if self
+                    .cache
+                    .lookup
+                    .lock()
                     .prepare_cached("SELECT 1 FROM directories WHERE path = ?")?
                     .exists([dir])?
                 {
@@ -253,17 +253,23 @@ impl Actions {
                 // An ordinary folder may have become a shortcut while
                 // unmounted. Only expand verified ordinary members.
                 let (parent, name) = split(dir);
-                let since = self
-                    .mounted
-                    .duration_since(std::time::UNIX_EPOCH)?
-                    .as_millis() as i64;
-                if !db
-                    .prepare_cached(
-                        "SELECT 1 FROM members m JOIN directories d ON d.path=m.parent
-                    WHERE m.parent=? AND m.name=? AND m.folder=1 AND d.checked>=?",
-                    )?
-                    .exists(rusqlite::params![parent, name, since])?
-                {
+                let parent = self
+                    .index
+                    .lock()
+                    .paths
+                    .get(parent)
+                    .cloned()
+                    .context("Parent missing")?;
+                // Parent-first operations may already be waiting for this
+                // child lock; skip speculative work rather than blocking.
+                let verified = parent.listing.try_lock().is_some_and(|listing| {
+                    parent.verified_generation.load(Ordering::Acquire)
+                        == parent.invalidations.load(Ordering::Relaxed)
+                        && listing.as_ref().is_some_and(|(stamp, items)| {
+                            stamp.is_some() && items.get(name).is_some_and(|item| item.folder)
+                        })
+                });
+                if !verified {
                     return Ok(Listing::new());
                 }
             }
@@ -350,12 +356,6 @@ impl Actions {
             node.invalidations.load(Ordering::Relaxed) == generation,
             "Folder changed"
         );
-        if matches!(source, Fetch::Rmdir(..) | Fetch::Desktop)
-            && let Some((Some(when), items)) = cached.as_ref()
-            && *when >= start
-        {
-            return Ok(items.clone());
-        }
         let (listing, links) = if let Fetch::Prefetch(_, _, queue) = source
             && fetched.is_none()
         {
@@ -398,6 +398,8 @@ impl Actions {
             changed |= shared.revision.load(Ordering::Acquire) != before;
         }
         *cached = Some((Some(Instant::now()), listing.clone()));
+        node.verified_generation
+            .store(generation, Ordering::Release);
         drop(cached);
         drop(names);
         // Linux holds the victim directory's inode lock until rmdir replies.

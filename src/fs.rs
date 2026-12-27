@@ -122,6 +122,8 @@ struct Node {
     // Also changes when delta invalidates an already-empty listing while
     // a background pin is fetching it without the namespace lock.
     invalidations: AtomicU64,
+    // A disk snapshot alone never authorizes speculative child requests.
+    verified_generation: AtomicU64,
 }
 
 #[derive(Default)]
@@ -187,6 +189,7 @@ impl Index {
                     recheck: Mutex::new(()),
                     listing: Mutex::new(None),
                     invalidations: AtomicU64::new(0),
+                    verified_generation: AtomicU64::new(u64::MAX),
                 });
                 self.nodes.push(node.clone());
                 node
@@ -228,6 +231,7 @@ impl Index {
                 recheck: Mutex::new(()),
                 listing: Mutex::new(None),
                 invalidations: AtomicU64::new(0),
+                verified_generation: AtomicU64::new(u64::MAX),
             });
             self.nodes[old.ino.0 as usize - 1] = node.clone();
             if to.is_some() {
@@ -754,6 +758,7 @@ impl Mount {
                 ));
             } else {
                 let relative = self.cache.relative(&dir.path)?;
+                let generation = dir.invalidations.load(Ordering::Relaxed);
                 let _probe = self.refresh.as_ref().filter(|_| !browse).map(|r| {
                     let guard = r.queue.foreground();
                     r.queue.supersede(dir);
@@ -781,7 +786,6 @@ impl Mount {
                 };
                 let (items, links) = if recheck.is_some() {
                     let previous = self.cache.snapshot(&dir.path)?;
-                    let generation = dir.invalidations.load(Ordering::Relaxed);
                     let start = Instant::now();
                     let result = MutexGuard::unlocked(&mut cached, fetch);
                     if let Some((Some(when), items)) = &*cached
@@ -812,6 +816,7 @@ impl Mount {
                 }
                 event!("directory refreshed entries={}", items.len());
                 *cached = Some((Some(Instant::now()), items));
+                dir.verified_generation.store(generation, Ordering::Release);
             }
         }
         Ok(f(&cached.as_ref().unwrap().1))

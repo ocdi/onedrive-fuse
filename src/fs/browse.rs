@@ -89,6 +89,7 @@ impl Queue {
         if let Some((ino, _, priority)) = state.active {
             state.superseded = (priority == Priority::Ahead
                 || (priority == Priority::Warm && !children.is_empty()))
+                && !(root && ino == fuser::INodeNo(1))
                 && !children.iter().any(|child| child.ino == ino);
         }
         state.pending.retain_mut(|j| {
@@ -523,10 +524,12 @@ mod tests {
     fn idle_pages_yield_to_new_lookahead() {
         let mut index = Index::default();
         let queue = Queue::default();
-        let node = index.register("/idle".into());
+        let node = index.register("/".into());
         queue.enqueue(&node, Priority::Warm);
         let _job = queue.next().unwrap();
         let _sender = queue.begin(&node, 0);
+        assert!(queue.allow_page(&node, 0));
+        queue.ahead(vec![index.register("/child".into())], true);
         assert!(queue.allow_page(&node, 0));
         queue.ahead(vec![index.register("/active".into())], false);
         assert!(!queue.allow_page(&node, 0));
