@@ -1,0 +1,71 @@
+* {box-sizing:border-box}
+body {margin:0;color:#102644;background:white;font:17px/1.6 system-ui,sans-serif}
+a {color:#115bcb;text-underline-offset:4px}
+a:hover {text-decoration:underline}
+nav,.features,footer {width:min(90%,1140px);margin:auto}
+nav,.brand,.actions,.actions a,.toolbar,.row span,aside strong {display:flex;align-items:center}
+nav {gap:32px;padding:21px 0;font-size:15px;font-weight:550}
+nav a,.actions a {text-decoration:none;color:inherit}
+.brand {margin-right:auto;gap:9px;font-size:21px;font-weight:750;letter-spacing:-.8px}
+.github,.actions a {border:1px solid #ccd8e5;border-radius:10px;background:white}
+.github {padding:6px 15px}
+.hero {text-align:center;padding:68px 0 62px;background:url(landscape.svg) center bottom / 100% 570px no-repeat,linear-gradient(white,#eef8ff 46%,#bfe4ff)}
+h1,h2 {line-height:1.12;letter-spacing:-.045em;margin:0}
+.hero h1 {font-size:clamp(46px,6.7vw,96px);letter-spacing:-.067em;font-weight:760}
+em {color:#1465db;font-style:normal}
+p {color:#465d76}
+.hero p,.start p {max-width:590px;width:90%;margin:19px auto 28px;font-size:20px;line-height:1.5}
+.actions {justify-content:center;gap:14px}
+.actions a {gap:10px;padding:13px 23px;font-size:16px;font-weight:650;box-shadow:0 3px 5px #163a6210}
+.actions .primary {background:#1260d6;color:white;border-color:#1057c4}
+.actions a:hover,.github:hover {filter:brightness(.95);text-decoration:none}
+figure {display:flex;text-align:left;width:min(92%,810px);margin:54px auto 0;background:white;border-radius:17px;overflow:hidden;box-shadow:0 22px 52px #031d4866,0 0 0 1px #12345625;color:#222c35;font-size:14px;line-height:1.4}
+aside {width:24%;padding:18px 10px;background:#f4f5f7;border-right:1px solid #dee2e6}
+aside b,aside strong {display:block;font-weight:500;padding:10px 12px}
+aside strong {display:flex;gap:9px;background:#dbeaff;color:#154e96;margin-top:15px;border-radius:8px}
+.files {flex:1}
+.toolbar {justify-content:space-between;padding:12px 20px;background:#fafafa;border-bottom:1px solid #ddd}
+.toolbar span {font-size:18px}
+.row {display:grid;grid-template-columns:1fr 21% 19%;padding:0 22px;height:48px;color:#566370}
+.row span {gap:10px}
+.row span:first-child {color:#202a35;font-weight:500}
+.row:nth-child(odd) {background:#f7f9fb}
+.labels {height:36px;font-size:12px;border-bottom:1px solid #eee}
+.row i {width:27px;height:19px;border-radius:3px;background:linear-gradient(#6bb5ff,#3686e3);position:relative}
+.row i:not([class])::before {content:"";position:absolute;top:-3px;width:13px;height:4px;background:#64adfb;border-radius:3px 4px 0 0}
+.row .pdf {background:#d74346;color:white;text-align:center;font:700 10px/19px system-ui}
+.row .photo {background:linear-gradient(135deg,transparent 42%,#228782 43% 64%,#17556f 65%),#95d6ff}
+.features {display:grid;grid-template-columns:repeat(3,1fr);gap:6%;padding:78px 0}
+.features img {width:30px;margin-bottom:16px}
+.features h2 {font-size:24px}
+.features p {margin-bottom:0}
+.start {background:#eff7ff;padding:60px 5%;text-align:center}
+.start h2 {font-size:36px}
+.start p {font-size:18px}
+.start a {font-weight:650}
+article {margin:70px auto 100px;width:min(89%,740px);overflow-wrap:anywhere}
+article h1 {font-size:clamp(36px,5vw,54px)}
+article h2 {margin:42px 0 16px}
+article li {margin:10px 0}
+code {background:#edf4fc;padding:2px 5px;border-radius:4px;font-size:.9em}
+footer {padding:24px 0 36px;border-top:1px solid #e7edf4}
+footer nav {width:100%}
+footer p {font-size:13px;margin:0}
+@media(max-width:760px) {
+  nav {flex-wrap:wrap;justify-content:center;gap:10px 22px;font-size:14px}
+  .brand {width:100%;justify-content:center}
+  .github {padding:0;border:none}
+  .hero {padding:38px 0 46px;background-size:145% 420px,cover}
+  .hero p {font-size:17px}
+  .actions {gap:8px;flex-wrap:wrap}
+  .actions a {font-size:14px;padding:12px;gap:5px}
+  aside {display:none}
+  figure {font-size:13px}
+  .row {height:42px;padding:0 14px;grid-template-columns:1fr 24%}
+  .row span:last-child {display:none}
+  .features {display:block;padding:14px 4% 48px}
+  .features div {margin-top:36px}
+  .features img {float:left;width:24px;margin:2px 12px 0 0}
+  .features h2 {font-size:22px}
+  article {margin-top:34px}
+}

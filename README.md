@@ -1,5 +1,7 @@
 # onedrive-fuse
 
+[Project website](https://onedrive-fuse.ocdi.au/) · [Download](https://onedrive-fuse.ocdi.au/download) · [Support](https://onedrive-fuse.ocdi.au/support)
+
 Mount OneDrive Personal, OneDrive for Business or a SharePoint Online
 document library as a folder on Linux. Browse in your file manager, open
 files in your usual apps and pin folders for offline use. The Rust FUSE
@@ -63,6 +65,7 @@ name on every command, for example `onedrive-fuse --profile work status`.
 | I want to… | Read |
 | --- | --- |
 | Connect personal, work or SharePoint accounts | [Microsoft setup and permissions](docs/setup.md) |
+| Understand what the client stores and sends | [Privacy policy](PRIVACY.md) |
 | Inspect access, invite people or create a link | [Sharing](docs/sharing.md#inspect-and-add-access) |
 | Browse and edit shared folders added to My files | [Shared shortcuts](docs/sharing.md#incoming-shortcuts) |
 | Use the tray or monitor transfers | [OneDrive Activity](gui/README.md) |

@@ -1,0 +1,87 @@
+# OneDrive Fuse privacy policy
+
+Last updated: 27 December 2026
+
+This policy covers the `onedrive-fuse` Linux client, OneDrive Activity and
+the project's file manager integration.
+
+**Your computer connects directly to Microsoft.** The project runs no
+server that receives your files, passwords or sign-in tokens. The client
+does not send usage analytics or automatic crash reports to the maintainers.
+
+## Sign-in and cloud access
+
+You sign in on Microsoft's website. Microsoft issues tokens that let the
+client act on your behalf. The public application ID identifies the app.
+It does not give the maintainers access to your account.
+
+The client requests access based on the features you choose:
+
+- Read-only access lets it list folders, read file contents and check for
+  changes. Writable access also lets it save, move, delete and share items.
+- Shared folders and SharePoint can require broader access to files you
+  can reach, your account details and site information. Selecting a folder
+  limits what the mount shows. Microsoft may grant access beyond that folder.
+- `offline_access` lets the client refresh sign-in tokens. A mount or login
+  service can continue checking for changes in the background.
+
+Microsoft processes sign-in and network information, including your IP
+address, and the requests needed to perform these operations. If you invite
+someone, the client sends the recipient address and any invitation message
+to Microsoft. Sharing links can give others access according to the audience
+you select.
+
+See the [permissions by feature](docs/setup.md#register-a-microsoft-application)
+and the [Microsoft Privacy Statement](https://privacy.microsoft.com/privacystatement).
+Work and school accounts may also be subject to your organization's policies.
+
+## Data on your computer
+
+- **Profiles** store settings such as the application ID, tenant, folder,
+  mount location and access mode.
+- **Credentials:** Access tokens stay in memory. If you choose to remember
+  sign-in, the client saves refresh tokens in Linux Secret Service, such as
+  GNOME Keyring. Other applications with access to your unlocked keyring
+  may be able to read them.
+- **Local files:** The client keeps directory listings, file names, identifiers,
+  cached file contents, pending changes and recovery information across
+  sessions. **The client does not encrypt the cache or write journal.**
+  Keep the [profile and state directories](docs/profiles.md#find-your-profile)
+  private. Consider disk encryption on shared or portable computers.
+- **Other applications** with access to the mount can read files and trigger
+  downloads. File managers, editors and search tools may keep their own
+  thumbnails, backups or indexes.
+- **Diagnostics:** Terminal output and system logs can contain private paths
+  or sign-in details. Review the [diagnostics guide](docs/diagnostics.md)
+  before sharing any output.
+
+## Sign out and remove data
+
+1. Check `onedrive-fuse status` and [recover any unsynced changes](docs/recovery.md)
+   before removing local data. The state directory may hold your only copy.
+2. Stop the mount and disable any unwanted login service. Run
+   `onedrive-fuse logout` to remove saved sign-ins and upload session URLs.
+   For a named profile, use `onedrive-fuse --profile NAME logout`.
+3. To withdraw consent, remove the app's permissions in your Microsoft
+   account or contact your organization's administrator. Signing out locally
+   leaves Microsoft consent in place.
+4. `onedrive-fuse cache clear` removes clean, unpinned content from an
+   unmounted profile. Metadata, pins and pending work remain. For complete
+   local removal, delete only the affected profile's configuration and state
+   after checking for other profiles and saving anything you need. Remove
+   any separate log files and backups according to your own retention needs.
+
+## Project website
+
+The website uses static pages with no project analytics or advertising
+cookies. When you visit a page, the hosting provider processes information
+such as your IP address and the requested URL to deliver and protect the
+site. The site does not handle Microsoft sign-in. Following a link to GitHub
+or Microsoft takes you to a service with its own privacy practices.
+
+## Questions and changes
+
+For general questions, use the [project issue tracker](https://github.com/ocdi/onedrive-fuse/issues).
+Issues are public. Keep account details, tokens, sharing links, private paths
+and unredacted logs out of reports. We will update this document and its
+date when the client's data handling changes.
