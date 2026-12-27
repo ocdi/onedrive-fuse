@@ -54,6 +54,60 @@ impl Drive for Intermittent {
 }
 
 #[test]
+fn child_save_follows_renamed_folder_without_grandparent_refresh() -> Result<()> {
+    for ttl in [Duration::ZERO, Duration::from_secs(60)] {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().join("remote");
+        fs::create_dir_all(root.join("before/child"))?;
+        let mount = Mount::new(
+            Box::new(Local(root.clone())),
+            Cache::open(&tmp.path().join("state"), 0)?,
+            true,
+            ttl,
+        )?
+        .with_write_back()?;
+        let src = mount.index.lock().register("/before".into());
+        let dst = mount.index.lock().register("/after".into());
+        let child = mount.index.lock().register("/before/child".into());
+        mount.lookup_item(&child)?.unwrap();
+        mount.move_remote(&src, &dst, RenameFlags::empty())?;
+        for path in ["/after/new", "/after/child/new"] {
+            let file = mount.cache.acquire(&*mount.drive, path, None, true, true)?;
+            mount.cache.enqueue(path, &file, None)?;
+            mount.cache.release(path)?;
+            crate::writeback::with_queue_retry(|| mount.cache.upload(&*mount.drive, path))?;
+        }
+        assert!(root.join("after/new").exists() && root.join("after/child/new").exists());
+    }
+    Ok(())
+}
+
+#[test]
+fn legacy_unbound_creation_waits_for_manual_sync() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let state = tmp.path().join("state");
+    let root = tmp.path().join("remote");
+    fs::create_dir_all(root.join("nested"))?;
+    let drive = Local(root.clone());
+    let cache = Cache::open(&state, 0)?;
+    cache.bind(&drive)?;
+    let path = "/nested/new";
+    let file = cache.acquire(&drive, path, None, true, true)?;
+    cache.enqueue(path, &file, None)?;
+    cache.release(path)?;
+    cache.db.lock().execute_batch("DROP TRIGGER clear_creation_parent; DROP TRIGGER finish_creation; DROP TABLE creation_parents;")?;
+    drop(cache);
+    let cache = Cache::open(&state, 0)?;
+    cache.bind(&drive)?;
+    assert!(crate::writeback::with_queue_retry(|| cache.upload(&drive, path)).is_err());
+    assert_eq!(cache.pending()?[0].state, "pending");
+    assert!(!root.join("nested/new").exists());
+    cache.upload(&drive, path)?;
+    assert!(root.join("nested/new").exists());
+    Ok(())
+}
+
+#[test]
 fn zero_ttl_ignores_folder_identity_from_previous_mount() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let root = tmp.path().join("remote");

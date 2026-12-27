@@ -1460,7 +1460,7 @@ impl Mount {
         }
         let moved = moved?;
         let new = moved.version.as_ref().context("Missing moved version")?;
-        let updated = self.cache.moved(from, to, old, new);
+        let updated = self.cache.moved(from, to, old, new, moved.folder);
         if let Some(live) = src.live.lock().as_mut() {
             if updated.is_err() {
                 live.failed = true;
@@ -2169,6 +2169,11 @@ impl Filesystem for Mount {
                 && self.local.path(&n.path)?.is_none()
                 && !self.local.rules.matches(self.cache.relative(&n.path)?)
             {
+                // Queued mkdir can merge a collision by path. Don't allow
+                // a new tree under an unverified ancestor during an outage.
+                if uploads.reconnecting() {
+                    bail!(error(libc::ENETDOWN));
+                }
                 // Linux normally issued LOOKUP already. Use only known
                 // children here: don't refresh a directory to confirm a miss.
                 let parent = self.parent(&n);

@@ -737,8 +737,8 @@ impl Cache {
     pub(crate) fn require_cached_parent(&self, path: &str) -> Result<()> {
         let parent = split(path).0;
         if parent != self.root()
-            && !self.pending_folder(parent)?
-            && self.observed_parent(&self.lookup.lock(), path)?.is_none()
+            && (self.pending_folder(parent)?
+                || self.observed_parent(&self.lookup.lock(), path)?.is_none())
         {
             bail!(error(libc::ENETDOWN));
         }
@@ -878,12 +878,55 @@ impl Cache {
 
     /// Only relabel bytes belonging to the exact source version we moved.
     /// Other clean entries remain subject to the usual version check and LRU.
-    pub(crate) fn moved(&self, from: &str, to: &str, old: &Version, new: &Version) -> Result<()> {
+    pub(crate) fn moved(
+        &self,
+        from: &str,
+        to: &str,
+        old: &Version,
+        new: &Version,
+        folder: bool,
+    ) -> Result<()> {
         self.discard(to)?;
         let mut db = self.db.lock();
         let tx = db.transaction()?;
         Self::rekey(&tx, from, to, old, new)?;
+        if folder && self.use_listing_ids {
+            // Open directory handles follow the rename. A child creation
+            // need not re-list the directory containing the moved folder.
+            let (src, name) = split(from);
+            tx.execute(
+                "DELETE FROM members WHERE parent=? AND name=? AND id=?",
+                params![src, name, old.id],
+            )?;
+            let (dst, name) = split(to);
+            tx.execute(
+                "INSERT OR REPLACE INTO members VALUES(?,?,?,1)",
+                params![dst, name, new.id],
+            )?;
+            tx.execute(
+                "DELETE FROM members WHERE parent=?1 OR instr(parent,?1||'/')=1",
+                [to],
+            )?;
+            tx.execute("UPDATE members SET parent=?2||substr(parent,length(?1)+1) WHERE parent=?1 OR instr(parent,?1||'/')=1",params![from,to])?;
+        }
         tx.commit()?;
+        if folder && !self.use_listing_ids {
+            let mut ids = self.fresh_folders.lock();
+            let prefix = format!("{from}/");
+            let descendants: Vec<_> = ids
+                .iter()
+                .filter_map(|(path, id)| {
+                    path.strip_prefix(&prefix)
+                        .map(|suffix| (format!("{to}/{suffix}"), id.clone()))
+                })
+                .collect();
+            let dst = format!("{to}/");
+            ids.retain(|path, _| {
+                path != from && !path.starts_with(&prefix) && !path.starts_with(&dst)
+            });
+            ids.extend(descendants);
+            ids.insert(to.into(), new.id.clone());
+        }
         Ok(())
     }
 

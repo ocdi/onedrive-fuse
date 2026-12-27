@@ -203,6 +203,11 @@ After a crash, an online `--write --write-back` remount also resumes
 queued saves, locked files and queued moves and reconciles interrupted folder creations. Review any
 file upload that was already in progress when the mount stopped.
 
+After upgrading, a queued new file in a subfolder may lack a recorded
+folder ID. The mount leaves it `pending` to avoid uploading into a replaced
+folder. Confirm the destination and its sharing permissions online before
+running `sync` while unmounted. If the folder changed, use `rescue` first.
+
 Older clients left locked uploads as `pending`. After closing the document
 online, run `sync` once while unmounted. This checks the original version
 and records `locked` if the server still refuses the upload. The next
