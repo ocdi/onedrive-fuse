@@ -388,7 +388,7 @@ impl Mount {
                     if dirty.contains(&n.path) {
                         n.invalidations.fetch_add(1, Ordering::Relaxed);
                         let listed = n.listing.lock().take().is_some();
-                        if (listed || queue.contains(n))
+                        if (listed || queue.refresh_requested(n))
                             && cache.needs_refresh(&n.path).unwrap_or(false)
                         {
                             queue.schedule(n);

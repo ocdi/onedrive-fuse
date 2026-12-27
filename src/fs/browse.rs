@@ -176,10 +176,17 @@ impl Queue {
         }
     }
 
-    pub(super) fn contains(&self, node: &Node) -> bool {
+    // Speculation is not browse demand. Promoting it to a delta refresh
+    // would bypass verification of the parent after a remount.
+    pub(super) fn refresh_requested(&self, node: &Node) -> bool {
         let state = self.state.lock();
-        state.active.is_some_and(|(ino, _, _)| ino == node.ino)
-            || state.pending.iter().any(|j| j.node.ino == node.ino)
+        state
+            .active
+            .is_some_and(|(ino, _, p)| ino == node.ino && p >= Priority::Delta)
+            || state
+                .pending
+                .iter()
+                .any(|j| j.node.ino == node.ino && j.priority >= Priority::Delta)
     }
 
     pub(super) fn schedule(&self, node: &Arc<Node>) {
@@ -201,6 +208,7 @@ impl Queue {
 
     fn insert(&self, state: &mut State, node: &Arc<Node>, priority: Priority, warm: bool) {
         let generation = node.invalidations.load(Ordering::Relaxed);
+        let warm = warm || state.active == Some((node.ino, generation, Priority::Warm));
         let queued = Instant::now();
         state.retry.retain(|_, due| *due > queued);
         if state.active.is_some_and(|(ino, version, active)| {
@@ -616,6 +624,22 @@ mod tests {
         node.invalidations.fetch_add(1, Ordering::Relaxed);
         assert!(queue.join(&node).is_none());
         assert!(!queue.allow_page(&node, 0));
+    }
+
+    #[test]
+    fn speculative_children_do_not_request_delta_refresh() {
+        let mut index = Index::default();
+        let root = index.register("/".into());
+        let child = index.register("/former".into());
+        let queue = Queue::default();
+        queue.enqueue(&root, Priority::Warm);
+        let _active = queue.next().unwrap();
+        queue.ahead(vec![child.clone()], true);
+        assert!(!queue.refresh_requested(&root));
+        assert!(!queue.refresh_requested(&child));
+        queue.browsed(&root);
+        assert!(queue.refresh_requested(&root));
+        assert!(queue.state.lock().pending[0].warm);
     }
 
     #[test]
