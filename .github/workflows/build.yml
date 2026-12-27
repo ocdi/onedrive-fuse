@@ -60,18 +60,15 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: ${{ matrix.runner }}
+          shared-key: linux-${{ matrix.runner }}
           workspaces: |
             . -> target
             gui -> target
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      - name: Test client, GUI and Nautilus extension
-        run: |
-          cargo test --locked --release
-          cargo test --locked --release --manifest-path gui/Cargo.toml
-          /usr/bin/python3 -B nautilus/test_status.py
-          /usr/bin/python3 -B tests/test_update.py
+      - name: Run tests
+        if: github.event_name != 'pull_request'
+        run: bash .github/scripts/test.sh
 
       - name: Build and check all four package formats
         run: |
