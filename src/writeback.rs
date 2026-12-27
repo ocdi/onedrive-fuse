@@ -28,6 +28,9 @@ struct State {
     locks: HashMap<String, Duration>,
     waiting: HashMap<String, Vec<String>>,
     running: HashSet<String>,
+    // A cancelled creation can still have a timer or a reserved worker.
+    // Ignore that job until the reused path schedules its own work.
+    cancelled: HashSet<String>,
     // One reconnect deadline and at most one in-flight read per mount.
     paused: Option<(Instant, Duration)>,
     probing: bool,
@@ -77,6 +80,7 @@ impl State {
     }
 
     fn schedule(&mut self, path: String, when: Instant) {
+        self.cancelled.remove(&path);
         self.saves.pending.remove(&path);
         // Saving another revision must not shorten an online lock delay.
         if self.locks.contains_key(&path) && self.deadlines.get(&path).is_some_and(|t| *t >= when) {
@@ -140,6 +144,7 @@ impl State {
     fn finish(&mut self, path: &str) {
         self.running.remove(path);
         if !self.deadlines.contains_key(path) {
+            self.cancelled.remove(path);
             self.saves.pending.remove(path);
         }
         if let Some(waiters) = self.waiting.remove(path) {
@@ -178,11 +183,12 @@ impl Queue {
 impl Reservation<'_> {
     pub fn newer_save_waiting(&self) -> bool {
         let state = self.queue.state.lock();
-        state.saves.pending.contains_key(&self.path)
-            && state
-                .deadlines
-                .get(&self.path)
-                .is_some_and(|when| *when > Instant::now())
+        state.cancelled.contains(&self.path)
+            || state.saves.pending.contains_key(&self.path)
+                && state
+                    .deadlines
+                    .get(&self.path)
+                    .is_some_and(|when| *when > Instant::now())
     }
     pub fn reconnect(&self, after: Duration) {
         self.queue.reconnect(&self.path, after);
@@ -192,6 +198,9 @@ impl Reservation<'_> {
     // was waiting for the namespace or the inode.
     pub fn yield_if_paused(&self) -> bool {
         let mut state = self.queue.state.lock();
+        if state.cancelled.contains(&self.path) {
+            return true;
+        }
         if state.paused.is_none() {
             return false;
         }
@@ -201,6 +210,11 @@ impl Reservation<'_> {
 
     pub fn uploaded(&self) {
         let mut state = self.queue.state.lock();
+        // Retire this batch before unlocking the inode. Eviction can take
+        // long enough for another writer to commit before the job drops.
+        if !state.deadlines.contains_key(&self.path) {
+            state.saves.pending.remove(&self.path);
+        }
         if state.paused.is_none() {
             state.backoff = Duration::ZERO;
         }
@@ -425,6 +439,9 @@ impl WriteBack {
         let mut state = self.queue.state.lock();
         state.locks.remove(path);
         state.saves.pending.remove(path);
+        if state.deadlines.contains_key(path) || state.running.contains(path) {
+            state.cancelled.insert(path.into());
+        }
     }
 
     pub fn rescheduler(&self) -> impl Fn(&str) + Send + 'static + use<> {

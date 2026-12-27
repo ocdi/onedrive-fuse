@@ -252,6 +252,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cancelled_name_and_completed_save_do_not_leak_due_times() {
+        let uploads = WriteBack::default();
+        let now = Instant::now();
+        let path = "/temp";
+        uploads.queue.state.lock().save_at(path, None, now - DELAY);
+        uploads.forget_lock(path);
+        let job = uploads.queue.next(&|| unreachable!()).unwrap();
+        assert!(job.newer_save_waiting());
+        drop(job);
+        let path = "/doc";
+        uploads.queue.state.lock().save_at(path, None, now - DELAY);
+        let job = uploads.queue.next(&|| unreachable!()).unwrap();
+        job.uploaded();
+        uploads
+            .queue
+            .state
+            .lock()
+            .save_at(path, Some(now - DELAY), now);
+        drop(job);
+        assert_eq!(uploads.deadline(path), now + QUIET);
+    }
+
+    #[test]
     fn reservation_keeps_due_save_eligible_even_if_writer_commits_first() {
         let mut state = State::default();
         let now = Instant::now();

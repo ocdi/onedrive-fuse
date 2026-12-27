@@ -2052,7 +2052,9 @@ impl Filesystem for Mount {
                 }
             }
             for entry in self.cache.pending().map_err(io::Error::other)? {
-                if entry.queued() {
+                if entry.state == "queued" {
+                    uploads.save(&entry.path, None, false);
+                } else if entry.queued() {
                     uploads.schedule(&entry.path);
                 }
             }
