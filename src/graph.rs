@@ -942,6 +942,7 @@ fn send_checked(
                 | "download_metadata"
                 | "download"
                 | "verify_download"
+                | "verify_folder"
         ) && (matches!(status.as_u16(), 429 | 503)
             || (matches!(
                 operation,
@@ -1442,13 +1443,15 @@ impl Graph {
     fn list_observed(
         &self,
         path: &str,
+        folder_id: Option<&str>,
         allow: &dyn Fn() -> bool,
         observe: impl FnMut(&str, &Value),
     ) -> Result<(Listing, crate::drive::Shortcuts)> {
         let preference = shared::listing_preference(&self.root, path, &self.drive_id);
+        let root = folder_id.map(|id| self.by_id(id));
         let entries = shared::inspect_children(
-            &self.root,
-            path,
+            root.as_deref().unwrap_or(&self.root),
+            if folder_id.is_some() { "/" } else { path },
             &self.drive_id,
             true,
             |url| {
@@ -1464,6 +1467,8 @@ impl Graph {
             },
             observe,
         )?;
+        // A listing by ID can reveal the same descendant moves as a path
+        // listing. Invalidate even if subsequent path verification fails.
         self.move_parents.listed(path);
         Ok(entries)
     }
@@ -1503,6 +1508,23 @@ impl Drive for Graph {
             .json()
             .map_err(reqwest::Error::without_url)?;
         text(&row, "id")?;
+        Ok(())
+    }
+
+    fn list_folder_id(&self, path: &str, id: &str) -> Result<(Listing, crate::drive::Shortcuts)> {
+        self.list_observed(path, Some(id), &|| true, |_, _| {})
+    }
+
+    fn verify_folder_id(&self, path: &str, id: &str) -> Result<()> {
+        let url = endpoint(&self.root, path, "") + "?$select=id,folder,remoteItem,deleted";
+        let row = self.get("verify_folder", &url)?;
+        ensure!(
+            row["id"].as_str() == Some(id)
+                && row["folder"].is_object()
+                && row["remoteItem"].is_null()
+                && row["deleted"].is_null(),
+            "Selection changed"
+        );
         Ok(())
     }
     fn sharing(&self) -> Option<bool> {
@@ -1735,7 +1757,7 @@ impl Drive for Graph {
     }
 
     fn list_with_shortcuts(&self, path: &str) -> Result<(Listing, crate::drive::Shortcuts)> {
-        self.list_observed(path, &|| true, |_, _| {})
+        self.list_observed(path, None, &|| true, |_, _| {})
     }
 
     fn prefetch_listing(
@@ -1743,13 +1765,13 @@ impl Drive for Graph {
         path: &str,
         allow: &dyn Fn() -> bool,
     ) -> Result<(Listing, crate::drive::Shortcuts)> {
-        self.list_observed(path, allow, |_, _| {})
+        self.list_observed(path, None, allow, |_, _| {})
     }
 
     fn verification_listing(&self, path: &str) -> Result<crate::drive::VerificationListing> {
         let mut hashes = std::collections::BTreeMap::new();
         let mut duplicate = false;
-        let (items, shortcuts) = self.list_observed(path, &|| true, |name, row| {
+        let (items, shortcuts) = self.list_observed(path, None, &|| true, |name, row| {
             // Include folder and alias names so a changing page cannot
             // silently replace an earlier entry or hide its descendants.
             duplicate |= hashes

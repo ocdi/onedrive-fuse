@@ -1,5 +1,5 @@
 //! Independent, same-user status and action sockets for a live FUSE device.
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use rustix::event::{PollFd, PollFlags, poll};
 use std::{
     io::{Read, Write},
@@ -45,12 +45,46 @@ impl Drop for Server {
 }
 
 pub(crate) fn listener(purpose: &str, device: &str) -> Result<UnixListener> {
-    let uid = rustix::process::getuid().as_raw();
-    let addr =
-        SocketAddr::from_abstract_name(format!("onedrive-fuse.{purpose}.v1.{uid}.{device}"))?;
-    let listener = UnixListener::bind_addr(&addr)?;
+    let listener = UnixListener::bind_addr(&address(purpose, device)?)?;
     listener.set_nonblocking(true)?;
     Ok(listener)
+}
+
+fn address(purpose: &str, device: &str) -> Result<SocketAddr> {
+    let uid = rustix::process::getuid().as_raw();
+    Ok(SocketAddr::from_abstract_name(format!(
+        "onedrive-fuse.{purpose}.v1.{uid}.{device}"
+    ))?)
+}
+
+pub(crate) fn state_id(dir: &std::fs::File) -> Result<String> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = dir.metadata()?;
+    ensure!(
+        meta.is_dir()
+            && meta.uid() == rustix::process::getuid().as_raw()
+            && meta.mode() & 0o077 == 0,
+        "Unsafe state directory"
+    );
+    Ok(format!("{}.{}", meta.dev(), meta.ino()))
+}
+
+/// Use an independent channel: conflict reviews can be waiting on Graph.
+pub fn sync_now(state: &std::path::Path) -> Result<usize> {
+    let dir = std::fs::File::open(state)?;
+    let mut stream = UnixStream::connect_addr(&address("sync", &state_id(&dir)?)?)
+        .context("Start an online write-back mount with the updated client")?;
+    ensure!(
+        rustix::net::sockopt::socket_peercred(&stream)?.uid == rustix::process::getuid(),
+        "Unexpected mount owner"
+    );
+    stream.set_write_timeout(Some(Duration::from_secs(2)))?;
+    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    stream.write_all(b"sync-now")?;
+    stream.shutdown(std::net::Shutdown::Write)?;
+    let mut response = String::new();
+    stream.take(32).read_to_string(&mut response)?;
+    Ok(response.parse()?)
 }
 
 pub(crate) fn listen(

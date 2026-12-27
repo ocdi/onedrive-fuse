@@ -47,6 +47,78 @@ pub(super) enum Outcome {
 }
 
 #[test]
+fn checked_actions_bind_to_the_selected_item_not_the_whole_drive() -> Result<()> {
+    use crate::{
+        cache::Cache,
+        drive::{Drive, Local},
+        fs::Mount,
+    };
+    use std::{fs, time::Duration};
+
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("remote");
+    fs::create_dir(&root)?;
+    fs::write(root.join("item"), "first")?;
+    let drive = Local(root.clone());
+    let listing = drive.list("/")?;
+    let id = listing["item"].version.as_ref().unwrap().id.clone();
+    let mount = Mount::new(
+        Box::new(drive),
+        Cache::open(&tmp.path().join("state"), 0)?,
+        false,
+        Duration::from_secs(60),
+    )?;
+    let actions = Actions::new(&mount);
+    let run = |action| {
+        actions.run(
+            action,
+            vec!["/item".into()],
+            Some(vec![(id.clone(), false)]),
+            &AtomicBool::new(false),
+        )
+    };
+    mount.cache.store_directory("/", &listing)?;
+    assert_eq!(run(super::Action::Pin)?.done, 1);
+    assert!(
+        mount
+            .cache
+            .remove_selected_pin("/item", "stale", false, false)
+            .is_err()
+    );
+    mount.cache.store_directory("/other", &Default::default())?;
+    assert_eq!(run(super::Action::Unpin)?.done, 1);
+    // A stale cached file may have become a folder before the fresh pin lookup.
+    fs::rename(root.join("item"), root.join("old"))?;
+    fs::create_dir(root.join("item"))?;
+    fs::write(root.join("item/child"), "second")?;
+    assert_eq!(run(super::Action::Pin)?.skipped, 1);
+    let replacement = Local(root.clone()).list("/")?;
+    mount.cache.store_directory("/", &replacement)?;
+    for action in [
+        super::Action::Free,
+        super::Action::Pin,
+        super::Action::Unpin,
+    ] {
+        assert!(run(action).is_err());
+    }
+    let folder = replacement["item"].version.as_ref().unwrap().id.clone();
+    fs::rename(root.join("item"), root.join("previous"))?;
+    fs::create_dir(root.join("item"))?;
+    fs::write(root.join("item/child"), "third")?;
+    assert!(
+        actions
+            .run(
+                super::Action::Free,
+                vec!["/item".into()],
+                Some(vec![(folder, true)]),
+                &AtomicBool::new(false)
+            )
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
 fn repinning_during_resume_reports_progress_without_restarting() -> Result<()> {
     use crate::{activity::PinProgress, cache::Cache, drive::Local, fs::Mount};
     use std::time::Duration;
@@ -71,6 +143,7 @@ fn repinning_during_resume_reports_progress_without_restarting() -> Result<()> {
     let reply = actions.run(
         super::Action::Pin,
         vec!["/tree".into(), "/tree/sub".into()],
+        None,
         &AtomicBool::new(false),
     )?;
     assert_eq!(
@@ -83,12 +156,261 @@ fn repinning_during_resume_reports_progress_without_restarting() -> Result<()> {
     assert_eq!((p.row, p.ready, p.total, p.failed), (7, 38, 100, 0));
     Ok(())
 }
+#[test]
+fn checked_retry_finishes_an_already_downloaded_file() -> Result<()> {
+    use crate::{
+        cache::Cache,
+        drive::{Drive, Local},
+        fs::Mount,
+    };
+    use std::{fs, time::Duration};
+    let tmp = tempfile::tempdir()?;
+    let state = tmp.path().join("state");
+    let drive = Local(tmp.path().join("remote"));
+    fs::create_dir(&drive.0)?;
+    fs::write(drive.0.join("file"), "saved")?;
+    let listing = drive.list("/")?;
+    let target = (listing["file"].version.as_ref().unwrap().id.clone(), false);
+    let blob = {
+        let cache = Cache::open(&state, 0)?;
+        cache.bind(&drive)?;
+        cache.store_directory("/", &listing)?;
+        let result = cache.pin_tree(
+            "/file",
+            |path, _| drive.list(path),
+            None,
+            Some(&target),
+            |files| {
+                cache.acquire(&drive, "/file", Some(&files[0].1), false, false)?;
+                cache.release("/file")?;
+                anyhow::bail!("interrupted before completing the pin")
+            },
+        );
+        assert!(result.is_err());
+        cache
+            .db
+            .lock()
+            .query_row("SELECT blob FROM files WHERE path='/file'", [], |r| {
+                r.get::<_, String>(0)
+            })?
+    };
+    let mount = Mount::new(
+        Box::new(drive),
+        Cache::open(&state, 0)?,
+        false,
+        Duration::from_secs(60),
+    )?;
+    let report = Actions::new(&mount).run(
+        super::Action::Pin,
+        vec!["/file".into()],
+        Some(vec![target]),
+        &AtomicBool::new(false),
+    )?;
+    assert_eq!(report.done, 1);
+    assert!(
+        mount
+            .cache
+            .db
+            .lock()
+            .prepare(
+                "SELECT 1 FROM pins JOIN files USING(path)
+        WHERE path='/file' AND complete=1 AND blob=?"
+            )?
+            .exists([blob])?
+    );
+    Ok(())
+}
+
+#[test]
+fn interrupted_checked_walk_resumes_after_reopening_cache() -> Result<()> {
+    use crate::{
+        cache::Cache,
+        drive::{Drive, Local},
+        fs::Mount,
+    };
+    use std::{fs, time::Duration};
+    let tmp = tempfile::tempdir()?;
+    let state = tmp.path().join("state");
+    let drive = Local(tmp.path().join("remote"));
+    fs::create_dir_all(drive.0.join("tree/nested"))?;
+    fs::write(drive.0.join("tree/nested/file"), "original")?;
+    let listing = drive.list("/")?;
+    let target = (listing["tree"].version.as_ref().unwrap().id.clone(), true);
+    {
+        let cache = Cache::open(&state, 0)?;
+        cache.bind(&drive)?;
+        cache.store_directory("/", &listing)?;
+        let result = cache.pin_tree(
+            "/tree",
+            |path, _| {
+                if path == "/tree/nested" {
+                    return Err(crate::drive::error(libc::ENETDOWN));
+                }
+                drive.list(path)
+            },
+            None,
+            Some(&target),
+            |_| panic!("incomplete enumeration"),
+        );
+        assert!(result.is_err());
+    }
+    let mount = Mount::new(
+        Box::new(drive),
+        Cache::open(&state, 0)?,
+        false,
+        Duration::from_secs(60),
+    )?;
+    assert!(!Actions::new(&mount).resume_pins(&AtomicBool::new(false))?);
+    assert!(
+        mount
+            .cache
+            .db
+            .lock()
+            .prepare("SELECT 1 FROM pins WHERE complete=1 AND path='/tree'")?
+            .exists([])?
+    );
+    Ok(())
+}
+
+#[test]
+fn checked_folder_pin_rejects_replacement_during_walk_and_resume() -> Result<()> {
+    use crate::{
+        cache::Cache,
+        drive::{Drive, Local},
+        fs::Mount,
+    };
+    use std::{fs, time::Duration};
+
+    let tmp = tempfile::tempdir()?;
+    let drive = Local(tmp.path().join("remote"));
+    let tree = drive.0.join("tree");
+    let moved = drive.0.join("moved");
+    fs::create_dir_all(tree.join("nested"))?;
+    fs::write(tree.join("nested/file"), "selected")?;
+    let listing = drive.list("/")?;
+    let target = (listing["tree"].version.as_ref().unwrap().id.clone(), true);
+    let mount = Mount::new(
+        Box::new(Local(drive.0.clone())),
+        Cache::open(&tmp.path().join("state"), 0)?,
+        false,
+        Duration::from_secs(60),
+    )?;
+    let cache = &mount.cache;
+    cache.store_directory("/", &listing)?;
+    let replace = || -> Result<()> {
+        fs::rename(&tree, &moved)?;
+        fs::create_dir(&tree)?;
+        fs::write(tree.join("other"), "replacement")?;
+        Ok(())
+    };
+    let restore = || -> Result<()> {
+        fs::remove_dir_all(&tree)?;
+        fs::rename(&moved, &tree)?;
+        Ok(())
+    };
+    let walk = |dir: &str, id: Option<&str>| {
+        if dir == "/" {
+            drive.list(dir)
+        } else {
+            Ok(drive.list_folder_id(dir, id.expect("folder identity"))?.0)
+        }
+    };
+    let result = cache.pin_tree(
+        "/tree",
+        |dir, id| {
+            if dir == "/tree" {
+                replace()?;
+            }
+            walk(dir, id)
+        },
+        None,
+        Some(&target),
+        |_| panic!("replacement reached download"),
+    );
+    assert!(result.is_err());
+    // Simulate a legacy invalidation and the old worker's resume query.
+    cache.db.lock().execute("UPDATE pins SET complete=0", [])?;
+    assert!(
+        !cache
+            .db
+            .lock()
+            .prepare("SELECT path,rowid FROM pins WHERE complete=0")?
+            .exists([])?
+    );
+    assert!(Actions::new(&mount).resume_pins(&AtomicBool::new(false))?);
+    assert!(
+        cache
+            .db
+            .lock()
+            .prepare("SELECT 1 FROM pins JOIN pin_targets USING(path) WHERE complete=2 AND id=?")?
+            .exists([&target.0])?
+    );
+    restore()?;
+
+    // Change the listing immediately before commit. A retry must retain
+    // the original identity even though the path is still a folder.
+    let result = cache.pin_tree("/tree", walk, None, Some(&target), |files| {
+        assert_eq!(files[0].0, "/tree/nested/file");
+        replace()?;
+        cache.store_directory("/", &drive.list("/")?)
+    });
+    assert!(result.is_err());
+    let actions = Actions::new(&mount);
+    let stop = AtomicBool::new(false);
+    let replacement = drive.list("/")?["tree"].version.clone().unwrap();
+    for action in [super::Action::Unpin, super::Action::Pin] {
+        let report = actions.run(
+            action,
+            vec!["/tree".into()],
+            Some(vec![(replacement.id.clone(), true)]),
+            &stop,
+        )?;
+        assert_eq!((report.done, report.skipped), (0, 1));
+    }
+    assert!(cache.remove_pin("/tree").is_err());
+    let stats = Cache::stats(&tmp.path().join("state"))?;
+    assert!(stats.contains("resume the original item") && !stats.contains("run cache pin again"));
+    assert!(
+        cache
+            .pin(&drive, "/tree")
+            .unwrap_err()
+            .to_string()
+            .contains("cache unpin")
+    );
+    assert!(actions.resume_pins(&stop)?);
+    assert!(
+        !cache
+            .db
+            .lock()
+            .prepare("SELECT 1 FROM pins WHERE complete=1")?
+            .exists([])?
+    );
+    restore()?;
+    assert!(!actions.resume_pins(&stop)?);
+    assert!(
+        cache
+            .db
+            .lock()
+            .prepare("SELECT 1 FROM pins WHERE complete=1")?
+            .exists([])?
+    );
+    assert!(
+        !cache
+            .db
+            .lock()
+            .prepare("SELECT 1 FROM pin_targets")?
+            .exists([])?
+    );
+    Ok(())
+}
+
 impl Actions {
-    pub(super) fn pin(
+    pub(super) fn pin_checked(
         &self,
         path: &str,
         resume: Option<i64>,
         stop: &AtomicBool,
+        expected: Option<&super::Target>,
     ) -> Result<Outcome> {
         let relative = self.cache.relative(path)?;
         ensure!(
@@ -117,9 +439,19 @@ impl Actions {
         let result = self.cache.require_clean(path).and_then(|_| {
             self.cache.pin_tree(
                 relative,
-                |dir| self.list(dir, start, stop),
+                |dir, id| match id {
+                    Some(id) => self.fetch(dir, start, stop, super::Fetch::PinFolder(id)),
+                    None => self.list(dir, start, stop),
+                },
                 resume,
-                |files| self.download_pin(files, stop),
+                expected,
+                |files| {
+                    self.download_pin(files, stop)?;
+                    if let Some((id, true)) = expected {
+                        self.drive.verify_folder_id(relative, id)?;
+                    }
+                    Ok(())
+                },
             )
         });
         let progress = self.cache.pin_progress.lock().take().unwrap();
@@ -132,7 +464,7 @@ impl Actions {
                 progress.failed
             );
             self.cache.db.lock().execute(
-                "INSERT OR REPLACE INTO pin_failures SELECT path,? FROM pins WHERE path=? AND rowid=? AND complete=0",
+                "INSERT OR REPLACE INTO pin_failures SELECT path,? FROM pins WHERE path=? AND rowid=? AND complete IN (0,2)",
                 rusqlite::params![category,path,progress.row])?;
             if resume.is_none() {
                 self.pin_queue
@@ -202,16 +534,23 @@ impl Actions {
             .cache
             .lookup
             .lock()
-            .prepare("SELECT path,rowid FROM pins WHERE complete=0 ORDER BY rowid")?
-            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get(1)?)))?
+            .prepare("SELECT p.path,p.rowid,t.id,t.folder FROM pins p LEFT JOIN pin_targets t ON t.path=p.path
+                WHERE (p.complete=0 AND t.id IS NULL) OR (p.complete=2 AND t.id IS NOT NULL) ORDER BY p.rowid")?
+            .query_map([], |r| {
+                let target = match r.get::<_, Option<String>>(2)? {
+                    Some(id) => Some((id, r.get(3)?)),
+                    None => None,
+                };
+                Ok((r.get::<_, String>(0)?, r.get(1)?, target))
+            })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let mut deferred = false;
-        for (path, row) in pins {
+        for (path, row, target) in pins {
             ensure!(!stop.load(Ordering::Acquire), "Stopping");
             if self.cache.relative(&path).is_err() {
                 continue;
             }
-            match self.pin(&path, Some(row), stop) {
+            match self.pin_checked(&path, Some(row), stop, target.as_ref()) {
                 Ok(Outcome::Complete) => {}
                 Err(err)
                     if allocation_failed(&err)

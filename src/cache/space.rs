@@ -1,10 +1,10 @@
 //! Manual eviction from a live mount. Automatic LRU eviction and the
 //! unmounted CLI's cache clear have separate policies.
 use super::Cache;
-use crate::drive::Item;
+use crate::drive::{Item, Version};
 use anyhow::{Context, Result, ensure};
 use rusqlite::params;
-use std::{collections::BTreeSet, fs, io};
+use std::{collections::BTreeMap, fs, io};
 
 impl Cache {
     pub(crate) fn local_only(&self, path: &str) -> Result<bool> {
@@ -17,23 +17,40 @@ impl Cache {
 
     /// Only visit the selected cache keys. Include dirty files so callers
     /// can report skips even when there is nothing safe to evict.
-    pub(crate) fn space_candidates(&self, paths: &[String]) -> Result<BTreeSet<String>> {
+    pub(crate) fn space_candidates(
+        &self,
+        paths: &[String],
+    ) -> Result<BTreeMap<String, Option<Version>>> {
         let db = self.lookup.lock();
         let mut query = db.prepare(
-            "SELECT path FROM files WHERE path=?1 OR (path>=?2 AND path<?3)
-             UNION SELECT path FROM ranges WHERE path=?1 OR (path>=?2 AND path<?3)
-             UNION SELECT path FROM pending_moves WHERE path=?1 OR (path>=?2 AND path<?3)
-             UNION SELECT path FROM pending_dirs WHERE path=?1 OR (path>=?2 AND path<?3)",
+            "SELECT path,id,etag FROM files WHERE path=?1 OR (path>=?2 AND path<?3)
+             UNION SELECT path,id,etag FROM ranges WHERE path=?1 OR (path>=?2 AND path<?3)
+             UNION SELECT path,NULL,NULL FROM pending_moves WHERE path=?1 OR (path>=?2 AND path<?3)
+             UNION SELECT path,NULL,NULL FROM pending_dirs WHERE path=?1 OR (path>=?2 AND path<?3)",
         )?;
-        let mut result = BTreeSet::new();
+        let mut result = BTreeMap::new();
         for path in paths {
             let base = path.trim_end_matches('/');
-            for row in query
-                .query_map(params![path, format!("{base}/"), format!("{base}0")], |r| {
-                    r.get(0)
+            for row in
+                query.query_map(params![path, format!("{base}/"), format!("{base}0")], |r| {
+                    let id: Option<String> = r.get(1)?;
+                    let etag: Option<String> = r.get(2)?;
+                    Ok((
+                        r.get(0)?,
+                        id.zip(etag).map(|(id, etag)| Version { id, etag }),
+                    ))
                 })?
             {
-                result.insert(row?);
+                // Mixed versions cannot prove which copy was selected.
+                let (path, version) = row?;
+                result
+                    .entry(path)
+                    .and_modify(|old| {
+                        if *old != version {
+                            *old = None;
+                        }
+                    })
+                    .or_insert(version);
             }
         }
         Ok(result)
@@ -58,15 +75,20 @@ impl Cache {
         });
         let mut db = self.db.lock();
         let tx = db.transaction()?;
+        let (parent, name) = crate::drive::split(path);
         let protected: bool = tx.query_row(
             "SELECT EXISTS(
-                SELECT 1 FROM pins WHERE path='/' OR path=?1 OR instr(?1,path||'/')=1
+                SELECT 1 FROM pin_coverage p
+                WHERE (p.path='/' OR p.path=?1 OR instr(?1,p.path||'/')=1)
+                  AND (NOT p.replaced OR NOT EXISTS(
+                    SELECT 1 FROM members m JOIN directories d ON d.path=m.parent
+                    WHERE m.parent=?2 AND m.name=?3 AND m.id=?4 AND m.folder=0 AND d.checked>=0))
                 UNION ALL SELECT 1 FROM local_dirs WHERE path=?1 OR instr(?1,path||'/')=1
                 UNION ALL SELECT 1 FROM pending_dirs WHERE path=?1 OR instr(?1,path||'/')=1
                 UNION ALL SELECT 1 FROM pending_moves WHERE path=?1 OR source=?1
                 UNION ALL SELECT 1 FROM pending_deletes WHERE path=?1 OR instr(?1,path||'/')=1
                 UNION ALL SELECT 1 FROM files WHERE path=?1 AND (state!='clean' OR pinned!=0))",
-            [path],
+            params![path, parent, name, v.id],
             |r| r.get(0),
         )?;
         ensure!(!protected, "Protected file");
@@ -119,6 +141,84 @@ mod tests {
         cache::Window,
         drive::{Drive, Local},
     };
+
+    #[test]
+    fn only_verified_replacement_copies_can_leave_a_pending_pin() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let drive = Local(tmp.path().join("remote"));
+        let tree = drive.0.join("tree");
+        fs::create_dir_all(&tree)?;
+        fs::write(tree.join("old"), "saved")?;
+        let state = tmp.path().join("state");
+        let cache = Cache::open(&state, 1024)?;
+        cache.bind(&drive)?;
+        let root = drive.list("/")?;
+        let target = &root["tree"].version.as_ref().unwrap().id;
+        cache.store_directory("/", &root)?;
+        let original = drive.list("/tree")?;
+        cache.store_directory("/tree", &original)?;
+        cache.acquire(&drive, "/tree/old", Some(&original["old"]), false, false)?;
+        cache.release("/tree/old")?;
+        {
+            let db = cache.db.lock();
+            db.execute("INSERT INTO pins VALUES('/tree',2)", [])?;
+            db.execute("INSERT INTO pin_targets VALUES('/tree',?,1)", [target])?;
+        }
+        fs::rename(&tree, drive.0.join("original"))?;
+        fs::create_dir(&tree)?;
+        fs::write(tree.join("new"), "fresh")?;
+        cache.store_directory("/", &drive.list("/")?)?;
+        let replacement = drive.list("/tree")?;
+        cache.store_directory("/tree", &replacement)?;
+        let item = &replacement["new"];
+        let path = "/tree/new";
+        let read = || -> Result<()> {
+            cache.acquire(&drive, path, Some(item), false, false)?;
+            cache.release(path)
+        };
+        read()?;
+        cache.invalidate("/tree")?;
+        assert_eq!(cache.clear_clean()?, 0);
+        assert!(cache.free_verified(path, item, None).is_err());
+        cache.store_directory("/", &drive.list("/")?)?;
+        assert_eq!(cache.clear_clean()?, 0); // child listing still invalid
+        cache.store_directory("/tree", &replacement)?;
+        cache
+            .db
+            .lock()
+            .execute("INSERT INTO pins VALUES('/',1)", [])?;
+        assert_eq!(cache.clear_clean()?, 0);
+        assert!(cache.free_verified(path, item, None).is_err());
+        cache.remove_pin("/")?;
+        assert_eq!(cache.free_verified(path, item, None)?, 5);
+        read()?;
+        assert_eq!(cache.clear_clean()?, 1);
+        read()?;
+        // Reopen with the old path-only view to exercise the upgrade.
+        cache.db.lock().execute_batch(
+            "DROP VIEW disposable_files;
+             DROP VIEW pin_coverage;
+             DROP INDEX member_path;
+             CREATE VIEW disposable_files AS SELECT * FROM files WHERE 0;",
+        )?;
+        drop(cache);
+        let cache = Cache::open(&state, 0)?;
+        cache.evict()?;
+        let candidates = cache.space_candidates(&["/tree".into()])?;
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates["/tree/old"], original["old"].version);
+        assert!(
+            cache
+                .db
+                .lock()
+                .prepare(
+                    "SELECT 1 FROM pins JOIN pin_targets USING(path)
+            WHERE path='/tree' AND complete=2 AND id=?"
+                )?
+                .exists([target])?
+        );
+        Ok(())
+    }
 
     #[test]
     fn late_pin_download_cannot_replace_a_new_local_edit() -> Result<()> {

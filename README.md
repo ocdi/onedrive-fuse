@@ -68,6 +68,7 @@ name on every command, for example `onedrive-fuse --profile work status`.
 | Browse and edit shared folders added to My files | [Shared shortcuts](docs/sharing.md#incoming-shortcuts) |
 | Use the tray or monitor transfers | [OneDrive Activity](gui/README.md) |
 | Check status, pin files, free space or resolve conflicts in GNOME Files | [Nautilus emblems and menu](docs/nautilus.md) |
+| See availability and manage offline files in KDE Dolphin | [Dolphin overlays and menu](docs/dolphin.md) |
 | Configure profiles, credentials and login startup | [Profiles and services](docs/profiles.md) |
 | Pin files, work offline, switch folders or exclude build trees | [Caching and offline access](docs/cache.md) |
 | Choose a write mode or understand moves and deletes | [Saving files and Linux behavior](docs/filesystem.md) |

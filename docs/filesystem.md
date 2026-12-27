@@ -35,6 +35,19 @@ for unsynced files and a working copy when editing an already queued file.
 - Up to three workers per mount upload independent items in parallel.
   Creations sync parent first and deletions child first. Workers normally wait two seconds before
   creating a folder or uploading a file, so rapid saves can share an upload.
+- After the first upload, repeated saves through the same open writer or
+  under a LibreOffice lock created on this mount wait for 15 seconds of
+  quiet. The timer stops extending after a minute. Closing the writer
+  advances a delayed upload; removing the lock allows two seconds for Calc
+  to recreate it during a save. Without a clear editing signal, the normal
+  two-second delay applies. Only versions uploaded to OneDrive can appear
+  in its history.
+- Run `onedrive-fuse sync-now` to skip save delays on a running online
+  write-back mount. It returns immediately after scheduling. Check `status`
+  for completion. LibreOffice lock files keep their separate timers.
+  Network failures, server retry deadlines, missing parent
+  folders and unfinished writes can still delay an upload. The separate
+  `sync` command remains for unmounted recovery.
 - If OneDrive refuses a file upload with **423 Locked**, close the online
   document. You can keep saving locally. Write-back retries after 10, 20,
   40 and 80 seconds, then every two minutes, allowing longer waits requested

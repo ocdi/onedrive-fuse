@@ -558,7 +558,7 @@ class OneDriveStatus(GObject.GObject, Nautilus.InfoProvider, Nautilus.ColumnProv
             return []
         mount = None
         selection, pinned, conflicts = [], [], []
-        can_pin = can_free = False
+        to_pin, to_free = [], []
         for file in files:
             if file.get_uri_scheme() != "file":
                 return []
@@ -583,12 +583,16 @@ class OneDriveStatus(GObject.GObject, Nautilus.InfoProvider, Nautilus.ColumnProv
             selection.append(entry)
             state = badges.get(name)
             protected = state in ("conflict", "pending", "locked", "editing", "interrupted", "downloading")
-            if not protected and (state != "pinned" or file.is_directory()):
-                can_pin = True
+            blocked = name in hints.get("blocked_pins", [])
+            checked = name in hints.get("retry_pins", [])
+            if not (protected or blocked or checked) and (state != "pinned" or file.is_directory()):
+                to_pin.append(entry)
             if name in hints.get("pins", []):
                 pinned.append(entry)
-            elif not hints.get("inherited") and (not protected or file.is_directory()):
-                can_free = True
+            elif (not hints.get("protected_by_pin", hints.get("inherited"))
+                  and (not blocked or name in hints.get("replacements", []))
+                  and (not protected or file.is_directory())):
+                to_free.append(entry)
             if state == "conflict":
                 conflicts.append(entry)
 
@@ -602,12 +606,12 @@ class OneDriveStatus(GObject.GObject, Nautilus.InfoProvider, Nautilus.ColumnProv
         online = not hints.get("offline", True)
         if online and conflicts:
             add("review", "Resolve conflicts…", "Review conflicts in the selection", conflicts)
-        if online and can_pin:
-            add("pin", "Always keep on this device", "Download and protect a snapshot", selection)
+        if online and to_pin:
+            add("pin", "Always keep on this device", "Download and protect a snapshot", to_pin)
         if pinned:
             add("unpin", "Unpin", "Remove explicit pins from the selection", pinned)
-        if online and can_free:
-            add("free", "Free up space", "Remove only verified, unpinned local copies", selection)
+        if online and to_free:
+            add("free", "Free up space", "Remove only verified, unpinned local copies", to_free)
         if online and len(selection) == 1:
             if (hints.get("sharing") is True and not protected
                     and not any(trash_name(part) for part in selection[0][1].split("/"))):

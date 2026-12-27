@@ -5,7 +5,7 @@ use super::{Index, Mount};
 use crate::{
     cache::Cache,
     desktop,
-    drive::{Drive, Item, Listing, split},
+    drive::{Drive, Item, Listing, Version, split},
     scope,
 };
 use anyhow::{Context, Result, ensure};
@@ -28,6 +28,7 @@ pub(super) use refresh::{Queue as PinQueue, Refresh};
 
 pub(super) enum Fetch<'a> {
     Desktop,
+    PinFolder(&'a str),
     Background(&'a Arc<super::Node>, u64),
     Prefetch(&'a Arc<super::Node>, u64, &'a super::browse::Queue),
     Rmdir(&'a Arc<super::Node>, u64),
@@ -51,6 +52,15 @@ enum Action {
     View,
     PrepareRecycle,
     Recycle,
+}
+
+type Target = (String, bool);
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Request {
+    Legacy(Action, Vec<String>),
+    Checked(Action, Vec<String>, Vec<Target>),
 }
 
 #[derive(Default, Serialize)]
@@ -85,6 +95,70 @@ pub(crate) struct Actions {
     notifier: Arc<std::sync::OnceLock<fuser::Notifier>>,
 }
 
+#[test]
+fn free_skips_replaced_folder_and_repopulated_descendants() -> Result<()> {
+    use crate::drive::Local;
+    use std::fs;
+    let tmp = tempfile::tempdir()?;
+    let drive = Local(tmp.path().join("remote"));
+    let tree = drive.0.join("tree");
+    fs::create_dir_all(tree.join("sub"))?;
+    let mount = Mount::new(
+        Box::new(Local(drive.0.clone())),
+        Cache::open(&tmp.path().join("state"), 1024)?,
+        false,
+        Duration::from_secs(60),
+    )?;
+    let actions = Actions::new(&mount);
+    let stop = AtomicBool::new(false);
+    let paths = [String::from("/tree")];
+    let file = "/tree/sub/file";
+    let snapshot = |text: &str| -> Result<_> {
+        fs::write(tree.join("sub/file"), text)?;
+        let listing = drive.list("/tree/sub")?;
+        mount
+            .cache
+            .acquire(&drive, file, Some(&listing["file"]), false, false)?;
+        mount.cache.release(file)?;
+        let candidates = mount.cache.space_candidates(&paths)?;
+        assert_eq!(candidates[file], listing["file"].version);
+        Ok(candidates)
+    };
+    let original = snapshot("original")?;
+    let id = drive.list("/")?["tree"]
+        .version
+        .as_ref()
+        .unwrap()
+        .id
+        .clone();
+    let expected = BTreeMap::from([(paths[0].clone(), (id.clone(), true))]);
+    let verified = BTreeMap::from([(paths[0].clone(), id)]);
+    // The root was verified, then a normal read cached a replacement.
+    fs::rename(&tree, drive.0.join("old"))?;
+    fs::create_dir_all(tree.join("sub"))?;
+    let replacement = snapshot("replacement")?;
+    let report = actions.release_candidates(original, &expected, verified.clone(), &stop)?;
+    assert_eq!((report.done, report.skipped), (0, 1));
+    // Even a matching file version cannot authorize a different root.
+    let report = actions.release_candidates(replacement.clone(), &expected, verified, &stop)?;
+    assert_eq!((report.done, report.skipped), (0, 1));
+    assert_eq!(mount.cache.space_candidates(&paths)?, replacement);
+    let new_id = drive.list("/")?["tree"]
+        .version
+        .as_ref()
+        .unwrap()
+        .id
+        .clone();
+    let expected = BTreeMap::from([(paths[0].clone(), (new_id.clone(), true))]);
+    let verified = BTreeMap::from([(paths[0].clone(), new_id)]);
+    let latest = snapshot("changed again")?;
+    let report = actions.release_candidates(replacement, &expected, verified, &stop)?;
+    assert_eq!((report.done, report.skipped), (0, 1));
+    assert_eq!(mount.cache.space_candidates(&paths)?, latest);
+    assert_eq!(actions.free(&paths, &expected, &stop)?.done, 1);
+    Ok(())
+}
+
 impl Actions {
     pub(crate) fn new(mount: &Mount) -> Self {
         Self {
@@ -108,7 +182,17 @@ impl Actions {
         let mut ticket = None;
         desktop::listen("actions", device, move |data, stop| {
             // Never send arbitrary Graph errors, transfer URLs or paths to the desktop.
-            let (action, paths): (Action, Vec<String>) = serde_json::from_slice(data)?;
+            let (action, paths, targets) = match serde_json::from_slice(data)? {
+                Request::Legacy(action, paths) => (action, paths, None),
+                Request::Checked(action, paths, targets) => {
+                    ensure!(
+                        paths.len() == targets.len()
+                            && !matches!(action, Action::PrepareRecycle | Action::Recycle),
+                        "Invalid selection"
+                    );
+                    (action, paths, Some(targets))
+                }
+            };
             let reply = if matches!(action, Action::PrepareRecycle | Action::Recycle) {
                 self.recycle(action, paths, &mut ticket, stop)
                     .unwrap_or(Report {
@@ -116,13 +200,19 @@ impl Actions {
                         ..Report::default()
                     })
             } else {
-                self.run(action, paths, stop)?
+                self.run(action, paths, targets, stop)?
             };
             Ok(serde_json::to_vec(&reply)?)
         })
     }
 
-    fn run(&self, action: Action, paths: Vec<String>, stop: &AtomicBool) -> Result<Report> {
+    fn run(
+        &self,
+        action: Action,
+        paths: Vec<String>,
+        targets: Option<Vec<Target>>,
+        stop: &AtomicBool,
+    ) -> Result<Report> {
         ensure!(
             !matches!(action, Action::PrepareRecycle | Action::Recycle),
             "Confirmation required"
@@ -138,6 +228,33 @@ impl Actions {
             .iter()
             .map(|p| scope::absolute(self.cache.root(), p))
             .collect::<Result<Vec<_>>>()?;
+        // An action may have waited in the socket queue behind a long pin.
+        // Validate the selected identities at execution, independent of
+        // unrelated revisions in the same drive.
+        let mut expected = BTreeMap::new();
+        if let Some(targets) = targets {
+            let db = self.cache.lookup.lock();
+            let mut check = db.prepare_cached(
+                "SELECT 1 FROM members m JOIN directories d ON d.path=m.parent
+                 WHERE m.parent=? AND m.name=? AND m.id=? AND m.folder=?
+                 AND (d.checked>=0 OR (d.checked=-1 AND ?))",
+            )?;
+            for (path, target) in paths.iter().zip(targets) {
+                let (parent, name) = split(path);
+                ensure!(
+                    !target.0.is_empty()
+                        && check.exists(rusqlite::params![
+                            parent,
+                            name,
+                            target.0,
+                            target.1,
+                            self.drive.offline()
+                        ])?,
+                    "Selection changed"
+                );
+                expected.insert(path.clone(), target);
+            }
+        }
         paths.sort();
         paths.dedup();
         if self.drive.offline() && !matches!(action, Action::Unpin) {
@@ -147,7 +264,7 @@ impl Actions {
             });
         }
         if matches!(action, Action::Free) {
-            return self.free(&paths, stop);
+            return self.free(&paths, &expected, stop);
         }
         let mut report = Report::default();
         if matches!(action, Action::View) {
@@ -172,9 +289,15 @@ impl Actions {
             } else if matches!(action, Action::Unpin) {
                 // Serialize removal with the final check of a staged refresh.
                 let _names = self.namespace.write();
-                self.cache.remove_pin(&path).is_ok()
+                match expected.get(&path) {
+                    Some((id, folder)) => self
+                        .cache
+                        .remove_selected_pin(&path, id, *folder, self.drive.offline())
+                        .is_ok(),
+                    None => self.cache.remove_pin(&path).is_ok(),
+                }
             } else {
-                match self.pin(&path, None, stop) {
+                match self.pin_checked(&path, None, stop, expected.get(&path)) {
                     Ok(pin::Outcome::Complete) => true,
                     Ok(pin::Outcome::Running) => {
                         report.running += 1;
@@ -210,10 +333,12 @@ impl Actions {
         source: Fetch<'_>,
     ) -> Result<Listing> {
         ensure!(!stop.load(Ordering::Acquire), "Stopping");
-        let explicit = self
-            .browse
-            .as_ref()
-            .filter(|_| matches!(source, Fetch::Desktop | Fetch::Rmdir(..)));
+        let explicit = self.browse.as_ref().filter(|_| {
+            matches!(
+                source,
+                Fetch::Desktop | Fetch::PinFolder(_) | Fetch::Rmdir(..)
+            )
+        });
         let _foreground = explicit.map(|q| q.foreground());
         let (node, stamp, generation, previous, flight) = {
             let _names = self.namespace.read();
@@ -286,6 +411,7 @@ impl Actions {
             }
             if let Some((Some(when), listing)) = cached.as_ref()
                 && *when >= start
+                && !matches!(source, Fetch::PinFolder(_))
             {
                 return Ok(listing.clone());
             }
@@ -340,6 +466,10 @@ impl Actions {
                 .send(page.map(|(items, links)| (items, links, folder_id)))
                 .map_err(|_| anyhow::anyhow!("Listing abandoned"))?;
             None
+        } else if let Fetch::PinFolder(id) = source {
+            let (items, links) = self.drive.list_folder_id(relative, id)?;
+            self.drive.verify_folder_id(relative, id)?;
+            Some((items, self.shared.is_some().then_some(links), None))
         } else if self.shared.is_some() {
             let (items, links) = self.drive.list_with_shortcuts(relative)?;
             Some((items, Some(links), None))
@@ -516,30 +646,127 @@ impl Actions {
         }
     }
 
-    fn free(&self, paths: &[String], stop: &AtomicBool) -> Result<Report> {
+    fn free(
+        &self,
+        paths: &[String],
+        expected: &BTreeMap<String, Target>,
+        stop: &AtomicBool,
+    ) -> Result<Report> {
+        let mut folders = BTreeMap::new();
+        let candidates = self.cache.space_candidates(paths)?;
+        // Verify the roots after taking the candidate snapshot. A replacement
+        // folder can have clean descendants at exactly the same paths.
+        let mut parents = BTreeMap::new();
+        for (path, (id, folder)) in expected {
+            if !folder {
+                continue;
+            }
+            ensure!(!stop.load(Ordering::Acquire), "Stopping");
+            let (parent, name) = split(path);
+            if !parents.contains_key(parent) {
+                parents.insert(parent, self.drive.list(self.cache.relative(parent)?)?);
+            }
+            ensure!(
+                parents[parent].get(name).is_some_and(
+                    |item| item.folder && item.version.as_ref().is_some_and(|v| v.id == *id)
+                ),
+                "Selection changed"
+            );
+            folders.insert(path.clone(), id.clone());
+        }
+        self.release_candidates(candidates, expected, folders, stop)
+    }
+
+    fn release_candidates(
+        &self,
+        candidates: BTreeMap<String, Option<Version>>,
+        expected: &BTreeMap<String, Target>,
+        mut folders: BTreeMap<String, String>,
+        stop: &AtomicBool,
+    ) -> Result<Report> {
         let mut report = Report::default();
-        let mut groups = BTreeMap::<String, Vec<String>>::new();
-        for path in self.cache.space_candidates(paths)? {
+        let mut groups = BTreeMap::<String, Vec<(String, Version)>>::new();
+        for (path, version) in candidates {
+            let Some(version) = version else {
+                report.skipped += 1;
+                continue;
+            };
             if self.cache.local_only(&path)? || self.cache.require_clean(&path).is_err() {
                 report.skipped += 1;
                 continue;
             }
-            groups.entry(split(&path).0.into()).or_default().push(path);
+            let dir = split(&path).0;
+            if !expected.is_empty() && !expected.contains_key(&path) {
+                // Include intermediate directories even if only a grandchild
+                // is cached. Sorted paths visit every parent before its children.
+                let mut ancestor = dir;
+                while ancestor != "/" && !folders.contains_key(ancestor) {
+                    ancestor = split(ancestor).0;
+                }
+                if !folders.contains_key(ancestor) {
+                    continue;
+                }
+                let mut parent = dir;
+                while parent != ancestor {
+                    parent = split(parent).0;
+                    groups.entry(parent.into()).or_default();
+                }
+            }
+            groups.entry(dir.into()).or_default().push((path, version));
         }
-        for (dir, files) in groups {
+        while let Some((dir, files)) = groups.pop_first() {
             ensure!(!stop.load(Ordering::Acquire), "Stopping");
             // One fresh backend listing per parent, never the TTL cache.
             // The older snapshot only supplies sizes missing from legacy ranges.
             let prior = self.cache.directory(&dir, Duration::MAX)?;
-            let Ok(current) = self.drive.list(self.cache.relative(&dir)?) else {
+            let relative = self.cache.relative(&dir)?;
+            let listing = if let Some(id) = folders.get(&dir) {
+                self.drive
+                    .list_folder_id(relative, id)
+                    .and_then(|(items, _)| {
+                        self.drive.verify_folder_id(relative, id)?;
+                        Ok(items)
+                    })
+            } else if expected.is_empty()
+                || (!files.is_empty() && files.iter().all(|(path, _)| expected.contains_key(path)))
+            {
+                self.drive.list(relative)
+            } else {
+                // Never fall back to a path lookup for an unverified subtree.
                 report.skipped += files.len();
                 continue;
             };
-            for path in files {
+            let Ok(current) = listing else {
+                report.skipped += files.len();
+                continue;
+            };
+            if folders.contains_key(&dir) {
+                for (name, item) in &current {
+                    if item.folder
+                        && let Some(v) = &item.version
+                    {
+                        let child = format!("{dir}/{name}");
+                        if groups.contains_key(&child) {
+                            folders.entry(child).or_insert_with(|| v.id.clone());
+                        }
+                    }
+                }
+            }
+            for (path, version) in files {
                 ensure!(!stop.load(Ordering::Acquire), "Stopping");
                 let name = split(&path).1;
                 let release = || -> Result<u64> {
                     let remote = current.get(name).context("Missing online")?;
+                    ensure!(
+                        remote.version.as_ref() == Some(&version),
+                        "Cache candidate changed"
+                    );
+                    if let Some((id, folder)) = expected.get(&path) {
+                        ensure!(
+                            !folder && remote.version.as_ref().is_some_and(|v| v.id == *id),
+                            "Selection changed"
+                        );
+                    }
                     let previous = prior.as_ref().and_then(|(_, listing)| listing.get(name));
                     let _names = self.namespace.read();
                     let node = self.index.lock().register(path.clone());

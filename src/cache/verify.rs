@@ -253,7 +253,7 @@ impl Snapshot {
                     etag: row.get(2)?,
                 });
         }
-        let mut pins = tx.prepare("SELECT path,complete FROM pins")?;
+        let mut pins = tx.prepare("SELECT path,complete=1 FROM pins")?;
         let mut rows = pins.query([])?;
         while let Some(row) = rows.next()? {
             let key: String = row.get(0)?;

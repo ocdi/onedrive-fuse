@@ -313,6 +313,85 @@ fn write_back_fixture() -> Result<tempfile::TempDir> {
 
 #[test]
 #[ignore = "requires /dev/fuse and fusermount3"]
+fn adaptive_writer_keeps_local_fsync_and_flushes_on_close() -> Result<()> {
+    let tmp = write_back_fixture()?;
+    let root = tmp.path();
+    let _session = start_cached(root)?;
+    let doc = root.join("mnt/notes");
+    let remote = root.join("remote/notes");
+    let writer = OpenOptions::new().write(true).truncate(true).open(&doc)?;
+    let wait_for = |expected: &[u8]| -> Result<()> {
+        let start = Instant::now();
+        while fs::read(&remote)? != expected {
+            ensure!(start.elapsed() < Duration::from_secs(8), "upload timed out");
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        Ok(())
+    };
+    writer.write_all_at(b"first", 0)?;
+    writer.sync_all()?;
+    wait_for(b"first")?;
+    writer.write_all_at(b"other", 0)?;
+    writer.sync_all()?;
+    assert_eq!(fs::read(&doc)?, b"other");
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(fs::read(&remote)?, b"first");
+    drop(writer);
+    wait_for(b"other")
+}
+
+#[test]
+#[ignore = "requires /dev/fuse and fusermount3"]
+fn adaptive_editor_saves_flush_on_request_and_lock_removal() -> Result<()> {
+    let tmp = write_back_fixture()?;
+    let root = tmp.path();
+    let _session = start_cached(root)?;
+    let doc = root.join("mnt/notes");
+    let lock = root.join("mnt/.~lock.notes#");
+    let remote = root.join("remote/notes");
+    let wait_for = |expected: &[u8]| -> Result<()> {
+        let start = Instant::now();
+        while fs::read(&remote)? != expected {
+            ensure!(start.elapsed() < Duration::from_secs(8), "upload timed out");
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        Ok(())
+    };
+    let save = |bytes: &[u8]| -> Result<()> {
+        fs::remove_file(&lock)?;
+        File::create_new(&lock)?.write_all(b"editor")?;
+        let temp = root.join("mnt/temp");
+        fs::write(&temp, bytes)?;
+        fs::rename(temp, &doc)?;
+        assert_eq!(fs::read(&doc)?, bytes);
+        Ok(())
+    };
+    fs::write(&lock, b"editor")?;
+    save(b"first")?;
+    wait_for(b"first")?;
+    save(b"second")?;
+    save(b"latest")?;
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(fs::read(&remote)?, b"first");
+    let cmd = client(root)
+        .arg("--state")
+        .arg(root.join("state"))
+        .arg("sync-now")
+        .output()?;
+    assert!(
+        cmd.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cmd.stderr)
+    );
+    wait_for(b"latest")?;
+    save(b"final")?;
+    fs::remove_file(&lock)?;
+    wait_for(b"final")?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires /dev/fuse and fusermount3"]
 fn calc_lock_recreation_syncs_then_releases_with_workers_running() -> Result<()> {
     let tmp = write_back_fixture()?;
     let root = tmp.path();

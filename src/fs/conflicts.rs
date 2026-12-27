@@ -25,6 +25,7 @@ use std::{
 };
 
 pub(super) struct Server {
+    _sync: Option<crate::desktop::Server>,
     pub(super) desktop: Arc<OnceLock<UnixListener>>,
     dir: File,
     stop: Option<mpsc::Sender<()>>,
@@ -55,6 +56,17 @@ impl Server {
         let desktop = Arc::new(OnceLock::<UnixListener>::new());
         let menu = desktop.clone();
         let schedule = mount.uploads.as_ref().unwrap().rescheduler();
+        let sync_now = mount.uploads.as_ref().unwrap().sync_now();
+        let sync = crate::desktop::listen(
+            "sync",
+            &crate::desktop::state_id(&dir)?,
+            move |request, _| {
+                ensure!(request == b"sync-now", "Invalid sync request");
+                Ok(sync_now().to_string().into_bytes())
+            },
+        )
+        .inspect_err(|_| event!("sync-now unavailable; continuing automatic uploads"))
+        .ok();
         let mut review = Review {
             cache: mount.cache.clone(),
             drive: mount.drive.clone(),
@@ -139,6 +151,7 @@ impl Server {
                 }
             })?;
         Ok(Self {
+            _sync: sync,
             desktop,
             dir,
             stop: Some(tx),

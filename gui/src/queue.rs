@@ -95,7 +95,7 @@ fn read_with_pin(
             "NULL"
         };
         let mut stmt = db.prepare(&format!(
-            "SELECT rowid,path,{reason} FROM pins WHERE complete=0 ORDER BY rowid"
+            "SELECT rowid,path,{reason} FROM pins WHERE complete IN (0,2) ORDER BY rowid"
         ))?;
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
@@ -243,7 +243,7 @@ mod tests {
         let tmp = tempfile::tempdir()?;
         let db = Connection::open(tmp.path().join("index.sqlite"))?;
         db.execute_batch("CREATE TABLE mount_scope(path); INSERT INTO mount_scope VALUES('/scope');
-        CREATE TABLE pins(path,complete); INSERT INTO pins VALUES('/scope',0),('/scope/tree',0),('/scope/tree/done',1),('/scope2/private',0);
+        CREATE TABLE pins(path,complete); INSERT INTO pins VALUES('/scope',0),('/scope/tree',2),('/scope/tree/done',1),('/scope2/private',0);
         CREATE TABLE pin_failures(path,reason); INSERT INTO pin_failures VALUES('/scope/tree','busy');")?;
         let pin = crate::profiles::Pin {
             row: 2,

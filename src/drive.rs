@@ -261,6 +261,21 @@ pub trait Drive: Send + Sync {
         Ok(())
     }
     fn list(&self, path: &str) -> Result<Listing>;
+    /// Checked pins and evictions must enumerate the folder selected by its parent.
+    /// A backend without identity-bound enumeration must fail closed.
+    fn list_folder_id(&self, _path: &str, _id: &str) -> Result<(Listing, Shortcuts)> {
+        bail!(error(libc::EOPNOTSUPP))
+    }
+    fn verify_folder_id(&self, path: &str, id: &str) -> Result<()> {
+        let (parent, name) = split(path);
+        ensure!(
+            self.list(parent)?.get(name).is_some_and(
+                |item| item.folder && item.version.as_ref().is_some_and(|v| v.id == id)
+            ),
+            "Selection changed"
+        );
+        Ok(())
+    }
     fn verification_listing(&self, path: &str) -> Result<VerificationListing> {
         let (items, shortcuts) = self.list_with_shortcuts(path)?;
         Ok(VerificationListing {
@@ -425,6 +440,19 @@ pub fn valid_name(name: &str) -> bool {
 pub struct Local(pub PathBuf);
 
 impl Local {
+    fn entries(root: &Path) -> Result<Listing> {
+        let mut entries = Listing::new();
+        for entry in fs::read_dir(root)? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            if (kind.is_file() || kind.is_dir())
+                && let Ok(name) = entry.file_name().into_string()
+            {
+                entries.insert(name, Self::item(&entry.path())?);
+            }
+        }
+        Ok(entries)
+    }
     pub(crate) fn path(&self, path: &str) -> Result<PathBuf> {
         let mut p = self.0.clone();
         for name in path.split('/').filter(|s| !s.is_empty()) {
@@ -453,6 +481,21 @@ impl Local {
     }
 }
 
+#[test]
+fn checked_listing_rejects_fifo_without_waiting_for_writer() -> Result<()> {
+    use rustix::fs::{CWD, Mode, mkfifoat};
+    let tmp = tempfile::tempdir()?;
+    let drive = Local(tmp.path().into());
+    mkfifoat(CWD, tmp.path().join("tree"), Mode::RUSR | Mode::WUSR)?;
+    let (send, recv) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let _ = send.send(drive.list_folder_id("/tree", "original").is_err());
+    });
+    assert!(recv.recv_timeout(Duration::from_secs(2))?);
+    worker.join().unwrap();
+    Ok(())
+}
+
 impl Drive for Local {
     fn upload_in(
         &self,
@@ -470,6 +513,20 @@ impl Drive for Local {
         self.upload(path, version, source)
     }
 
+    fn list_folder_id(&self, path: &str, id: &str) -> Result<(Listing, Shortcuts)> {
+        use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
+        let folder = File::options()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NONBLOCK | libc::O_NOFOLLOW)
+            .open(self.path(path)?)?;
+        let meta = folder.metadata()?;
+        ensure!(
+            meta.is_dir() && format!("{}:{}", meta.dev(), meta.ino()) == id,
+            "Selection changed"
+        );
+        let root = PathBuf::from(format!("/proc/self/fd/{}", folder.as_raw_fd()));
+        Ok((Self::entries(&root)?, Shortcuts::new()))
+    }
     fn quota(&self) -> Result<Option<(u64, u64)>> {
         Ok(Some(space(&self.0)?))
     }
@@ -486,17 +543,7 @@ impl Drive for Local {
     }
 
     fn list(&self, path: &str) -> Result<Listing> {
-        let mut entries = Listing::new();
-        for entry in fs::read_dir(self.path(path)?)? {
-            let entry = entry?;
-            let kind = entry.file_type()?;
-            if (kind.is_file() || kind.is_dir())
-                && let Ok(name) = entry.file_name().into_string()
-            {
-                entries.insert(name, Self::item(&entry.path())?);
-            }
-        }
-        Ok(entries)
+        Self::entries(&self.path(path)?)
     }
 
     fn download(&self, path: &str, version: &Version, dest: &mut File) -> Result<()> {
