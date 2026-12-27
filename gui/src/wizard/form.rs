@@ -392,19 +392,10 @@ impl Form {
         self.name.set_text(&names[0]);
         let folder = format!("~/OneDrive - {}", names[0]);
         self.mountpoint.set_text(&folder);
-        let name = self.name.clone();
-        let previous = std::cell::Cell::new(0);
-        self.kind.connect_selected_notify(move |kind| {
-            let index = kind.selected() as usize;
-            let old = previous.replace(index);
-            if name.text().as_str() == names[old] {
-                name.set_text(&names[index]);
-            }
-        });
         let destination = self.mountpoint.clone();
         let previous = std::cell::RefCell::new(folder);
         let kind = self.kind.downgrade();
-        self.name.connect_changed(move |entry| {
+        let suggest = std::rc::Rc::new(move |entry: &Entry| {
             let Some(kind) = kind.upgrade() else { return };
             let name = entry.text();
             if valid_name(name.trim()) && destination.text().as_str() == *previous.borrow() {
@@ -416,6 +407,19 @@ impl Form {
                 let folder = format!("~/{provider} - {}", name.trim());
                 destination.set_text(&folder);
                 previous.replace(folder);
+            }
+        });
+        let update = suggest.clone();
+        self.name.connect_changed(move |entry| update(entry));
+        let name = self.name.clone();
+        let previous = std::cell::Cell::new(0);
+        self.kind.connect_selected_notify(move |kind| {
+            let index = kind.selected() as usize;
+            let old = previous.replace(index);
+            if name.text().as_str() == names[old] {
+                name.set_text(&names[index]);
+            } else {
+                suggest(&name);
             }
         });
     }
@@ -728,6 +732,13 @@ mod tests {
         form.kind.set_selected(0);
         assert_eq!(form.tenant.text(), "example.org");
         form.tenant.set_text("common");
+        form.name.set_text("team");
+        form.kind.set_selected(2);
+        assert_eq!(form.mountpoint.text(), "~/SharePoint - team");
+        form.mountpoint.set_text("~/Selected");
+        form.kind.set_selected(0);
+        assert_eq!(form.mountpoint.text(), "~/Selected");
+        form.mountpoint.set_text("~/SharePoint - team");
         form.name.set_text("work");
         assert_eq!(form.mountpoint.text(), "~/OneDrive - work");
         form.client.set_text(DEFAULT_CLIENT_ID);
