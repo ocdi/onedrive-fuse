@@ -105,7 +105,11 @@ impl State {
     fn save_at(&mut self, path: &str, previous: Option<Instant>, now: Instant) {
         // An existing lock timer already schedules the latest journal
         // revision. Neither extend nor shorten the server's delay.
-        if self.locks.contains_key(path) && self.deadlines.contains_key(path) {
+        if self.locks.contains_key(path) {
+            if self.deadlines.contains_key(path) || self.running.contains(path) {
+                return;
+            }
+            self.schedule(path.into(), now);
             return;
         }
         let office = self
@@ -196,7 +200,11 @@ impl WriteBack {
         let now = Instant::now();
         state.save_at(path, previous, now);
         if deferred {
-            state.advance_save(path, now);
+            if !state.deadlines.contains_key(path) {
+                state.schedule(path.into(), now);
+            } else {
+                state.advance_save(path, now);
+            }
         }
         self.queue.changed.notify_one();
     }
@@ -289,6 +297,30 @@ mod tests {
         assert_eq!(state.take_due().as_deref(), Some("/doc"));
         state.finish("/doc");
         assert!(state.saves.pending.is_empty());
+    }
+
+    #[test]
+    fn commit_during_reserved_retry_keeps_exponential_delay() {
+        let uploads = WriteBack::default();
+        let path = "/locked";
+        {
+            let mut state = uploads.queue.state.lock();
+            state.schedule(path.into(), Instant::now());
+            state.locks.insert(path.into(), Duration::from_secs(80));
+        }
+        let job = uploads.queue.next(&|| unreachable!()).unwrap();
+        uploads
+            .queue
+            .state
+            .lock()
+            .save_at(path, Some(Instant::now()), Instant::now());
+        assert!(!job.newer_save_waiting());
+        job.retry_locked(Duration::ZERO);
+        drop(job);
+        assert_eq!(
+            uploads.queue.state.lock().locks[path],
+            Duration::from_secs(120)
+        );
     }
 
     #[test]

@@ -481,6 +481,7 @@ impl Mount {
                 let Some(delete) = cache.claim_delete(path)? else {
                     return Ok(());
                 };
+                job.clear_lock();
                 drop(names);
                 let result = delete.send(&*drive, relative);
                 let guard = namespace.write();
@@ -638,6 +639,7 @@ impl Mount {
                 if let Some(live) = live.as_mut() {
                     live.failed = true;
                 }
+                job.clear_lock();
                 return Err(err);
             }
             job.uploaded();
@@ -1424,6 +1426,7 @@ impl Mount {
                         uploads.foreground_locked(&n.path, lock.0);
                     }
                 })?;
+            uploads.forget_lock(&n.path);
             *self.parent(n).listing.lock() = None;
         }
         self.cache.require_clean(&n.path)?;

@@ -184,7 +184,7 @@ impl Reservation<'_> {
     pub fn newer_save_waiting(&self) -> bool {
         let state = self.queue.state.lock();
         state.cancelled.contains(&self.path)
-            || state.locks.contains_key(&self.path)
+            || (state.locks.contains_key(&self.path) && state.deadlines.contains_key(&self.path))
             || state.saves.pending.contains_key(&self.path)
                 && state
                     .deadlines
@@ -211,6 +211,7 @@ impl Reservation<'_> {
 
     pub fn uploaded(&self) {
         let mut state = self.queue.state.lock();
+        state.locks.remove(&self.path);
         // Retire this batch before unlocking the inode. Eviction can take
         // long enough for another writer to commit before the job drops.
         if !state.deadlines.contains_key(&self.path) {
@@ -219,6 +220,10 @@ impl Reservation<'_> {
         if state.paused.is_none() {
             state.backoff = Duration::ZERO;
         }
+    }
+
+    pub fn clear_lock(&self) {
+        self.queue.state.lock().locks.remove(&self.path);
     }
 
     // A foreground unlink can replace a scheduled upload while the worker
@@ -309,7 +314,9 @@ impl Queue {
                 continue;
             }
             if let Some(path) = state.take_due() {
-                let backoff = state.locks.remove(&path);
+                // A replacement can commit between reservation and inode
+                // acquisition. Keep retry history through any handoff.
+                let backoff = state.locks.get(&path).copied();
                 if backoff.is_some() {
                     // Don't force a retry during shutdown or wait for a lock
                     // held by another client. The next mount resumes it.
@@ -435,8 +442,8 @@ impl WriteBack {
         }
     }
 
-    /// A locked creation was cancelled or renamed. A new item at its old
-    /// name can use the normal debounce and shutdown drain again.
+    /// A creation was cancelled, renamed or published in the foreground.
+    /// A new item at its old name starts with its own timer.
     pub fn forget_lock(&self, path: &str) {
         let mut state = self.queue.state.lock();
         state.locks.remove(path);
