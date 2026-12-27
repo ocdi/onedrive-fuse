@@ -133,6 +133,39 @@ eligible for eviction again.
 
 ## Work offline and reconnect
 
+### Connection lost during write-back
+
+On an online `--write --write-back` mount, a temporary connection failure
+before an upload can commit leaves the file queued. Activity shows
+**Reconnecting**. The mount pauses new background writes and checks the
+connection with one authenticated read at a time. Checks back off from
+2 seconds to 1 minute, or longer when Microsoft requests it.
+If **Reconnecting** persists after network access returns, check for a
+sign-in warning and confirm you can still open the mounted folder online.
+The client keeps checking if the folder is missing or access was revoked.
+
+You can keep editing queued files. Ordinary mounts can also use previously
+listed folders and complete cached files while reconnecting. Unlisted folders
+remain unavailable during the pause, even for a write throttle. Uncached data,
+shared shortcuts and operations that require an online check still need
+connectivity. With shared shortcuts enabled, the reconnect fallback is disabled
+for the entire mount, so even cached personal files may need an online check.
+Wait for reconnection before creating folders or adding new
+files under an unconfirmed folder. After a successful check, the client uploads the latest saved
+revision, checking for competing edits first. No remount is required.
+New files in cached subfolders retain the observed folder ID. If another
+device replaces the folder at the same path, the upload stops with a
+conflict. A failed creation without a recorded parent ID may require manual
+recovery.
+
+An uncertain final response, denied access, or an operation already in
+flight can still require [manual recovery](recovery.md#read-the-journal).
+The client does not automatically repeat an uncertain final upload, move
+or delete. Check `onedrive-fuse status --details` before assuming a save
+has reached OneDrive.
+
+### Start explicitly offline
+
 Browse or pin the root online at least once. Stop the online mount before
 using one of the following commands:
 
@@ -157,8 +190,8 @@ and deleting files with pending edits require connectivity.
 When back online, unmount and run `onedrive-fuse sync` followed by
 `onedrive-fuse status`, or start an online write-back mount. The client
 checks the remote versions before upload. [Resolve any conflicts](recovery.md)
-before changing the mounted folder. Switching between online and offline
-access requires a remount.
+before changing the mounted folder. A mount started with `--offline`
+remains offline until unmounted.
 
 ## Changing the mounted folder
 

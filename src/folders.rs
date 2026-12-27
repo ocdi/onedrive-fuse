@@ -19,6 +19,12 @@ pub(crate) fn init(db: &Connection) -> Result<()> {
             created INTEGER NOT NULL, state TEXT NOT NULL
         );
         CREATE INDEX IF NOT EXISTS pending_dir_parent ON pending_dirs(parent);
+        CREATE TABLE IF NOT EXISTS folder_parents(path TEXT PRIMARY KEY,id TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS confirmed_folders(path TEXT PRIMARY KEY,id TEXT NOT NULL);
+        CREATE TRIGGER IF NOT EXISTS forget_confirmed_folder AFTER DELETE ON pending_dirs
+            BEGIN DELETE FROM confirmed_folders WHERE path=old.path; END;
+        CREATE TRIGGER IF NOT EXISTS forget_folder_parent AFTER DELETE ON pending_dirs
+            BEGIN DELETE FROM folder_parents WHERE path=old.path; END;
         UPDATE pending_dirs SET state='pending' WHERE state='creating';
     ",
     )?;
@@ -106,6 +112,12 @@ impl Cache {
             )
             .optional()?
             .ok_or_else(|| error(libc::EEXIST))?;
+        if let Some(id) = self.observed_parent(&tx, path)? {
+            tx.execute(
+                "INSERT INTO folder_parents VALUES(?,?)",
+                rusqlite::params![path, id],
+            )?;
+        }
         // Invalidate a previous occupant's snapshots. The binary range covers
         // the literal path/ prefix and lets SQLite use the path index.
         tx.execute(
@@ -174,24 +186,76 @@ impl Cache {
         &self,
         drive: &dyn Drive,
         path: &str,
+        automatic: bool,
         publish: impl FnOnce(Item, Listing) -> Result<()>,
     ) -> Result<()> {
         let result = (|| -> Result<()> {
             let relative = self.relative(path)?;
-            let (item, children) = match drive.create_folder(relative) {
-                Ok(item) => (item, Listing::new()),
-                Err(e) if errno(&e) == Some(libc::EEXIST) => {
-                    let item = drive.existing_folder(relative)?;
-                    let children = drive.list(relative)?;
-                    event!("write-back merging existing folder");
-                    (item, children)
+            let parent = split(relative).0;
+            let expected: Option<String> = self
+                .lookup
+                .lock()
+                .query_row("SELECT id FROM folder_parents WHERE path=?", [path], |r| {
+                    r.get(0)
+                })
+                .optional()?;
+            if automatic && parent != "/" && expected.is_none() {
+                bail!("Cannot verify original folder; check status");
+            }
+            let check = || -> Result<()> {
+                if let Some(id) = &expected {
+                    drive.verify_folder(parent, id)?;
                 }
-                Err(e) => return Err(e),
+                Ok(())
+            };
+            check()?;
+            // Once we know the ID, a failed verification or publication
+            // must never turn recovery back into a name-based merge.
+            let confirmed: Option<String> = self
+                .lookup
+                .lock()
+                .query_row(
+                    "SELECT id FROM confirmed_folders WHERE path=?",
+                    [path],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let (item, merge) = if let Some(id) = &confirmed {
+                let item = drive.existing_folder(relative)?;
+                if item.version.as_ref().is_none_or(|v| &v.id != id) {
+                    bail!(error(libc::ESTALE));
+                }
+                (item, true)
+            } else {
+                match drive.create_folder_in(relative, expected.as_deref()) {
+                    Ok(item) => (item, false),
+                    Err(e) if errno(&e) == Some(libc::EEXIST) => {
+                        check()?;
+                        let item = drive.existing_folder(relative)?;
+                        (item, true)
+                    }
+                    Err(e) => return Err(e),
+                }
             };
             ensure!(
                 item.folder && item.version.is_some(),
                 "Missing remote folder identity"
             );
+            let id = &item.version.as_ref().unwrap().id;
+            if confirmed.is_none() {
+                self.db.lock().execute(
+                    "INSERT INTO confirmed_folders VALUES(?,?)",
+                    rusqlite::params![path, id],
+                )?;
+            }
+            let children = if merge {
+                let children = drive.list(relative)?;
+                drive.verify_folder(relative, id)?;
+                children
+            } else {
+                Listing::new()
+            };
+            check()?;
             publish(item, children)
         })();
         if let Err(e) = &result {
@@ -217,6 +281,18 @@ impl Cache {
         let tx = db.transaction()?;
         Self::store_member(&tx, path, item)?;
         Self::store_listing(&tx, path, children)?;
+        if let Some(v) = &item.version {
+            // The parent may never have been listed (e.g. a zero-TTL
+            // mount queued this folder). Record the confirmed ID without
+            // manufacturing a partial directory snapshot.
+            let (dir, name) = split(path);
+            tx.execute(
+                "INSERT OR REPLACE INTO members VALUES(?,?,?,1)",
+                rusqlite::params![dir, name, v.id],
+            )?;
+            tx.execute("INSERT OR IGNORE INTO folder_parents SELECT path,? FROM pending_dirs WHERE parent=?",rusqlite::params![v.id,path])?;
+            tx.execute("INSERT OR IGNORE INTO creation_parents SELECT path,? FROM files WHERE parent=? AND id IS NULL",rusqlite::params![v.id,path])?;
+        }
         tx.execute(
             "UPDATE pending_moves SET parent_id=? WHERE parent=? AND parent_id IS NULL",
             rusqlite::params![item.version.as_ref().map(|v| &v.id), path],
@@ -227,6 +303,7 @@ impl Cache {
         )?;
         ensure!(removed == 1, "Missing folder creation");
         tx.commit()?;
+        self.remember_folder(path, item);
         event!("write-back folder committed");
         Ok(())
     }
@@ -235,7 +312,7 @@ impl Cache {
         if !self.claim_folder(path)? {
             return Ok(());
         }
-        self.reconcile_folder(drive, path, |item, children| {
+        self.reconcile_folder(drive, path, false, |item, children| {
             self.publish_folder(path, &item, &children)
         })
     }
@@ -251,6 +328,90 @@ mod tests {
     use super::*;
     use crate::drive::Local;
     use std::fs;
+
+    #[test]
+    fn confirmed_folder_is_not_merged_into_replacement_after_restart() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let state = tmp.path().join("state");
+        let drive = Local(tmp.path().join("remote"));
+        fs::create_dir(&drive.0)?;
+        let cache = Cache::open(&state, 0)?;
+        cache.bind(&drive)?;
+        cache.queue_folder("/new")?;
+        cache.queue_folder("/new/private")?;
+        assert!(cache.claim_folder("/new")?);
+        assert!(
+            cache
+                .reconcile_folder(&drive, "/new", true, |_, _| Err(error(libc::ENETDOWN)))
+                .is_err()
+        );
+        drop(cache);
+        fs::rename(drive.0.join("new"), drive.0.join("original"))?;
+        fs::create_dir(drive.0.join("new"))?;
+        let cache = Cache::open(&state, 0)?;
+        cache.bind(&drive)?;
+        assert_eq!(
+            errno(&cache.sync_folder(&drive, "/new").unwrap_err()),
+            Some(libc::ESTALE)
+        );
+        assert!(cache.sync_folder(&drive, "/new/private").is_err());
+        assert!(!drive.0.join("new/private").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn recovered_folder_binds_later_children_without_a_parent_snapshot() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let drive = Local(tmp.path().join("remote"));
+        fs::create_dir(&drive.0)?;
+        let state = tmp.path().join("state");
+        let mut cache = Cache::open(&state, 0)?;
+        cache.bind(&drive)?;
+        cache.use_listing_ids = false;
+        cache.queue_folder("/new")?;
+        drop(cache);
+        let cache = Cache::open(&state, 0)?;
+        cache.bind(&drive)?;
+        cache.sync_folder(&drive, "/new")?;
+        assert!(cache.browse_snapshot("/")?.is_none());
+        let path = "/new/file";
+        let file = cache.acquire(&drive, path, None, true, true)?;
+        cache.enqueue(path, &file, None)?;
+        cache.release(path)?;
+        crate::writeback::with_queue_retry(|| cache.upload(&drive, path))?;
+        assert!(drive.0.join("new/file").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn queued_subtree_rejects_replaced_ancestor_before_create_or_merge() -> Result<()> {
+        for collision in [false, true] {
+            let tmp = tempfile::tempdir()?;
+            let drive = Local(tmp.path().join("remote"));
+            fs::create_dir_all(drive.0.join("A"))?;
+            let cache = Cache::open(&tmp.path().join("state"), 0)?;
+            cache.bind(&drive)?;
+            cache.store_directory("/", &drive.list("/")?)?;
+            cache.queue_folder("/A/new")?;
+            let path = "/A/new/file";
+            let file = cache.acquire(&drive, path, None, true, true)?;
+            cache.enqueue(path, &file, None)?;
+            cache.release(path)?;
+            fs::rename(drive.0.join("A"), drive.0.join("previous"))?;
+            fs::create_dir_all(drive.0.join(if collision { "A/new" } else { "A" }))?;
+            assert!(cache.claim_folder("/A/new")?);
+            assert!(
+                cache
+                    .reconcile_folder(&drive, "/A/new", true, |_, _| unreachable!())
+                    .is_err()
+            );
+            assert_eq!(cache.pending_folders()?[0].1, "conflict");
+            assert!(cache.upload(&drive, path).is_err());
+            assert_eq!(drive.0.join("A/new").exists(), collision);
+            assert!(!drive.0.join("A/new/file").exists());
+        }
+        Ok(())
+    }
 
     #[test]
     fn lost_folder_response_recovers_by_merging_once() -> Result<()> {

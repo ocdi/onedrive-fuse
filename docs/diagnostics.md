@@ -24,6 +24,7 @@ transfer counters. They reset at each mount.
 | `0 unsynced file(s)` with no folder count | The local upload queue is empty. Check `Last delta (UTC)` if changes from another device are missing. |
 | `0 active` uploads with unsynced items | A save may be waiting for the two-second delay, a parent folder, or [manual recovery](recovery.md). Check the individual states. |
 | `Graph: reachable` or `connection failed` | This is the last connection outcome. A server can be reachable and still reject a sign-in. |
+| `Write-back: reconnecting` | Background writes are waiting for an authenticated connection check. [Queued saves resume automatically](cache.md#connection-lost-during-write-back). Check for a sign-in warning if this persists. |
 | `Authentication: …` | Check the [sign-in warning](#authentication-warnings). `Last mount attempt` means unattended sign-in failed before the mount started. |
 | `Graph: no requests` | No connection result yet. An offline mount makes no Graph requests. |
 | `Range reads` | Active and queued [ordinary range reads](cache.md#how-reads-use-the-cache), including disk lookups. Cancellations are counted since mount. An interrupted read can occupy a worker until its current request returns. |

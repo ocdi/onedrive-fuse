@@ -15,6 +15,17 @@ pub fn error(code: i32) -> anyhow::Error {
 #[derive(Debug)]
 pub(crate) struct RetryAfter(pub Duration);
 
+/// The backend knows that this attempt could not have committed file
+/// content. Never infer this from a transport error at the journal layer.
+#[derive(Debug)]
+pub(crate) struct UploadDeferred(pub Duration);
+
+impl std::fmt::Display for UploadDeferred {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Upload waiting for connection")
+    }
+}
+
 impl std::fmt::Display for RetryAfter {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "Retry after {} seconds", self.0.as_secs())
@@ -214,6 +225,10 @@ pub trait Drive: Send + Sync {
     fn offline(&self) -> bool {
         false
     }
+    /// Lightweight authenticated read before resuming a paused write queue.
+    fn probe_connection(&self) -> Result<()> {
+        Ok(())
+    }
     fn auth_issue(&self) -> Option<crate::auth_status::Issue> {
         None
     }
@@ -314,10 +329,32 @@ pub trait Drive: Send + Sync {
     }
     /// None means create exclusively. Some means replace only this version.
     fn upload(&self, path: &str, version: Option<&Version>, source: &Path) -> Result<Item>;
+    fn upload_in(
+        &self,
+        path: &str,
+        version: Option<&Version>,
+        source: &Path,
+        _parent_id: Option<&str>,
+    ) -> Result<Item> {
+        self.upload(path, version, source)
+    }
     fn set_modified(&self, _path: &str, _version: &Version, _time: SystemTime) -> Result<Item> {
         bail!(error(libc::EOPNOTSUPP))
     }
     fn mkdir(&self, path: &str) -> Result<()>;
+    fn verify_folder(&self, path: &str, id: &str) -> Result<()> {
+        if self
+            .existing_folder(path)?
+            .version
+            .is_none_or(|v| v.id != id)
+        {
+            bail!(error(libc::ESTALE));
+        }
+        Ok(())
+    }
+    fn create_folder_in(&self, path: &str, _parent_id: Option<&str>) -> Result<Item> {
+        self.create_folder(path)
+    }
     /// Create exclusively and return the new directory's identity. Graph can
     /// use the POST response directly, without listing the parent again.
     fn create_folder(&self, path: &str) -> Result<Item> {
@@ -408,6 +445,22 @@ impl Local {
 }
 
 impl Drive for Local {
+    fn upload_in(
+        &self,
+        path: &str,
+        version: Option<&Version>,
+        source: &Path,
+        parent_id: Option<&str>,
+    ) -> Result<Item> {
+        if let Some(id) = parent_id {
+            let folder = Self::item(&self.path(split(path).0)?)?;
+            if !folder.folder || folder.version.is_none_or(|v| v.id != id) {
+                bail!(error(libc::ESTALE));
+            }
+        }
+        self.upload(path, version, source)
+    }
+
     fn quota(&self) -> Result<Option<(u64, u64)>> {
         Ok(Some(space(&self.0)?))
     }

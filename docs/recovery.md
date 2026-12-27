@@ -16,6 +16,18 @@ upload can block further writes. Some applications ignore errors on close.
    named profile, use e.g. `onedrive-fuse --profile work status` and include
    `--profile work` on every command. Repeat any custom `--state` option.
 
+If Activity shows **Reconnecting**, keep the online write-back mount running.
+It [resumes queued saves](cache.md#connection-lost-during-write-back) when
+the connection returns. Check `status` again for conflicts or uncertain
+operations requiring review.
+
+**Before downgrading**, use the current version to sync outstanding changes
+or [rescue unsynced files](#rescue-a-file). Stop the mount and check
+`onedrive-fuse status` to confirm the queue is empty before letting an older
+version use the same state directory. If a folder was replaced at the same
+path, an older version may upload queued files into the replacement folder
+without detecting the change.
+
 ## Verify a file or folder
 
 ```sh
@@ -197,6 +209,11 @@ use `onedrive-fuse --state "$demo/state" sync --local "$demo/remote"`.
 After a crash, an online `--write --write-back` remount also resumes
 queued saves, locked files and queued moves and reconciles interrupted folder creations. Review any
 file upload that was already in progress when the mount stopped.
+
+After upgrading, a queued new file in a subfolder may lack a recorded
+folder ID. The mount leaves it `pending` to avoid uploading into a replaced
+folder. Confirm the destination and its sharing permissions online before
+running `sync` while unmounted. If the folder changed, use `rescue` first.
 
 Older clients left locked uploads as `pending`. After closing the document
 online, run `sync` once while unmounted. This checks the original version

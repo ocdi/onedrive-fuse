@@ -168,6 +168,11 @@ impl Entry {
 /// One caller per path at a time (enforced by the inode lock). The DB lock
 /// serializes pinning against eviction, and never spans a network request.
 pub struct Cache {
+    pub(crate) use_listing_ids: bool,
+    // Zero-TTL mounts must never bind new edits to a previous mount's
+    // listing. Keep only folder identities observed by this mount.
+    fresh_folders:
+        Mutex<std::collections::BTreeMap<String, std::collections::HashMap<String, String>>>,
     pub(crate) pin_progress: Mutex<Option<activity::PinProgress>>,
     preview_bytes: Arc<AtomicUsize>,
     pub(crate) deferred_space: Mutex<std::collections::HashSet<String>>,
@@ -259,6 +264,11 @@ impl Cache {
                 state TEXT NOT NULL, pinned INTEGER NOT NULL
             );
             CREATE INDEX IF NOT EXISTS by_parent ON files(parent,state);
+            CREATE TABLE IF NOT EXISTS creation_parents(path TEXT PRIMARY KEY,id TEXT NOT NULL);
+            CREATE TRIGGER IF NOT EXISTS clear_creation_parent AFTER DELETE ON files
+                BEGIN DELETE FROM creation_parents WHERE path=old.path; END;
+            CREATE TRIGGER IF NOT EXISTS finish_creation AFTER UPDATE OF id ON files WHEN new.id IS NOT NULL
+                BEGIN DELETE FROM creation_parents WHERE path=old.path; END;
             CREATE INDEX IF NOT EXISTS unsynced_paths ON files(path) WHERE state!='clean';
             CREATE INDEX IF NOT EXISTS by_age ON files(touched) WHERE state='clean' AND pinned=0;
             CREATE TABLE IF NOT EXISTS ranges (
@@ -348,6 +358,8 @@ impl Cache {
             downloads: Default::default(),
             pin_publish: Mutex::default(),
             scope: Default::default(),
+            use_listing_ids: true,
+            fresh_folders: Default::default(),
             db: Mutex::new(db),
             lookup: Mutex::new(lookup),
             blobs,
@@ -679,6 +691,98 @@ impl Cache {
         Ok(())
     }
 
+    pub(crate) fn observe_folders(&self, dir: &str, items: &Listing) -> Vec<String> {
+        let mut ids = self.fresh_folders.lock();
+        let current = items
+            .iter()
+            .filter(|(_, item)| item.folder)
+            .filter_map(|(name, item)| Some((name.clone(), item.version.as_ref()?.id.clone())))
+            .collect();
+        let previous = ids.insert(dir.into(), current).unwrap_or_default();
+        let detached: Vec<_> = previous
+            .into_iter()
+            .filter(|(name, id)| ids[dir].get(name) != Some(id))
+            .map(|(name, _)| format!("{}/{name}", dir.trim_end_matches('/')))
+            .collect();
+        for path in &detached {
+            ids.remove(path);
+            let descendants: Vec<_> = ids
+                .range(format!("{path}/")..format!("{path}0"))
+                .map(|(key, _)| key.clone())
+                .collect();
+            for key in descendants {
+                ids.remove(&key);
+            }
+        }
+        detached
+    }
+
+    pub(crate) fn remember_folder(&self, path: &str, item: &Item) {
+        if !self.use_listing_ids
+            && item.folder
+            && let Some(v) = &item.version
+        {
+            let (dir, name) = split(path);
+            self.fresh_folders
+                .lock()
+                .entry(dir.into())
+                .or_default()
+                .insert(name.into(), v.id.clone());
+        }
+    }
+
+    pub(crate) fn observed_parent(&self, db: &Connection, path: &str) -> Result<Option<String>> {
+        let parent = split(path).0;
+        if parent == self.root() {
+            return Ok(None);
+        }
+        if !self.use_listing_ids {
+            if db
+                .prepare_cached("SELECT 1 FROM pending_dirs WHERE path=?")?
+                .exists([parent])?
+            {
+                return Ok(None);
+            }
+            let (dir, name) = split(parent);
+            return Ok(self
+                .fresh_folders
+                .lock()
+                .get(dir)
+                .and_then(|entries| entries.get(name))
+                .cloned());
+        }
+        let (dir, name) = split(parent);
+        Ok(db
+            .query_row(
+                "SELECT id FROM members WHERE parent=? AND name=? AND folder=1
+             AND NOT EXISTS(SELECT 1 FROM pending_dirs WHERE path=?)",
+                params![dir, name, parent],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    pub(crate) fn creation_parent(db: &Connection, path: &str) -> Result<Option<String>> {
+        Ok(db
+            .query_row(
+                "SELECT id FROM creation_parents WHERE path=?",
+                [path],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    pub(crate) fn require_cached_parent(&self, path: &str) -> Result<()> {
+        let parent = split(path).0;
+        if parent != self.root()
+            && (self.pending_folder(parent)?
+                || self.observed_parent(&self.lookup.lock(), path)?.is_none())
+        {
+            bail!(error(libc::ENETDOWN));
+        }
+        Ok(())
+    }
+
     /// Fold an editor's never-uploaded temporary file into its final name.
     /// Either the old names or the new save survive a crash, never a gap.
     pub(crate) fn retarget(&self, from: &str, to: &str, target: Option<&Version>) -> Result<()> {
@@ -690,6 +794,17 @@ impl Cache {
             .is_some_and(|e| e.state != "clean" && !e.queued())
         {
             bail!(error(libc::EBUSY));
+        }
+        let mut parent_id = self.observed_parent(&tx, to)?;
+        for path in [from, to] {
+            if split(path).0 == split(to).0
+                && let Some(id) = Self::creation_parent(&tx, path)?
+            {
+                if parent_id.as_ref().is_some_and(|old| old != &id) {
+                    bail!(error(libc::ESTALE));
+                }
+                parent_id = Some(id);
+            }
         }
         self.clear_ranges(&tx, to)?;
         tx.execute("DELETE FROM files WHERE path=?", [to])?;
@@ -714,6 +829,13 @@ impl Cache {
             ],
         )?;
         ensure!(count == 1, "Missing queued temporary file");
+        tx.execute("DELETE FROM creation_parents WHERE path=?", [from])?;
+        if let Some(id) = parent_id {
+            tx.execute(
+                "INSERT OR REPLACE INTO creation_parents VALUES(?,?)",
+                params![to, id],
+            )?;
+        }
         tx.commit()?;
         if let Some(old) = old {
             let _ = fs::remove_file(self.blobs.join(old.blob));
@@ -794,12 +916,67 @@ impl Cache {
 
     /// Only relabel bytes belonging to the exact source version we moved.
     /// Other clean entries remain subject to the usual version check and LRU.
-    pub(crate) fn moved(&self, from: &str, to: &str, old: &Version, new: &Version) -> Result<()> {
+    pub(crate) fn moved(
+        &self,
+        from: &str,
+        to: &str,
+        old: &Version,
+        new: &Version,
+        folder: bool,
+    ) -> Result<()> {
         self.discard(to)?;
         let mut db = self.db.lock();
         let tx = db.transaction()?;
         Self::rekey(&tx, from, to, old, new)?;
+        if folder && self.use_listing_ids {
+            // Open directory handles follow the rename. A child creation
+            // need not re-list the directory containing the moved folder.
+            let (src, name) = split(from);
+            tx.execute(
+                "DELETE FROM members WHERE parent=? AND name=? AND id=?",
+                params![src, name, old.id],
+            )?;
+            let (dst, name) = split(to);
+            tx.execute(
+                "INSERT OR REPLACE INTO members VALUES(?,?,?,1)",
+                params![dst, name, new.id],
+            )?;
+            tx.execute(
+                "DELETE FROM members WHERE parent=?1 OR instr(parent,?1||'/')=1",
+                [to],
+            )?;
+            tx.execute("UPDATE members SET parent=?2||substr(parent,length(?1)+1) WHERE parent=?1 OR instr(parent,?1||'/')=1",params![from,to])?;
+        }
         tx.commit()?;
+        if folder && !self.use_listing_ids {
+            let mut ids = self.fresh_folders.lock();
+            let (src, name) = split(from);
+            if let Some(entries) = ids.get_mut(src) {
+                entries.remove(name);
+            }
+            let children = ids.remove(from);
+            ids.remove(to);
+            let prefix = format!("{from}/");
+            let descendants: Vec<_> = ids
+                .iter()
+                .filter_map(|(path, id)| {
+                    path.strip_prefix(&prefix)
+                        .map(|suffix| (format!("{to}/{suffix}"), id.clone()))
+                })
+                .collect();
+            let dst = format!("{to}/");
+            ids.retain(|path, _| {
+                path != from && !path.starts_with(&prefix) && !path.starts_with(&dst)
+            });
+            ids.extend(descendants);
+            if let Some(children) = children {
+                ids.insert(to.into(), children);
+            }
+            let (dir, name) = split(to);
+            ids.entry(dir.into())
+                .or_default()
+                .insert(name.into(), new.id.clone());
+        }
         Ok(())
     }
 
@@ -966,10 +1143,30 @@ impl Cache {
         truncate: bool,
         tmp: NamedTempFile,
     ) -> Result<File> {
+        self.install_checked(path, remote, truncate, tmp, None)
+    }
+
+    pub(crate) fn install_checked(
+        &self,
+        path: &str,
+        remote: Option<&Item>,
+        truncate: bool,
+        tmp: NamedTempFile,
+        expected_parent: Option<&str>,
+    ) -> Result<File> {
         let version = remote.and_then(|m| m.version.as_ref());
         let editing = remote.is_none() || truncate;
         let name = tmp.path().file_name().unwrap().to_str().unwrap();
-        let db = self.db.lock();
+        let mut conn = self.db.lock();
+        let db = conn.transaction()?;
+        let parent_id = if remote.is_none() {
+            self.observed_parent(&db, path)?
+        } else {
+            None
+        };
+        if expected_parent.is_some() && parent_id.as_deref() != expected_parent {
+            bail!(error(libc::ESTALE));
+        }
         let old = Self::get(&db, path)?;
         ensure!(
             old.as_ref().is_none_or(|e| e.state == "clean"),
@@ -989,6 +1186,13 @@ impl Cache {
                 if editing { "editing" } else { "clean" }
             ],
         )?;
+        if let Some(id) = parent_id {
+            db.execute(
+                "INSERT OR REPLACE INTO creation_parents VALUES(?,?)",
+                params![path, id],
+            )?;
+        }
+        db.commit()?;
         let (file, _) = tmp.keep()?;
         if let Some(old) = old {
             let _ = fs::remove_file(self.blobs.join(old.blob));
@@ -1302,18 +1506,44 @@ impl Cache {
             entry.queued() || matches!(entry.state.as_str(), "editing" | "pending"),
             "Not eligible for upload"
         );
-        let blob = self.blobs.join(entry.blob);
+        let blob = self.blobs.join(&entry.blob);
         let file = File::open(&blob)?;
         file.sync_all()?;
+        let parent_id = Self::creation_parent(&self.db.lock(), path)?;
         self.mark(path, "pending")?;
+        if crate::writeback::queue_retry()
+            && entry.version.is_none()
+            && split(relative).0 != "/"
+            && parent_id.is_none()
+        {
+            bail!("Cannot confirm the original parent folder; check status");
+        }
         event!("upload pending");
-        let item = match drive.upload(relative, entry.version.as_ref(), &blob) {
+        let item = match drive.upload_in(
+            relative,
+            entry.version.as_ref(),
+            &blob,
+            parent_id.as_deref(),
+        ) {
             Ok(item) => item,
             Err(err) => {
                 let code = err
                     .downcast_ref::<io::Error>()
                     .and_then(io::Error::raw_os_error);
-                if err.is::<crate::drive::UploadLocked>() {
+                if entry.queued() && err.is::<crate::drive::UploadDeferred>() {
+                    // Legacy or uncached creations may lack an observed
+                    // folder ID. Never automatically replay one by path.
+                    if entry.version.is_none() && split(relative).0 != "/" && parent_id.is_none() {
+                        // Keep the delay for the mount-wide pause. A timer
+                        // cannot claim this file while it remains pending.
+                        return Err(
+                            err.context("Cannot confirm the original parent folder; check status")
+                        );
+                    }
+                    // Restore only an already acknowledged revision. A
+                    // manual retry of an uncertain commit stays pending.
+                    self.mark(path, &entry.state)?;
+                } else if err.is::<crate::drive::UploadLocked>() {
                     // Preserve the original version and the last acknowledged
                     // blob. A new save can still use a private working copy.
                     self.mark(path, "locked")?;

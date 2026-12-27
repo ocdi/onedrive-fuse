@@ -1,0 +1,392 @@
+use super::*;
+use crate::drive::{UploadDeferred, Version};
+use std::{fs, path::Path, sync::mpsc};
+
+// A real write-back mount with a disposable backend. The probe waits on a
+// channel so the test can inspect and replace saved bytes during the outage.
+struct Intermittent {
+    local: Local,
+    online: std::sync::atomic::AtomicBool,
+    probe: mpsc::Sender<()>,
+    resume: Mutex<mpsc::Receiver<()>>,
+    attempts: Arc<AtomicU64>,
+    delay: Duration,
+}
+
+impl Drive for Intermittent {
+    fn identity(&self) -> String {
+        self.local.identity()
+    }
+    fn probe_connection(&self) -> Result<()> {
+        self.probe.send(())?;
+        self.resume.lock().recv_timeout(Duration::from_secs(10))?;
+        self.online.store(true, Ordering::Release);
+        Ok(())
+    }
+    fn list(&self, path: &str) -> Result<Listing> {
+        if self.attempts.load(Ordering::Relaxed) > 0 && !self.online.load(Ordering::Acquire) {
+            bail!("unexpected remote listing while reconnecting")
+        }
+        self.local.list(path)
+    }
+    fn upload(&self, path: &str, version: Option<&Version>, source: &Path) -> Result<Item> {
+        self.attempts.fetch_add(1, Ordering::Relaxed);
+        if !self.online.load(Ordering::Acquire) {
+            return Err(error(libc::ENETDOWN).context(UploadDeferred(self.delay)));
+        }
+        self.local.upload(path, version, source)
+    }
+    fn download(&self, path: &str, v: &Version, dest: &mut File) -> Result<()> {
+        self.local.download(path, v, dest)
+    }
+    fn read_range(&self, path: &str, item: &Item, offset: u64, dest: &mut [u8]) -> Result<()> {
+        self.local.read_range(path, item, offset, dest)
+    }
+    fn mkdir(&self, _: &str) -> Result<()> {
+        unreachable!()
+    }
+    fn rename(&self, _: &str, _: &str, _: &Version, _: Option<Replacement<'_>>) -> Result<Item> {
+        unreachable!()
+    }
+    fn remove_file(&self, _: &str, _: &Version) -> Result<()> {
+        unreachable!()
+    }
+}
+
+#[test]
+fn replacement_during_create_staging_cannot_rebind_save() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let drive = Local(tmp.path().join("remote"));
+    fs::create_dir_all(drive.0.join("folder"))?;
+    let cache = Cache::open(&tmp.path().join("state"), 0)?;
+    cache.bind(&drive)?;
+    cache.store_directory("/", &drive.list("/")?)?;
+    let path = "/folder/file";
+    let observed = cache.observed_parent(&cache.lookup.lock(), path)?;
+    let staged = cache.stage_for(&drive, path, None, true, true)?;
+    fs::rename(drive.0.join("folder"), drive.0.join("old"))?;
+    fs::create_dir(drive.0.join("folder"))?;
+    cache.store_directory("/", &drive.list("/")?)?;
+    assert!(
+        cache
+            .install_checked(path, None, true, staged, observed.as_deref())
+            .is_err()
+    );
+    assert!(cache.pending()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn child_save_follows_renamed_folder_without_grandparent_refresh() -> Result<()> {
+    for ttl in [Duration::ZERO, Duration::from_secs(60)] {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().join("remote");
+        fs::create_dir_all(root.join("before/child"))?;
+        let mount = Mount::new(
+            Box::new(Local(root.clone())),
+            Cache::open(&tmp.path().join("state"), 0)?,
+            true,
+            ttl,
+        )?
+        .with_write_back()?;
+        let src = mount.index.lock().register("/before".into());
+        let dst = mount.index.lock().register("/after".into());
+        let child = mount.index.lock().register("/before/child".into());
+        mount.lookup_item(&child)?.unwrap();
+        mount.move_remote(&src, &dst, RenameFlags::empty())?;
+        for path in ["/after/new", "/after/child/new"] {
+            let file = mount.cache.acquire(&*mount.drive, path, None, true, true)?;
+            mount.cache.enqueue(path, &file, None)?;
+            mount.cache.release(path)?;
+            crate::writeback::with_queue_retry(|| mount.cache.upload(&*mount.drive, path))?;
+        }
+        assert!(root.join("after/new").exists() && root.join("after/child/new").exists());
+    }
+    Ok(())
+}
+
+#[test]
+fn legacy_unbound_creation_waits_for_manual_sync() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let state = tmp.path().join("state");
+    let root = tmp.path().join("remote");
+    fs::create_dir_all(root.join("nested"))?;
+    let drive = Local(root.clone());
+    let cache = Cache::open(&state, 0)?;
+    cache.bind(&drive)?;
+    let path = "/nested/new";
+    let file = cache.acquire(&drive, path, None, true, true)?;
+    cache.enqueue(path, &file, None)?;
+    cache.release(path)?;
+    cache.db.lock().execute_batch("DROP TRIGGER clear_creation_parent; DROP TRIGGER finish_creation; DROP TABLE creation_parents;")?;
+    drop(cache);
+    let cache = Cache::open(&state, 0)?;
+    cache.bind(&drive)?;
+    assert!(crate::writeback::with_queue_retry(|| cache.upload(&drive, path)).is_err());
+    assert_eq!(cache.pending()?[0].state, "pending");
+    assert!(!root.join("nested/new").exists());
+    cache.upload(&drive, path)?;
+    assert!(root.join("nested/new").exists());
+    Ok(())
+}
+
+#[test]
+fn zero_ttl_parent_refresh_detaches_replaced_subtree_before_reconnect() -> Result<()> {
+    for desktop in [false, true] {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().join("remote");
+        fs::create_dir_all(root.join("folder/child"))?;
+        fs::write(root.join("folder/child/file"), b"old")?;
+        let mount = Mount::new(
+            Box::new(Local(root.clone())),
+            Cache::open(&tmp.path().join("state"), 0)?,
+            true,
+            Duration::ZERO,
+        )?
+        .with_write_back()?;
+        for path in ["/folder", "/folder/child", "/folder/child/file"] {
+            let node = mount.index.lock().register(path.into());
+            mount.lookup_item(&node)?.unwrap();
+        }
+        fs::rename(root.join("folder"), root.join("old"))?;
+        fs::create_dir(root.join("folder"))?;
+        let node = mount.index.lock().register("/folder".into());
+        if desktop {
+            actions::Actions::new(&mount).fetch(
+                "/",
+                Instant::now(),
+                &Default::default(),
+                actions::Fetch::Desktop,
+            )?;
+        } else {
+            mount.lookup_item(&node)?.unwrap();
+        }
+        mount
+            .uploads
+            .as_ref()
+            .unwrap()
+            .reconnect("/test", Duration::from_secs(120));
+        for path in ["/folder/child", "/folder/child/file"] {
+            let node = mount.index.lock().register(path.into());
+            assert!(mount.item(&node, true).is_err());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn zero_ttl_ignores_folder_identity_from_previous_mount() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("remote");
+    fs::create_dir_all(root.join("nested"))?;
+    let state = tmp.path().join("state");
+    {
+        let mount = Mount::new(
+            Box::new(Local(root.clone())),
+            Cache::open(&state, 0)?,
+            true,
+            Duration::from_secs(60),
+        )?;
+        let folder = mount.index.lock().register("/nested".into());
+        mount.lookup_item(&folder)?.unwrap();
+    }
+    fs::rename(root.join("nested"), root.join("old"))?;
+    fs::create_dir(root.join("nested"))?;
+    let mount = Mount::new(
+        Box::new(Local(root.clone())),
+        Cache::open(&state, 0)?,
+        true,
+        Duration::ZERO,
+    )?;
+    let folder = mount.index.lock().register("/nested".into());
+    mount.lookup_item(&folder)?.unwrap();
+    let path = "/nested/new";
+    let file = mount.cache.acquire(&*mount.drive, path, None, true, true)?;
+    mount.cache.enqueue(path, &file, None)?;
+    mount.cache.release(path)?;
+    mount.cache.upload(&*mount.drive, path)?;
+    assert!(root.join("nested/new").exists());
+    let second = "/nested/second";
+    let file = mount
+        .cache
+        .acquire(&*mount.drive, second, None, true, true)?;
+    mount.cache.enqueue(second, &file, None)?;
+    mount.cache.release(second)?;
+    fs::rename(root.join("nested"), root.join("moved"))?;
+    fs::create_dir(root.join("nested"))?;
+    assert!(
+        crate::writeback::with_queue_retry(|| mount.cache.upload(&*mount.drive, second)).is_err()
+    );
+    assert_eq!(mount.cache.pending()?[0].state, "conflict");
+    assert!(!root.join("nested/second").exists());
+    Ok(())
+}
+
+#[test]
+fn foreground_throttle_pauses_workers_but_allows_atomic_replacement() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("remote");
+    fs::create_dir(&root)?;
+    fs::write(root.join("file"), b"original")?;
+    fs::write(root.join("target"), b"existing")?;
+    fs::write(root.join("ranged"), b"uncached")?;
+    let (probe, _started) = mpsc::channel();
+    let (_resume, go) = mpsc::channel();
+    let attempts = Arc::new(AtomicU64::default());
+    let delay = Duration::from_secs(120);
+    let drive = Intermittent {
+        local: Local(root.clone()),
+        online: Default::default(),
+        probe,
+        resume: Mutex::new(go),
+        attempts: attempts.clone(),
+        delay,
+    };
+    let cache = Cache::open(&tmp.path().join("state"), 0)?;
+    cache.pin(&drive, "/target")?;
+    let mount =
+        Mount::new(Box::new(drive), cache, true, Duration::from_millis(1))?.with_write_back()?;
+    let uploads = mount.uploads.as_ref().unwrap();
+    let node = mount.index.lock().register("/file".into());
+    let target = mount.index.lock().register("/target".into());
+    let temp = mount.index.lock().register("/temp".into());
+    let version = mount.lookup_item(&target)?.unwrap().version;
+    let item = mount.lookup_item(&node)?;
+    let ranged = mount.index.lock().register("/ranged".into());
+    let reader = mount.begin(&ranged, OpenFlags(libc::O_RDONLY), false)?;
+    let _names = mount.namespace.write();
+    for (path, original) in [("/file", item.as_ref()), ("/temp", None)] {
+        let file = mount
+            .cache
+            .acquire(&*mount.drive, path, original, true, true)?;
+        file.write_all_at(b"saved", 0)?;
+        mount.cache.enqueue(path, &file, None)?;
+        mount.cache.release(path)?;
+        uploads.schedule(path);
+    }
+    assert!(
+        mount
+            .mutation_item(&node, false)
+            .unwrap_err()
+            .is::<UploadDeferred>()
+    );
+    assert_eq!(uploads.pause_delay(), Some(delay));
+    assert_eq!(
+        mount
+            .try_local_move(&temp, &ranged, RenameFlags::empty())
+            .unwrap_err()
+            .downcast_ref::<io::Error>()
+            .and_then(io::Error::raw_os_error),
+        Some(libc::ENETDOWN)
+    );
+    assert!(mount.cache.queued("/temp")?.is_some());
+    mount.finish(&ranged, reader, true)?;
+    *mount.parent(&target).listing.lock() = None;
+    assert!(mount.try_local_move(&temp, &target, RenameFlags::empty())?);
+    assert_eq!(mount.cache.queued("/target")?.unwrap().version, version);
+    assert!(mount.cache.queued("/file")?.is_some());
+    drop(_names);
+    drop(mount);
+    assert_eq!(attempts.load(Ordering::Relaxed), 1);
+    assert_eq!(fs::read(root.join("target"))?, b"existing");
+    Ok(())
+}
+
+#[test]
+fn reconnect_uploads_latest_save_and_preserves_competing_edit() -> Result<()> {
+    for conflict in [false, true] {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().join("remote");
+        fs::create_dir(&root)?;
+        fs::write(root.join("file"), b"original")?;
+        fs::write(root.join("pinned"), b"available")?;
+        let (probe, started) = mpsc::channel();
+        let (resume, go) = mpsc::channel();
+        let attempts = Arc::new(AtomicU64::default());
+        let drive = Intermittent {
+            local: Local(root.clone()),
+            online: Default::default(),
+            probe,
+            resume: Mutex::new(go),
+            attempts: attempts.clone(),
+            delay: Duration::ZERO,
+        };
+        let cache = Cache::open(&tmp.path().join("state"), 0)?;
+        cache.pin(&drive, "/pinned")?;
+        let mount = Mount::new(Box::new(drive), cache, true, Duration::from_millis(1))?
+            .with_write_back()?;
+        let uploads = mount.uploads.as_ref().unwrap();
+        let node = mount.index.lock().register("/file".into());
+        let save = |bytes: &[u8]| -> Result<()> {
+            let h = mount.begin(&node, OpenFlags(libc::O_WRONLY | libc::O_TRUNC), false)?;
+            mount.modify(
+                &node,
+                node.live.lock().as_mut().unwrap(),
+                false,
+                Some(bytes.len() as u64),
+                |f| f.write_all_at(bytes, 0),
+            )?;
+            mount.finish(&node, h, true)
+        };
+        save(b"first")?;
+        uploads.wait_for_folder("/file");
+        started.recv_timeout(Duration::from_secs(6))?;
+        assert!(mount.reconnect_reporter()());
+        assert_eq!(mount.cache.pending()?[0].state, "queued");
+        *mount.parent(&node).listing.lock() = None;
+        let pinned = mount.index.lock().register("/pinned".into());
+        let reader = mount.begin(&pinned, OpenFlags(libc::O_RDONLY), false)?;
+        assert!(matches!(
+            &*mount.parent(&node).listing.lock(),
+            Some((None, _))
+        ));
+        assert!(mount.item(&pinned, true)?.is_some());
+        assert!(matches!(
+            &pinned.live.lock().as_ref().unwrap().contents,
+            Contents::Complete(_)
+        ));
+        mount.finish(&pinned, reader, true)?;
+        let dest = mount.index.lock().register("/renamed".into());
+        assert_eq!(
+            mount
+                .try_local_move(&pinned, &dest, RenameFlags::empty())
+                .unwrap_err()
+                .downcast_ref::<io::Error>()
+                .and_then(io::Error::raw_os_error),
+            Some(libc::ENETDOWN)
+        );
+        save(b"latest bytes")?;
+        assert_eq!(
+            mount
+                .mutation_item(&node, true)
+                .unwrap_err()
+                .downcast_ref::<io::Error>()
+                .and_then(io::Error::raw_os_error),
+            Some(libc::ENETDOWN)
+        );
+        assert_eq!(attempts.load(Ordering::Relaxed), 1);
+        assert_eq!(fs::read(root.join("file"))?, b"original");
+        if conflict {
+            fs::write(root.join("file"), b"another writer")?;
+        }
+        resume.send(())?;
+        // Shutdown drains an online queue; ensure recovery happens before it.
+        uploads.wait_for_reconnect();
+        uploads.wait_for_folder("/file");
+        assert!(!mount.reconnect_reporter()());
+        assert_eq!(attempts.load(Ordering::Relaxed), 2);
+        if conflict {
+            assert_eq!(fs::read(root.join("file"))?, b"another writer");
+            let pending = mount.cache.pending()?;
+            assert_eq!(pending[0].state, "conflict");
+            assert_eq!(
+                fs::read(mount.cache.blobs.join(&pending[0].blob))?,
+                b"latest bytes"
+            );
+        } else {
+            assert!(mount.cache.pending()?.is_empty());
+            assert_eq!(fs::read(root.join("file"))?, b"latest bytes");
+        }
+    }
+    Ok(())
+}

@@ -74,34 +74,818 @@ fn run_upload(
 }
 
 #[test]
-fn lost_chunk_response_resumes_at_confirmed_offset_without_duplicate_bytes() -> Result<()> {
+fn reconnect_uses_authenticated_metadata_and_honors_throttling() -> Result<()> {
+    let (server, mut graph, _) = upload_fixture()?;
+    graph.root = graph.by_id("restricted");
+    let addr = server.local_addr()?;
+    std::thread::scope(|scope| -> Result<()> {
+        let worker = scope.spawn(|| {
+            LOOPBACK.set(Some(addr));
+            graph.probe_connection()
+        });
+        let mut get = receive(
+            &server,
+            "GET /v1.0/drives/test/items/restricted",
+            Some("old"),
+        )?;
+        write!(
+            get,
+            "HTTP/1.1 503 Busy\r\nRetry-After: 77\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )?;
+        drop(get);
+        let err = worker.join().unwrap().unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<crate::drive::RetryAfter>().unwrap().0,
+            Duration::from_secs(77)
+        );
+        let worker = scope.spawn(|| {
+            LOOPBACK.set(Some(addr));
+            graph.probe_connection()
+        });
+        reply(
+            receive(
+                &server,
+                "GET /v1.0/drives/test/items/restricted",
+                Some("old"),
+            )?,
+            503,
+            "{}",
+        )?;
+        assert_eq!(
+            worker
+                .join()
+                .unwrap()
+                .unwrap_err()
+                .downcast_ref::<crate::drive::RetryAfter>()
+                .unwrap()
+                .0,
+            Duration::ZERO
+        );
+        let worker = scope.spawn(|| {
+            LOOPBACK.set(Some(addr));
+            graph.probe_connection()
+        });
+        reply(
+            receive(
+                &server,
+                "GET /v1.0/drives/test/items/restricted",
+                Some("old"),
+            )?,
+            200,
+            r#"{"id":"root"}"#,
+        )?;
+        worker.join().unwrap()
+    })
+}
+
+#[test]
+fn mounted_throttle_does_not_wait_for_unfinished_body() -> Result<()> {
     let (server, graph, row) = upload_fixture()?;
+    let addr = server.local_addr()?;
     let tmp = tempfile::tempdir()?;
     let cache = Cache::open(&tmp.path().join("state"), 0)?;
     cache.bind(&graph)?;
-    let mut bytes = vec![42; CHUNK];
-    bytes.extend_from_slice(b"distinct final bytes");
-    cache
-        .acquire(&graph, "/file", Some(&item(&row)?), true, true)?
-        .write_all(&bytes)?;
-    let mut uploaded = Vec::new();
-    let saved = run_upload(&cache, &graph, &server, || {
+    let file = cache.acquire(&graph, "/file", Some(&item(&row)?), true, true)?;
+    cache.enqueue("/file", &file, None)?;
+    cache.release("/file")?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| -> Result<()> {
+        scope.spawn(|| {
+            LOOPBACK.set(Some(addr));
+            let result = crate::writeback::with_queue_retry(|| cache.upload(&graph, "/file"));
+            let _ = tx.send(result);
+        });
         destination(&server, &row)?;
-        session(&server, "first")?;
-        drop(chunk(&server, "first", &mut uploaded, bytes.len())?);
-        let probe = receive(&server, "GET /v1.0/first", None)?;
+        let mut put = receive(
+            &server,
+            "PUT /v1.0/drives/test/items/abc/content",
+            Some("old"),
+        )?;
+        put.write_all(b"HTTP/1.1 429 Busy\r\nRetry-After: 2\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{")?;
+        let err = rx.recv_timeout(Duration::from_secs(2))?.unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<crate::drive::UploadDeferred>()
+                .unwrap()
+                .0,
+            Duration::from_secs(2)
+        );
+        drop(put);
+        Ok(())
+    })
+}
+
+#[test]
+fn memory_only_mount_resumes_after_interrupted_chunk() -> Result<()> {
+    let (server, graph, row) = upload_fixture()?;
+    let addr = server.local_addr()?;
+    let tmp = tempfile::tempdir()?;
+    let cache = Cache::open(&tmp.path().join("state"), 0)?;
+    cache.bind(&graph)?;
+    let mut file = cache.acquire(&graph, "/file", Some(&item(&row)?), true, true)?;
+    let data = vec![42; CHUNK + 1];
+    file.write_all(&data)?;
+    cache.enqueue("/file", &file, None)?;
+    cache.release("/file")?;
+    std::thread::scope(|scope| -> Result<()> {
+        let upload = || {
+            LOOPBACK.set(Some(addr));
+            crate::writeback::with_queue_retry(|| cache.upload(&graph, "/file"))
+        };
+        let first = scope.spawn(upload);
+        destination(&server, &row)?;
+        session(&server, "memory")?;
+        let mut bytes = Vec::new();
+        drop(chunk(&server, "memory", &mut bytes, data.len())?);
+        assert!(
+            first
+                .join()
+                .unwrap()
+                .unwrap_err()
+                .is::<crate::drive::UploadDeferred>()
+        );
+        let second = scope.spawn(upload);
+        destination(&server, &row)?;
         reply(
-            probe,
+            receive(&server, "GET /v1.0/memory", None)?,
             200,
             &json!({"nextExpectedRanges":[format!("{CHUNK}-")]}).to_string(),
         )?;
         destination(&server, &row)?;
-        let put = chunk(&server, "first", &mut uploaded, bytes.len())?;
-        reply(put, 200, &committed(&row, &uploaded).to_string())
-    })??;
-    assert!(uploaded == bytes);
-    assert_eq!(saved.version.unwrap().etag, "saved");
-    assert!(cache.pending()?.is_empty());
+        let last = chunk(&server, "memory", &mut bytes, data.len())?;
+        reply(last, 200, &committed(&row, &bytes).to_string())?;
+        second.join().unwrap()?;
+        assert!(bytes == data);
+        assert!(graph.memory_sessions.lock().is_empty());
+        Ok(())
+    })
+}
+
+#[test]
+fn mounted_session_resume_and_token_refresh_preserve_delays() -> Result<()> {
+    let (server, mut graph, row) = upload_fixture()?;
+    graph.sessions = Some(Sessions::mock());
+    let addr = server.local_addr()?;
+    let tmp = tempfile::tempdir()?;
+    let cache = Cache::open(&tmp.path().join("state"), 0)?;
+    cache.bind(&graph)?;
+    let mut file = cache.acquire(&graph, "/file", Some(&item(&row)?), true, true)?;
+    file.write_all(&vec![42; CHUNK + 1])?;
+    cache.enqueue("/file", &file, None)?;
+    cache.release("/file")?;
+    for stage in ["create", "resume", "refresh", "probe"] {
+        if stage == "refresh" {
+            graph.auth.lock().tokens.expires_in = 1;
+        }
+        std::thread::scope(|scope| -> Result<()> {
+            let worker = scope.spawn(|| {
+                LOOPBACK.set(Some(addr));
+                if stage == "probe" {
+                    return graph.probe_connection();
+                }
+                crate::writeback::with_queue_retry(|| cache.upload(&graph, "/file").map(drop))
+            });
+            let mut request = if matches!(stage, "refresh" | "probe") {
+                receive(&server, "POST /token", None)?
+            } else {
+                destination(&server, &row)?;
+                if stage == "create" {
+                    reply(receive(&server,"POST /v1.0/drives/test/items/abc/createUploadSession",Some("old"))?,200,&json!({"uploadUrl":format!("{GRAPH}/resume?sig=test"),"expirationDateTime":"2099-01-01T00:00:00Z"}).to_string())?;
+                    chunk(&server, "resume", &mut Vec::new(), CHUNK + 1)?
+                } else {
+                    receive(&server, "GET /v1.0/resume", None)?
+                }
+            };
+            write!(
+                request,
+                "HTTP/1.1 429 Busy\r\nRetry-After: 2\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )?;
+            drop(request);
+            let err = worker.join().unwrap().unwrap_err();
+            if matches!(stage, "refresh" | "probe") {
+                assert_eq!(err.downcast_ref::<Issue>(), Some(&Issue::Temporary));
+            }
+            if stage == "probe" {
+                assert_eq!(
+                    err.downcast_ref::<crate::drive::RetryAfter>().unwrap().0,
+                    Duration::from_secs(2)
+                );
+            } else {
+                assert_eq!(
+                    err.downcast_ref::<crate::drive::UploadDeferred>()
+                        .unwrap()
+                        .0,
+                    Duration::from_secs(2)
+                );
+            }
+            assert_eq!(cache.pending()?[0].state, "queued");
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn unsent_puts_and_short_preflight_throttles_return_to_queue() -> Result<()> {
+    let (server, http, _) = setup()?;
+    let address = server.local_addr()?;
+    drop(server);
+    for op in ["upload_chunk", "upload_empty"] {
+        let err = crate::writeback::with_queue_retry(|| {
+            send(op, http.put(format!("http://{address}")), |r, _| {
+                Ok((r, None))
+            })
+        })
+        .unwrap_err();
+        assert!(err.is::<crate::drive::UploadDeferred>(), "{err:#}");
+    }
+    let (server, graph, row) = upload_fixture()?;
+    let addr = server.local_addr()?;
+    let tmp = tempfile::tempdir()?;
+    let cache = Cache::open(&tmp.path().join("state"), 0)?;
+    cache.bind(&graph)?;
+    let file = cache.acquire(&graph, "/file", Some(&item(&row)?), true, true)?;
+    cache.enqueue("/file", &file, None)?;
+    cache.release("/file")?;
+    std::thread::scope(|scope| -> Result<()> {
+        let worker = scope.spawn(|| {
+            LOOPBACK.set(Some(addr));
+            crate::writeback::with_queue_retry(|| cache.upload(&graph, "/file"))
+        });
+        receive(&server,"GET /v1.0/drives/test/root:/file",Some("old"))?.write_all(b"HTTP/1.1 429 Busy\r\nRetry-After: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?;
+        let err = worker.join().unwrap().unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<crate::drive::UploadDeferred>()
+                .unwrap()
+                .0,
+            Duration::from_secs(1)
+        );
+        assert_eq!(cache.pending()?[0].state, "queued");
+        server.set_nonblocking(true)?;
+        assert_eq!(
+            server.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn uncertain_final_put_retries_only_after_confirmed_offset() -> Result<()> {
+    for long_delay in [false, true] {
+        let (server, graph, row) = upload_fixture()?;
+        let addr = server.local_addr()?;
+        let tmp = tempfile::tempdir()?;
+        let cache = Cache::open(&tmp.path().join("state"), 0)?;
+        cache.bind(&graph)?;
+        let mut file = cache.acquire(&graph, "/file", Some(&item(&row)?), true, true)?;
+        file.write_all(b"new")?;
+        cache.enqueue("/file", &file, None)?;
+        cache.release("/file")?;
+        std::thread::scope(|scope| -> Result<()> {
+            let worker = scope.spawn(|| {
+                LOOPBACK.set(Some(addr));
+                crate::writeback::with_queue_retry(|| cache.upload(&graph, "/file"))
+            });
+            destination(&server, &row)?;
+            session(&server, "last")?;
+            let mut first = chunk(&server, "last", &mut Vec::new(), 3)?;
+            if long_delay {
+                first.write_all(b"HTTP/1.1 503 Busy\r\nRetry-After: 120\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?;
+                drop(first);
+                assert!(
+                    !worker
+                        .join()
+                        .unwrap()
+                        .unwrap_err()
+                        .is::<crate::drive::UploadDeferred>()
+                );
+                assert_eq!(cache.pending()?[0].state, "pending");
+            } else {
+                drop(first);
+                receive(&server,"GET /v1.0/last",None)?.write_all(b"HTTP/1.1 429 Busy\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?;
+                reply(
+                    receive(&server, "GET /v1.0/last", None)?,
+                    200,
+                    r#"{"nextExpectedRanges":["0-"]}"#,
+                )?;
+                destination(&server, &row)?;
+                let mut uploaded = Vec::new();
+                let put = chunk(&server, "last", &mut uploaded, 3)?;
+                assert_eq!(uploaded, b"new");
+                reply(put, 200, &committed(&row, &uploaded).to_string())?;
+                worker.join().unwrap()?;
+                assert!(cache.pending()?.is_empty());
+            }
+            server.set_nonblocking(true)?;
+            assert_eq!(
+                server.accept().unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn temporary_authorization_failure_defers_only_unsent_puts() -> Result<()> {
+    let (server, http, _) = setup()?;
+    for operation in ["upload_chunk", "upload_empty"] {
+        for issue in [Issue::Temporary, Issue::SignIn] {
+            let result = send(
+                operation,
+                http.put(format!("http://{}", server.local_addr()?)),
+                |_, _| Err(anyhow::anyhow!("authorization failed").context(issue)),
+            );
+            assert_eq!(
+                result.unwrap_err().is::<crate::drive::UploadDeferred>(),
+                issue == Issue::Temporary
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn queued_creation_rejects_replaced_parent_after_reopen() -> Result<()> {
+    let (server, graph, _) = upload_fixture()?;
+    let addr = server.local_addr()?;
+    let tmp = tempfile::tempdir()?;
+    let state = tmp.path().join("state");
+    let cache = Cache::open(&state, 0)?;
+    cache.bind(&graph)?;
+    cache
+        .db
+        .lock()
+        .execute("INSERT INTO members VALUES('/','nested','original',1)", [])?;
+    let mut file = cache.acquire(&graph, "/nested/temp", None, true, true)?;
+    file.write_all(b"private")?;
+    cache.enqueue("/nested/temp", &file, None)?;
+    cache.release("/nested/temp")?;
+    cache
+        .db
+        .lock()
+        .execute("UPDATE members SET id='replacement'", [])?;
+    let path = "/nested/file";
+    let occupied = Version {
+        id: "other".into(),
+        etag: "v1".into(),
+    };
+    assert!(
+        cache
+            .retarget("/nested/temp", path, Some(&occupied))
+            .is_err()
+    );
+    let other = cache.acquire(&graph, "/nested/other", None, true, true)?;
+    cache.enqueue("/nested/other", &other, None)?;
+    cache.release("/nested/other")?;
+    assert!(
+        cache
+            .retarget("/nested/temp", "/nested/other", None)
+            .is_err()
+    );
+    cache
+        .db
+        .lock()
+        .execute("UPDATE members SET id='original'", [])?;
+    assert!(
+        cache
+            .retarget("/nested/temp", "/nested/other", None)
+            .is_err()
+    );
+    cache.retarget("/nested/temp", path, None)?;
+    drop(cache);
+    let cache = Cache::open(&state, 0)?;
+    cache.bind(&graph)?;
+    std::thread::scope(|scope| -> Result<()> {
+        let worker = scope.spawn(|| {
+            LOOPBACK.set(Some(addr));
+            crate::writeback::with_queue_retry(|| cache.upload(&graph, path))
+        });
+        reply(
+            receive(
+                &server,
+                "GET /v1.0/drives/test/root:/nested/file",
+                Some("old"),
+            )?,
+            404,
+            "{}",
+        )?;
+        reply(
+            receive(&server, "GET /v1.0/drives/test/root:/nested", Some("old"))?,
+            200,
+            r#"{"id":"replacement","name":"nested","folder":{}}"#,
+        )?;
+        assert!(worker.join().unwrap().is_err());
+        let pending = cache.pending()?;
+        assert_eq!(pending[0].state, "conflict");
+        assert_eq!(
+            std::fs::read(cache.blobs.join(&pending[0].blob))?,
+            b"private"
+        );
+        server.set_nonblocking(true)?;
+        assert_eq!(
+            server.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn multipart_retarget_never_reuses_original_folder_session() -> Result<()> {
+    for remembered in [false, true] {
+        let (server, mut graph, _) = upload_fixture()?;
+        graph.sessions = remembered.then(Sessions::mock);
+        let addr = server.local_addr()?;
+        let tmp = tempfile::tempdir()?;
+        let cache = Cache::open(&tmp.path().join("state"), 0)?;
+        cache.bind(&graph)?;
+        cache
+            .db
+            .lock()
+            .execute("INSERT INTO members VALUES('/','nested','original',1)", [])?;
+        let path = "/nested/file";
+        let mut file = cache.acquire(&graph, path, None, true, true)?;
+        file.write_all(&vec![42; CHUNK + 1])?;
+        cache.enqueue(path, &file, None)?;
+        cache.release(path)?;
+        for id in ["original", "replacement"] {
+            if id == "replacement" {
+                cache.retarget(path, "/other", None)?;
+                cache
+                    .db
+                    .lock()
+                    .execute("UPDATE members SET id='replacement'", [])?;
+                cache.retarget("/other", path, None)?;
+            }
+            std::thread::scope(|scope| -> Result<()> {
+                let worker = scope.spawn(|| {
+                    LOOPBACK.set(Some(addr));
+                    crate::writeback::with_queue_retry(|| cache.upload(&graph, path))
+                });
+                reply(
+                    receive(
+                        &server,
+                        "GET /v1.0/drives/test/root:/nested/file",
+                        Some("old"),
+                    )?,
+                    404,
+                    "{}",
+                )?;
+                reply(
+                    receive(&server, "GET /v1.0/drives/test/root:/nested", Some("old"))?,
+                    200,
+                    &json!({"id":id,"name":"nested","folder":{}}).to_string(),
+                )?;
+                let post = receive(
+                    &server,
+                    &format!("POST /v1.0/drives/test/items/{id}:/file:/createUploadSession"),
+                    Some("old"),
+                )?;
+                reply(post,200,&json!({"uploadUrl":format!("{GRAPH}/{id}?sig=test"),"expirationDateTime":"2099-01-01T00:00:00Z"}).to_string())?;
+                drop(chunk(&server, id, &mut Vec::new(), CHUNK + 1)?);
+                assert!(
+                    worker
+                        .join()
+                        .unwrap()
+                        .unwrap_err()
+                        .is::<crate::drive::UploadDeferred>()
+                );
+                Ok(())
+            })?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn multipart_creation_rechecks_parent_before_final_chunk() -> Result<()> {
+    let (server, graph, _) = upload_fixture()?;
+    let addr = server.local_addr()?;
+    let tmp = tempfile::tempdir()?;
+    let cache = Cache::open(&tmp.path().join("state"), 0)?;
+    cache.bind(&graph)?;
+    cache
+        .db
+        .lock()
+        .execute("INSERT INTO members VALUES('/','nested','original',1)", [])?;
+    let path = "/nested/file";
+    let mut file = cache.acquire(&graph, path, None, true, true)?;
+    file.write_all(&vec![42; CHUNK + 1])?;
+    cache.enqueue(path, &file, None)?;
+    cache.release(path)?;
+    std::thread::scope(|scope| -> Result<()> {
+        let worker = scope.spawn(|| {
+            LOOPBACK.set(Some(addr));
+            crate::writeback::with_queue_retry(|| cache.upload(&graph, path))
+        });
+        reply(
+            receive(
+                &server,
+                "GET /v1.0/drives/test/root:/nested/file",
+                Some("old"),
+            )?,
+            404,
+            "{}",
+        )?;
+        let parent = || receive(&server, "GET /v1.0/drives/test/root:/nested", Some("old"));
+        reply(
+            parent()?,
+            200,
+            r#"{"id":"original","name":"nested","folder":{}}"#,
+        )?;
+        reply(
+            receive(
+                &server,
+                "POST /v1.0/drives/test/items/original:/file:/createUploadSession",
+                Some("old"),
+            )?,
+            200,
+            &json!({"uploadUrl":format!("{GRAPH}/nested?sig=test")}).to_string(),
+        )?;
+        reply(
+            chunk(&server, "nested", &mut Vec::new(), CHUNK + 1)?,
+            202,
+            &json!({"nextExpectedRanges":[format!("{CHUNK}-")]}).to_string(),
+        )?;
+        reply(parent()?, 404, "{}")?;
+        assert!(worker.join().unwrap().is_err());
+        assert_eq!(cache.pending()?[0].state, "conflict");
+        server.set_nonblocking(true)?;
+        assert_eq!(
+            server.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn unbound_nested_create_keeps_delay_but_stays_pending_after_manual_sync() -> Result<()> {
+    let (server, mut graph, _) = upload_fixture()?;
+    graph.shared_writes = true;
+    let addr = server.local_addr()?;
+    let tmp = tempfile::tempdir()?;
+    let cache = Cache::open(&tmp.path().join("state"), 0)?;
+    cache.bind(&graph)?;
+    let path = "/nested/file";
+    let file = cache.acquire(&graph, path, None, true, true)?;
+    cache.enqueue(path, &file, None)?;
+    cache.release(path)?;
+    std::thread::scope(|scope| -> Result<()> {
+        let worker = scope.spawn(|| {
+            LOOPBACK.set(Some(addr));
+            cache.upload(&graph, path)
+        });
+        reply(
+            receive(
+                &server,
+                "GET /v1.0/drives/test/root:/nested/file",
+                Some("old"),
+            )?,
+            404,
+            "{}",
+        )?;
+        receive(&server,"GET /v1.0/drives/test/root:/nested",Some("old"))?.write_all(b"HTTP/1.1 429 Busy\r\nRetry-After: 120\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?;
+        let err = worker.join().unwrap().unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<crate::drive::UploadDeferred>()
+                .unwrap()
+                .0,
+            Duration::from_secs(120)
+        );
+        assert_eq!(cache.pending()?[0].state, "pending");
+        Ok(())
+    })?;
+    drop(cache);
+    let reopened = Cache::open(&tmp.path().join("state"), 0)?;
+    reopened.bind(&graph)?;
+    assert!(reopened.queued(path)?.is_none());
+    Ok(())
+}
+
+#[test]
+fn precommit_disconnect_requeues_but_denial_and_unknown_commit_do_not() -> Result<()> {
+    use crate::drive::UploadDeferred;
+    for outcome in ["disconnect", "throttle", "denial", "uncertain"] {
+        let (server, graph, row) = upload_fixture()?;
+        let tmp = tempfile::tempdir()?;
+        let state = tmp.path().join("state");
+        let cache = Cache::open(&state, 0)?;
+        cache.bind(&graph)?;
+        let mut file = cache.acquire(&graph, "/file", Some(&item(&row)?), true, true)?;
+        file.write_all(b"saved bytes")?;
+        cache.enqueue("/file", &file, None)?;
+        cache.release("/file")?;
+        let result = run_upload(&cache, &graph, &server, || {
+            if outcome == "throttle" {
+                let mut get = receive(&server, "GET /v1.0/drives/test/root:/file", Some("old"))?;
+                write!(
+                    get,
+                    "HTTP/1.1 429 Busy\r\nRetry-After: 120\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )?;
+                return Ok(());
+            }
+            if outcome == "denial" {
+                return reply(
+                    receive(&server, "GET /v1.0/drives/test/root:/file", Some("old"))?,
+                    403,
+                    "{}",
+                );
+            }
+            destination(&server, &row)?;
+            if outcome == "disconnect" {
+                drop(receive(
+                    &server,
+                    "POST /v1.0/drives/test/items/abc/createUploadSession",
+                    Some("old"),
+                )?);
+                return Ok(());
+            }
+            session(&server, "commit")?;
+            let mut bytes = Vec::new();
+            drop(chunk(&server, "commit", &mut bytes, 11)?);
+            assert_eq!(bytes, b"saved bytes");
+            reply(receive(&server, "GET /v1.0/commit", None)?, 404, "{}")
+        })?;
+        let err = result.err().context("expected failed upload")?;
+        let retry = matches!(outcome, "disconnect" | "throttle");
+        assert_eq!(err.is::<UploadDeferred>(), retry, "{outcome}: {err:#}");
+        if outcome == "throttle" {
+            assert_eq!(
+                err.downcast_ref::<UploadDeferred>().unwrap().0,
+                Duration::from_secs(120)
+            );
+        }
+        drop(cache);
+        let cache = Cache::open(&state, 0)?;
+        cache.bind(&graph)?;
+        let pending = cache.pending()?;
+        assert_eq!(pending[0].state, if retry { "queued" } else { "pending" });
+        assert_eq!(
+            std::fs::read(cache.blobs.join(&pending[0].blob))?,
+            b"saved bytes"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn interrupted_bodies_and_multipart_throttles_only_defer_before_commit() -> Result<()> {
+    fn truncated(mut stream: TcpStream) -> Result<()> {
+        stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 80\r\nConnection: close\r\n\r\n{")?;
+        Ok(())
+    }
+    fn throttle(mut stream: TcpStream, seconds: u32) -> Result<()> {
+        write!(
+            stream,
+            "HTTP/1.1 429 Busy\r\nRetry-After: {seconds}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )?;
+        Ok(())
+    }
+    for stage in [
+        "metadata",
+        "session",
+        "intermediate",
+        "chunk throttle",
+        "empty throttle",
+        "single throttle",
+        "final throttle",
+        "check throttle",
+        "guard throttle",
+        "final",
+        "exhausted",
+    ] {
+        let (server, graph, row) = upload_fixture()?;
+        let tmp = tempfile::tempdir()?;
+        let cache = Cache::open(&tmp.path().join("state"), 0)?;
+        cache.bind(&graph)?;
+        let mut file = cache.acquire(&graph, "/file", Some(&item(&row)?), true, true)?;
+        let total = match stage {
+            "empty throttle" => 0,
+            "single throttle" => 1,
+            _ => CHUNK + 1,
+        };
+        file.write_all(&vec![42; total])?;
+        cache.enqueue("/file", &file, None)?;
+        cache.release("/file")?;
+        let err = run_upload(&cache, &graph, &server, || {
+            let get = || receive(&server, "GET /v1.0/drives/test/root:/file", Some("old"));
+            if stage == "metadata" {
+                return truncated(get()?);
+            }
+            destination(&server, &row)?;
+            if total == 0 {
+                return throttle(
+                    receive(
+                        &server,
+                        "PUT /v1.0/drives/test/items/abc/content",
+                        Some("old"),
+                    )?,
+                    120,
+                );
+            }
+            if stage == "session" {
+                return truncated(receive(
+                    &server,
+                    "POST /v1.0/drives/test/items/abc/createUploadSession",
+                    Some("old"),
+                )?);
+            }
+            session(&server, "parts")?;
+            let mut uploaded = Vec::new();
+            let first = chunk(&server, "parts", &mut uploaded, total)?;
+            match stage {
+                "intermediate" => return truncated(first),
+                "chunk throttle" | "single throttle" => return throttle(first, 120),
+                "exhausted" => {
+                    drop(first);
+                    for _ in 0..3 {
+                        reply(
+                            receive(&server, "GET /v1.0/parts", None)?,
+                            200,
+                            r#"{"nextExpectedRanges":["0-"]}"#,
+                        )?;
+                        drop(chunk(&server, "parts", &mut Vec::new(), total)?);
+                    }
+                    return Ok(());
+                }
+                _ => {}
+            }
+            reply(
+                first,
+                202,
+                &json!({"nextExpectedRanges":[format!("{CHUNK}-")]}).to_string(),
+            )?;
+            if stage == "check throttle" {
+                return throttle(get()?, 120);
+            }
+            destination(&server, &row)?;
+            let last = chunk(&server, "parts", &mut uploaded, total)?;
+            if stage == "final throttle" {
+                return throttle(last, 120);
+            }
+            if stage == "guard throttle" {
+                throttle(last, 0)?;
+                return throttle(get()?, 120);
+            }
+            truncated(last)
+        })?
+        .unwrap_err();
+        let deferred = err.downcast_ref::<crate::drive::UploadDeferred>();
+        assert_eq!(deferred.is_some(), stage != "final", "{stage}: {err:#}");
+        if stage.ends_with("throttle") {
+            assert_eq!(deferred.unwrap().0, Duration::from_secs(120));
+        }
+        assert_eq!(
+            cache.pending()?[0].state,
+            if stage == "final" {
+                "pending"
+            } else {
+                "queued"
+            }
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn lost_chunk_response_resumes_at_confirmed_offset_without_duplicate_bytes() -> Result<()> {
+    for unavailable in [false, true] {
+        let (server, graph, row) = upload_fixture()?;
+        let tmp = tempfile::tempdir()?;
+        let cache = Cache::open(&tmp.path().join("state"), 0)?;
+        cache.bind(&graph)?;
+        let mut bytes = vec![42; CHUNK];
+        bytes.extend_from_slice(b"distinct final bytes");
+        cache
+            .acquire(&graph, "/file", Some(&item(&row)?), true, true)?
+            .write_all(&bytes)?;
+        let mut uploaded = Vec::new();
+        let saved = run_upload(&cache, &graph, &server, || {
+            destination(&server, &row)?;
+            session(&server, "first")?;
+            let first = chunk(&server, "first", &mut uploaded, bytes.len())?;
+            if unavailable {
+                reply(first, 503, "{}")?;
+            } else {
+                drop(first);
+            }
+            let probe = receive(&server, "GET /v1.0/first", None)?;
+            reply(
+                probe,
+                200,
+                &json!({"nextExpectedRanges":[format!("{CHUNK}-")]}).to_string(),
+            )?;
+            destination(&server, &row)?;
+            let put = chunk(&server, "first", &mut uploaded, bytes.len())?;
+            reply(put, 200, &committed(&row, &uploaded).to_string())
+        })??;
+        assert!(uploaded == bytes);
+        assert_eq!(saved.version.unwrap().etag, "saved");
+        assert!(cache.pending()?.is_empty());
+    }
     Ok(())
 }
 

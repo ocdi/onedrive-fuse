@@ -21,6 +21,8 @@ mod browse;
 mod capacity_tests;
 mod conflicts;
 mod reads;
+#[cfg(test)]
+mod reconnect_tests;
 pub(crate) mod shared;
 
 const TTL: Duration = Duration::from_secs(1);
@@ -213,6 +215,11 @@ pub struct Mount {
 }
 
 impl Mount {
+    pub(crate) fn reconnect_reporter(&self) -> impl Fn() -> bool + use<> {
+        let report = self.uploads.as_ref().map(|u| u.reporter());
+        move || report.as_ref().is_some_and(|f| f())
+    }
+
     pub(crate) fn auth_reporter(&self) -> impl Fn() -> Option<crate::auth_status::Issue> + use<> {
         let drive = self.drive.clone();
         move || drive.auth_issue()
@@ -234,7 +241,13 @@ impl Mount {
         source
     }
 
-    pub fn new(drive: Box<dyn Drive>, cache: Cache, write: bool, ttl: Duration) -> Result<Self> {
+    pub fn new(
+        drive: Box<dyn Drive>,
+        mut cache: Cache,
+        write: bool,
+        ttl: Duration,
+    ) -> Result<Self> {
+        cache.use_listing_ids = !ttl.is_zero();
         cache.bind(&*drive)?;
         cache.evict()?;
         event!(
@@ -355,9 +368,14 @@ impl Mount {
         let (drive, cache) = (self.drive.clone(), self.cache.clone());
         let (namespace, index) = (self.namespace.clone(), self.index.clone());
         let notifier = self.notifier.clone();
-        self.uploads = Some(Arc::new(WriteBack::start(move |job| {
+        let check = drive.clone();
+        let probe = move || check.probe_connection();
+        self.uploads = Some(Arc::new(WriteBack::start(probe, move |job| {
             let path = job.path.as_str();
             let names = namespace.read();
+            if job.yield_if_paused() {
+                return Ok(());
+            }
             let (dir, name) = split(path);
             if cache.deleting(path)? {
                 let relative = cache.relative(path)?;
@@ -408,7 +426,7 @@ impl Mount {
                     return Ok(());
                 }
                 drop(names);
-                return cache.reconcile_folder(&*drive, path, |item, children| {
+                return cache.reconcile_folder(&*drive, path, true, |item, children| {
                     // Publish under the two listing locks, in parent-first
                     // order. Unrelated FUSE operations can keep running.
                     let _names = namespace.read();
@@ -484,14 +502,14 @@ impl Mount {
                 l.upload_deferred = true;
                 return Ok(());
             }
-            if cache.queued(path)?.is_none() {
+            if cache.queued(path)?.is_none() || job.yield_if_paused() {
                 return Ok(());
             }
             // Keep this inode stable during the upload. Do not block unrelated
             // names or hold the SQLite or directory lock over the network.
             drop(names);
             let publish = || -> Result<()> {
-                let item = cache.transfer(&*drive, path)?;
+                let item = crate::writeback::with_queue_retry(|| cache.transfer(&*drive, path))?;
                 // Serialize publication with list refreshes and sibling
                 // uploads. Apply only this member to the persistent snapshot.
                 let mut cached = parent.listing.lock();
@@ -502,6 +520,13 @@ impl Mount {
                 Ok(())
             };
             if let Err(err) = publish() {
+                if let Some(deferred) = err.downcast_ref::<crate::drive::UploadDeferred>() {
+                    job.reconnect(deferred.0);
+                    if cache.queued(path)?.is_none() {
+                        return Err(err);
+                    }
+                    return Ok(());
+                }
                 if let Some(lock) = err.downcast_ref::<crate::drive::UploadLocked>() {
                     job.retry_locked(lock.0);
                     return Ok(());
@@ -511,6 +536,7 @@ impl Mount {
                 }
                 return Err(err);
             }
+            job.uploaded();
             drop(live);
             cache.evict()
         })?));
@@ -589,6 +615,23 @@ impl Mount {
             // There is no confirmed remote listing yet. readdir overlays
             // the file and folder journals, and lookup checks them first.
             return Ok(f(&Listing::new()));
+        }
+        // Reconnecting must not make cached lookups wait on a remote TTL
+        // refresh. Never treat a missing snapshot as an empty directory.
+        if browse
+            && self.shared.is_none()
+            && self.uploads.as_ref().is_some_and(|u| u.reconnecting())
+        {
+            if let Some((_, items)) = cached.as_ref() {
+                return Ok(f(items));
+            }
+            if !self.ttl.is_zero()
+                && let Some(snapshot) = self.cache.browse_snapshot(&dir.path)?
+            {
+                let (_, items) = cached.insert((None, snapshot.items));
+                return Ok(f(items));
+            }
+            bail!(error(libc::ENETDOWN));
         }
         let tracked = self.delta.as_ref().is_some_and(|w| w.healthy());
         let ttl = if let Some(shared) = &self.shared
@@ -675,6 +718,9 @@ impl Mount {
                     let detached = self
                         .cache
                         .store_browsed(&dir.path, &items, links.as_ref())?;
+                    Index::forget(&self.index, &self.cache, self.shared.as_deref(), &detached);
+                } else if self.write {
+                    let detached = self.cache.observe_folders(&dir.path, &items);
                     Index::forget(&self.index, &self.cache, self.shared.as_deref(), &detached);
                 }
                 if let (Some(shared), Some(links)) = (&self.shared, &links) {
@@ -861,9 +907,22 @@ impl Mount {
                 l.contents = Contents::Complete(file.into());
             }
         } else {
-            let item = self.lookup_item(n)?;
+            // During reconnect, open from the existing view, including
+            // journal overlays. Remote mutations keep their normal checks.
+            let reconnecting =
+                self.shared.is_none() && self.uploads.as_ref().is_some_and(|u| u.reconnecting());
+            let parent_id = if create && native.is_none() {
+                self.cache
+                    .observed_parent(&self.cache.lookup.lock(), &n.path)?
+            } else {
+                None
+            };
+            let item = self.item(n, reconnecting)?;
             if create && item.is_some() {
                 bail!(error(libc::EEXIST));
+            }
+            if create && reconnecting && native.is_none() {
+                self.cache.require_cached_parent(&n.path)?;
             }
             if !create && item.is_none() {
                 bail!(error(libc::ENOENT));
@@ -881,6 +940,17 @@ impl Mount {
                     .custom_flags(libc::O_NOFOLLOW)
                     .open(path)?;
                 Contents::Complete(file.into())
+            } else if create && write {
+                let staged = self
+                    .cache
+                    .stage_for(&*self.drive, &n.path, None, truncate, true)?;
+                Contents::Complete(Arc::new(self.cache.install_checked(
+                    &n.path,
+                    None,
+                    truncate,
+                    staged,
+                    parent_id.as_deref(),
+                )?))
             } else if write {
                 Contents::Complete(Arc::new(self.cache.acquire(
                     &*self.drive,
@@ -1142,6 +1212,9 @@ impl Mount {
                     && let Some(uploads) = &self.uploads
                     && self.cache.pending_folder(dir)?
                 {
+                    if uploads.reconnecting() {
+                        bail!(error(libc::ENETDOWN));
+                    }
                     // The worker needs the namespace to publish the new folder.
                     // Re-resolve both names and check all guards after waiting.
                     drop(namespace);
@@ -1165,6 +1238,10 @@ impl Mount {
     /// An open source follows the rename. A reader of an overwritten or
     /// removed file needs a complete snapshot before its remote ID goes away.
     fn mutation_item(&self, n: &Node, removing: bool) -> Result<Option<Item>> {
+        self.prepare_mutation(n, removing, false)
+    }
+
+    fn prepare_mutation(&self, n: &Node, removing: bool, local_save: bool) -> Result<Option<Item>> {
         let mut guard = n.live.lock();
         if let Some(live) = guard.as_mut() {
             if live.failed || (removing && live.writer) {
@@ -1176,29 +1253,46 @@ impl Mount {
         }
         // Moving an existing remote item or deleting it must follow its
         // queued edits. A new temporary file takes the local fast path below.
-        if self.uploads.is_some()
+        if let Some(uploads) = &self.uploads
             && let Some(entry) = self.cache.queued(&n.path)?
         {
-            if self.drive.offline() {
+            if self.drive.offline() || uploads.reconnecting() {
                 bail!(error(libc::ENETDOWN));
             }
             if entry.state == "locked" {
                 bail!(error(libc::EBUSY));
             }
-            self.cache.upload(&*self.drive, &n.path)?;
+            crate::writeback::with_queue_retry(|| self.cache.upload(&*self.drive, &n.path))
+                .inspect_err(|err| {
+                    if let Some(deferred) = err.downcast_ref::<crate::drive::UploadDeferred>() {
+                        uploads.reconnect(&n.path, deferred.0);
+                    }
+                })?;
             *self.parent(n).listing.lock() = None;
         }
         self.cache.require_clean(&n.path)?;
         let Some(live) = guard.as_mut() else {
-            return self.lookup_item(n);
+            // A local replacement journals the observed version and the
+            // worker checks it again before uploading the saved bytes.
+            let browse = local_save
+                && self.shared.is_none()
+                && self.uploads.as_ref().is_some_and(|u| u.reconnecting());
+            return self.item(n, browse);
         };
         if let Contents::Ranged(item, _) = &live.contents {
             if !removing {
                 return Ok(Some(item.clone()));
             }
-            let file = self
-                .cache
-                .acquire(&*self.drive, &n.path, Some(item), false, true)?;
+            // Preserve the old reader without downloading under the
+            // exclusive namespace lock during a reconnect.
+            let file = if self.uploads.as_ref().is_some_and(|u| u.reconnecting()) {
+                self.cache
+                    .cached(&n.path, Some(item), true)?
+                    .ok_or_else(|| error(libc::ENETDOWN))?
+            } else {
+                self.cache
+                    .acquire(&*self.drive, &n.path, Some(item), false, true)?
+            };
             live.contents = Contents::Complete(file.into());
         }
         let Contents::Complete(file) = &live.contents else {
@@ -1232,7 +1326,7 @@ impl Mount {
                 bail!(error(libc::EEXIST));
             }
             previous.version
-        } else if let Some(item) = self.mutation_item(dst, true)? {
+        } else if let Some(item) = self.prepare_mutation(dst, true, true)? {
             if no_replace {
                 bail!(error(libc::EEXIST));
             }
@@ -1243,6 +1337,9 @@ impl Mount {
         } else {
             None
         };
+        if target.is_none() && uploads.reconnecting() {
+            self.cache.require_cached_parent(to)?;
+        }
         self.cache.retarget(from, to, target.as_ref())?;
         uploads.forget_lock(from);
         let mut index = self.index.lock();
@@ -1289,6 +1386,9 @@ impl Mount {
         if let Some(uploads) = &self.uploads {
             if self.move_new_save(src, dst, flags, uploads)? {
                 return Ok(true);
+            }
+            if uploads.reconnecting() {
+                bail!(error(libc::ENETDOWN));
             }
             // A plain cross-directory move can return as soon as SQLite
             // owns it. Keep open writers, replacements and directory moves
@@ -1383,7 +1483,7 @@ impl Mount {
         }
         let moved = moved?;
         let new = moved.version.as_ref().context("Missing moved version")?;
-        let updated = self.cache.moved(from, to, old, new);
+        let updated = self.cache.moved(from, to, old, new, moved.folder);
         if let Some(live) = src.live.lock().as_mut() {
             if updated.is_err() {
                 live.failed = true;
@@ -1605,7 +1705,11 @@ impl Filesystem for Mount {
         self.request_activity();
         let result = (|| -> Result<_> {
             let local = crate::drive::space(&self.cache.blobs)?;
-            let (total, remaining) = self.drive.quota()?.unwrap_or(local);
+            let (total, remaining) = if self.uploads.as_ref().is_some_and(|u| u.reconnecting()) {
+                local
+            } else {
+                self.drive.quota()?.unwrap_or(local)
+            };
             Ok((total, remaining.min(total), self.cache.writable_bytes()?))
         })();
         match result {
@@ -2088,6 +2192,11 @@ impl Filesystem for Mount {
                 && self.local.path(&n.path)?.is_none()
                 && !self.local.rules.matches(self.cache.relative(&n.path)?)
             {
+                // Queued mkdir can merge a collision by path. Don't allow
+                // a new tree under an unverified ancestor during an outage.
+                if uploads.reconnecting() {
+                    bail!(error(libc::ENETDOWN));
+                }
                 // Linux normally issued LOOKUP already. Use only known
                 // children here: don't refresh a directory to confirm a miss.
                 let parent = self.parent(&n);

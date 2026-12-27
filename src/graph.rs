@@ -456,6 +456,19 @@ impl Auth {
             .inspect_err(|_| activity::network(false))
             .context(Issue::Temporary)?;
         let status = response.status();
+        // A throttled identity endpoint may return an empty body. Retain
+        // both the auth warning and the server's delay before parsing JSON.
+        if (status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error())
+            && let Some(seconds) = response
+                .headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok())
+                .and_then(retry_after)
+        {
+            return Err(error(libc::EAGAIN)
+                .context(crate::drive::RetryAfter(Duration::from_secs(seconds)))
+                .context(Issue::Temporary));
+        }
         let body: Value = response.json().context(Issue::Temporary)?;
         let issue = match (status.as_u16(), body["error"].as_str()) {
             (_, Some("temporarily_unavailable" | "server_error")) => Issue::Temporary,
@@ -532,6 +545,8 @@ pub struct Graph {
     base: String,
     root: String,
     sessions: Option<Sessions>,
+    // Signed capabilities for mounts without credential persistence.
+    memory_sessions: Mutex<std::collections::HashMap<String, (String, Instant)>>,
     move_parents: move_parents::MoveParents,
     quota: Mutex<(Instant, Option<(u64, u64)>)>,
 }
@@ -777,7 +792,15 @@ fn send_checked(
         // Clone before authorization: retries must preserve the body, range
         // and preconditions, but never carry a second or expired bearer.
         let next = request.try_clone();
-        let (authorized, issued) = authorize(request, rejected.take())?;
+        let (authorized, issued) = authorize(request, rejected.take()).map_err(|e| {
+            // Authorization precedes transmission, including on retries
+            // after explicit refusals. Applies to Graph and SharePoint.
+            if matches!(operation, "upload_empty" | "upload_chunk") {
+                before_upload_commit(e)
+            } else {
+                e
+            }
+        })?;
         // A wait or token renewal can outlive the destination precondition.
         // Run after authorization releases its locks: verification uses Graph.
         if attempt > 0 || retried_auth {
@@ -789,6 +812,16 @@ fn send_checked(
         // Optional discovery can fail independently of normal drive access.
         if operation != "socket_io" {
             activity::network(result.is_ok());
+        }
+        // No HTTP request reached the destination if connection setup
+        // failed. Keep timeouts and lost responses on the uncertain path.
+        if matches!(operation, "upload_chunk" | "upload_empty")
+            && crate::writeback::queue_retry()
+            && result
+                .as_ref()
+                .is_err_and(|e| e.is_connect() && !e.is_timeout())
+        {
+            return Err(before_upload_commit(result.unwrap_err().into()));
         }
         // An explicit 401 means the server refused the request. Never infer
         // that from a transport failure, a permission denial or a signed URL.
@@ -820,10 +853,21 @@ fn send_checked(
             .as_ref()
             .ok()
             .and_then(|r| r.headers().get("retry-after")?.to_str().ok());
-        // Discovery has its own cancellable backoff. It cannot run during
-        // delta's inline retries, so keep the normal short retry budget there.
+        // Discovery and reconnect already have interruptible backoff.
         if retry
-            && operation != "socket_io"
+            && !matches!(operation, "socket_io" | "reconnect")
+            && !(crate::writeback::queue_retry()
+                && matches!(
+                    operation,
+                    "check_upload"
+                        | CHECK_NEW_UPLOAD
+                        | "check_commit"
+                        | MOVE_PARENT
+                        | "create_upload_session"
+                        | "upload_status"
+                        | "upload_chunk"
+                        | "upload_empty"
+                ))
             && let Some(delay) = retry_delay(attempt, after)
             && let Some(next) = next
         {
@@ -844,7 +888,14 @@ fn send_checked(
     let elapsed_ms = start.elapsed().as_millis();
     let unmodified = operation == MOVE_PARENT && status == StatusCode::NOT_MODIFIED;
     let mut body = Value::Null;
-    if !status.is_success() && !unmodified && graph_url(response.url().as_str()) {
+    // A 429 and its deadline are authoritative in the headers. Never wait
+    // for a diagnostic body with the transfer timeout while holding a save.
+    if !status.is_success()
+        && !unmodified
+        && status != StatusCode::TOO_MANY_REQUESTS
+        && !(operation == "upload_chunk" && matches!(status.as_u16(), 408 | 500 | 502 | 503 | 504))
+        && graph_url(response.url().as_str())
+    {
         body = serde_json::from_reader(response.by_ref().take(16 * 1024)).unwrap_or_default();
         if expected_absence(operation, status, &body) {
             event!(
@@ -869,26 +920,59 @@ fn send_checked(
     if authenticated && status == StatusCode::UNAUTHORIZED {
         return Err(err.context(Issue::SignIn));
     }
-    // Preserve server deadlines across delta and pin refresh batches.
-    if matches!(
-        operation,
-        "delta"
-            | "shared_delta"
-            | "delta_root"
-            | "socket_io"
-            | "list_children"
-            | "download_metadata"
-            | "download"
-            | "verify_download"
-    ) && matches!(status.as_u16(), 429 | 503)
+    // Preserve server deadlines across delta, pin and upload retries.
+    let refused_put = status == StatusCode::TOO_MANY_REQUESTS
+        && matches!(operation, "upload_empty" | "upload_chunk");
+    if refused_put
+        || matches!(
+            operation,
+            "delta"
+                | MOVE_PARENT
+                | "reconnect"
+                | "check_upload"
+                | "check_commit"
+                | "upload_chunk"
+                | CHECK_NEW_UPLOAD
+                | "create_upload_session"
+                | "upload_status"
+                | "shared_delta"
+                | "delta_root"
+                | "socket_io"
+                | "list_children"
+                | "download_metadata"
+                | "download"
+                | "verify_download"
+        ) && (matches!(status.as_u16(), 429 | 503)
+            || (matches!(
+                operation,
+                "check_upload"
+                    | MOVE_PARENT
+                    | "check_commit"
+                    | "upload_chunk"
+                    | CHECK_NEW_UPLOAD
+                    | "create_upload_session"
+                    | "reconnect"
+                    | "upload_status"
+            ) && matches!(status.as_u16(), 408 | 500 | 502 | 504)))
     {
         let seconds = response
             .headers()
             .get("retry-after")
             .and_then(|s| s.to_str().ok())
             .and_then(retry_after)
-            .unwrap_or(30);
-        return Err(err.context(crate::drive::RetryAfter(Duration::from_secs(seconds))));
+            .unwrap_or(
+                if operation == "reconnect" || operation == "upload_chunk" && !refused_put {
+                    0
+                } else {
+                    30
+                },
+            );
+        let err = err.context(crate::drive::RetryAfter(Duration::from_secs(seconds)));
+        return Err(if refused_put {
+            before_upload_commit(err)
+        } else {
+            err
+        });
     }
     // A status probe after a lost PUT response cannot establish that the
     // write failed. Only classify explicit refusals of the upload itself.
@@ -1011,6 +1095,7 @@ impl Graph {
             base: String::new(),
             root: String::new(),
             sessions,
+            memory_sessions: Default::default(),
             move_parents: move_parents::MoveParents::default(),
             quota: Mutex::new((Instant::now(), None)),
         };
@@ -1100,12 +1185,39 @@ impl Graph {
         })
     }
 
-    fn check_commit(&self, path: &str, version: Option<&Version>) -> Result<()> {
+    fn verify_upload_parent(&self, parent: &str, id: &str) -> Result<()> {
+        match self.move_parent(parent, None) {
+            Ok(actual) if actual == id => Ok(()),
+            Ok(_) => Err(error(libc::ESTALE)),
+            Err(e)
+                if matches!(
+                    e.downcast_ref::<io::Error>()
+                        .and_then(io::Error::raw_os_error),
+                    Some(libc::ENOENT | libc::ENOTDIR)
+                ) =>
+            {
+                Err(error(libc::ESTALE))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn check_commit(
+        &self,
+        path: &str,
+        version: Option<&Version>,
+        parent_id: Option<&str>,
+    ) -> Result<()> {
+        if let Some(id) = parent_id {
+            self.verify_upload_parent(split(path).0, id)?;
+        }
         if let Some(binding) = &self.owner {
             binding.verify(self)?;
         }
         if let Some(version) = version
-            && let Err(e) = self.checked_file(path, version)
+            && let Err(e) = self
+                .verify_path_for("check_commit", path, version)
+                .and_then(|item| check(Some(&item), Some(version)))
         {
             // Only absence at the expected path is a conflict. A missing
             // upload session or shortcut has its own recovery semantics.
@@ -1121,14 +1233,32 @@ impl Graph {
     }
 
     fn get(&self, operation: &'static str, url: &str) -> Result<Value> {
+        let mut request = self.request(Method::GET, url)?;
+        if matches!(
+            operation,
+            "check_upload" | "check_commit" | CHECK_NEW_UPLOAD
+        ) {
+            // Metadata must not inherit the large upload body timeout.
+            request = request.timeout(Duration::from_secs(10));
+            return upload_json(self.send(operation, request)?);
+        }
         Ok(self
-            .send(operation, self.request(Method::GET, url)?)?
+            .send(operation, request)?
             .json()
             .map_err(reqwest::Error::without_url)?)
     }
 
     fn verify_path(&self, path: &str, version: &Version) -> Result<Item> {
-        let row = self.get("check_path", &endpoint(&self.root, path, ""))?;
+        self.verify_path_for("check_path", path, version)
+    }
+
+    fn verify_path_for(
+        &self,
+        operation: &'static str,
+        path: &str,
+        version: &Version,
+    ) -> Result<Item> {
+        let row = self.get(operation, &endpoint(&self.root, path, ""))?;
         if self.shared_writes {
             shared::check_member(&row, &self.drive_id, split(path).1)?;
         }
@@ -1147,11 +1277,11 @@ impl Graph {
             if let Some(tag) = tag {
                 request = request.header("If-None-Match", tag);
             }
-            let response = self.send(MOVE_PARENT, request)?;
+            let response = self.send(MOVE_PARENT, request.timeout(Duration::from_secs(10)))?;
             if response.status() == StatusCode::NOT_MODIFIED {
                 return Ok(None);
             }
-            let row = response.json().map_err(reqwest::Error::without_url)?;
+            let row = upload_json(response)?;
             if self.shared_writes && path != "/" {
                 shared::check_member(&row, &self.drive_id, split(path).1)?;
             }
@@ -1159,11 +1289,17 @@ impl Graph {
         })
     }
 
-    fn resume_offset(&self, url: &str, size: u64) -> Result<u64> {
-        let data = self
-            .transfer("upload_status", Method::GET, url, |r| r)?
-            .json()
-            .map_err(reqwest::Error::without_url)?;
+    fn resume_offset(&self, url: &str, size: u64, uncertain: bool) -> Result<u64> {
+        // Only precommit status checks can hand delays to write-back.
+        // Preserve bounded GET retries after a possibly committed PUT.
+        let operation = if uncertain {
+            "confirm_upload"
+        } else {
+            "upload_status"
+        };
+        let data = upload_json(self.transfer(operation, Method::GET, url, |r| {
+            r.timeout(Duration::from_secs(15))
+        })?)?;
         resume_offset(&data, size)
     }
 }
@@ -1331,7 +1467,42 @@ impl Graph {
     }
 }
 
+// Separate interrupted body reads (including reqwest decode errors) from
+// malformed JSON. Only the caller knows whether a commit was possible.
+fn upload_json(response: Response) -> Result<Value> {
+    let bytes = response.bytes().map_err(reqwest::Error::without_url)?;
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
+// Only use at stages before a committing PUT. An interrupted response
+// after the final chunk must not make a second upload eligible.
+fn before_upload_commit(err: anyhow::Error) -> anyhow::Error {
+    if let Some(after) = err.downcast_ref::<crate::drive::RetryAfter>() {
+        let delay = after.0;
+        return err.context(crate::drive::UploadDeferred(delay));
+    }
+    if err.downcast_ref::<Issue>() == Some(&Issue::Temporary)
+        || err.downcast_ref::<reqwest::Error>().is_some_and(|e| {
+            e.is_connect() || e.is_timeout() || e.is_request() || e.is_body() || e.is_decode()
+        })
+    {
+        return err.context(crate::drive::UploadDeferred(Duration::ZERO));
+    }
+    err
+}
+
 impl Drive for Graph {
+    fn probe_connection(&self) -> Result<()> {
+        let request = self
+            .request(Method::GET, &format!("{}?$select=id", self.root))?
+            .timeout(Duration::from_secs(5));
+        let row = self
+            .send("reconnect", request)?
+            .json()
+            .map_err(reqwest::Error::without_url)?;
+        text(&row, "id")?;
+        Ok(())
+    }
     fn sharing(&self) -> Option<bool> {
         self.owner.is_none().then_some(self.work_drive)
     }
@@ -1682,6 +1853,7 @@ impl Drive for Graph {
             base: format!("{GRAPH}/drives/{}", encode(&link.drive)),
             root,
             sessions: None,
+            memory_sessions: Default::default(),
             move_parents: Default::default(),
             quota: Mutex::new((Instant::now(), None)),
         }))
@@ -1783,6 +1955,16 @@ impl Drive for Graph {
     }
 
     fn upload(&self, path: &str, version: Option<&Version>, source: &Path) -> Result<Item> {
+        self.upload_in(path, version, source, None)
+    }
+
+    fn upload_in(
+        &self,
+        path: &str,
+        version: Option<&Version>,
+        source: &Path,
+        parent_id: Option<&str>,
+    ) -> Result<Item> {
         let operation = if version.is_none() {
             CHECK_NEW_UPLOAD
         } else {
@@ -1805,13 +1987,22 @@ impl Drive for Graph {
             {
                 None
             }
-            Err(e) => return Err(e),
+            Err(e) => return Err(before_upload_commit(e)),
         };
         check(current.as_ref(), version)?;
         let behavior = if version.is_some() { "replace" } else { "fail" };
         let (parent, name) = split(path);
-        let create_root = if self.shared_writes && version.is_none() && parent != "/" {
-            Some(self.by_id(&self.move_parent(parent, None)?))
+        let create_root = if let Some(id) = parent_id {
+            self.verify_upload_parent(parent, id)
+                .map_err(before_upload_commit)?;
+            Some(self.by_id(id))
+        } else if self.shared_writes && version.is_none() && parent != "/" {
+            // Fetch afresh, then address the creation by ID so a replacement
+            // between this check and the PUT cannot receive the file.
+            let actual = self
+                .move_parent(parent, None)
+                .map_err(before_upload_commit)?;
+            Some(self.by_id(&actual))
         } else {
             None
         };
@@ -1838,7 +2029,10 @@ impl Drive for Graph {
                 .header("Content-Type", "application/octet-stream")
                 .body(Vec::new());
             let row = self
-                .send_checked("upload_empty", put, || self.check_commit(path, version))?
+                .send_checked("upload_empty", put, || {
+                    self.check_commit(path, version, parent_id)
+                        .map_err(before_upload_commit)
+                })?
                 .json()
                 .map_err(reqwest::Error::without_url)?;
             let saved = self.upload_result(&row, name, version)?;
@@ -1869,6 +2063,9 @@ impl Drive for Graph {
             self.identity(),
             path,
             version,
+            // A rename away and back can preserve the blob while the
+            // folder at this path has changed. Sessions target an ID.
+            &create_root,
             size,
             meta.dev(),
             meta.ino(),
@@ -1876,11 +2073,19 @@ impl Drive for Graph {
             meta.ctime_nsec(),
         ))?;
         let sessions = self.sessions.as_ref().filter(|_| size > CHUNK as u64);
+        let memory = sessions.is_none() && size > CHUNK as u64 && crate::writeback::queue_retry();
+        let saved = if let Some(store) = sessions {
+            store.get(&key)?
+        } else if memory {
+            let mut entries = self.memory_sessions.lock();
+            entries.retain(|_, (_, start)| start.elapsed() < Duration::from_secs(3600));
+            entries.get(&key).map(|(url, _)| url.clone())
+        } else {
+            None
+        };
         let mut resume = None;
-        if let Some(store) = sessions
-            && let Some(url) = store.get(&key)?
-        {
-            match self.resume_offset(&url, size) {
+        if let Some(url) = saved {
+            match self.resume_offset(&url, size, false) {
                 Ok(offset) => {
                     event!("upload session resumed offset={offset}");
                     resume = Some((url, offset));
@@ -1892,9 +2097,13 @@ impl Drive for Graph {
                         Some(libc::ENOENT | libc::ESTALE)
                     ) =>
                 {
-                    store.update(&key, None)?;
+                    if let Some(store) = sessions {
+                        store.update(&key, None)?;
+                    } else {
+                        self.memory_sessions.lock().remove(&key);
+                    }
                 }
-                Err(e) => return Err(e),
+                Err(e) => return Err(before_upload_commit(e)),
             }
         }
         let (url, mut offset) = if let Some(saved) = resume {
@@ -1904,16 +2113,28 @@ impl Drive for Graph {
                 .send(
                     "create_upload_session",
                     conditional(Method::POST, "/createUploadSession")?
+                        .timeout(Duration::from_secs(15))
                         .json(&upload_body(behavior, meta.modified()?)),
-                )?
-                .json()
-                .map_err(reqwest::Error::without_url)?;
+                )
+                .and_then(upload_json)
+                .map_err(before_upload_commit)?;
             let url = text(&session, "uploadUrl")?.to_owned();
             if let Some(store) = sessions {
                 let expiry =
                     chrono::DateTime::parse_from_rfc3339(text(&session, "expirationDateTime")?)?
                         .timestamp();
                 store.update(&key, Some((url.clone(), expiry)))?;
+            } else if memory {
+                let mut entries = self.memory_sessions.lock();
+                if entries.len() >= 64
+                    && let Some(old) = entries
+                        .iter()
+                        .min_by_key(|(_, (_, time))| *time)
+                        .map(|(key, _)| key.clone())
+                {
+                    entries.remove(&old);
+                }
+                entries.insert(key.clone(), (url.clone(), Instant::now()));
             }
             (url, 0)
         };
@@ -1926,8 +2147,9 @@ impl Drive for Graph {
             file.read_exact(&mut bytes)?;
             // Graph accepts If-Match at session creation. Recheck before
             // sending a committing chunk after a multi-part transfer.
-            if end == size && (offset > 0 || failures > 0) {
-                self.check_commit(path, version)?;
+            if end == size && (offset > 0 || failures > 0 || parent_id.is_some()) {
+                self.check_commit(path, version, parent_id)
+                    .map_err(before_upload_commit)?;
             }
             let result = self.transfer_checked(
                 "upload_chunk",
@@ -1941,7 +2163,7 @@ impl Drive for Graph {
                 },
                 || {
                     if end == size {
-                        self.check_commit(path, version)
+                        self.check_commit(path, version, parent_id)
                             .context(CommitCheckFailed)?;
                     }
                     Ok(())
@@ -1951,7 +2173,15 @@ impl Drive for Graph {
                 Ok(response) => response,
                 // A failed lookup did not send a PUT. Do not probe or retry
                 // the upload session as if its response had been lost.
-                Err(e) if e.is::<CommitCheckFailed>() => return Err(e),
+                Err(e) if e.is::<CommitCheckFailed>() => return Err(before_upload_commit(e)),
+                Err(e) if e.is::<crate::drive::UploadDeferred>() => return Err(e),
+                Err(e)
+                    if end < size
+                        && crate::writeback::queue_retry()
+                        && (e.is::<crate::drive::RetryAfter>() || e.is::<reqwest::Error>()) =>
+                {
+                    return Err(before_upload_commit(e));
+                }
                 Err(e)
                     if failures < 3
                         && (e.is::<reqwest::Error>()
@@ -1960,9 +2190,26 @@ impl Drive for Graph {
                                 == Some(libc::EIO)) =>
                 {
                     // Never blindly repeat a PUT after losing its response.
-                    std::thread::sleep(Duration::from_secs(1 << failures));
+                    let mut wait = Duration::from_secs(1 << failures);
+                    if let Some(after) = e.downcast_ref::<crate::drive::RetryAfter>() {
+                        // An ambiguous final 5xx cannot be requeued. Leave
+                        // long waits pending rather than probing too soon.
+                        if after.0 > Duration::from_secs(30)
+                            || (crate::writeback::queue_retry() && after.0 > wait)
+                        {
+                            return Err(e);
+                        }
+                        wait = wait.max(after.0);
+                    }
+                    std::thread::sleep(wait);
                     failures += 1;
-                    let confirmed = self.resume_offset(&url, size)?;
+                    let confirmed = self.resume_offset(&url, size, end == size).map_err(|e| {
+                        if end < size {
+                            before_upload_commit(e)
+                        } else {
+                            e
+                        }
+                    })?;
                     ensure!(
                         confirmed == offset || confirmed == end,
                         "Unexpected remote upload position"
@@ -1973,12 +2220,22 @@ impl Drive for Graph {
                     activity::RETRIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     continue;
                 }
+                Err(e) if end < size => return Err(before_upload_commit(e)),
                 Err(e) => return Err(e),
             };
             let status = response.status();
             progress.advance(end - offset);
-            let data: Value = response.json().map_err(reqwest::Error::without_url)?;
+            let data = upload_json(response).map_err(|e| {
+                if end < size {
+                    before_upload_commit(e)
+                } else {
+                    e
+                }
+            })?;
             if end == size && matches!(status, StatusCode::OK | StatusCode::CREATED) {
+                if memory {
+                    self.memory_sessions.lock().remove(&key);
+                }
                 if let Some(store) = sessions
                     && store.update(&key, None).is_err()
                 {
@@ -2002,9 +2259,19 @@ impl Drive for Graph {
     }
 
     fn create_folder(&self, path: &str) -> Result<Item> {
+        self.create_folder_in(path, None)
+    }
+
+    fn verify_folder(&self, path: &str, id: &str) -> Result<()> {
+        self.verify_upload_parent(path, id)
+    }
+
+    fn create_folder_in(&self, path: &str, parent_id: Option<&str>) -> Result<Item> {
         let (parent, name) = split(path);
         self.move_parents.forget(path);
-        let url = if self.shared_writes && parent != "/" {
+        let url = if let Some(id) = parent_id {
+            format!("{}/children", self.by_id(id))
+        } else if self.shared_writes && parent != "/" {
             format!("{}/children", self.by_id(&self.move_parent(parent, None)?))
         } else {
             endpoint(&self.root, parent, "/children")

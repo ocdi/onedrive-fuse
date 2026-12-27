@@ -171,6 +171,7 @@ fn upload_fixture() -> Result<(TcpListener, Graph, Value)> {
         root: format!("{base}/root"),
         base,
         sessions: None,
+        memory_sessions: Default::default(),
         move_parents: Default::default(),
         quota: Mutex::new((Instant::now(), None)),
     };

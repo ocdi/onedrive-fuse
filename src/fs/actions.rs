@@ -262,7 +262,10 @@ impl Actions {
             "Listing changed"
         );
         let mut changed = cached.as_ref().is_none_or(|p| p.1 != listing);
-        let detached = self.cache.store_browsed(dir, &listing, links.as_ref())?;
+        let mut detached = self.cache.store_browsed(dir, &listing, links.as_ref())?;
+        if !self.cache.use_listing_ids {
+            detached.extend(self.cache.observe_folders(dir, &listing));
+        }
         Index::forget(&self.index, &self.cache, self.shared.as_deref(), &detached);
         if let (Some(shared), Some(links)) = (&self.shared, &links) {
             let before = shared.revision.load(Ordering::Acquire);

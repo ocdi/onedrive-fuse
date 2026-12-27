@@ -201,7 +201,7 @@ impl Profile {
                 Status::Error
             }
             Some(a) if a.space.is_some() => Status::Waiting,
-            Some(a) if a.disconnected || a.offline => Status::Waiting,
+            Some(a) if a.disconnected || a.offline || a.reconnecting => Status::Waiting,
             Some(a) if a.pin.is_some() || a.uploads > 0 || a.downloads > 0 => Status::Busy,
             Some(_) if self.incomplete_pins > 0 => Status::Waiting,
             _ if self.unsynced > 0 => Status::Waiting,
@@ -239,6 +239,8 @@ impl Profile {
                 let mut text = space.message().to_owned();
                 if a.offline {
                     text.push_str(" · Offline");
+                } else if a.reconnecting {
+                    text.push_str(" · Reconnecting");
                 } else if a.disconnected {
                     text.push_str(" · Connection failed");
                 }
@@ -246,6 +248,9 @@ impl Profile {
                     text.push_str(&format!(" · ↑ {}   ↓ {}", a.uploads, a.downloads));
                 }
                 return text;
+            }
+            if a.reconnecting {
+                return "Reconnecting · Check sync status".into();
             }
             if a.offline || a.disconnected {
                 return if a.offline {
@@ -306,6 +311,7 @@ pub struct Activity {
     uploads: u64,
     downloads: u64,
     disconnected: bool,
+    reconnecting: bool,
     offline: bool,
     pub sent: u64,
     pub received: u64,
@@ -425,8 +431,9 @@ impl Activity {
                     .or(deferred.then_some(DiskSpace::Deferred))
             },
             pin: lines.clone().find_map(Pin::parse),
-            delta: lines.find_map(delta_caption),
+            delta: lines.clone().find_map(delta_caption),
             disconnected: header.contains("Graph: connection failed"),
+            reconnecting: lines.clone().any(|line| line == "Write-back: reconnecting"),
             offline: false,
         })
     }
