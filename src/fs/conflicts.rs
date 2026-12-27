@@ -55,6 +55,7 @@ impl Server {
         let desktop = Arc::new(OnceLock::<UnixListener>::new());
         let menu = desktop.clone();
         let schedule = mount.uploads.as_ref().unwrap().rescheduler();
+        let sync_now = mount.uploads.as_ref().unwrap().sync_now();
         let mut review = Review {
             cache: mount.cache.clone(),
             drive: mount.drive.clone(),
@@ -86,6 +87,7 @@ impl Server {
                         let mut bytes = Vec::new();
                         (&stream).take(1024 * 1024).read_to_end(&mut bytes)?;
                         match serde_json::from_slice(&bytes)? {
+                            Request::SyncNow => Ok(Reply::Expedited { saves: sync_now() }),
                             Request::Review => review.load(&[]),
                             Request::ReviewSelection(paths) => {
                                 ensure!(

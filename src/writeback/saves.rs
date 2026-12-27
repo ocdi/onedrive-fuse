@@ -1,0 +1,263 @@
+//! Editing hints affect only timers. The durable queue and version checks
+//! remain authoritative, including when a hint is missed or out of date.
+use super::{DELAY, State, WriteBack};
+use std::{
+    collections::{BTreeMap, HashMap},
+    ops::Bound::{Excluded, Unbounded},
+    time::{Duration, Instant},
+};
+
+const QUIET: Duration = Duration::from_secs(15);
+const LIMIT: Duration = Duration::from_secs(60);
+
+#[derive(Default)]
+struct Office {
+    last_save: Option<Instant>,
+    closing: Option<Instant>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Pending {
+    limit: Instant,
+    adaptive: bool,
+    due: Instant,
+}
+
+#[derive(Default)]
+pub(super) struct Saves {
+    office: HashMap<String, Office>,
+    pub(super) pending: BTreeMap<String, Pending>,
+}
+
+fn document(lock: &str) -> Option<String> {
+    let (dir, name) = lock.rsplit_once('/')?;
+    let name = name.strip_prefix(".~lock.")?.strip_suffix('#')?;
+    crate::drive::valid_name(name).then(|| format!("{dir}/{name}"))
+}
+
+impl State {
+    fn office_changed(&mut self, path: &str, open: bool, now: Instant) {
+        let Some(doc) = document(path) else { return };
+        if open {
+            // Bound stale hints from crashes or locks renamed out of view.
+            if self.saves.office.len() >= 4096 {
+                self.saves
+                    .office
+                    .retain(|_, o| o.closing.is_none_or(|t| t > now));
+                if self.saves.office.len() >= 4096 {
+                    return;
+                }
+            }
+            let office = self.saves.office.entry(doc.clone()).or_default();
+            if let Some(until) = office.closing.take() {
+                if until <= now {
+                    office.last_save = None;
+                } else if let Some(save) = self.saves.pending.get(&doc).copied()
+                    && save.adaptive
+                    && !self.locks.contains_key(&doc)
+                {
+                    // Recreated inside the grace period: this was a save,
+                    // not a close. Restore the original bounded deadline.
+                    self.schedule(doc.clone(), save.due);
+                    self.saves.pending.insert(doc, save);
+                }
+            }
+        } else if let Some(office) = self.saves.office.get_mut(&doc) {
+            // Calc briefly removes this lock during every atomic save.
+            office.closing = Some(now + DELAY);
+            if let Some(save) = self.saves.pending.get(&doc).copied()
+                && self.advance_save(&doc, now + DELAY)
+            {
+                self.saves.pending.insert(doc, save);
+            }
+        }
+    }
+
+    fn save_at(&mut self, path: &str, previous: Option<Instant>, now: Instant) {
+        let office = self
+            .saves
+            .office
+            .get_mut(path)
+            .filter(|o| o.closing.is_none());
+        let last = office.and_then(|o| o.last_save.replace(now)).max(previous);
+        let repeated = last.is_some_and(|last| now.saturating_duration_since(last) < LIMIT);
+        let old = self.saves.pending.get(path).copied();
+        let adaptive = repeated && old.is_none_or(|s| s.adaptive);
+        // Never postpone the first save to start batching. Subsequent saves
+        // share a fixed upper bound even under continuous fsync.
+        let limit = old.map_or_else(
+            || last.filter(|_| adaptive).unwrap_or(now) + LIMIT,
+            |s| s.limit,
+        );
+        let mut when = limit.min(now + if adaptive { QUIET } else { DELAY });
+        if let Some(existing) = self.deadlines.get(path)
+            && (old.is_none() || !adaptive || *existing <= now)
+        {
+            when = when.min(*existing);
+        }
+        self.schedule(path.into(), when);
+        self.saves.pending.insert(
+            path.into(),
+            Pending {
+                limit,
+                adaptive,
+                due: when,
+            },
+        );
+    }
+
+    fn advance_save(&mut self, path: &str, when: Instant) -> bool {
+        if self.saves.pending.contains_key(path)
+            && !self.locks.contains_key(path)
+            && self.deadlines.get(path).is_some_and(|d| *d > when)
+        {
+            self.schedule(path.into(), when);
+            return true;
+        }
+        false
+    }
+}
+
+impl WriteBack {
+    pub fn office_changed(&self, path: &str, open: bool) {
+        if !self.workers.is_empty() {
+            self.queue
+                .state
+                .lock()
+                .office_changed(path, open, Instant::now());
+            self.queue.changed.notify_one();
+        }
+    }
+
+    pub fn save(&self, path: &str, previous: Option<Instant>) {
+        if self.workers.is_empty() {
+            return;
+        }
+        if document(path).is_some() {
+            self.schedule(path);
+            return;
+        }
+        self.queue
+            .state
+            .lock()
+            .save_at(path, previous, Instant::now());
+        self.queue.changed.notify_one();
+    }
+
+    pub fn writer_closed(&self, path: &str) {
+        let mut state = self.queue.state.lock();
+        if state.saves.pending.get(path).is_some_and(|s| s.adaptive)
+            && state
+                .saves
+                .office
+                .get(path)
+                .is_none_or(|o| o.closing.is_some())
+            && state.advance_save(path, Instant::now())
+        {
+            self.queue.changed.notify_one();
+        }
+    }
+
+    pub fn sync_now(&self) -> impl Fn() -> usize + Send + 'static + use<> {
+        let queue = self.queue.clone();
+        move || {
+            let mut count = 0;
+            let mut cursor = String::new();
+            // Snapshot a work budget so new saves cannot keep this request
+            // alive indefinitely. Release the foreground lock between batches.
+            let batches = queue.state.lock().saves.pending.len().div_ceil(64);
+            for _ in 0..batches {
+                let mut state = queue.state.lock();
+                let batch: Vec<_> = state
+                    .saves
+                    .pending
+                    .range((Excluded(cursor), Unbounded))
+                    .take(64)
+                    .map(|(path, _)| path.clone())
+                    .collect();
+                let Some(end) = batch.last() else { break };
+                let now = Instant::now();
+                count += batch
+                    .iter()
+                    .filter(|path| state.advance_save(path, now))
+                    .count();
+                cursor = end.clone();
+            }
+            queue.changed.notify_all();
+            count
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn writer_saves_have_a_fixed_limit_and_close_advances_only_repeats() {
+        let uploads = WriteBack::default();
+        let path = "/file";
+        let now = Instant::now();
+        let mut state = uploads.queue.state.lock();
+        state.save_at(path, None, now);
+        assert_eq!(state.deadlines[path], now + DELAY);
+        state.save_at(path, Some(now), now + Duration::from_secs(1));
+        assert_eq!(state.deadlines[path], now + DELAY);
+        // Simulate the worker taking the initial save.
+        state.saves.pending.remove(path);
+        state.timers.clear();
+        state.deadlines.clear();
+        for sec in (5..60).step_by(5) {
+            let at = now + Duration::from_secs(sec);
+            state.save_at(path, Some(at - Duration::from_secs(5)), at);
+            assert_eq!(state.deadlines[path], (at + QUIET).min(now + LIMIT));
+        }
+        drop(state);
+        uploads.writer_closed(path);
+        assert!(uploads.queue.state.lock().deadlines[path] <= Instant::now());
+    }
+
+    #[test]
+    fn office_lock_grace_distinguishes_atomic_save_and_close() {
+        let mut state = State::default();
+        let path = "/dir/report.xlsx";
+        let lock = "/dir/.~lock.report.xlsx#";
+        let now = Instant::now();
+        state.office_changed(lock, true, now);
+        state.save_at(path, None, now - DELAY);
+        assert_eq!(state.take_due().as_deref(), Some(path));
+        state.finish(path);
+        state.save_at(path, None, now);
+        assert_eq!(state.deadlines[path], now + QUIET);
+        state.office_changed(lock, false, now);
+        assert_eq!(state.deadlines[path], now + DELAY);
+        state.office_changed(lock, true, now + Duration::from_secs(1));
+        assert_eq!(state.deadlines[path], now + QUIET);
+        state.office_changed(lock, false, now);
+        state.office_changed(lock, true, now + DELAY);
+        state.save_at(path, None, now + DELAY);
+        assert!(state.deadlines[path] <= now + DELAY);
+        state.save_at("/other/report.xlsx", None, now);
+        assert_eq!(state.deadlines["/other/report.xlsx"], now + DELAY);
+    }
+
+    #[test]
+    fn sync_now_keeps_locks_pauses_and_unrelated_jobs() {
+        let uploads = WriteBack::default();
+        let mut state = uploads.queue.state.lock();
+        let now = Instant::now();
+        state.pause(LIMIT);
+        state.schedule_delete("/deleted", now);
+        state.locks.insert("/locked".into(), LIMIT);
+        state.schedule("/locked".into(), now + LIMIT);
+        state.save_at("/locked", None, now);
+        state.save_at("/saved", None, now);
+        drop(state);
+        assert_eq!(uploads.sync_now()(), 1);
+        let state = uploads.queue.state.lock();
+        assert!(state.paused.is_some());
+        assert_eq!(state.deadlines["/locked"], now + LIMIT);
+        assert_eq!(state.deadlines["/deleted"], now + DELAY);
+        assert!(state.deadlines["/saved"] <= Instant::now());
+    }
+}

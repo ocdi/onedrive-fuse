@@ -144,6 +144,8 @@ enum Command {
     },
     /// Reconcile queued folders and moves, and retry saved files (unmount first).
     Sync(Source),
+    /// Skip the upload delay for saved files on a running online write-back mount.
+    SyncNow,
     /// Drop a pending move and refresh both locations on next mount. Does not undo a server move.
     CancelMove {
         /// Absolute destination path inside the mount (unmount first).
@@ -475,6 +477,16 @@ fn main() -> Result<()> {
     if let Command::Share(command) = cli.command {
         return command.run(&state, settings.mountpoint.as_deref());
     }
+    if let Command::SyncNow = cli.command {
+        use onedrive_fuse::conflict_protocol::{Reply, Request, send};
+        let Reply::Expedited { saves } = send(&state, &Request::SyncNow)? else {
+            anyhow::bail!("Could not expedite saves. Check the mounted client version.");
+        };
+        println!(
+            "Skipped the delay for {saves} save(s). Uploads run in the background; check status for completion."
+        );
+        return Ok(());
+    }
     if let Command::Resolve {
         path,
         overwrite,
@@ -631,7 +643,9 @@ fn main() -> Result<()> {
         | Command::Status { .. }
         | Command::Service(_)
         | Command::Cache(CacheCommand::Stats | CacheCommand::List { .. }) => unreachable!(),
-        Command::Resolve { .. } | Command::Share(_) | Command::Verify { .. } => unreachable!(),
+        Command::SyncNow | Command::Resolve { .. } | Command::Share(_) | Command::Verify { .. } => {
+            unreachable!()
+        }
         Command::CancelMove { path } => cache.cancel_move(&path)?,
         Command::Rescue { path, destination } => {
             cache.rescue(&path, &destination)?;

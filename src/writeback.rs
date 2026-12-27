@@ -9,9 +9,11 @@ use std::time::{Duration, Instant};
 
 const DELAY: Duration = Duration::from_secs(2);
 const WORKERS: usize = 3;
+mod saves;
 
 #[derive(Default)]
 struct State {
+    saves: saves::Saves,
     // Each scheduled path has one deadline and is either in timers or
     // waiting for a specific job. Avoid scanning the queue under the lock
     // shared with foreground fsync, especially during a large tree copy.
@@ -75,6 +77,7 @@ impl State {
     }
 
     fn schedule(&mut self, path: String, when: Instant) {
+        self.saves.pending.remove(&path);
         // Saving another revision must not shorten an online lock delay.
         if self.locks.contains_key(&path) && self.deadlines.get(&path).is_some_and(|t| *t >= when) {
             return;
@@ -124,6 +127,7 @@ impl State {
                 parent
             } else {
                 self.deadlines.remove(&path);
+                self.saves.pending.remove(&path);
                 self.delete_limits.remove(&path);
                 self.running.insert(path.clone());
                 return Some(path);
@@ -407,7 +411,9 @@ impl WriteBack {
     /// A locked creation was cancelled or renamed. A new item at its old
     /// name can use the normal debounce and shutdown drain again.
     pub fn forget_lock(&self, path: &str) {
-        self.queue.state.lock().locks.remove(path);
+        let mut state = self.queue.state.lock();
+        state.locks.remove(path);
+        state.saves.pending.remove(path);
     }
 
     pub fn rescheduler(&self) -> impl Fn(&str) + Send + 'static + use<> {

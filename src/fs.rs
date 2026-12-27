@@ -94,6 +94,7 @@ enum Contents {
 // We share one cached file among all readers and allow one writer per inode.
 // FUSE supplies the inode on every call, so the handle only needs the access mode.
 struct Live {
+    last_save: Option<Instant>,
     native: bool,
     contents: Contents,
     refs: usize,
@@ -1037,6 +1038,7 @@ impl Mount {
                 Contents::Ranged(item.ok_or_else(|| error(libc::ENOENT))?, Window::default())
             };
             *guard = Some(Live {
+                last_save: None,
                 native: native.is_some(),
                 contents,
                 refs: 0,
@@ -1064,6 +1066,13 @@ impl Mount {
         }
         live.refs += 1;
         live.writer |= write;
+        if create
+            && !live.native
+            && office_lock(&n.path)
+            && let Some(uploads) = &self.uploads
+        {
+            uploads.office_changed(&n.path, true);
+        }
         Ok(if write { WRITER } else { self.reads.handle() })
     }
 
@@ -1162,7 +1171,10 @@ impl Mount {
                     live.contents = Contents::Complete(previous);
                     live.dirty = false;
                 }
-                result.map(|_| uploads.schedule(&n.path))
+                result.map(|_| {
+                    let previous = guard.as_mut().unwrap().last_save.replace(Instant::now());
+                    uploads.save(&n.path, previous);
+                })
             } else {
                 self.cache.upload(&*self.drive, &n.path).map(|_| {
                     *self.parent(n).listing.lock() = None;
@@ -1195,6 +1207,12 @@ impl Mount {
             n.released.notify_all();
             if fh == WRITER {
                 live.writer = false;
+                if live.last_save.take().is_some()
+                    && !n.unlinked
+                    && let Some(uploads) = &self.uploads
+                {
+                    uploads.writer_closed(&n.path);
+                }
                 if live.failed
                     && let Some((_, previous)) = live.working.take()
                 {
@@ -1266,7 +1284,13 @@ impl Mount {
             };
             let Some(blocker) = blocker else {
                 let Some((src, mut flags)) = src else {
-                    return self.unlink_file(&dst);
+                    self.unlink_file(&dst)?;
+                    if office_lock(&dst.path)
+                        && let Some(uploads) = &self.uploads
+                    {
+                        uploads.office_changed(&dst.path, false);
+                    }
+                    return Ok(());
                 };
                 if waited_for_parent {
                     // Merging an existing remote folder may have revealed an
@@ -1417,7 +1441,7 @@ impl Mount {
         let mut index = self.index.lock();
         index.relocate(to, None);
         index.relocate(from, Some(to));
-        uploads.schedule(to);
+        uploads.save(to, None);
         Ok(true)
     }
 
