@@ -2,6 +2,41 @@ use super::*;
 use crate::drive::Local;
 
 #[test]
+fn offline_write_miss_preserves_other_readable_copies() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let drive = Local(tmp.path().join("remote"));
+    std::fs::create_dir(&drive.0)?;
+    std::fs::write(drive.0.join("available"), b"cached")?;
+    std::fs::write(drive.0.join("missing"), [0; 8192])?;
+    let state = tmp.path().join("state");
+    let cache = Cache::open(&state, 1 << 20)?;
+    cache.pin(&drive, "/available")?;
+    cache.unpin("/available")?;
+    drop(cache);
+    let cache = Cache::open(&state, 1 << 20)?;
+    let mount = Mount::new(cache.offline()?, cache, true, Duration::MAX)?.with_write_back()?;
+    mount.cache.simulate_space(2000 << 20, 64 << 20);
+    let missing = mount.index.lock().register("/missing".into());
+    let err = mount
+        .begin(&missing, OpenFlags(libc::O_RDWR), false)
+        .unwrap_err();
+    assert_eq!(errno(err), Errno::ENETDOWN);
+    let available = mount.index.lock().register("/available".into());
+    let reader = mount.begin(&available, OpenFlags(libc::O_RDONLY), false)?;
+    {
+        let guard = available.live.lock();
+        let Contents::Complete(file) = &guard.as_ref().unwrap().contents else {
+            panic!("offline open evicted the cached file");
+        };
+        let mut buf = [0; 6];
+        file.read_exact_at(&mut buf, 0)?;
+        assert_eq!(&buf, b"cached");
+    }
+    mount.finish(&available, reader, true)?;
+    Ok(())
+}
+
+#[test]
 fn failed_revision_directory_sync_resumes_only_the_acknowledged_upload() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let remote = tmp.path().join("remote");

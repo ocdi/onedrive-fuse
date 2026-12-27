@@ -921,9 +921,14 @@ impl Cache {
         truncate: bool,
         write: bool,
     ) -> Result<NamedTempFile> {
+        let editing = remote.is_none() || truncate;
+        // Reserving a full download may evict other locally readable files.
+        // Offline cache misses cannot be satisfied regardless of free space.
+        if !editing && drive.offline() {
+            bail!(error(libc::ENETDOWN));
+        }
         let version = remote.and_then(|m| m.version.as_ref());
         let mut tmp = NamedTempFile::new_in(&self.blobs)?;
-        let editing = remote.is_none() || truncate;
         event!("cache miss download={}", !editing);
         if !editing {
             let _reservation = self.reserve(
