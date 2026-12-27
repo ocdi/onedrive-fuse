@@ -21,6 +21,11 @@ pub(crate) struct Credential(Entry);
 pub(crate) struct Sessions(parking_lot::Mutex<Entry>);
 
 impl Sessions {
+    #[cfg(test)]
+    pub(crate) fn mock() -> Self {
+        Self(parking_lot::Mutex::new(Credential::mock().0))
+    }
+
     fn new(state: &Path) -> Result<Self> {
         let account = format!(
             "uploads:{}",

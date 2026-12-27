@@ -456,6 +456,19 @@ impl Auth {
             .inspect_err(|_| activity::network(false))
             .context(Issue::Temporary)?;
         let status = response.status();
+        // A throttled identity endpoint may return an empty body. Retain
+        // both the auth warning and the server's delay before parsing JSON.
+        if (status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error())
+            && let Some(seconds) = response
+                .headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok())
+                .and_then(retry_after)
+        {
+            return Err(error(libc::EAGAIN)
+                .context(crate::drive::RetryAfter(Duration::from_secs(seconds)))
+                .context(Issue::Temporary));
+        }
         let body: Value = response.json().context(Issue::Temporary)?;
         let issue = match (status.as_u16(), body["error"].as_str()) {
             (_, Some("temporarily_unavailable" | "server_error")) => Issue::Temporary,
@@ -848,6 +861,7 @@ fn send_checked(
                         | "check_commit"
                         | MOVE_PARENT
                         | "create_upload_session"
+                        | "upload_status"
                         | "upload_chunk"
                         | "upload_empty"
                 ))

@@ -140,6 +140,9 @@ before an upload can commit leaves the file queued. Activity shows
 **Reconnecting**. The mount pauses new background writes and checks the
 connection with one authenticated read at a time. Checks back off from
 2 seconds to 1 minute, or longer when Microsoft requests it.
+If **Reconnecting** persists after network access returns, check for a
+sign-in warning and confirm you can still open the mounted folder online.
+The client keeps checking if the folder is missing or access was revoked.
 
 You can keep editing queued files. Ordinary mounts can also use previously
 listed folders and complete cached files while reconnecting. Uncached data,

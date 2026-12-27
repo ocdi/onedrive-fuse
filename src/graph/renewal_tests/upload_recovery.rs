@@ -116,6 +116,70 @@ fn reconnect_uses_authenticated_metadata_and_honors_throttling() -> Result<()> {
 }
 
 #[test]
+fn mounted_session_resume_and_token_refresh_preserve_delays() -> Result<()> {
+    let (server, mut graph, row) = upload_fixture()?;
+    graph.sessions = Some(Sessions::mock());
+    let addr = server.local_addr()?;
+    let tmp = tempfile::tempdir()?;
+    let cache = Cache::open(&tmp.path().join("state"), 0)?;
+    cache.bind(&graph)?;
+    let mut file = cache.acquire(&graph, "/file", Some(&item(&row)?), true, true)?;
+    file.write_all(&vec![42; CHUNK + 1])?;
+    cache.enqueue("/file", &file, None)?;
+    cache.release("/file")?;
+    for stage in ["create", "resume", "refresh", "probe"] {
+        if stage == "refresh" {
+            graph.auth.lock().tokens.expires_in = 1;
+        }
+        std::thread::scope(|scope| -> Result<()> {
+            let worker = scope.spawn(|| {
+                LOOPBACK.set(Some(addr));
+                if stage == "probe" {
+                    return graph.probe_connection();
+                }
+                crate::writeback::with_queue_retry(|| cache.upload(&graph, "/file").map(drop))
+            });
+            let mut request = if matches!(stage, "refresh" | "probe") {
+                receive(&server, "POST /token", None)?
+            } else {
+                destination(&server, &row)?;
+                if stage == "create" {
+                    reply(receive(&server,"POST /v1.0/drives/test/items/abc/createUploadSession",Some("old"))?,200,&json!({"uploadUrl":format!("{GRAPH}/resume?sig=test"),"expirationDateTime":"2099-01-01T00:00:00Z"}).to_string())?;
+                    chunk(&server, "resume", &mut Vec::new(), CHUNK + 1)?
+                } else {
+                    receive(&server, "GET /v1.0/resume", None)?
+                }
+            };
+            write!(
+                request,
+                "HTTP/1.1 429 Busy\r\nRetry-After: 2\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )?;
+            drop(request);
+            let err = worker.join().unwrap().unwrap_err();
+            if matches!(stage, "refresh" | "probe") {
+                assert_eq!(err.downcast_ref::<Issue>(), Some(&Issue::Temporary));
+            }
+            if stage == "probe" {
+                assert_eq!(
+                    err.downcast_ref::<crate::drive::RetryAfter>().unwrap().0,
+                    Duration::from_secs(2)
+                );
+            } else {
+                assert_eq!(
+                    err.downcast_ref::<crate::drive::UploadDeferred>()
+                        .unwrap()
+                        .0,
+                    Duration::from_secs(2)
+                );
+            }
+            assert_eq!(cache.pending()?[0].state, "queued");
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
 fn unsent_puts_and_short_preflight_throttles_return_to_queue() -> Result<()> {
     let (server, http, _) = setup()?;
     let address = server.local_addr()?;
