@@ -55,7 +55,8 @@ maintenance.
 4. [x] [Reserve local space for saves](docs/cache.md#local-disk-space),
    warn about low disk space and resume interrupted offline downloads.
 5. [x] List cached files with `cache list` and preserve file modification
-   times across copies and queued uploads.
+   times for GNOME Files copies and queued uploads. In a shell, use
+   `cp --preserve=timestamps`.
 
 ## Everyday Linux desktop use
 
