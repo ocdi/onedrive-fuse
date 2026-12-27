@@ -119,9 +119,13 @@ impl Drive for Drives {
     fn prefetch_listing(
         &self,
         path: &str,
+        folder_id: Option<&str>,
         allow: &dyn Fn() -> bool,
     ) -> Result<(Listing, Shortcuts)> {
         anyhow::ensure!(allow(), "Prefetch deferred");
+        if let Some(id) = folder_id {
+            self.mine.verify_folder_id(path, id)?;
+        }
         let listing = self.list_with_shortcuts(path)?;
         // The gate in list_with_shortcuts blocks the first page. Ask the
         // scheduler again before accepting the simulated continuation.

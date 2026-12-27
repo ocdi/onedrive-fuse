@@ -1763,9 +1763,10 @@ impl Drive for Graph {
     fn prefetch_listing(
         &self,
         path: &str,
+        folder_id: Option<&str>,
         allow: &dyn Fn() -> bool,
     ) -> Result<(Listing, crate::drive::Shortcuts)> {
-        self.list_observed(path, None, allow, |_, _| {})
+        self.list_observed(path, folder_id, allow, |_, _| {})
     }
 
     fn verification_listing(&self, path: &str) -> Result<crate::drive::VerificationListing> {

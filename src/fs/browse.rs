@@ -40,6 +40,7 @@ struct Job {
 struct State {
     pending: VecDeque<Job>,
     active: Option<(fuser::INodeNo, u64, Priority)>,
+    active_warm: bool,
     retry: HashMap<fuser::INodeNo, Instant>,
     paused: Option<Instant>,
     speculative_after: Option<Instant>,
@@ -181,12 +182,8 @@ impl Queue {
             if !state.superseded
                 && let Some((_, _, priority)) = state.active
             {
-                self.insert(
-                    &mut state,
-                    &flight.node,
-                    priority,
-                    priority == Priority::Warm,
-                );
+                let warm = state.active_warm;
+                self.insert(&mut state, &flight.node, priority, warm);
             }
         }
     }
@@ -312,6 +309,7 @@ impl Queue {
                 state.attempted = false;
                 state.cancelled = false;
                 state.active = Some((job.node.ino, job.generation, job.priority));
+                state.active_warm = job.warm;
                 return Some(job);
             } else {
                 self.ready.wait(&mut state);
@@ -611,13 +609,17 @@ mod tests {
         let remote = tmp.path().join("remote");
         std::fs::create_dir_all(remote.join("first"))?;
         std::fs::create_dir_all(remote.join("second"))?;
-        let mount = Mount::new(
+        let mut mount = Mount::new(
             Box::new(Local(remote)),
             Cache::open(&tmp.path().join("cache"), 0)?,
             true,
             Duration::from_secs(60),
-        )?
-        .with_write_back()?;
+        )?;
+        let refresh = Refresh::start(&mount)?;
+        let pending = refresh.queue.clone();
+        pending.state.lock().paused = Some(Instant::now() + Duration::from_secs(60));
+        mount.refresh = Some(refresh);
+        let mount = mount.with_write_back()?;
         let root = mount.index.lock().nodes[0].clone();
         mount.with_listing(&root, true, |_| ())?;
         let stamp = root.listing.lock().as_ref().unwrap().0;
@@ -635,6 +637,7 @@ mod tests {
             Ok(())
         };
         warm("/first")?;
+        pending.browsed(&root);
         let file = mount
             .cache
             .acquire(&*mount.drive, "/new", None, true, true)?;
@@ -647,6 +650,15 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(root.listing.lock().as_ref().unwrap().0, stamp);
+        {
+            let state = pending.state.lock();
+            let refresh = &state.pending[0];
+            assert_eq!(
+                refresh.generation,
+                root.invalidations.load(Ordering::Relaxed)
+            );
+            assert!(refresh.priority == Priority::Browse);
+        }
         warm("/second")
     }
 
@@ -801,6 +813,24 @@ mod tests {
                 .iter()
                 .all(|j| j.node.ino != root.ino)
         );
+    }
+
+    #[test]
+    fn active_promotion_keeps_expansion_across_delta_reset() {
+        let root = Index::default().register("/".into());
+        let queue = Queue::default();
+        queue.enqueue(&root, Priority::Warm);
+        let job = queue.next().unwrap();
+        let _sender = queue.begin(&root, job.generation);
+        queue.browsed(&root);
+        assert!(queue.allow_page(&root, job.generation));
+        assert!(queue.state.lock().pending.is_empty());
+        queue.reset_flight();
+        let state = queue.state.lock();
+        assert_eq!(state.pending.len(), 1);
+        let retry = &state.pending[0];
+        assert!(retry.warm && retry.priority == Priority::Browse);
+        assert_eq!(retry.generation, root.invalidations.load(Ordering::Relaxed));
     }
 
     #[test]

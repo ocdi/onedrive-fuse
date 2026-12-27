@@ -478,6 +478,7 @@ impl Mount {
         let (drive, cache) = (self.drive.clone(), self.cache.clone());
         let (namespace, index) = (self.namespace.clone(), self.index.clone());
         let notifier = self.notifier.clone();
+        let browse = self.refresh.as_ref().map(|r| r.queue.clone());
         let check = drive.clone();
         let probe = move || check.probe_connection();
         self.uploads = Some(Arc::new(WriteBack::start(probe, move |job| {
@@ -652,6 +653,13 @@ impl Mount {
                             .store(old.wrapping_add(1), Ordering::Release);
                     }
                     listing.insert(name.into(), item);
+                }
+                // A refresh that was already queued still needs to reconcile
+                // unrelated entries against the new parent generation.
+                if let Some(queue) = &browse
+                    && queue.refresh_requested(&parent)
+                {
+                    queue.schedule(&parent);
                 }
                 Ok(())
             };

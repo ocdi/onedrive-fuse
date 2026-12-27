@@ -441,11 +441,23 @@ impl Actions {
         let relative = self.cache.relative(dir)?;
         let fetched = if let Some((queue, sender, folder_id)) = flight {
             let cancelled = std::cell::Cell::new(false);
-            let page = self.drive.prefetch_listing(relative, &|| {
+            let allow = || {
                 let allow = queue.allow_page(&node, generation);
                 cancelled.set(!allow);
                 allow
-            });
+            };
+            // Enumerate by ID, then confirm the path still names that folder
+            // before handing the response to either publisher.
+            let page = self
+                .drive
+                .prefetch_listing(relative, folder_id.as_deref(), &allow)
+                .and_then(|page| {
+                    if let Some(id) = folder_id.as_deref() {
+                        ensure!(allow(), "Prefetch deferred");
+                        self.drive.verify_folder_id(relative, id)?;
+                    }
+                    Ok(page)
+                });
             if let Err(err) = page {
                 // Only cancellation should make a joining reader retry.
                 // Preserve Retry-After for the background scheduler too.
