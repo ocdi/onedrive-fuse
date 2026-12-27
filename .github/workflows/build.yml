@@ -4,7 +4,6 @@ on:
   push:
     branches: [main]
     tags: ['v*']
-  pull_request:
   workflow_dispatch:
 
 permissions:
@@ -67,7 +66,6 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Run tests
-        if: github.event_name != 'pull_request'
         run: bash .github/scripts/test.sh
 
       - name: Build and check all four package formats
