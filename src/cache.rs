@@ -451,9 +451,9 @@ impl Cache {
             poll.as_deref().unwrap_or("never")
         ));
         for pin in db
-            .prepare("SELECT path,complete=1 FROM pins ORDER BY path")?
+            .prepare("SELECT path,complete FROM pins ORDER BY path")?
             .query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
             })?
         {
             let (path, complete) = pin?;
@@ -466,10 +466,10 @@ impl Cache {
             };
             text.push_str(&format!(
                 "Pin {path:?}{view}: {}\n",
-                if complete {
-                    "downloaded"
-                } else {
-                    "incomplete; run cache pin again"
+                match complete {
+                    1 => "downloaded",
+                    2 => "incomplete; remount the original selection online with delta polling to resume the original item, or cancel with cache unpin while unmounted",
+                    _ => "incomplete; run cache pin again",
                 }
             ));
         }

@@ -110,6 +110,9 @@ static void selection()
     CHECK(commands(pick, current).isEmpty());
     pick.paths = {"/My Drive/a"};
     CHECK(commands(pick, current).contains("view"));
+    current.hints["blocked_pins"] = QJsonArray{"a"};
+    CHECK(commands(pick, current).keys() == QStringList{"view"});
+    current.hints.remove("blocked_pins");
     current.badges.remove("a");
     CHECK(commands(pick, current).isEmpty());
     current.badges["a"] = "unrecognized";

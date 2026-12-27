@@ -10,17 +10,26 @@ use std::{fs::File, path::Path};
 impl Cache {
     pub fn unpin(&self, path: &str) -> Result<()> {
         let absolute = scope::absolute(&scope::selected(&self.db.lock())?, path)?;
-        self.remove_pin(&absolute)?;
+        // An explicit unmounted cancellation names the request by path,
+        // even when the original item is no longer listed.
+        let count = self
+            .db
+            .lock()
+            .execute("DELETE FROM pins WHERE path=?", [&absolute])?;
+        ensure!(count == 1, "No pin at that path");
         self.evict()
     }
 
     /// A live Unpin changes protection only. Normal cache pressure can
     /// evict the file later; explicit Free up space first verifies it online.
     pub(crate) fn remove_pin(&self, absolute: &str) -> Result<()> {
-        let count = self
-            .db
-            .lock()
-            .execute("DELETE FROM pins WHERE path=?", [absolute])?;
+        let (parent, name) = crate::drive::split(absolute);
+        let count = self.db.lock().execute(
+            "DELETE FROM pins WHERE path=?1 AND (complete<>2 OR EXISTS (
+                SELECT 1 FROM pin_targets t JOIN members m ON m.id=t.id AND m.folder=t.folder
+                WHERE t.path=?1 AND m.parent=?2 AND m.name=?3))",
+            rusqlite::params![absolute, parent, name],
+        )?;
         ensure!(count == 1, "No pin at that path");
         Ok(())
     }
@@ -36,10 +45,12 @@ impl Cache {
         // Test identity and delete in one statement, even if the listing
         // changed while waiting for the namespace lock.
         let count = self.db.lock().execute(
-            "DELETE FROM pins WHERE path=? AND EXISTS (
+            "DELETE FROM pins WHERE path=?1 AND (complete<>2 OR EXISTS (
+                SELECT 1 FROM pin_targets WHERE path=?1 AND id=?4 AND folder=?5))
+             AND EXISTS (
                 SELECT 1 FROM members m JOIN directories d ON d.path=m.parent
-                WHERE m.parent=? AND m.name=? AND m.id=? AND m.folder=?
-                AND (d.checked>=0 OR (d.checked=-1 AND ?)))",
+                WHERE m.parent=?2 AND m.name=?3 AND m.id=?4 AND m.folder=?5
+                AND (d.checked>=0 OR (d.checked=-1 AND ?6)))",
             rusqlite::params![path, parent, name, id, folder, offline],
         )?;
         ensure!(count == 1, "Pin or selection changed");
@@ -158,6 +169,12 @@ impl Cache {
                 row
             } else {
                 let tx = db.transaction()?;
+                // A path-only retry or a new occupant must never discard
+                // the identity that an interrupted request will resume.
+                ensure!(!tx.prepare("SELECT 1 FROM pins WHERE path=?1 AND complete=2
+                    AND NOT EXISTS (SELECT 1 FROM pin_targets WHERE path=?1 AND id=?2 AND folder=?3)")?
+                    .exists(rusqlite::params![absolute, expected.map(|t| &t.0), expected.map(|t| t.1)])?,
+                    "A download is pending for the original item. Remount online with delta polling to resume, or explicitly cancel with cache unpin before pinning another item.");
                 tx.execute(
                     "INSERT OR REPLACE INTO pins VALUES(?,?)",
                     rusqlite::params![absolute, pending_state],

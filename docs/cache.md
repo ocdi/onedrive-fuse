@@ -113,7 +113,15 @@ files and protects each completed copy immediately.
 With [delta polling](#directory-refresh) enabled on an online Graph mount,
 incomplete pins in the selected folder resume automatically, including
 after remounting. Existing matching files are reused. Without polling, retry
-**Always keep on this device** or repeat `cache pin` while unmounted.
+**Always keep on this device** on the original item. For path-only requests
+you can also repeat `cache pin` while unmounted.
+
+An interrupted Dolphin download stays associated with the original item.
+If another item takes its place, restore the original at that path to resume.
+To cancel the saved request instead, unmount and run `onedrive-fuse cache
+unpin /Documents` with the request's path relative to the selected folder.
+You can then pin the replacement separately.
+
 Completed pins refresh automatically. The first successful check schedules
 a catch-up pass. After that, changes are grouped into one-minute batches.
 The worker checks affected directories and downloads new or changed files

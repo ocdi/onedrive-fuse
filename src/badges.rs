@@ -263,6 +263,21 @@ pub(crate) struct Source {
     snapshots: bool,
 }
 
+// A pending checked pin belongs to its original item, even when another
+// file or folder has taken the same path. Share one snapshot across badges
+// and the menu so they agree on which pins apply.
+fn pin_membership(db: &Connection) -> Result<BTreeMap<String, bool>> {
+    let mut query = db.prepare_cached(
+        "SELECT p.path, p.complete<>2 OR EXISTS (
+            SELECT 1 FROM pin_targets t JOIN members m ON m.id=t.id AND m.folder=t.folder
+            WHERE t.path=p.path AND rtrim(m.parent,'/')||'/'||m.name=p.path
+        ) FROM pins p",
+    )?;
+    Ok(query
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
 impl Source {
     pub(crate) fn new(cache: &Cache, offline: bool, snapshots: bool) -> Self {
         Self {
@@ -280,10 +295,16 @@ impl Source {
 
     #[cfg(test)]
     fn directory(&self, db: &Connection, dir: &str) -> Result<Badges> {
-        self.statuses(db, dir, &mut Vec::new())
+        self.statuses(db, dir, &mut Vec::new(), &pin_membership(db)?)
     }
 
-    fn statuses(&self, db: &Connection, dir: &str, shared: &mut Vec<String>) -> Result<Badges> {
+    fn statuses(
+        &self,
+        db: &Connection,
+        dir: &str,
+        shared: &mut Vec<String>,
+        pins: &BTreeMap<String, bool>,
+    ) -> Result<Badges> {
         let local = db
             .prepare_cached("SELECT path FROM local_dirs")?
             .query_map([], |row| row.get::<_, String>(0))?
@@ -297,15 +318,9 @@ impl Source {
         if self.snapshots
             && let Some(listing) = availability.children(dir, false)?
         {
-            let pins = db
-                // Even an incomplete pin protects each complete file from
-                // eviction. Availability still checks the listed version.
-                .prepare_cached("SELECT path FROM pins")?
-                .query_map([], |row| row.get::<_, String>(0))?
-                .collect::<rusqlite::Result<HashSet<_>>>()?;
             let inherited = Path::new(dir)
                 .ancestors()
-                .any(|p| pins.contains(p.to_str().unwrap()));
+                .any(|p| pins.get(p.to_str().unwrap()) == Some(&true));
             for (name, item) in listing {
                 let path = format!("{}/{name}", dir.trim_end_matches('/'));
                 if item.shared && !local.contains(&path) {
@@ -314,7 +329,7 @@ impl Source {
                 if result.contains_key(&name) || local.contains(&path) {
                     continue;
                 }
-                let pinned = inherited || pins.contains(&path);
+                let pinned = inherited || pins.get(&path) == Some(&true);
                 let status = if active.contains(&path) {
                     "downloading"
                 } else if item.folder {
@@ -368,7 +383,8 @@ impl Source {
         }
         let tx = db.transaction()?;
         let mut shared = Vec::new();
-        let statuses = self.statuses(&tx, &dir, &mut shared)?;
+        let membership = pin_membership(&tx)?;
+        let statuses = self.statuses(&tx, &dir, &mut shared, &membership)?;
         if !menu {
             return Ok(serde_json::to_vec(&(version, statuses))?);
         }
@@ -379,13 +395,14 @@ impl Source {
         )?;
         let mut inherited = false;
         let mut pins = Vec::new();
-        for pin in tx
-            .prepare_cached("SELECT path FROM pins")?
-            .query_map([], |r| r.get::<_, String>(0))?
-        {
-            let pin = pin?;
+        let mut blocked = Vec::new();
+        for (pin, applies) in membership {
             let (parent, name) = split(&pin);
-            if Path::new(&dir).starts_with(&pin) {
+            if !applies {
+                if parent == dir {
+                    blocked.push(name.to_owned());
+                }
+            } else if Path::new(&dir).starts_with(&pin) {
                 inherited = true;
             } else if parent == dir {
                 pins.push(name.to_owned());
@@ -396,7 +413,7 @@ impl Source {
             "recycle_tree": self.recycle_tree,
             "sharing": self.sharing,
             "recycle_bin": self.recycle_bin,
-            "pins": pins, "inherited": inherited, "shared": shared,
+            "pins": pins, "blocked_pins": blocked, "inherited": inherited, "shared": shared,
             "shortcuts": self.shortcuts.as_ref().map(|s| s.hints(&path)),
         });
         // Only a context menu needs item identities. Keep the frequent
@@ -443,6 +460,44 @@ mod tests {
     };
 
     #[test]
+    fn replacement_does_not_inherit_pending_pin_or_unpin_action() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let local = Local(tmp.path().join("remote"));
+        fs::create_dir(&local.0)?;
+        fs::write(local.0.join("item"), "replacement")?;
+        let cache = Cache::open(&tmp.path().join("state"), 10000)?;
+        cache.bind(&local)?;
+        let items = local.list("/")?;
+        cache.store_directory("/", &items)?;
+        cache.acquire(&local, "/item", Some(&items["item"]), false, false)?;
+        cache.release("/item")?;
+        let source = Source::new(&cache, false, true);
+        {
+            let mut db = cache.db.lock();
+            db.execute_batch(
+                "INSERT INTO pins VALUES('/item',2);
+                INSERT INTO pin_targets VALUES('/item','original',0);",
+            )?;
+            let request = br#"["/",null,true,["item"]]"#;
+            let reply: Value = serde_json::from_slice(&source.reply(&mut db, request)?)?;
+            assert_eq!(reply[1]["item"], "cached");
+            assert_eq!(reply[2]["pins"], json!([]));
+            assert_eq!(reply[2]["blocked_pins"], json!(["item"]));
+            db.execute(
+                "UPDATE pin_targets SET id=?",
+                [&items["item"].version.as_ref().unwrap().id],
+            )?;
+            let reply: Value = serde_json::from_slice(&source.reply(&mut db, request)?)?;
+            assert_eq!(reply[1]["item"], "pinned");
+            assert_eq!(reply[2]["pins"], json!(["item"]));
+            assert_eq!(reply[2]["blocked_pins"], json!([]));
+        }
+        cache.unpin("/item")?;
+        assert!(pin_membership(&cache.db.lock())?.is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn availability_requires_matching_versions_and_whole_files_or_ranges() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let local = Local(tmp.path().join("remote"));
@@ -484,7 +539,7 @@ mod tests {
         }
         let source = Source::new(&cache, false, true);
         let mut shared = Vec::new();
-        source.statuses(&db, "/", &mut shared)?;
+        source.statuses(&db, "/", &mut shared, &pin_membership(&db)?)?;
         assert_eq!(shared, ["pin"]);
         let states = source.directory(&db, "/")?;
         assert_eq!(states["old"], "online");

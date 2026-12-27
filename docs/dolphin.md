@@ -83,8 +83,11 @@ management actions for that selection. This includes ordinary entries
 when `--ttl 0` disables cached listings.
 
 - **Always keep on this device** downloads an offline snapshot.
-  If a folder listing is interrupted, the current client can resume the
-  request for the original item. Older clients skip these pending requests
+  The mount saves the request after verifying the selected item, before
+  listing its children. If an ancestor listing fails before that point,
+  select the folder and retry. For a saved request, [remount online with
+  delta polling](cache.md) to resume the original item.
+  Older clients skip these pending requests
   and may display them as complete. Finish or cancel pending downloads
   before downgrading.
 - **Unpin** removes explicit pins. A parent pin still applies. This is

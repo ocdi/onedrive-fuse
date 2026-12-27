@@ -283,7 +283,8 @@ Commands commands(const Selection &selection, const Status &current)
         const auto relative = current.mount.relative(path);
         const bool folder = selection.folders.contains(path);
         const bool pinned = h.value("pins").toArray().contains(name);
-        if (pinned)
+        const bool blocked = h.value("blocked_pins").toArray().contains(name);
+        if (pinned && !blocked)
             result["unpin"].append(relative);
         if (!online)
             continue;
@@ -291,7 +292,7 @@ Commands commands(const Selection &selection, const Status &current)
             result["review"].append(relative);
         if (selection.paths.size() == 1)
             result["view"].append(relative);
-        if (state == "conflict" || state == "pending" || state == "locked" ||
+        if (blocked || state == "conflict" || state == "pending" || state == "locked" ||
             state == "editing" || state == "interrupted" || state == "downloading")
             continue;
         if (state != "pinned" || folder)

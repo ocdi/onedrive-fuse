@@ -292,6 +292,26 @@ fn checked_folder_pin_rejects_replacement_during_walk_and_resume() -> Result<()>
     assert!(result.is_err());
     let actions = Actions::new(&mount);
     let stop = AtomicBool::new(false);
+    let replacement = drive.list("/")?["tree"].version.clone().unwrap();
+    for action in [super::Action::Unpin, super::Action::Pin] {
+        let report = actions.run(
+            action,
+            vec!["/tree".into()],
+            Some(vec![(replacement.id.clone(), true)]),
+            &stop,
+        )?;
+        assert_eq!((report.done, report.skipped), (0, 1));
+    }
+    assert!(cache.remove_pin("/tree").is_err());
+    let stats = Cache::stats(&tmp.path().join("state"))?;
+    assert!(stats.contains("resume the original item") && !stats.contains("run cache pin again"));
+    assert!(
+        cache
+            .pin(&drive, "/tree")
+            .unwrap_err()
+            .to_string()
+            .contains("cache unpin")
+    );
     assert!(actions.resume_pins(&stop)?);
     assert!(
         !cache
