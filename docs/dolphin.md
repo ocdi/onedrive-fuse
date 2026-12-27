@@ -44,6 +44,10 @@ Right-click an item and open **OneDrive**. The first menu entry gives the
 status in words. Activate it to read the text in a dialog. For multiple
 items, **Show status** lists each name and its status.
 
+| Online only | After choosing Always keep on this device |
+| --- | --- |
+| ![Dolphin shows a blue cloud and the option to keep Notes.txt offline](images/dolphin-online.png) | ![Dolphin shows a solid green check and the Unpin option for Notes.txt](images/dolphin-pinned.png) |
+
 | Emblem | Meaning |
 | --- | --- |
 | Cloud | Online only; opening the file requires a download. |
@@ -64,10 +68,15 @@ the folder or press **F5**. Missing status leaves the icon unmarked.
 ## Manage files
 
 Select up to 256 items in one directory on an owned OneDrive mount.
+KIO can hide file action plugins when files and folders are selected
+together. Select files and folders separately if the menu is missing.
 The plugins check the mount ID, device and socket owner, following the
 [desktop status protocol](adr/0001-nautilus-status.md). Different profiles,
 nested mounts and selections spanning directories are kept separate.
 Local-only and shared shortcut selections have no management actions.
+If the mount cannot report a selected item's status, the menu withholds
+management actions for that selection. This includes ordinary entries
+when `--ttl 0` disables cached listings.
 
 - **Always keep on this device** downloads an offline snapshot.
 - **Unpin** removes explicit pins. A parent pin still applies. This is
@@ -85,10 +94,15 @@ file browsing still works.
 
 ## Tests
 
-`make -C dolphin check` loads both plugins offscreen and exercises a
+You can test without installing Plasma or signing in. The **Test Dolphin
+plugins** GitHub Actions workflow runs `make -C dolphin check` in an Ubuntu
+container. With the development packages above you can also run the same
+command locally, without installing the plugins. It loads both plugins
+offscreen and exercises a
 10,000-item directory, revision changes, service loss, mount boundaries
 and menu eligibility. With `/dev/fuse`, `fusermount3` and Python 3 available,
 also run `cargo build --locked` and `make -C dolphin check-mount`. This
-creates a temporary `--local` mount and exercises the actual menu and
+creates a temporary `--local` mount and exercises KIO plugin discovery,
+a 256-item status dialog, the actual menu and
 badge changes through pin, unpin and free-space operations. Neither test
 uses a Microsoft account.
