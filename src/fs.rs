@@ -588,8 +588,18 @@ impl Mount {
                 let mut cached = parent.listing.lock();
                 cache.commit_upload(path, &item)?;
                 // A cold prefetch has no snapshot to patch or compare.
-                parent.invalidations.fetch_add(1, Ordering::Relaxed);
+                let old = parent.invalidations.fetch_add(1, Ordering::Relaxed);
                 if let Some((_, listing)) = cached.as_mut() {
+                    // The confirmed file patch leaves folder identities and
+                    // the original verification time unchanged.
+                    if !item.folder
+                        && listing.get(name).is_none_or(|entry| !entry.folder)
+                        && parent.verified_generation.load(Ordering::Acquire) == old
+                    {
+                        parent
+                            .verified_generation
+                            .store(old.wrapping_add(1), Ordering::Release);
+                    }
                     listing.insert(name.into(), item);
                 }
                 Ok(())
@@ -777,8 +787,8 @@ impl Mount {
                         && self.cache.snapshot(&dir.path)?.is_none()
                         && let Some(result) = refresh.queue.join(dir)
                     {
-                        let (items, links) = result?;
-                        return Ok((items, self.shared.is_some().then_some(links)));
+                        let (items, links, id) = result?;
+                        return Ok((items, self.shared.is_some().then_some(links), id));
                     }
                     let _foreground = self
                         .refresh
@@ -787,12 +797,12 @@ impl Mount {
                         .map(|r| r.queue.foreground());
                     if self.shared.is_some() {
                         let (items, links) = self.drive.list_with_shortcuts(relative)?;
-                        Ok((items, Some(links)))
+                        Ok((items, Some(links), None))
                     } else {
-                        Ok((self.drive.list(relative)?, None))
+                        Ok((self.drive.list(relative)?, None, None))
                     }
                 };
-                let (items, links) = if recheck.is_some() {
+                let (items, links, folder_id) = if recheck.is_some() {
                     let previous = self.cache.snapshot(&dir.path)?;
                     let start = Instant::now();
                     let result = MutexGuard::unlocked(&mut cached, fetch);
@@ -811,9 +821,12 @@ impl Mount {
                     fetch()?
                 };
                 if !self.ttl.is_zero() {
-                    let detached = self
-                        .cache
-                        .store_browsed(&dir.path, &items, links.as_ref())?;
+                    let detached = self.cache.store_verified_listing(
+                        &dir.path,
+                        &items,
+                        links.as_ref(),
+                        folder_id.as_deref(),
+                    )?;
                     Index::forget(&self.index, &self.cache, self.shared.as_deref(), &detached);
                 } else if self.write {
                     let detached = self.cache.observe_folders(&dir.path, &items);

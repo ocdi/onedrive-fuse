@@ -50,7 +50,9 @@ struct State {
     uploads: Option<Weak<super::WriteBack>>,
 }
 
-type Page = (Listing, Shortcuts);
+// The original folder ID must follow the result even when a foreground
+// reader takes responsibility for publishing the listing.
+type Page = (Listing, Shortcuts, Option<String>);
 
 struct Flight {
     node: Arc<Node>,
@@ -121,6 +123,9 @@ impl Queue {
             return !self.state.lock().cancelled;
         }
         let state = self.state.lock();
+        if state.active == Some((node.ino, generation, Priority::Browse)) {
+            return !state.cancelled;
+        }
         state
             .pending
             .front()
@@ -218,6 +223,16 @@ impl Queue {
 
     fn insert(&self, state: &mut State, node: &Arc<Node>, priority: Priority, warm: bool) {
         let generation = node.invalidations.load(Ordering::Relaxed);
+        // A root verification already fetches the full listing. Promote it
+        // in place so the next page doesn't yield to a second copy of itself.
+        if priority == Priority::Browse
+            && node.ino == fuser::INodeNo(1)
+            && state.active == Some((node.ino, generation, Priority::Warm))
+            && !state.cancelled
+        {
+            state.active = Some((node.ino, generation, Priority::Browse));
+            return;
+        }
         let warm = warm || state.active == Some((node.ino, generation, Priority::Warm));
         let queued = Instant::now();
         state.retry.retain(|_, due| *due > queued);
@@ -507,6 +522,135 @@ mod tests {
     }
 
     #[test]
+    fn replaced_folder_rejects_late_publication_and_foreground_adoption() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let remote = tmp.path().join("remote");
+        std::fs::create_dir_all(remote.join("child"))?;
+        std::fs::write(remote.join("child/old"), b"old")?;
+        let mut mount = Mount::new(
+            Box::new(Local(remote.clone())),
+            Cache::open(&tmp.path().join("cache"), 0)?,
+            false,
+            Duration::from_secs(60),
+        )?;
+        mount.refresh = Some(Refresh::start(&mount)?);
+        let root = mount.index.lock().nodes[0].clone();
+        let child = mount.index.lock().register("/child".into());
+        let items = mount.with_listing(&root, true, Clone::clone)?;
+        let id = items["child"].version.as_ref().unwrap().id.clone();
+        let sender = mount.refresh.as_ref().unwrap().queue.begin(&child, 0);
+        let old = mount.drive.list("/child")?;
+        // Reproduce the interval between the parent SQL commit and
+        // Index::forget. The child's in-memory generation is still current.
+        std::fs::rename(remote.join("child"), remote.join("former"))?;
+        std::fs::create_dir(remote.join("child"))?;
+        let replacement = mount.drive.list("/")?;
+        assert_ne!(id, replacement["child"].version.as_ref().unwrap().id);
+        mount.cache.store_directory("/", &replacement)?;
+        assert!(
+            mount
+                .cache
+                .store_verified_listing("/child", &old, None, Some(&id))
+                .is_err()
+        );
+        sender.send(Ok((old, Shortcuts::new(), Some(id)))).unwrap();
+        let err = mount.with_listing(&child, true, |_| ()).unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<std::io::Error>().unwrap().raw_os_error(),
+            Some(libc::ESTALE)
+        );
+        assert!(mount.cache.snapshot("/child")?.is_none());
+        assert!(child.listing.lock().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn failed_parent_refresh_does_not_authorize_expired_children() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let remote = tmp.path().join("remote");
+        std::fs::create_dir_all(remote.join("child"))?;
+        let mount = Mount::new(
+            Box::new(Local(remote.clone())),
+            Cache::open(&tmp.path().join("cache"), 0)?,
+            false,
+            Duration::from_secs(10),
+        )?;
+        let root = mount.index.lock().nodes[0].clone();
+        mount.with_listing(&root, true, |_| ())?;
+        root.listing.lock().as_mut().unwrap().0 = Some(Instant::now() - Duration::from_secs(20));
+        let actions = Actions::new(&mount);
+        let queue = Queue::default();
+        std::fs::rename(&remote, tmp.path().join("unavailable"))?;
+        assert!(
+            actions
+                .fetch(
+                    "/",
+                    Instant::now(),
+                    &queue.stop,
+                    Fetch::Background(&root, 0)
+                )
+                .is_err()
+        );
+        // Even if the old path is reachable again, do not contact it.
+        std::fs::create_dir_all(remote.join("child"))?;
+        let child = mount.index.lock().register("/child".into());
+        actions.fetch(
+            "/child",
+            Instant::now(),
+            &queue.stop,
+            Fetch::Prefetch(&child, 0, &queue),
+        )?;
+        assert!(!queue.state.lock().attempted);
+        assert!(mount.cache.snapshot("/child")?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn confirmed_file_upload_preserves_verified_siblings() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let remote = tmp.path().join("remote");
+        std::fs::create_dir_all(remote.join("first"))?;
+        std::fs::create_dir_all(remote.join("second"))?;
+        let mount = Mount::new(
+            Box::new(Local(remote)),
+            Cache::open(&tmp.path().join("cache"), 0)?,
+            true,
+            Duration::from_secs(60),
+        )?
+        .with_write_back()?;
+        let root = mount.index.lock().nodes[0].clone();
+        mount.with_listing(&root, true, |_| ())?;
+        let stamp = root.listing.lock().as_ref().unwrap().0;
+        let actions = Actions::new(&mount);
+        let queue = Queue::default();
+        let warm = |path: &str| -> Result<()> {
+            let child = mount.index.lock().register(path.into());
+            actions.fetch(
+                path,
+                Instant::now(),
+                &queue.stop,
+                Fetch::Prefetch(&child, 0, &queue),
+            )?;
+            assert!(mount.cache.browse_snapshot(path)?.is_some());
+            Ok(())
+        };
+        warm("/first")?;
+        let file = mount
+            .cache
+            .acquire(&*mount.drive, "/new", None, true, true)?;
+        mount.cache.enqueue("/new", &file, None)?;
+        mount.cache.release("/new")?;
+        mount.uploads.as_ref().unwrap().schedule("/new");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !root.listing.lock().as_ref().unwrap().1.contains_key("new") {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(root.listing.lock().as_ref().unwrap().0, stamp);
+        warm("/second")
+    }
+
+    #[test]
     fn completed_upload_invalidates_a_cold_listing() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let remote = tmp.path().join("remote");
@@ -649,7 +793,14 @@ mod tests {
         assert!(!queue.refresh_requested(&child));
         queue.browsed(&root);
         assert!(queue.refresh_requested(&root));
-        assert!(queue.state.lock().pending[0].warm);
+        assert!(
+            queue
+                .state
+                .lock()
+                .pending
+                .iter()
+                .all(|j| j.node.ino != root.ino)
+        );
     }
 
     #[test]

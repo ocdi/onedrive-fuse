@@ -72,6 +72,7 @@ fn is_zero(count: &usize) -> bool {
 }
 
 pub(crate) struct Actions {
+    prefetch_ttl: Duration,
     browse: Option<Arc<super::browse::Queue>>,
     pin_queue: Arc<PinQueue>,
     write: bool,
@@ -87,6 +88,9 @@ pub(crate) struct Actions {
 impl Actions {
     pub(crate) fn new(mount: &Mount) -> Self {
         Self {
+            // Speculation only uses recently verified parents, even if
+            // healthy delta tracking permits longer reuse for browsing.
+            prefetch_ttl: mount.ttl.min(Duration::from_secs(30)),
             browse: mount.refresh.as_ref().map(|r| r.queue.clone()),
             write: mount.write,
             pin_queue: mount.pin_queue.clone(),
@@ -237,6 +241,7 @@ impl Actions {
                 .context(ListingBusy)?;
             // Only the mount root needs its children returned for expansion.
             // Leave existing rows (including invalidated ones) to normal refresh.
+            let mut folder_id = None;
             if matches!(source, Fetch::Prefetch(..)) && dir != self.cache.root() {
                 if cached.is_some() {
                     return Ok(Listing::new());
@@ -262,14 +267,20 @@ impl Actions {
                     .context("Parent missing")?;
                 // Parent-first operations may already be waiting for this
                 // child lock; skip speculative work rather than blocking.
-                let verified = parent.listing.try_lock().is_some_and(|listing| {
-                    parent.verified_generation.load(Ordering::Acquire)
-                        == parent.invalidations.load(Ordering::Relaxed)
-                        && listing.as_ref().is_some_and(|(stamp, items)| {
-                            stamp.is_some() && items.get(name).is_some_and(|item| item.folder)
-                        })
+                folder_id = parent.listing.try_lock().and_then(|listing| {
+                    let (Some(stamp), items) = listing.as_ref()? else {
+                        return None;
+                    };
+                    if stamp.elapsed() >= self.prefetch_ttl
+                        || parent.verified_generation.load(Ordering::Acquire)
+                            != parent.invalidations.load(Ordering::Relaxed)
+                    {
+                        return None;
+                    }
+                    let item = items.get(name).filter(|item| item.folder)?;
+                    Some(item.version.as_ref()?.id.clone())
                 });
-                if !verified {
+                if folder_id.is_none() {
                     return Ok(Listing::new());
                 }
             }
@@ -294,7 +305,7 @@ impl Actions {
                     previous.is_none() || dir == self.cache.root(),
                     "Listing changed"
                 );
-                Some((queue, queue.begin(&node, generation)))
+                Some((queue, queue.begin(&node, generation), folder_id))
             } else {
                 None
             };
@@ -302,7 +313,7 @@ impl Actions {
             (node, stamp, generation, previous, flight)
         };
         let relative = self.cache.relative(dir)?;
-        let fetched = if let Some((queue, sender)) = flight {
+        let fetched = if let Some((queue, sender, folder_id)) = flight {
             let cancelled = std::cell::Cell::new(false);
             let page = self.drive.prefetch_listing(relative, &|| {
                 let allow = queue.allow_page(&node, generation);
@@ -326,14 +337,14 @@ impl Actions {
             // Leave the complete result available until a reader or this
             // worker owns the listing lock and can publish it.
             sender
-                .send(page)
+                .send(page.map(|(items, links)| (items, links, folder_id)))
                 .map_err(|_| anyhow::anyhow!("Listing abandoned"))?;
             None
         } else if self.shared.is_some() {
             let (items, links) = self.drive.list_with_shortcuts(relative)?;
-            Some((items, Some(links)))
+            Some((items, Some(links), None))
         } else {
-            Some((self.drive.list(relative)?, None))
+            Some((self.drive.list(relative)?, None, None))
         };
         ensure!(!stop.load(Ordering::Acquire), "Stopping");
         let names = self.namespace.read();
@@ -356,7 +367,7 @@ impl Actions {
             node.invalidations.load(Ordering::Relaxed) == generation,
             "Folder changed"
         );
-        let (listing, links) = if let Fetch::Prefetch(_, _, queue) = source
+        let (listing, links, folder_id) = if let Fetch::Prefetch(_, _, queue) = source
             && fetched.is_none()
         {
             // A lookup that joined the flight may have populated the root
@@ -366,8 +377,8 @@ impl Actions {
             {
                 return Ok(items.clone());
             }
-            let (items, links) = queue.join(&node).context("Listing unavailable")??;
-            (items, self.shared.is_some().then_some(links))
+            let (items, links, id) = queue.join(&node).context("Listing unavailable")??;
+            (items, self.shared.is_some().then_some(links), id)
         } else {
             fetched.context("Listing unavailable")?
         };
@@ -387,7 +398,12 @@ impl Actions {
             );
         }
         let mut changed = cached.as_ref().is_none_or(|p| p.1 != listing);
-        let mut detached = self.cache.store_browsed(dir, &listing, links.as_ref())?;
+        let mut detached = self.cache.store_verified_listing(
+            dir,
+            &listing,
+            links.as_ref(),
+            folder_id.as_deref(),
+        )?;
         if !self.cache.use_listing_ids {
             detached.extend(self.cache.observe_folders(dir, &listing));
         }

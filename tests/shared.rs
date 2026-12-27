@@ -35,6 +35,7 @@ struct Access {
     changes: Mutex<Vec<Change>>,
     hold_listings: parking_lot::Mutex<bool>,
     held_root: AtomicBool,
+    root_continuations: AtomicUsize,
     owner_lists: AtomicUsize,
     scoped: AtomicBool,
     polls: AtomicUsize,
@@ -114,6 +115,23 @@ impl Drive for Drives {
             bail!("Timed out waiting for listing release");
         }
         Ok((items, links))
+    }
+    fn prefetch_listing(
+        &self,
+        path: &str,
+        allow: &dyn Fn() -> bool,
+    ) -> Result<(Listing, Shortcuts)> {
+        anyhow::ensure!(allow(), "Prefetch deferred");
+        let listing = self.list_with_shortcuts(path)?;
+        // The gate in list_with_shortcuts blocks the first page. Ask the
+        // scheduler again before accepting the simulated continuation.
+        if path == "/" && self.access.held_root.load(Ordering::Acquire) {
+            anyhow::ensure!(allow(), "Continuation deferred");
+            self.access
+                .root_continuations
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(listing)
     }
     fn verify_shortcut(&self, path: &str, link: &Shortcut) -> Result<()> {
         if self.access.revoked.load(Ordering::Acquire) {
@@ -645,6 +663,13 @@ fn warmup_rechecks_saved_root_before_expanding_former_folders() -> Result<()> {
     *access.hold_listings.lock() = true;
     let second =
         mount(home, &access, Duration::from_secs(60))?.with_delta(Duration::from_secs(30))?;
+    let state = home.join("state");
+    let _stats = activity::Server::start(&state, &second)?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !activity::read(&state)?.contains("Delta: last success 2") {
+        assert!(Instant::now() < deadline, "no successful baseline");
+        thread::sleep(Duration::from_millis(10));
+    }
     let session = fuser::Session::new(second, &m, &fuser::Config::default())?.spawn()?;
     let deadline = Instant::now() + Duration::from_secs(5);
     while !access.held_root.load(Ordering::Acquire) {
@@ -659,6 +684,8 @@ fn warmup_rechecks_saved_root_before_expanding_former_folders() -> Result<()> {
         thread::sleep(Duration::from_millis(10));
     }
     session.umount_and_join()?;
+    assert_eq!(access.root_continuations.load(Ordering::Relaxed), 1);
+    assert_eq!(access.listings.lock().unwrap()["/"], 1);
     assert!(!access.listings.lock().unwrap().contains_key("/Former"));
     assert_eq!(access.owner_lists.load(Ordering::Relaxed), 0);
     Ok(())
