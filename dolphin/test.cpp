@@ -150,25 +150,29 @@ static void listings()
     CHECK(!listen(server, 4));
     constexpr int count = 10000;
     std::atomic<int> calls{0};
+    std::atomic<bool> replaced{false};
     std::thread fixture([&] {
         QJsonObject entries;
         for (int i = 0; i < count; ++i)
             entries.insert(QString::number(i), "online");
-        for (int round = 0; round < 3; ++round) {
+        for (int round = 0; round < 4; ++round) {
             const int fd = accept(server, nullptr, nullptr);
             CHECK(fd >= 0);
-            ++calls;
+            if (round)
+                ++calls;
             QByteArray request;
             char buf[256];
             while (auto n = read(fd, buf, sizeof(buf))) {
                 CHECK(n > 0);
                 request.append(buf, n);
             }
-            CHECK(request == (round == 0 ? R"(["/",null,true])" : R"(["/",1,true])"));
-            if (round == 2)
+            CHECK(request == (round < 2 ? R"(["/",null,true])" : R"(["/",1,true])"));
+            if (round == 0)
+                replaced = true;
+            if (round == 3)
                 entries.insert("17", "pinned");
-            QJsonArray response{round == 2 ? 2 : 1, entries, QJsonObject{{"directory", "/"}}};
-            if (round == 1)
+            QJsonArray response{round == 3 ? 2 : 1, entries, QJsonObject{{"directory", "/"}}};
+            if (round == 2)
                 response = {1, QJsonValue::Null};
             const auto reply = QJsonDocument(response).toJson(QJsonDocument::Compact);
             CHECK(write(fd, reply.constData(), reply.size()) == reply.size());
@@ -176,7 +180,14 @@ static void listings()
         }
         close(server);
     });
-    Overlay overlay([&] { return Mounts{{mount.root, mount}}; });
+    // Replace the mount after receiving the request but before replying.
+    // A stale response must not be cached, even for the same device number.
+    Overlay overlay([&] {
+        auto live = mount;
+        if (replaced)
+            live.id = "2";
+        return Mounts{{mount.root, live}};
+    });
     int added = 0, removed = 0, updated = 0;
     QObject::connect(&overlay, &KOverlayIconPlugin::overlaysChanged, [&](const QUrl &url, const QStringList &icons) {
         CHECK(overlay.getOverlays(url) == icons);
@@ -194,6 +205,8 @@ static void listings()
     CHECK(calls == 0);
     until([&] { return added == count; });
     CHECK(calls == 1);
+    for (int i = 0; i < 70; ++i)
+        CHECK(overlay.getOverlays(QUrl::fromLocalFile("/outside/" + QString::number(i) + "/file")).isEmpty());
     until([&] { return updated == 1; });
     CHECK(calls == 3 && removed == 0 && added == count);
     fixture.join();
@@ -253,6 +266,20 @@ static void mounted()
                 CHECK(text->isReadOnly() && text->blockCount() == 256);
                 CHECK(text->verticalScrollBar()->maximum() > 0);
                 window->close();
+                return true;
+            }
+        }
+        return false;
+    });
+    for (auto *action : bulkMenu->actions()) {
+        if (action->text() == "Always keep on this device")
+            action->trigger();
+    }
+    until([] {
+        for (auto *window : QApplication::topLevelWidgets()) {
+            if (auto *box = qobject_cast<QMessageBox *>(window); box && box->isVisible()) {
+                CHECK(box->text().contains("Select fewer items"));
+                box->close();
                 return true;
             }
         }

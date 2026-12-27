@@ -100,13 +100,19 @@ void report(const QString &action, const QByteArray &data)
     inform(text);
 }
 
-void activate(const Selection &selection, const QString &action, const QJsonArray &paths)
+void activate(const Selection &selection, const QString &action, const QJsonArray &paths,
+              const QJsonValue &revision)
 {
+    if (QJsonDocument(QJsonArray{action, paths}).toJson(QJsonDocument::Compact).size() > 32768)
+        return inform("Select fewer items and try again.");
     // Menus can outlive the original mount, pin, or journal state.
     if (!selection.valid(mounts()))
         return inform("Mount changed. Select the items again.");
     status(qApp, selection.mount, selection.directory, {}, [=](const Status &fresh) {
-        if (commands(selection, fresh).value(action) != paths || !selection.valid(mounts()))
+        // A replacement at the same path can turn a file operation into a
+        // recursive one while leaving its badge unchanged.
+        if (fresh.revision != revision || commands(selection, fresh).value(action) != paths ||
+            !selection.valid(mounts()))
             return inform("Selection changed or unavailable. Select the items again.");
         if (action == "review")
             return review(selection.mount.device, paths);
@@ -132,12 +138,13 @@ void populate(QMenu *menu, const Selection &selection, const Status &current)
         : QString("Show status for %1 items…").arg(lines.size());
     menu->addAction(caption, [lines] { showStatus(lines); });
     const auto available = commands(selection, current);
+    const auto revision = current.revision;
     if (!available.isEmpty())
         menu->addSeparator();
     const auto add = [&](const QString &action, const QString &title) {
         const auto paths = available.value(action);
         if (!paths.isEmpty())
-            menu->addAction(title, [=] { activate(selection, action, paths); });
+            menu->addAction(title, [=] { activate(selection, action, paths, revision); });
     };
     add("review", "Resolve conflicts…");
     add("pin", "Always keep on this device");
