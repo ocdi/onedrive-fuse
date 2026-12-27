@@ -27,6 +27,57 @@ pub(crate) mod shared;
 
 const TTL: Duration = Duration::from_secs(1);
 const DIRECT: FopenFlags = FopenFlags::FOPEN_DIRECT_IO;
+
+fn office_lock(path: &str) -> bool {
+    split(path)
+        .1
+        .strip_prefix(".~lock.")
+        .and_then(|s| s.strip_suffix('#'))
+        .is_some_and(|s| !s.is_empty())
+}
+
+#[test]
+fn recreated_office_lock_respects_retry_after() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let drive = Local(tmp.path().join("remote"));
+    std::fs::create_dir(&drive.0)?;
+    let path = "/.~lock.copy.xlsx#";
+    std::fs::write(drive.0.join(&path[1..]), b"original")?;
+    let mount = Mount::new(
+        Box::new(drive),
+        Cache::open(&tmp.path().join("state"), 0)?,
+        true,
+        Duration::from_secs(60),
+    )?
+    .with_write_back()?;
+    let uploads = mount.uploads.as_ref().unwrap();
+    let node = mount.index.lock().register(path.into());
+    let writer = mount.begin(&node, OpenFlags(libc::O_WRONLY | libc::O_TRUNC), false)?;
+    mount.finish(&node, writer, true)?;
+    mount
+        .cache
+        .db
+        .lock()
+        .execute("UPDATE files SET state='locked' WHERE path=?", [path])?;
+    uploads.simulate_locked(path, Duration::from_secs(180));
+    let deadline = uploads.deadline(path);
+    mount.unlink_file(&node)?;
+    let new = mount.index.lock().register(path.into());
+    let writer = mount.begin(&new, OpenFlags(libc::O_RDWR), true)?;
+    mount.finish(&new, writer, true)?;
+    assert_eq!(uploads.deadline(path), deadline);
+    let rename = mount.change_name(
+        Some((INodeNo(1), OsStr::new(&path[1..]), RenameFlags::empty())),
+        INodeNo(1),
+        OsStr::new("renamed"),
+    );
+    assert_eq!(errno(rename.unwrap_err()), Errno::EBUSY);
+    assert_eq!(
+        std::fs::read(tmp.path().join("remote").join(&path[1..]))?,
+        b"original"
+    );
+    Ok(())
+}
 const WRITER: FileHandle = FileHandle(1);
 // Outside the index so a later real file or directory gets its own inode.
 const TRASH_MARKER: INodeNo = INodeNo(u64::MAX - 1);
@@ -377,6 +428,9 @@ impl Mount {
                 return Ok(());
             }
             let (dir, name) = split(path);
+            if office_lock(path) && job.superseded() {
+                return Ok(());
+            }
             if cache.deleting(path)? {
                 let relative = cache.relative(path)?;
                 let Some(delete) = cache.claim_delete(path)? else {
@@ -868,7 +922,19 @@ impl Mount {
         }
         let truncate = flags.0 & libc::O_TRUNC != 0;
         let write = create || truncate || flags.0 & libc::O_ACCMODE != libc::O_RDONLY;
-        if write {
+        let recreate = create
+            && self.uploads.is_some()
+            && office_lock(&n.path)
+            && self.cache.deleting(&n.path)?;
+        if recreate {
+            self.writable()?;
+            // Reject an already claimed delete before reserving disk space.
+            // recreate_lock checks again in the transaction for claim races.
+            ensure!(self.cache.delete_ready(&n.path)?, error(libc::EBUSY));
+            if let Some(shared) = &self.shared {
+                shared.guard_mutation(self.cache.relative(&n.path)?, false)?;
+            }
+        } else if write {
             self.ordinary_write(n, false)?;
         }
         let mut guard = n.live.lock();
@@ -930,7 +996,13 @@ impl Mount {
             if item.as_ref().is_some_and(|i| i.folder) {
                 bail!(error(libc::EISDIR));
             }
-            let contents = if let Some(path) = &native {
+            let contents = if recreate {
+                ensure!(native.is_none(), error(libc::EBUSY));
+                let tmp = self
+                    .cache
+                    .stage_for(&*self.drive, &n.path, None, true, true)?;
+                Contents::Complete(self.cache.recreate_lock(&n.path, tmp)?.into())
+            } else if let Some(path) = &native {
                 use std::os::unix::fs::OpenOptionsExt;
                 let file = File::options()
                     .read(true)
@@ -1259,7 +1331,7 @@ impl Mount {
             if self.drive.offline() || uploads.reconnecting() {
                 bail!(error(libc::ENETDOWN));
             }
-            if entry.state == "locked" {
+            if entry.state == "locked" || uploads.waiting_on_lock(&n.path) {
                 bail!(error(libc::EBUSY));
             }
             crate::writeback::with_queue_retry(|| self.cache.upload(&*self.drive, &n.path))
@@ -1527,7 +1599,10 @@ impl Mount {
         self.index.lock().relocate(&n.path, None);
         // Only schedule leaves. Otherwise the upload scheduler would give
         // a directory priority over its children, as it does for mkdir.
-        if !item.folder || self.cache.delete_ready(&n.path)? {
+        if !item.folder && office_lock(&n.path) {
+            // Calc unlinks and recreates its lock around an XLSX save.
+            uploads.schedule(&n.path);
+        } else if !item.folder || self.cache.delete_ready(&n.path)? {
             uploads.schedule_delete(&n.path);
         }
         Ok(())
@@ -1540,10 +1615,35 @@ impl Mount {
             return Ok(());
         }
         if let Some(uploads) = &self.uploads
+            && office_lock(&n.path)
+            // Detached complete readers retain their own open descriptor.
+            && n.live.lock().as_ref().is_none_or(|l| !l.writer && !l.dirty && matches!(l.contents,Contents::Complete(_)))
+            && self.cache.unlink_queued_lock(&n.path)?
+        {
+            // A replacement still targets the same ID. Keep any 423
+            // deadline through both the delete and a subsequent recreation.
+            self.index.lock().relocate(&n.path, None);
+            uploads.schedule(&n.path);
+            return Ok(());
+        }
+        if let Some(uploads) = &self.uploads
             && self.cache.cancel_creation(&n.path)?
         {
             uploads.forget_lock(&n.path);
             self.index.lock().relocate(&n.path, None);
+            return Ok(());
+        }
+        if let Some(uploads) = &self.uploads
+            && office_lock(&n.path)
+            && n.live.lock().as_ref().is_some_and(|l| {
+                !l.writer && !l.dirty && matches!(l.contents, Contents::Complete(_))
+            })
+        {
+            self.cache.require_clean(&n.path)?;
+            let version = self.cache.cached_version(&n.path)?;
+            self.cache.queue_delete(&n.path, false, &version)?;
+            self.index.lock().relocate(&n.path, None);
+            uploads.schedule(&n.path);
             return Ok(());
         }
         if let Some(uploads) = &self.uploads

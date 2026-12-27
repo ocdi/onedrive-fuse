@@ -313,6 +313,108 @@ fn write_back_fixture() -> Result<tempfile::TempDir> {
 
 #[test]
 #[ignore = "requires /dev/fuse and fusermount3"]
+fn calc_lock_recreation_syncs_then_releases_with_workers_running() -> Result<()> {
+    let tmp = write_back_fixture()?;
+    let root = tmp.path();
+    let name = ".~lock.copy.xlsx#";
+    let lock = root.join("mnt").join(name);
+    let remote = root.join("remote").join(name);
+    fs::write(&remote, b"original")?;
+    let _session = start_cached(root)?;
+    fs::remove_file(&lock)?;
+    File::create_new(&lock)?.write_all(b"replacement")?;
+    let start = Instant::now();
+    while fs::read(&remote)? != b"replacement" {
+        ensure!(
+            start.elapsed() < Duration::from_secs(10),
+            "lock upload timed out"
+        );
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    // Save again and close before the next upload. Only the original
+    // replacement should have reached the remote.
+    fs::remove_file(&lock)?;
+    File::create_new(&lock)?.write_all(b"short lived")?;
+    fs::remove_file(&lock)?;
+    let start = Instant::now();
+    while remote.try_exists()? {
+        ensure!(
+            start.elapsed() < Duration::from_secs(10),
+            "lock removal timed out"
+        );
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    assert_eq!(
+        fs::read_to_string(root.join("events.log"))?
+            .matches("upload committed")
+            .count(),
+        1
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires /dev/fuse and fusermount3"]
+fn calc_lock_recreation_commits_offline_and_respects_remote_changes() -> Result<()> {
+    let tmp = write_back_fixture()?;
+    let root = tmp.path();
+    let mount = root.join("mnt");
+    let name = ".~lock.copy.xlsx#";
+    let lock = mount.join(name);
+    let remote = root.join("remote").join(name);
+    fs::write(&remote, b"original")?;
+    fs::write(root.join("remote/ordinary"), b"data")?;
+    assert!(
+        client(root)
+            .arg("--state")
+            .arg(root.join("state"))
+            .args(["cache", "pin", "/.~lock.copy.xlsx#", "--local"])
+            .arg(root.join("remote"))
+            .status()?
+            .success()
+    );
+    {
+        let _session = start_cached(root)?;
+        assert_eq!(fs::read(&lock)?, b"original");
+    }
+    for pass in 0..2 {
+        let mut cmd = client(root);
+        cmd.arg("--state")
+            .arg(root.join("state"))
+            .arg("mount")
+            .arg(&mount)
+            .args(["--offline", "--write", "--write-back"]);
+        let _session = start_command(cmd, mount.clone())?;
+        if pass == 0 {
+            fs::remove_file(mount.join("ordinary"))?;
+            assert!(File::create_new(mount.join("ordinary")).is_err());
+            let original = File::open(&lock)?;
+            fs::remove_file(&lock)?;
+            File::create_new(&lock)?.write_all(b"first")?;
+            let mut initial = [0; 8];
+            original.read_exact_at(&mut initial, 0)?;
+            assert_eq!(&initial, b"original");
+            let reader = File::open(&lock)?;
+            fs::remove_file(&lock)?;
+            assert!(!lock.try_exists()?);
+            File::create_new(&lock)?.write_all(b"replacement")?;
+            assert!(File::create_new(&lock).is_err());
+            let mut previous = [0; 5];
+            reader.read_exact_at(&mut previous, 0)?;
+            assert_eq!(&previous, b"first");
+        }
+        assert_eq!(fs::read(&lock)?, b"replacement");
+        assert_eq!(fs::read(&remote)?, b"original");
+    }
+    fs::write(&remote, b"another editor")?;
+    drop(start_cached(root)?);
+    assert_eq!(fs::read(remote)?, b"another editor");
+    assert!(status(root)?.contains("conflict"));
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires /dev/fuse and fusermount3"]
 fn queued_timestamp_survives_offline_remount() -> Result<()> {
     let tmp = write_back_fixture()?;
     let root = tmp.path();
