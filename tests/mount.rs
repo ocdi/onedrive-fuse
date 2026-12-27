@@ -337,12 +337,16 @@ fn calc_lock_recreation_commits_offline_and_respects_remote_changes() -> Result<
         if pass == 0 {
             fs::remove_file(mount.join("ordinary"))?;
             assert!(File::create_new(mount.join("ordinary")).is_err());
-            for _ in 0..2 {
-                fs::remove_file(&lock)?;
-                assert!(!lock.try_exists()?);
-                File::create_new(&lock)?.write_all(b"replacement")?;
-                assert!(File::create_new(&lock).is_err());
-            }
+            fs::remove_file(&lock)?;
+            File::create_new(&lock)?.write_all(b"first")?;
+            let reader = File::open(&lock)?;
+            fs::remove_file(&lock)?;
+            assert!(!lock.try_exists()?);
+            File::create_new(&lock)?.write_all(b"replacement")?;
+            assert!(File::create_new(&lock).is_err());
+            let mut previous = [0; 5];
+            reader.read_exact_at(&mut previous, 0)?;
+            assert_eq!(&previous, b"first");
         }
         assert_eq!(fs::read(&lock)?, b"replacement");
         assert_eq!(fs::read(&remote)?, b"original");

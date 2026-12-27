@@ -1567,7 +1567,8 @@ impl Mount {
         }
         if let Some(uploads) = &self.uploads
             && office_lock(&n.path)
-            && n.live.lock().is_none()
+            // Detached complete readers retain their own open descriptor.
+            && n.live.lock().as_ref().is_none_or(|l| !l.writer && !l.dirty && matches!(l.contents,Contents::Complete(_)))
             && self.cache.unlink_queued_lock(&n.path)?
         {
             uploads.forget_lock(&n.path);

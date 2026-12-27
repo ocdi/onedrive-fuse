@@ -616,15 +616,19 @@ impl Cache {
         )?;
         ensure!(changed == 1, error(libc::EBUSY));
         tx.execute("DELETE FROM pending_deletes WHERE path=?", [path])?;
-        self.clear_ranges(&tx, path)?;
-        if let Some(entry) = &old {
-            Self::record_superseded(&tx, &entry.blob)?;
+        let mut obsolete = tx
+            .prepare("DELETE FROM ranges WHERE path=? RETURNING blob")?
+            .query_map([path], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        obsolete.extend(old.map(|entry| entry.blob));
+        for blob in &obsolete {
+            Self::record_superseded(&tx, blob)?;
         }
         tx.commit()?;
         drop(db);
         let (file, _) = tmp.keep()?;
-        if let Some(old) = old {
-            self.cleanup_superseded(old.blob);
+        for blob in obsolete {
+            self.cleanup_superseded(blob);
         }
         event!("write-back lock recreated locally");
         Ok(file)
