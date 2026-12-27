@@ -75,14 +75,19 @@ fn run_upload(
 
 #[test]
 fn reconnect_uses_authenticated_metadata_and_honors_throttling() -> Result<()> {
-    let (server, graph, _) = upload_fixture()?;
+    let (server, mut graph, _) = upload_fixture()?;
+    graph.root = graph.by_id("restricted");
     let addr = server.local_addr()?;
     std::thread::scope(|scope| -> Result<()> {
         let worker = scope.spawn(|| {
             LOOPBACK.set(Some(addr));
             graph.probe_connection()
         });
-        let mut get = receive(&server, "GET /v1.0/drives/test/root", Some("old"))?;
+        let mut get = receive(
+            &server,
+            "GET /v1.0/drives/test/items/restricted",
+            Some("old"),
+        )?;
         write!(
             get,
             "HTTP/1.1 503 Busy\r\nRetry-After: 77\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
@@ -98,11 +103,73 @@ fn reconnect_uses_authenticated_metadata_and_honors_throttling() -> Result<()> {
             graph.probe_connection()
         });
         reply(
-            receive(&server, "GET /v1.0/drives/test/root", Some("old"))?,
+            receive(
+                &server,
+                "GET /v1.0/drives/test/items/restricted",
+                Some("old"),
+            )?,
             200,
             r#"{"id":"root"}"#,
         )?;
         worker.join().unwrap()
+    })
+}
+
+#[test]
+fn temporary_authorization_failure_defers_only_unsent_puts() -> Result<()> {
+    let (server, http, _) = setup()?;
+    for operation in ["upload_chunk", "upload_empty"] {
+        for issue in [Issue::Temporary, Issue::SignIn] {
+            let result = send(
+                operation,
+                http.put(format!("http://{}", server.local_addr()?)),
+                |_, _| Err(anyhow::anyhow!("authorization failed").context(issue)),
+            );
+            assert_eq!(
+                result.unwrap_err().is::<crate::drive::UploadDeferred>(),
+                issue == Issue::Temporary
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn nested_create_defers_when_parent_is_throttled() -> Result<()> {
+    let (server, mut graph, _) = upload_fixture()?;
+    graph.shared_writes = true;
+    let addr = server.local_addr()?;
+    let tmp = tempfile::tempdir()?;
+    let cache = Cache::open(&tmp.path().join("state"), 0)?;
+    cache.bind(&graph)?;
+    let path = "/nested/file";
+    let file = cache.acquire(&graph, path, None, true, true)?;
+    cache.enqueue(path, &file, None)?;
+    cache.release(path)?;
+    std::thread::scope(|scope| -> Result<()> {
+        let worker = scope.spawn(|| {
+            LOOPBACK.set(Some(addr));
+            cache.upload(&graph, path)
+        });
+        reply(
+            receive(
+                &server,
+                "GET /v1.0/drives/test/root:/nested/file",
+                Some("old"),
+            )?,
+            404,
+            "{}",
+        )?;
+        receive(&server,"GET /v1.0/drives/test/root:/nested",Some("old"))?.write_all(b"HTTP/1.1 429 Busy\r\nRetry-After: 120\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?;
+        let err = worker.join().unwrap().unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<crate::drive::UploadDeferred>()
+                .unwrap()
+                .0,
+            Duration::from_secs(120)
+        );
+        assert_eq!(cache.pending()?[0].state, "queued");
+        Ok(())
     })
 }
 
@@ -190,6 +257,9 @@ fn interrupted_bodies_and_multipart_throttles_only_defer_before_commit() -> Resu
         "session",
         "intermediate",
         "chunk throttle",
+        "empty throttle",
+        "single throttle",
+        "final throttle",
         "check throttle",
         "guard throttle",
         "final",
@@ -200,7 +270,11 @@ fn interrupted_bodies_and_multipart_throttles_only_defer_before_commit() -> Resu
         let cache = Cache::open(&tmp.path().join("state"), 0)?;
         cache.bind(&graph)?;
         let mut file = cache.acquire(&graph, "/file", Some(&item(&row)?), true, true)?;
-        let total = CHUNK + 1;
+        let total = match stage {
+            "empty throttle" => 0,
+            "single throttle" => 1,
+            _ => CHUNK + 1,
+        };
         file.write_all(&vec![42; total])?;
         cache.enqueue("/file", &file, None)?;
         cache.release("/file")?;
@@ -210,6 +284,16 @@ fn interrupted_bodies_and_multipart_throttles_only_defer_before_commit() -> Resu
                 return truncated(get()?);
             }
             destination(&server, &row)?;
+            if total == 0 {
+                return throttle(
+                    receive(
+                        &server,
+                        "PUT /v1.0/drives/test/items/abc/content",
+                        Some("old"),
+                    )?,
+                    120,
+                );
+            }
             if stage == "session" {
                 return truncated(receive(
                     &server,
@@ -222,7 +306,7 @@ fn interrupted_bodies_and_multipart_throttles_only_defer_before_commit() -> Resu
             let first = chunk(&server, "parts", &mut uploaded, total)?;
             match stage {
                 "intermediate" => return truncated(first),
-                "chunk throttle" => return throttle(first, 120),
+                "chunk throttle" | "single throttle" => return throttle(first, 120),
                 "exhausted" => {
                     drop(first);
                     for _ in 0..3 {
@@ -247,6 +331,9 @@ fn interrupted_bodies_and_multipart_throttles_only_defer_before_commit() -> Resu
             }
             destination(&server, &row)?;
             let last = chunk(&server, "parts", &mut uploaded, total)?;
+            if stage == "final throttle" {
+                return throttle(last, 120);
+            }
             if stage == "guard throttle" {
                 throttle(last, 0)?;
                 return throttle(get()?, 120);

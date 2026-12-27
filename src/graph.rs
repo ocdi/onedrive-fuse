@@ -777,7 +777,15 @@ fn send_checked(
         // Clone before authorization: retries must preserve the body, range
         // and preconditions, but never carry a second or expired bearer.
         let next = request.try_clone();
-        let (authorized, issued) = authorize(request, rejected.take())?;
+        let (authorized, issued) = authorize(request, rejected.take()).map_err(|e| {
+            // Authorization precedes transmission, including on retries
+            // after explicit refusals. Applies to Graph and SharePoint.
+            if matches!(operation, "upload_empty" | "upload_chunk") {
+                before_upload_commit(e)
+            } else {
+                e
+            }
+        })?;
         // A wait or token renewal can outlive the destination precondition.
         // Run after authorization releases its locks: verification uses Graph.
         if attempt > 0 || retried_auth {
@@ -869,34 +877,39 @@ fn send_checked(
         return Err(err.context(Issue::SignIn));
     }
     // Preserve server deadlines across delta, pin and upload retries.
-    if matches!(
-        operation,
-        "delta"
-            | "reconnect"
-            | "check_upload"
-            | "check_commit"
-            | "upload_chunk"
-            | CHECK_NEW_UPLOAD
-            | "create_upload_session"
-            | "upload_status"
-            | "shared_delta"
-            | "delta_root"
-            | "socket_io"
-            | "list_children"
-            | "download_metadata"
-            | "download"
-            | "verify_download"
-    ) && (matches!(status.as_u16(), 429 | 503)
-        || (matches!(
+    let refused_put = status == StatusCode::TOO_MANY_REQUESTS
+        && matches!(operation, "upload_empty" | "upload_chunk");
+    if refused_put
+        || matches!(
             operation,
-            "check_upload"
+            "delta"
+                | MOVE_PARENT
+                | "reconnect"
+                | "check_upload"
                 | "check_commit"
                 | "upload_chunk"
                 | CHECK_NEW_UPLOAD
                 | "create_upload_session"
-                | "reconnect"
                 | "upload_status"
-        ) && matches!(status.as_u16(), 408 | 500 | 502 | 504)))
+                | "shared_delta"
+                | "delta_root"
+                | "socket_io"
+                | "list_children"
+                | "download_metadata"
+                | "download"
+                | "verify_download"
+        ) && (matches!(status.as_u16(), 429 | 503)
+            || (matches!(
+                operation,
+                "check_upload"
+                    | MOVE_PARENT
+                    | "check_commit"
+                    | "upload_chunk"
+                    | CHECK_NEW_UPLOAD
+                    | "create_upload_session"
+                    | "reconnect"
+                    | "upload_status"
+            ) && matches!(status.as_u16(), 408 | 500 | 502 | 504)))
     {
         let seconds = response
             .headers()
@@ -904,7 +917,12 @@ fn send_checked(
             .and_then(|s| s.to_str().ok())
             .and_then(retry_after)
             .unwrap_or(30);
-        return Err(err.context(crate::drive::RetryAfter(Duration::from_secs(seconds))));
+        let err = err.context(crate::drive::RetryAfter(Duration::from_secs(seconds)));
+        return Err(if refused_put {
+            before_upload_commit(err)
+        } else {
+            err
+        });
     }
     // A status probe after a lost PUT response cannot establish that the
     // write failed. Only classify explicit refusals of the upload itself.
@@ -1183,11 +1201,11 @@ impl Graph {
             if let Some(tag) = tag {
                 request = request.header("If-None-Match", tag);
             }
-            let response = self.send(MOVE_PARENT, request)?;
+            let response = self.send(MOVE_PARENT, request.timeout(Duration::from_secs(10)))?;
             if response.status() == StatusCode::NOT_MODIFIED {
                 return Ok(None);
             }
-            let row = response.json().map_err(reqwest::Error::without_url)?;
+            let row = upload_json(response)?;
             if self.shared_writes && path != "/" {
                 shared::check_member(&row, &self.drive_id, split(path).1)?;
             }
@@ -1393,7 +1411,7 @@ fn before_upload_commit(err: anyhow::Error) -> anyhow::Error {
 impl Drive for Graph {
     fn probe_connection(&self) -> Result<()> {
         let request = self
-            .request(Method::GET, &format!("{}/root?$select=id", self.base))?
+            .request(Method::GET, &format!("{}?$select=id", self.root))?
             .timeout(Duration::from_secs(5));
         let row = self
             .send("reconnect", request)?
@@ -1881,7 +1899,13 @@ impl Drive for Graph {
         let behavior = if version.is_some() { "replace" } else { "fail" };
         let (parent, name) = split(path);
         let create_root = if self.shared_writes && version.is_none() && parent != "/" {
-            Some(self.by_id(&self.move_parent(parent, None)?))
+            Some(
+                self.by_id(
+                    &self
+                        .move_parent(parent, None)
+                        .map_err(before_upload_commit)?,
+                ),
+            )
         } else {
             None
         };
@@ -2027,6 +2051,7 @@ impl Drive for Graph {
                 // A failed lookup did not send a PUT. Do not probe or retry
                 // the upload session as if its response had been lost.
                 Err(e) if e.is::<CommitCheckFailed>() => return Err(before_upload_commit(e)),
+                Err(e) if e.is::<crate::drive::UploadDeferred>() => return Err(e),
                 Err(e) if end < size && e.is::<crate::drive::RetryAfter>() => {
                     return Err(before_upload_commit(e));
                 }

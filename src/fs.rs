@@ -616,7 +616,8 @@ impl Mount {
             if !self.ttl.is_zero()
                 && let Some(snapshot) = self.cache.browse_snapshot(&dir.path)?
             {
-                return Ok(f(&snapshot.items));
+                let (_, items) = cached.insert((None, snapshot.items));
+                return Ok(f(items));
             }
             bail!(error(libc::ENETDOWN));
         }

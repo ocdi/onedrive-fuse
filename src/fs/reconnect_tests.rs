@@ -96,6 +96,11 @@ fn reconnect_uploads_latest_save_and_preserves_competing_edit() -> Result<()> {
         let pinned = mount.index.lock().register("/pinned".into());
         let reader = mount.begin(&pinned, OpenFlags(libc::O_RDONLY), false)?;
         assert!(matches!(
+            &*mount.parent(&node).listing.lock(),
+            Some((None, _))
+        ));
+        assert!(mount.item(&pinned, true)?.is_some());
+        assert!(matches!(
             &pinned.live.lock().as_ref().unwrap().contents,
             Contents::Complete(_)
         ));
