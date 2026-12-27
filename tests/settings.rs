@@ -49,7 +49,20 @@ fn setup_creates_private_named_profile_and_keeps_existing_settings_on_cancel() -
             .exists()
     );
     assert!(!client(home).arg("setup").output()?.status.success());
-    assert_eq!(fs::read_to_string(path)?, original);
+    assert_eq!(fs::read_to_string(&path)?, original);
+    let mut edit = client(home)
+        .arg("setup")
+        .env("ONEDRIVE_CLIENT_ID", "11111111-aaaa-2222-bbbb-3333cccc4444")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()?;
+    edit.stdin
+        .take()
+        .unwrap()
+        .write_all(b"y\n\n\n\n\n\nn\n\n-\n")?;
+    assert!(edit.wait()?.success());
+    let edited: toml::Value = toml::from_str(&fs::read_to_string(path)?)?;
+    assert_eq!(edited["client_id"], config["client_id"]);
     Ok(())
 }
 
