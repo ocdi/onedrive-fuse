@@ -120,6 +120,7 @@ impl Server {
         let delta = mount.delta.as_ref().map(|w| w.wake.clone());
         let cache = mount.cache.clone();
         let auth = mount.auth_reporter();
+        let reconnecting = mount.reconnect_reporter();
         let reads = mount.reads.reporter();
         let shared = mount.shared_reads.as_ref().map(|reads| reads.reporter());
         LazyLock::force(&START);
@@ -160,6 +161,9 @@ impl Server {
                     if let Ok((mut client, _)) = listener.accept() {
                         let _ = client.set_nonblocking(true);
                         let mut report = snapshot(delta.as_deref());
+                        if reconnecting() {
+                            report.push_str("Write-back: reconnecting\n");
+                        }
                         if let Ok(space) = cache.space_report() {
                             report.push_str(&space);
                         }
