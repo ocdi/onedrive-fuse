@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 580" preserveAspectRatio="none">
+  <defs>
+    <linearGradient id="sky" x2="0" y2="1">
+      <stop stop-color="#fff" stop-opacity="0"/><stop offset=".52" stop-color="#b9e3ff"/><stop offset="1" stop-color="#fff5dd"/>
+    </linearGradient>
+    <path id="fir" d="M0 0-5 21-2 19-10 39-6 37-15 56-10 54-19 76-13 73-23 94-2 90-2 105H2V90L23 94 13 73 19 76 10 54 15 56 6 37 10 39 2 19 5 21Z"/>
+    <g id="grove">
+      <use href="#fir" transform="translate(0 30) scale(.8)"/>
+      <use href="#fir" x="26"/>
+      <use href="#fir" transform="translate(51 45) scale(.65)"/>
+      <use href="#fir" transform="translate(73 15) scale(.95)"/>
+      <use href="#fir" transform="translate(95 31) scale(.8)"/>
+      <use href="#fir" transform="translate(119 55) scale(.5)"/>
+      <use href="#fir" transform="translate(140 38) scale(.75)"/>
+    </g>
+    <g id="forest">
+      <use href="#grove"/><use href="#grove" x="162" y="24"/><use href="#grove" x="315" y="50"/>
+      <path d="M-10 82 460 140V370H-10Z"/>
+    </g>
+  </defs>
+  <path fill="url(#sky)" d="M0 0h1600v580H0Z"/>
+  <circle cx="1340" cy="176" r="64" fill="#fff4ce"/>
+  <path fill="white" opacity=".74" d="M0 128q28-20 55-9 36-69 105-15 43-9 57 25l97 9H0ZM1185 213l99-8q15-21 46-15 36-38 77-6 51-21 90 22l103 6Z"/>
+  <path fill="none" stroke="#5480ac" stroke-width="3" stroke-linecap="round" d="M269 97q10-2 17 7 5-11 17-12m25 23q7-1 12 5 4-8 12-8m-123 36q8-2 13 4 4-8 12-9"/>
+  <path fill="#94c6f4" d="M0 241 98 202 207 256 334 180 379 210 410 202 730 371 1090 258 1184 189 1302 266 1453 211 1600 302V580H0Z"/>
+  <path fill="#609de1" d="M0 207 64 228 144 157 202 210 225 206 364 313 553 355 858 480 1160 351 1286 257 1313 261 1453 145 1507 199 1531 193 1600 241V580H0Z"/>
+  <path fill="#d9efff" d="M64 228 144 157 202 210 225 206 272 242 218 223 204 230 158 195 168 220 136 198 119 214 123 199ZM1313 261 1453 145 1507 199 1531 193 1600 241 1528 211 1510 221 1460 178 1474 209 1431 189 1425 214 1408 209Z"/>
+  <path fill="#3979c8" d="M0 250 79 276 164 300 227 341 279 351 414 398 921 515 1234 350 1320 363 1466 281 1600 229V580H0Z"/>
+  <g fill="#245ba5"><use href="#forest" transform="translate(0 265) rotate(10)"/><use href="#forest" transform="translate(1600 255) scale(-1 1) rotate(9)"/></g>
+  <g fill="#153e79"><use href="#forest" transform="translate(0 320) scale(1.55) rotate(7)"/><use href="#forest" transform="translate(1600 303) scale(-1.65 1.65) rotate(8)"/></g>
+  <path fill="#102e5b" d="M0 470Q320 580 796 545T1600 452V580H0Z"/>
+</svg>
