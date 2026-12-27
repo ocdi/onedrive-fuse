@@ -1,10 +1,10 @@
 //! Manual eviction from a live mount. Automatic LRU eviction and the
 //! unmounted CLI's cache clear have separate policies.
 use super::Cache;
-use crate::drive::Item;
+use crate::drive::{Item, Version};
 use anyhow::{Context, Result, ensure};
 use rusqlite::params;
-use std::{collections::BTreeSet, fs, io};
+use std::{collections::BTreeMap, fs, io};
 
 impl Cache {
     pub(crate) fn local_only(&self, path: &str) -> Result<bool> {
@@ -17,23 +17,40 @@ impl Cache {
 
     /// Only visit the selected cache keys. Include dirty files so callers
     /// can report skips even when there is nothing safe to evict.
-    pub(crate) fn space_candidates(&self, paths: &[String]) -> Result<BTreeSet<String>> {
+    pub(crate) fn space_candidates(
+        &self,
+        paths: &[String],
+    ) -> Result<BTreeMap<String, Option<Version>>> {
         let db = self.lookup.lock();
         let mut query = db.prepare(
-            "SELECT path FROM files WHERE path=?1 OR (path>=?2 AND path<?3)
-             UNION SELECT path FROM ranges WHERE path=?1 OR (path>=?2 AND path<?3)
-             UNION SELECT path FROM pending_moves WHERE path=?1 OR (path>=?2 AND path<?3)
-             UNION SELECT path FROM pending_dirs WHERE path=?1 OR (path>=?2 AND path<?3)",
+            "SELECT path,id,etag FROM files WHERE path=?1 OR (path>=?2 AND path<?3)
+             UNION SELECT path,id,etag FROM ranges WHERE path=?1 OR (path>=?2 AND path<?3)
+             UNION SELECT path,NULL,NULL FROM pending_moves WHERE path=?1 OR (path>=?2 AND path<?3)
+             UNION SELECT path,NULL,NULL FROM pending_dirs WHERE path=?1 OR (path>=?2 AND path<?3)",
         )?;
-        let mut result = BTreeSet::new();
+        let mut result = BTreeMap::new();
         for path in paths {
             let base = path.trim_end_matches('/');
-            for row in query
-                .query_map(params![path, format!("{base}/"), format!("{base}0")], |r| {
-                    r.get(0)
+            for row in
+                query.query_map(params![path, format!("{base}/"), format!("{base}0")], |r| {
+                    let id: Option<String> = r.get(1)?;
+                    let etag: Option<String> = r.get(2)?;
+                    Ok((
+                        r.get(0)?,
+                        id.zip(etag).map(|(id, etag)| Version { id, etag }),
+                    ))
                 })?
             {
-                result.insert(row?);
+                // Mixed versions cannot prove which copy was selected.
+                let (path, version) = row?;
+                result
+                    .entry(path)
+                    .and_modify(|old| {
+                        if *old != version {
+                            *old = None;
+                        }
+                    })
+                    .or_insert(version);
             }
         }
         Ok(result)

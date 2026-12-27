@@ -5,7 +5,7 @@ use super::{Index, Mount};
 use crate::{
     cache::Cache,
     desktop,
-    drive::{Drive, Item, Listing, split},
+    drive::{Drive, Item, Listing, Version, split},
     scope,
 };
 use anyhow::{Context, Result, ensure};
@@ -81,6 +81,70 @@ pub(crate) struct Actions {
     namespace: Arc<RwLock<()>>,
     index: Arc<Mutex<Index>>,
     notifier: Arc<std::sync::OnceLock<fuser::Notifier>>,
+}
+
+#[test]
+fn free_skips_replaced_folder_and_repopulated_descendants() -> Result<()> {
+    use crate::drive::Local;
+    use std::fs;
+    let tmp = tempfile::tempdir()?;
+    let drive = Local(tmp.path().join("remote"));
+    let tree = drive.0.join("tree");
+    fs::create_dir_all(tree.join("sub"))?;
+    let mount = Mount::new(
+        Box::new(Local(drive.0.clone())),
+        Cache::open(&tmp.path().join("state"), 1024)?,
+        false,
+        Duration::from_secs(60),
+    )?;
+    let actions = Actions::new(&mount);
+    let stop = AtomicBool::new(false);
+    let paths = [String::from("/tree")];
+    let file = "/tree/sub/file";
+    let snapshot = |text: &str| -> Result<_> {
+        fs::write(tree.join("sub/file"), text)?;
+        let listing = drive.list("/tree/sub")?;
+        mount
+            .cache
+            .acquire(&drive, file, Some(&listing["file"]), false, false)?;
+        mount.cache.release(file)?;
+        let candidates = mount.cache.space_candidates(&paths)?;
+        assert_eq!(candidates[file], listing["file"].version);
+        Ok(candidates)
+    };
+    let original = snapshot("original")?;
+    let id = drive.list("/")?["tree"]
+        .version
+        .as_ref()
+        .unwrap()
+        .id
+        .clone();
+    let expected = BTreeMap::from([(paths[0].clone(), (id.clone(), true))]);
+    let verified = BTreeMap::from([(paths[0].clone(), id)]);
+    // The root was verified, then a normal read cached a replacement.
+    fs::rename(&tree, drive.0.join("old"))?;
+    fs::create_dir_all(tree.join("sub"))?;
+    let replacement = snapshot("replacement")?;
+    let report = actions.release_candidates(original, &expected, verified.clone(), &stop)?;
+    assert_eq!((report.done, report.skipped), (0, 1));
+    // Even a matching file version cannot authorize a different root.
+    let report = actions.release_candidates(replacement.clone(), &expected, verified, &stop)?;
+    assert_eq!((report.done, report.skipped), (0, 1));
+    assert_eq!(mount.cache.space_candidates(&paths)?, replacement);
+    let new_id = drive.list("/")?["tree"]
+        .version
+        .as_ref()
+        .unwrap()
+        .id
+        .clone();
+    let expected = BTreeMap::from([(paths[0].clone(), (new_id.clone(), true))]);
+    let verified = BTreeMap::from([(paths[0].clone(), new_id)]);
+    let latest = snapshot("changed again")?;
+    let report = actions.release_candidates(replacement, &expected, verified, &stop)?;
+    assert_eq!((report.done, report.skipped), (0, 1));
+    assert_eq!(mount.cache.space_candidates(&paths)?, latest);
+    assert_eq!(actions.free(&paths, &expected, &stop)?.done, 1);
+    Ok(())
 }
 
 impl Actions {
@@ -443,8 +507,7 @@ impl Actions {
         expected: &BTreeMap<String, Target>,
         stop: &AtomicBool,
     ) -> Result<Report> {
-        let mut report = Report::default();
-        let mut groups = BTreeMap::<String, Vec<String>>::new();
+        let mut folders = BTreeMap::new();
         let candidates = self.cache.space_candidates(paths)?;
         // Verify the roots after taking the candidate snapshot. A replacement
         // folder can have clean descendants at exactly the same paths.
@@ -464,36 +527,95 @@ impl Actions {
                 ),
                 "Selection changed"
             );
+            folders.insert(path.clone(), id.clone());
         }
-        for path in candidates {
-            if !expected.is_empty()
-                && !expected.contains_key(&path)
-                && !expected.iter().any(|(root, (_, folder))| {
-                    *folder && std::path::Path::new(&path).starts_with(root)
-                })
-            {
+        self.release_candidates(candidates, expected, folders, stop)
+    }
+
+    fn release_candidates(
+        &self,
+        candidates: BTreeMap<String, Option<Version>>,
+        expected: &BTreeMap<String, Target>,
+        mut folders: BTreeMap<String, String>,
+        stop: &AtomicBool,
+    ) -> Result<Report> {
+        let mut report = Report::default();
+        let mut groups = BTreeMap::<String, Vec<(String, Version)>>::new();
+        for (path, version) in candidates {
+            let Some(version) = version else {
+                report.skipped += 1;
                 continue;
-            }
+            };
             if self.cache.local_only(&path)? || self.cache.require_clean(&path).is_err() {
                 report.skipped += 1;
                 continue;
             }
-            groups.entry(split(&path).0.into()).or_default().push(path);
+            let dir = split(&path).0;
+            if !expected.is_empty() && !expected.contains_key(&path) {
+                // Include intermediate directories even if only a grandchild
+                // is cached. Sorted paths visit every parent before its children.
+                let mut ancestor = dir;
+                while ancestor != "/" && !folders.contains_key(ancestor) {
+                    ancestor = split(ancestor).0;
+                }
+                if !folders.contains_key(ancestor) {
+                    continue;
+                }
+                let mut parent = dir;
+                while parent != ancestor {
+                    parent = split(parent).0;
+                    groups.entry(parent.into()).or_default();
+                }
+            }
+            groups.entry(dir.into()).or_default().push((path, version));
         }
-        for (dir, files) in groups {
+        while let Some((dir, files)) = groups.pop_first() {
             ensure!(!stop.load(Ordering::Acquire), "Stopping");
             // One fresh backend listing per parent, never the TTL cache.
             // The older snapshot only supplies sizes missing from legacy ranges.
             let prior = self.cache.directory(&dir, Duration::MAX)?;
-            let Ok(current) = self.drive.list(self.cache.relative(&dir)?) else {
+            let relative = self.cache.relative(&dir)?;
+            let listing = if let Some(id) = folders.get(&dir) {
+                self.drive
+                    .list_folder_id(relative, id)
+                    .and_then(|(items, _)| {
+                        self.drive.verify_folder_id(relative, id)?;
+                        Ok(items)
+                    })
+            } else if expected.is_empty()
+                || (!files.is_empty() && files.iter().all(|(path, _)| expected.contains_key(path)))
+            {
+                self.drive.list(relative)
+            } else {
+                // Never fall back to a path lookup for an unverified subtree.
                 report.skipped += files.len();
                 continue;
             };
-            for path in files {
+            let Ok(current) = listing else {
+                report.skipped += files.len();
+                continue;
+            };
+            if folders.contains_key(&dir) {
+                for (name, item) in &current {
+                    if item.folder
+                        && let Some(v) = &item.version
+                    {
+                        let child = format!("{dir}/{name}");
+                        if groups.contains_key(&child) {
+                            folders.entry(child).or_insert_with(|| v.id.clone());
+                        }
+                    }
+                }
+            }
+            for (path, version) in files {
                 ensure!(!stop.load(Ordering::Acquire), "Stopping");
                 let name = split(&path).1;
                 let release = || -> Result<u64> {
                     let remote = current.get(name).context("Missing online")?;
+                    ensure!(
+                        remote.version.as_ref() == Some(&version),
+                        "Cache candidate changed"
+                    );
                     if let Some((id, folder)) = expected.get(&path) {
                         ensure!(
                             !folder && remote.version.as_ref().is_some_and(|v| v.id == *id),
