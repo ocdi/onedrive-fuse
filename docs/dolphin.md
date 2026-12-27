@@ -1,0 +1,94 @@
+# OneDrive in KDE Dolphin
+
+The optional Linux integration targets **Dolphin 26.08 (KDE Frameworks
+6.29, Qt 6.11)**. It consists of a KIO overlay plugin and a file action
+plugin. Install them alongside a matching `onedrive-fuse` mount. No
+additional sign-in or permissions are needed.
+
+## Install from source
+
+The standard packages do not include the plugins. From the repository
+root, on a Debian or Ubuntu system with KDE Frameworks 6:
+
+```sh
+sudo apt install build-essential pkg-config qt6-base-dev qt6-base-dev-tools qmake6 libkf6kio-dev libkf6coreaddons-dev
+make -C dolphin
+make -C dolphin check
+sudo make -C dolphin install
+```
+
+Restart Dolphin completely, including any background process. Check
+**Configure Dolphin → Context Menu → OneDrive FUSE** if the menu is
+disabled. The optional `onedrive-fuse-tray` executable must be on Dolphin's
+`PATH` for conflict review. The tray need not be running.
+
+For an isolated preview without installing into the system, close Dolphin,
+stage the plugins and start a new process from the repository root:
+
+```sh
+stage="$PWD/target/dolphin-preview"
+make -C dolphin install DESTDIR="$stage"
+QT_PLUGIN_PATH="$stage$(qmake6 -query QT_INSTALL_PLUGINS)${QT_PLUGIN_PATH:+:$QT_PLUGIN_PATH}" \
+XDG_DATA_DIRS="$stage/usr/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}" \
+dolphin --new-window
+```
+
+Close this instance to stop using the preview. For a system installation,
+run `sudo make -C dolphin uninstall` from the checkout and restart Dolphin.
+This removes only the two plugins and their Dolphin-specific icons.
+Packagers can [stage a separate package](../packaging/README.md).
+
+## Check availability
+
+Right-click an item and open **OneDrive**. The first menu entry gives the
+status in words. Activate it to read the text in a dialog. For multiple
+items, **Show status** lists each name and its status.
+
+| Emblem | Meaning |
+| --- | --- |
+| Cloud | Online only; opening the file requires a download. |
+| Outlined check | Fully downloaded or empty. Cached copies can be evicted. |
+| Solid check | Pinned offline. A pin covers a snapshot. |
+| Partial or question mark | Some content is missing or the mount cannot verify the whole folder. |
+| Download arrow | Downloading for offline use. |
+| Pending or lock | A local change awaits sync or the remote item is locked. |
+| Warning | Interrupted edit or conflict. Read the text before taking action. |
+
+The mount computes availability from its [local snapshots](adr/0003-folder-availability.md).
+Overlay requests never read file contents or call Graph. Dolphin's own
+previews can still open files. The plugin batches names by directory and
+checks revisions about once a second for up to 48 recent directories,
+tracking up to 50,000 names per directory. For a larger search, reopen
+the folder or press **F5**. Missing status leaves the icon unmarked.
+
+## Manage files
+
+Select up to 256 items in one directory on an owned OneDrive mount.
+The plugins check the mount ID, device and socket owner, following the
+[desktop status protocol](adr/0001-nautilus-status.md). Different profiles,
+nested mounts and selections spanning directories are kept separate.
+Local-only and shared shortcut selections have no management actions.
+
+- **Always keep on this device** downloads an offline snapshot.
+- **Unpin** removes explicit pins. A parent pin still applies. This is
+  the only management action available on an offline mount.
+- **Free up space** asks the mount to verify saved versions before removing
+  local copies. Open, pinned, unsynced or unverified files stay protected.
+- **View online** opens a supported OneDrive or SharePoint page for one item.
+- **Resolve conflicts…** opens the existing [conflict review](recovery.md)
+  for conflicting items.
+
+An action applies to eligible entries in the selection. If the mount or
+selection changes, reopen the menu. For a selection exceeding the 32 KiB
+request limit, choose fewer items. If the service is unavailable, ordinary
+file browsing still works.
+
+## Tests
+
+`make -C dolphin check` loads both plugins offscreen and exercises a
+10,000-item directory, revision changes, service loss, mount boundaries
+and menu eligibility. With `/dev/fuse`, `fusermount3` and Python 3 available,
+also run `cargo build --locked` and `make -C dolphin check-mount`. This
+creates a temporary `--local` mount and exercises the actual menu and
+badge changes through pin, unpin and free-space operations. Neither test
+uses a Microsoft account.

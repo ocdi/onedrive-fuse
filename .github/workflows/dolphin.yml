@@ -1,0 +1,44 @@
+name: Test Dolphin plugins
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/dolphin.yml"
+      - "dolphin/**"
+      - "nautilus/icons/**"
+      - "src/badges.rs"
+      - "src/desktop.rs"
+      - "src/fs/actions*"
+      - "src/fs/actions/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  dolphin:
+    runs-on: ubuntu-24.04
+    container: ubuntu:26.04
+    timeout-minutes: 15
+    steps:
+      - name: Install Qt 6 and KDE Frameworks 6 development files
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates git build-essential pkg-config qmake6 qt6-base-dev \
+            qt6-base-dev-tools qt6-qpa-plugins libkf6kio-dev libkf6coreaddons-dev
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Load plugins, test local status and stage a package
+        run: |
+          make -C dolphin -j2 check
+          stage="$RUNNER_TEMP/dolphin"
+          make -C dolphin install DESTDIR="$stage"
+          test -f "$stage/usr/share/icons/hicolor/scalable/emblems/onedrive-dolphin-cloud.svg"
+          test -f "$stage$(qmake6 -query QT_INSTALL_PLUGINS)/kf6/overlayicon/onedrivefuseoverlay.so"
+          test -f "$stage$(qmake6 -query QT_INSTALL_PLUGINS)/kf6/kfileitemaction/onedrivefuseactions.so"
+          make -C dolphin uninstall DESTDIR="$stage"
+          test -z "$(find "$stage" -type f)"
