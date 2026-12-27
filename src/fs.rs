@@ -493,7 +493,7 @@ impl Mount {
                 l.upload_deferred = true;
                 return Ok(());
             }
-            if cache.queued(path)?.is_none() {
+            if cache.queued(path)?.is_none() || job.yield_if_paused() {
                 return Ok(());
             }
             // Keep this inode stable during the upload. Do not block unrelated
@@ -1203,6 +1203,10 @@ impl Mount {
     /// An open source follows the rename. A reader of an overwritten or
     /// removed file needs a complete snapshot before its remote ID goes away.
     fn mutation_item(&self, n: &Node, removing: bool) -> Result<Option<Item>> {
+        self.prepare_mutation(n, removing, false)
+    }
+
+    fn prepare_mutation(&self, n: &Node, removing: bool, local_save: bool) -> Result<Option<Item>> {
         let mut guard = n.live.lock();
         if let Some(live) = guard.as_mut() {
             if live.failed || (removing && live.writer) {
@@ -1214,21 +1218,32 @@ impl Mount {
         }
         // Moving an existing remote item or deleting it must follow its
         // queued edits. A new temporary file takes the local fast path below.
-        if self.uploads.is_some()
+        if let Some(uploads) = &self.uploads
             && let Some(entry) = self.cache.queued(&n.path)?
         {
-            if self.drive.offline() || self.uploads.as_ref().is_some_and(|u| u.reconnecting()) {
+            if self.drive.offline() || uploads.reconnecting() {
                 bail!(error(libc::ENETDOWN));
             }
             if entry.state == "locked" {
                 bail!(error(libc::EBUSY));
             }
-            self.cache.upload(&*self.drive, &n.path)?;
+            self.cache
+                .upload(&*self.drive, &n.path)
+                .inspect_err(|err| {
+                    if let Some(deferred) = err.downcast_ref::<crate::drive::UploadDeferred>() {
+                        uploads.reconnect(&n.path, deferred.0);
+                    }
+                })?;
             *self.parent(n).listing.lock() = None;
         }
         self.cache.require_clean(&n.path)?;
         let Some(live) = guard.as_mut() else {
-            return self.lookup_item(n);
+            // A local replacement journals the observed version and the
+            // worker checks it again before uploading the saved bytes.
+            let browse = local_save
+                && self.shared.is_none()
+                && self.uploads.as_ref().is_some_and(|u| u.reconnecting());
+            return self.item(n, browse);
         };
         if let Contents::Ranged(item, _) = &live.contents {
             if !removing {
@@ -1270,7 +1285,7 @@ impl Mount {
                 bail!(error(libc::EEXIST));
             }
             previous.version
-        } else if let Some(item) = self.mutation_item(dst, true)? {
+        } else if let Some(item) = self.prepare_mutation(dst, true, true)? {
             if no_replace {
                 bail!(error(libc::EEXIST));
             }

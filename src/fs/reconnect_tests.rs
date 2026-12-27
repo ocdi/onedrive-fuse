@@ -10,6 +10,7 @@ struct Intermittent {
     probe: mpsc::Sender<()>,
     resume: Mutex<mpsc::Receiver<()>>,
     attempts: Arc<AtomicU64>,
+    delay: Duration,
 }
 
 impl Drive for Intermittent {
@@ -31,7 +32,7 @@ impl Drive for Intermittent {
     fn upload(&self, path: &str, version: Option<&Version>, source: &Path) -> Result<Item> {
         self.attempts.fetch_add(1, Ordering::Relaxed);
         if !self.online.load(Ordering::Acquire) {
-            return Err(error(libc::ENETDOWN).context(UploadDeferred(Duration::ZERO)));
+            return Err(error(libc::ENETDOWN).context(UploadDeferred(self.delay)));
         }
         self.local.upload(path, version, source)
     }
@@ -53,6 +54,63 @@ impl Drive for Intermittent {
 }
 
 #[test]
+fn foreground_throttle_pauses_workers_but_allows_atomic_replacement() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("remote");
+    fs::create_dir(&root)?;
+    fs::write(root.join("file"), b"original")?;
+    fs::write(root.join("target"), b"existing")?;
+    let (probe, _started) = mpsc::channel();
+    let (_resume, go) = mpsc::channel();
+    let attempts = Arc::new(AtomicU64::default());
+    let delay = Duration::from_secs(120);
+    let drive = Intermittent {
+        local: Local(root.clone()),
+        online: Default::default(),
+        probe,
+        resume: Mutex::new(go),
+        attempts: attempts.clone(),
+        delay,
+    };
+    let cache = Cache::open(&tmp.path().join("state"), 0)?;
+    cache.pin(&drive, "/target")?;
+    let mount =
+        Mount::new(Box::new(drive), cache, true, Duration::from_millis(1))?.with_write_back()?;
+    let uploads = mount.uploads.as_ref().unwrap();
+    let node = mount.index.lock().register("/file".into());
+    let target = mount.index.lock().register("/target".into());
+    let temp = mount.index.lock().register("/temp".into());
+    let version = mount.lookup_item(&target)?.unwrap().version;
+    let item = mount.lookup_item(&node)?;
+    let _names = mount.namespace.write();
+    for (path, original) in [("/file", item.as_ref()), ("/temp", None)] {
+        let file = mount
+            .cache
+            .acquire(&*mount.drive, path, original, true, true)?;
+        file.write_all_at(b"saved", 0)?;
+        mount.cache.enqueue(path, &file, None)?;
+        mount.cache.release(path)?;
+        uploads.schedule(path);
+    }
+    assert!(
+        mount
+            .mutation_item(&node, false)
+            .unwrap_err()
+            .is::<UploadDeferred>()
+    );
+    assert_eq!(uploads.pause_delay(), Some(delay));
+    *mount.parent(&target).listing.lock() = None;
+    assert!(mount.try_local_move(&temp, &target, RenameFlags::empty())?);
+    assert_eq!(mount.cache.queued("/target")?.unwrap().version, version);
+    assert!(mount.cache.queued("/file")?.is_some());
+    drop(_names);
+    drop(mount);
+    assert_eq!(attempts.load(Ordering::Relaxed), 1);
+    assert_eq!(fs::read(root.join("target"))?, b"existing");
+    Ok(())
+}
+
+#[test]
 fn reconnect_uploads_latest_save_and_preserves_competing_edit() -> Result<()> {
     for conflict in [false, true] {
         let tmp = tempfile::tempdir()?;
@@ -69,6 +127,7 @@ fn reconnect_uploads_latest_save_and_preserves_competing_edit() -> Result<()> {
             probe,
             resume: Mutex::new(go),
             attempts: attempts.clone(),
+            delay: Duration::ZERO,
         };
         let cache = Cache::open(&tmp.path().join("state"), 0)?;
         cache.pin(&drive, "/pinned")?;

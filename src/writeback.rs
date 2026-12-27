@@ -135,15 +135,32 @@ pub(crate) struct Reservation<'a> {
     backoff: Option<Duration>,
 }
 
-impl Reservation<'_> {
-    pub fn reconnect(&self, after: Duration) {
-        let mut state = self.queue.state.lock();
+impl Queue {
+    fn reconnect(&self, path: &str, after: Duration) {
+        let mut state = self.state.lock();
         state.pause(after);
         if !state.stopping {
-            state.schedule(self.path.clone(), Instant::now());
+            state.schedule(path.into(), Instant::now());
         }
-        self.queue.changed.notify_all();
-        self.queue.finished.notify_all();
+        self.changed.notify_all();
+        self.finished.notify_all();
+    }
+}
+
+impl Reservation<'_> {
+    pub fn reconnect(&self, after: Duration) {
+        self.queue.reconnect(&self.path, after);
+    }
+
+    // A foreground upload may have paused the queue while a worker
+    // was waiting for the namespace or the inode.
+    pub fn yield_if_paused(&self) -> bool {
+        let mut state = self.queue.state.lock();
+        if state.paused.is_none() {
+            return false;
+        }
+        state.schedule(self.path.clone(), Instant::now());
+        true
     }
 
     pub fn uploaded(&self) {
@@ -262,6 +279,14 @@ pub(crate) struct WriteBack {
 }
 
 impl WriteBack {
+    pub fn reconnect(&self, path: &str, after: Duration) {
+        self.queue.reconnect(path, after);
+    }
+
+    #[cfg(test)]
+    pub fn pause_delay(&self) -> Option<Duration> {
+        self.queue.state.lock().paused.map(|(_, delay)| delay)
+    }
     #[cfg(test)]
     pub fn wait_for_reconnect(&self) {
         let until = Instant::now() + Duration::from_secs(5);
