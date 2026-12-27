@@ -311,7 +311,7 @@ impl Refresh {
                     };
                     let result = actions.fetch(&job.node.path, job.queued, &jobs.stop, source);
                     jobs.flight.lock().take();
-                    if speculative
+                    if job.warm
                         && job.node.path == root
                         && let Ok(items) = &result
                         && job.generation == job.node.invalidations.load(Ordering::Relaxed)
@@ -327,12 +327,12 @@ impl Refresh {
                     state.active = None;
                     // Give the first foreground lookup time to request an
                     // expired root refresh before starting cold siblings.
-                    if speculative
-                        && (job.node.path == root
-                            || state.attempted
-                            || result
-                                .as_ref()
-                                .is_err_and(|e| e.is::<super::actions::ListingBusy>()))
+                    if (job.warm && job.node.path == root)
+                        || (speculative
+                            && (state.attempted
+                                || result
+                                    .as_ref()
+                                    .is_err_and(|e| e.is::<super::actions::ListingBusy>())))
                     {
                         let delay = if job.priority == Priority::Warm {
                             Duration::from_secs(1)
@@ -613,6 +613,16 @@ mod tests {
         node.invalidations.fetch_add(1, Ordering::Relaxed);
         assert!(queue.join(&node).is_none());
         assert!(!queue.allow_page(&node, 0));
+    }
+
+    #[test]
+    fn promotion_preserves_root_expansion() {
+        let root = Index::default().register("/".into());
+        let queue = Queue::default();
+        queue.enqueue(&root, Priority::Warm);
+        queue.browsed(&root);
+        let job = queue.next().unwrap();
+        assert!(job.warm && job.priority == Priority::Browse);
     }
 
     #[test]

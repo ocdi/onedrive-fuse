@@ -629,6 +629,35 @@ fn delta_reuses_ordinary_listings_but_rechecks_shortcut_parents() -> Result<()> 
 
 #[test]
 #[ignore = "requires /dev/fuse and fusermount3"]
+fn warmup_rechecks_saved_root_before_expanding_former_folders() -> Result<()> {
+    let (tmp, access) = fixture()?;
+    let home = tmp.path();
+    let m = home.join("mnt");
+    let old = home.join("mine/Former");
+    fs::create_dir(&old)?;
+    let first = mount(home, &access, Duration::from_secs(60))?;
+    let session = fuser::Session::new(first, &m, &fuser::Config::default())?.spawn()?;
+    assert!(m.join("Former").is_dir());
+    session.umount_and_join()?;
+    fs::remove_dir(old)?;
+    access.add("/Former", "replacement", "b");
+    access.listings.lock().unwrap().clear();
+    let second =
+        mount(home, &access, Duration::from_secs(60))?.with_delta(Duration::from_secs(30))?;
+    let session = fuser::Session::new(second, &m, &fuser::Config::default())?.spawn()?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !access.listings.lock().unwrap().contains_key("/Work") {
+        assert!(Instant::now() < deadline, "missing ordinary sibling");
+        thread::sleep(Duration::from_millis(10));
+    }
+    session.umount_and_join()?;
+    assert!(!access.listings.lock().unwrap().contains_key("/Former"));
+    assert_eq!(access.owner_lists.load(Ordering::Relaxed), 0);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires /dev/fuse and fusermount3"]
 fn prefetch_follows_browsing_without_contacting_shortcut_owners() -> Result<()> {
     let (tmp, access) = fixture()?;
     let home = tmp.path();

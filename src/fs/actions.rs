@@ -72,6 +72,7 @@ fn is_zero(count: &usize) -> bool {
 }
 
 pub(crate) struct Actions {
+    mounted: std::time::SystemTime,
     browse: Option<Arc<super::browse::Queue>>,
     pin_queue: Arc<PinQueue>,
     write: bool,
@@ -87,6 +88,7 @@ pub(crate) struct Actions {
 impl Actions {
     pub(crate) fn new(mount: &Mount) -> Self {
         Self {
+            mounted: mount.started,
             browse: mount.refresh.as_ref().map(|r| r.queue.clone()),
             write: mount.write,
             pin_queue: mount.pin_queue.clone(),
@@ -235,6 +237,36 @@ impl Actions {
                 .listing
                 .try_lock_for(Duration::from_millis(50))
                 .context(ListingBusy)?;
+            // Only the mount root needs its children returned for expansion.
+            // Leave existing rows (including invalidated ones) to normal refresh.
+            if matches!(source, Fetch::Prefetch(..)) && dir != self.cache.root() {
+                if cached.is_some() {
+                    return Ok(Listing::new());
+                }
+                let db = self.cache.lookup.lock();
+                if db
+                    .prepare_cached("SELECT 1 FROM directories WHERE path = ?")?
+                    .exists([dir])?
+                {
+                    return Ok(Listing::new());
+                }
+                // An ordinary folder may have become a shortcut while
+                // unmounted. Only expand verified ordinary members.
+                let (parent, name) = split(dir);
+                let since = self
+                    .mounted
+                    .duration_since(std::time::UNIX_EPOCH)?
+                    .as_millis() as i64;
+                if !db
+                    .prepare_cached(
+                        "SELECT 1 FROM members m JOIN directories d ON d.path=m.parent
+                    WHERE m.parent=? AND m.name=? AND m.folder=1 AND d.checked>=?",
+                    )?
+                    .exists(rusqlite::params![parent, name, since])?
+                {
+                    return Ok(Listing::new());
+                }
+            }
             if let Some((Some(when), listing)) = cached.as_ref()
                 && *when >= start
             {
@@ -252,14 +284,14 @@ impl Actions {
                 );
             }
             let flight = if let Fetch::Prefetch(_, _, queue) = source {
-                if let Some((_, items)) = cached.as_ref() {
-                    return Ok(items.clone());
+                if previous.is_some() {
+                    // Revalidate a saved root like an ordinary background
+                    // refresh. Cached readers can still use it immediately.
+                    ensure!(dir == self.cache.root(), "Listing changed");
+                    None
+                } else {
+                    Some((queue, queue.begin(&node, generation)))
                 }
-                if let Some((checked, bytes)) = &previous {
-                    ensure!(*checked >= -1, "Invalidated listing");
-                    return Ok(serde_json::from_slice(bytes)?);
-                }
-                Some((queue, queue.begin(&node, generation)))
             } else {
                 None
             };
@@ -327,7 +359,9 @@ impl Actions {
         {
             return Ok(items.clone());
         }
-        let (listing, links) = if let Fetch::Prefetch(_, _, queue) = source {
+        let (listing, links) = if let Fetch::Prefetch(_, _, queue) = source
+            && fetched.is_none()
+        {
             // A lookup that joined the flight may have populated the root
             // without a readdir. Expand from its current listing.
             if let Some((_, items)) = cached.as_ref() {
