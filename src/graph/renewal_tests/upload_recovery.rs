@@ -116,6 +116,52 @@ fn reconnect_uses_authenticated_metadata_and_honors_throttling() -> Result<()> {
 }
 
 #[test]
+fn memory_only_mount_resumes_after_interrupted_chunk() -> Result<()> {
+    let (server, graph, row) = upload_fixture()?;
+    let addr = server.local_addr()?;
+    let tmp = tempfile::tempdir()?;
+    let cache = Cache::open(&tmp.path().join("state"), 0)?;
+    cache.bind(&graph)?;
+    let mut file = cache.acquire(&graph, "/file", Some(&item(&row)?), true, true)?;
+    let data = vec![42; CHUNK + 1];
+    file.write_all(&data)?;
+    cache.enqueue("/file", &file, None)?;
+    cache.release("/file")?;
+    std::thread::scope(|scope| -> Result<()> {
+        let upload = || {
+            LOOPBACK.set(Some(addr));
+            crate::writeback::with_queue_retry(|| cache.upload(&graph, "/file"))
+        };
+        let first = scope.spawn(upload);
+        destination(&server, &row)?;
+        session(&server, "memory")?;
+        let mut bytes = Vec::new();
+        drop(chunk(&server, "memory", &mut bytes, data.len())?);
+        assert!(
+            first
+                .join()
+                .unwrap()
+                .unwrap_err()
+                .is::<crate::drive::UploadDeferred>()
+        );
+        let second = scope.spawn(upload);
+        destination(&server, &row)?;
+        reply(
+            receive(&server, "GET /v1.0/memory", None)?,
+            200,
+            &json!({"nextExpectedRanges":[format!("{CHUNK}-")]}).to_string(),
+        )?;
+        destination(&server, &row)?;
+        let last = chunk(&server, "memory", &mut bytes, data.len())?;
+        reply(last, 200, &committed(&row, &bytes).to_string())?;
+        second.join().unwrap()?;
+        assert!(bytes == data);
+        assert!(graph.memory_sessions.lock().is_empty());
+        Ok(())
+    })
+}
+
+#[test]
 fn mounted_session_resume_and_token_refresh_preserve_delays() -> Result<()> {
     let (server, mut graph, row) = upload_fixture()?;
     graph.sessions = Some(Sessions::mock());

@@ -85,6 +85,19 @@ fn zero_ttl_ignores_folder_identity_from_previous_mount() -> Result<()> {
     mount.cache.release(path)?;
     mount.cache.upload(&*mount.drive, path)?;
     assert!(root.join("nested/new").exists());
+    let second = "/nested/second";
+    let file = mount
+        .cache
+        .acquire(&*mount.drive, second, None, true, true)?;
+    mount.cache.enqueue(second, &file, None)?;
+    mount.cache.release(second)?;
+    fs::rename(root.join("nested"), root.join("moved"))?;
+    fs::create_dir(root.join("nested"))?;
+    assert!(
+        crate::writeback::with_queue_retry(|| mount.cache.upload(&*mount.drive, second)).is_err()
+    );
+    assert_eq!(mount.cache.pending()?[0].state, "conflict");
+    assert!(!root.join("nested/second").exists());
     Ok(())
 }
 

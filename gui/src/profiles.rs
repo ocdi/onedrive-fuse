@@ -250,7 +250,7 @@ impl Profile {
                 return text;
             }
             if a.reconnecting {
-                return "Reconnecting · Local saves queued".into();
+                return "Reconnecting · Check sync status".into();
             }
             if a.offline || a.disconnected {
                 return if a.offline {

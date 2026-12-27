@@ -545,6 +545,8 @@ pub struct Graph {
     base: String,
     root: String,
     sessions: Option<Sessions>,
+    // Signed capabilities for mounts without credential persistence.
+    memory_sessions: Mutex<std::collections::HashMap<String, (String, Instant)>>,
     move_parents: move_parents::MoveParents,
     quota: Mutex<(Instant, Option<(u64, u64)>)>,
 }
@@ -1084,6 +1086,7 @@ impl Graph {
             base: String::new(),
             root: String::new(),
             sessions,
+            memory_sessions: Default::default(),
             move_parents: move_parents::MoveParents::default(),
             quota: Mutex::new((Instant::now(), None)),
         };
@@ -1841,6 +1844,7 @@ impl Drive for Graph {
             base: format!("{GRAPH}/drives/{}", encode(&link.drive)),
             root,
             sessions: None,
+            memory_sessions: Default::default(),
             move_parents: Default::default(),
             quota: Mutex::new((Instant::now(), None)),
         }))
@@ -2057,10 +2061,18 @@ impl Drive for Graph {
             meta.ctime_nsec(),
         ))?;
         let sessions = self.sessions.as_ref().filter(|_| size > CHUNK as u64);
+        let memory = sessions.is_none() && size > CHUNK as u64 && crate::writeback::queue_retry();
+        let saved = if let Some(store) = sessions {
+            store.get(&key)?
+        } else if memory {
+            let mut entries = self.memory_sessions.lock();
+            entries.retain(|_, (_, start)| start.elapsed() < Duration::from_secs(3600));
+            entries.get(&key).map(|(url, _)| url.clone())
+        } else {
+            None
+        };
         let mut resume = None;
-        if let Some(store) = sessions
-            && let Some(url) = store.get(&key)?
-        {
+        if let Some(url) = saved {
             match self.resume_offset(&url, size, false) {
                 Ok(offset) => {
                     event!("upload session resumed offset={offset}");
@@ -2073,7 +2085,11 @@ impl Drive for Graph {
                         Some(libc::ENOENT | libc::ESTALE)
                     ) =>
                 {
-                    store.update(&key, None)?;
+                    if let Some(store) = sessions {
+                        store.update(&key, None)?;
+                    } else {
+                        self.memory_sessions.lock().remove(&key);
+                    }
                 }
                 Err(e) => return Err(before_upload_commit(e)),
             }
@@ -2096,6 +2112,17 @@ impl Drive for Graph {
                     chrono::DateTime::parse_from_rfc3339(text(&session, "expirationDateTime")?)?
                         .timestamp();
                 store.update(&key, Some((url.clone(), expiry)))?;
+            } else if memory {
+                let mut entries = self.memory_sessions.lock();
+                if entries.len() >= 64
+                    && let Some(old) = entries
+                        .iter()
+                        .min_by_key(|(_, (_, time))| *time)
+                        .map(|(key, _)| key.clone())
+                {
+                    entries.remove(&old);
+                }
+                entries.insert(key.clone(), (url.clone(), Instant::now()));
             }
             (url, 0)
         };
@@ -2194,6 +2221,9 @@ impl Drive for Graph {
                 }
             })?;
             if end == size && matches!(status, StatusCode::OK | StatusCode::CREATED) {
+                if memory {
+                    self.memory_sessions.lock().remove(&key);
+                }
                 if let Some(store) = sessions
                     && store.update(&key, None).is_err()
                 {

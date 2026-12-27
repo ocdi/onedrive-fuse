@@ -169,6 +169,9 @@ impl Entry {
 /// serializes pinning against eviction, and never spans a network request.
 pub struct Cache {
     pub(crate) use_listing_ids: bool,
+    // Zero-TTL mounts must never bind new edits to a previous mount's
+    // listing. Keep only folder identities observed by this mount.
+    fresh_folders: Mutex<std::collections::HashMap<String, String>>,
     pub(crate) pin_progress: Mutex<Option<activity::PinProgress>>,
     preview_bytes: Arc<AtomicUsize>,
     pub(crate) deferred_space: Mutex<std::collections::HashSet<String>>,
@@ -355,6 +358,7 @@ impl Cache {
             pin_publish: Mutex::default(),
             scope: Default::default(),
             use_listing_ids: true,
+            fresh_folders: Default::default(),
             db: Mutex::new(db),
             lookup: Mutex::new(lookup),
             blobs,
@@ -686,10 +690,28 @@ impl Cache {
         Ok(())
     }
 
+    pub(crate) fn remember_folder(&self, path: &str, item: &Item) {
+        if !self.use_listing_ids
+            && item.folder
+            && let Some(v) = &item.version
+        {
+            self.fresh_folders.lock().insert(path.into(), v.id.clone());
+        }
+    }
+
     fn observed_parent(&self, db: &Connection, path: &str) -> Result<Option<String>> {
         let parent = split(path).0;
-        if !self.use_listing_ids || parent == self.root() {
+        if parent == self.root() {
             return Ok(None);
+        }
+        if !self.use_listing_ids {
+            if db
+                .prepare_cached("SELECT 1 FROM pending_dirs WHERE path=?")?
+                .exists([parent])?
+            {
+                return Ok(None);
+            }
+            return Ok(self.fresh_folders.lock().get(parent).cloned());
         }
         let (dir, name) = split(parent);
         Ok(db
@@ -1379,6 +1401,13 @@ impl Cache {
         file.sync_all()?;
         let parent_id = Self::creation_parent(&self.db.lock(), path)?;
         self.mark(path, "pending")?;
+        if crate::writeback::queue_retry()
+            && entry.version.is_none()
+            && split(relative).0 != "/"
+            && parent_id.is_none()
+        {
+            bail!("Cannot confirm the original parent folder; check status");
+        }
         event!("upload pending");
         let item = match drive.upload_in(
             relative,

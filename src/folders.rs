@@ -230,6 +230,7 @@ impl Cache {
         )?;
         ensure!(removed == 1, "Missing folder creation");
         tx.commit()?;
+        self.remember_folder(path, item);
         event!("write-back folder committed");
         Ok(())
     }
