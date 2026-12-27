@@ -642,10 +642,18 @@ fn warmup_rechecks_saved_root_before_expanding_former_folders() -> Result<()> {
     fs::remove_dir(old)?;
     access.add("/Former", "replacement", "b");
     access.listings.lock().unwrap().clear();
+    *access.hold_listings.lock() = true;
     let second =
         mount(home, &access, Duration::from_secs(60))?.with_delta(Duration::from_secs(30))?;
     let session = fuser::Session::new(second, &m, &fuser::Config::default())?.spawn()?;
     let deadline = Instant::now() + Duration::from_secs(5);
+    while !access.held_root.load(Ordering::Acquire) {
+        assert!(Instant::now() < deadline, "root verification never started");
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(m.join("Work").is_dir());
+    *access.hold_listings.lock() = false;
+    access.resume.notify_all();
     while !access.listings.lock().unwrap().contains_key("/Work") {
         assert!(Instant::now() < deadline, "missing ordinary sibling");
         thread::sleep(Duration::from_millis(10));

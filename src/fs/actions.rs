@@ -284,14 +284,11 @@ impl Actions {
                 );
             }
             let flight = if let Fetch::Prefetch(_, _, queue) = source {
-                if previous.is_some() {
-                    // Revalidate a saved root like an ordinary background
-                    // refresh. Cached readers can still use it immediately.
-                    ensure!(dir == self.cache.root(), "Listing changed");
-                    None
-                } else {
-                    Some((queue, queue.begin(&node, generation)))
-                }
+                ensure!(
+                    previous.is_none() || dir == self.cache.root(),
+                    "Listing changed"
+                );
+                Some((queue, queue.begin(&node, generation)))
             } else {
                 None
             };
@@ -364,7 +361,9 @@ impl Actions {
         {
             // A lookup that joined the flight may have populated the root
             // without a readdir. Expand from its current listing.
-            if let Some((_, items)) = cached.as_ref() {
+            if previous.is_none()
+                && let Some((_, items)) = cached.as_ref()
+            {
                 return Ok(items.clone());
             }
             let (items, links) = queue.join(&node).context("Listing unavailable")??;
@@ -372,10 +371,21 @@ impl Actions {
         } else {
             fetched.context("Listing unavailable")?
         };
-        ensure!(
-            cached.as_ref().and_then(|p| p.0) == stamp && self.cache.snapshot(dir)? == previous,
-            "Listing changed"
-        );
+        ensure!(self.cache.snapshot(dir)? == previous, "Listing changed");
+        if cached.as_ref().and_then(|p| p.0) != stamp {
+            // A first lookup can load the same saved root into memory while
+            // its verification is running. It did not fetch a newer listing.
+            let (when, items) = cached.as_ref().context("Listing changed")?;
+            let (_, bytes) = previous.as_ref().context("Listing changed")?;
+            ensure!(
+                matches!(source, Fetch::Prefetch(..))
+                    && stamp.is_none()
+                    && dir == self.cache.root()
+                    && when.is_some_and(|t| t < start)
+                    && serde_json::from_slice::<Listing>(bytes)? == *items,
+                "Listing changed"
+            );
+        }
         let mut changed = cached.as_ref().is_none_or(|p| p.1 != listing);
         let mut detached = self.cache.store_browsed(dir, &listing, links.as_ref())?;
         if !self.cache.use_listing_ids {
