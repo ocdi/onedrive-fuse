@@ -1,6 +1,7 @@
 //! Desktop defaults are copied into new profiles. The mount and login service
 //! always use the individual profile, even after the defaults change.
 use crate::profiles::{config_home, private_file, profile_client_id, valid_name};
+use crate::setup_protocol::DEFAULT_CLIENT_ID;
 use crate::window::{dialog_actions, label, padded};
 use anyhow::{Context, Result, ensure};
 use gtk::prelude::*;
@@ -179,7 +180,11 @@ impl Preferences {
     pub fn defaults(&self) -> Defaults {
         let mut defaults = self.saved.clone();
         if defaults.client_id.is_none() {
-            defaults.client_id = self.detected.as_ref().map(|(id, _)| id.clone());
+            defaults.client_id = Some(
+                self.detected
+                    .as_ref()
+                    .map_or_else(|| DEFAULT_CLIENT_ID.into(), |(id, _)| id.clone()),
+            );
         }
         defaults
     }
@@ -240,8 +245,8 @@ impl Preferences {
             client.set_placeholder_text(Some(id));
             format!("Leave blank to use the ID from {source}.")
         } else {
-            client.set_placeholder_text(Some("xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"));
-            "Enter the public ID from Microsoft Entra or supply it when adding a profile.".into()
+            client.set_placeholder_text(Some(DEFAULT_CLIENT_ID));
+            "Leave blank to use the built-in OneDrive Fuse application.".into()
         };
         body.append(&client);
         let help = label(&hint, "dim-label");
@@ -317,6 +322,16 @@ mod tests {
         )
         .unwrap();
         fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    #[test]
+    fn fresh_setup_uses_the_project_registration() -> Result<()> {
+        let dir = tempdir()?;
+        let prefs = Preferences::load(dir.path(), None)?;
+        assert!(valid_id(DEFAULT_CLIENT_ID));
+        assert_eq!(prefs.defaults().client_id.as_deref(), Some(DEFAULT_CLIENT_ID));
+        assert!(!prefs.path.exists());
+        Ok(())
     }
 
     #[test]

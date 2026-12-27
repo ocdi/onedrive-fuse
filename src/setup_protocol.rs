@@ -3,6 +3,9 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+/// Public Microsoft application registration shared by the CLI and desktop.
+pub const DEFAULT_CLIENT_ID: &str = "9643f2f6-6b3c-42c3-a52e-5e00d5bd2f96";
+
 #[derive(Clone, Copy, Default, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Mode {

@@ -196,11 +196,11 @@ fn session(profile: Option<&str>, create: bool, override_state: Option<PathBuf>)
     if !create {
         reply(Reply::Profile {
             account: Account {
-                client_id: settings
-                    .client_id
-                    .clone()
-                    .or_else(|| std::env::var("ONEDRIVE_CLIENT_ID").ok())
-                    .unwrap_or_default(),
+                client_id: if settings.local.is_some() {
+                    String::new()
+                } else {
+                    settings.setup_client_id()
+                },
                 tenant: settings.tenant.clone(),
                 site: None,
                 mode: settings.mode,

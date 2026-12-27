@@ -33,6 +33,10 @@ fn setup_creates_private_named_profile_and_keeps_existing_settings_on_cancel() -
     assert_eq!(path.metadata()?.mode() & 0o777, 0o600);
     let original = fs::read_to_string(&path)?;
     let config: toml::Value = toml::from_str(&original)?;
+    assert_eq!(
+        config["client_id"].as_str(),
+        Some("00001111-aaaa-2222-bbbb-3333cccc4444")
+    );
     assert_eq!(config["mode"].as_str(), Some("write-back"));
     assert_eq!(config["tenant"].as_str(), Some("common"));
     assert_eq!(config["cache_mib"].as_integer(), Some(256));
@@ -64,7 +68,11 @@ fn percentage_cache_defaults_and_legacy_profile_overrides() -> Result<()> {
         assert!(p.wait()?.success());
         Ok(toml::from_str(&fs::read_to_string(&path)?)?)
     };
-    let config = setup(b"00001111-aaaa-2222-bbbb-3333cccc4444\n\n\n~/Drive\n\nn\n\n-\n")?;
+    let config = setup(b"\n\n\n~/Drive\n\nn\n\n-\n")?;
+    assert_eq!(
+        config["client_id"].as_str(),
+        Some("9643f2f6-6b3c-42c3-a52e-5e00d5bd2f96")
+    );
     assert_eq!(config["cache_free_percent"].as_integer(), Some(10));
     let config = setup(b"y\n\n\n\n\n\nn\n17%\n-\n")?;
     assert_eq!(config["cache_free_percent"].as_integer(), Some(17));

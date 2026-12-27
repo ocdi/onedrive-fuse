@@ -2,8 +2,8 @@
 
 `onedrive-fuse setup` saves the client ID, tenant, remote folder, local
 mountpoint and access mode. The CLI, [desktop app](../gui/README.md) and
-systemd user service use the same profile. If you need an application ID,
-start with [Microsoft setup](setup.md).
+systemd user service use the same profile. If no application ID is supplied,
+the client uses the [built-in OneDrive Fuse registration](setup.md).
 
 ## Find your profile
 
