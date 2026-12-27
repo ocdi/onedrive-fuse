@@ -97,7 +97,8 @@ onedrive-fuse setup
 Fresh OneDrive setup mounts the whole drive on demand. Press Enter to
 accept a default. Use `onedrive-fuse setup --advanced` to choose a remote
 folder, registration, cache policy or log file. Existing profiles and
-SharePoint always use the detailed prompts.
+SharePoint always use the detailed prompts. If only the cache remains,
+select the original remote folder during recovery.
 
 - **Client ID and tenant (advanced):** press Enter to keep the suggested ID
   or supply `setup --client-id ID --tenant TENANT`. `common` accepts

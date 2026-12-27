@@ -110,6 +110,35 @@ fn simple_setup_skips_registration_prompts_and_rejects_occupied_folders() -> Res
 }
 
 #[test]
+fn cache_without_configuration_still_prompts_for_remote_folder() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let home = tmp.path();
+    let state = home.join("custom-state");
+    let profile = state.join("profiles/personal");
+    fs::create_dir_all(&profile)?;
+    fs::write(profile.join("index.sqlite"), b"fixture")?;
+    let mut child = client(home)
+        .arg("setup")
+        .env("ONEDRIVE_FUSE_STATE", &state)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"\n\n/Documents\n\n\nn\n\n-\n")?;
+    let result = child.wait_with_output()?;
+    assert!(result.status.success());
+    assert!(String::from_utf8(result.stdout)?.contains("OneDrive folder"));
+    let path = home.join("config/onedrive-fuse/profiles/personal.toml");
+    let config: toml::Value = toml::from_str(&fs::read_to_string(path)?)?;
+    assert_eq!(config["folder"].as_str(), Some("/Documents"));
+    assert_eq!(fs::read(profile.join("index.sqlite"))?, b"fixture");
+    Ok(())
+}
+
+#[test]
 fn percentage_cache_defaults_and_legacy_profile_overrides() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let home = tmp.path();

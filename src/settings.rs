@@ -207,7 +207,13 @@ impl Settings {
         }
         println!("Privacy: https://onedrive-fuse.ocdi.au/privacy");
         let id = self.setup_client_id();
-        let advanced = advanced || existing || library;
+        // A missing profile can still have a cache bound to a subfolder.
+        let advanced = advanced
+            || existing
+            || library
+            || super::state_path(self.state.clone(), profile)?
+                .join("index.sqlite")
+                .try_exists()?;
         if advanced {
             self.client_id = Some(ask("Application (client) ID", &id)?);
             self.tenant = ask(

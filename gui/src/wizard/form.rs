@@ -154,7 +154,7 @@ impl Form {
         let browser = CheckButton::with_label("Sign in with browser instead of a device code");
         let previous = fresh.clone();
         browser.connect_toggled(move |b| previous.set_sensitive(!b.is_active()));
-        if !configured {
+        if create {
             browser.set_active(client.text().eq_ignore_ascii_case(DEFAULT_CLIENT_ID));
             let method = browser.clone();
             client.connect_changed(move |id| {
@@ -186,7 +186,10 @@ impl Form {
         let directory = tenant.clone();
         kind.connect_selected_notify(move |k| {
             site_field.set_visible(k.selected() == 2 && !configured);
-            if matches!(directory.text().as_str(), "common" | "organizations") {
+            if matches!(
+                directory.text().trim().to_ascii_lowercase().as_str(),
+                "common" | "consumers" | "organizations"
+            ) {
                 directory.set_text(if k.selected() == 0 {
                     "common"
                 } else {
@@ -673,6 +676,27 @@ mod tests {
 
     #[gtk::test]
     #[ignore = "needs a GTK display"]
+    fn recovering_a_cached_profile_allows_remembered_sign_in() {
+        let window = gtk::Window::new();
+        let stack = gtk::Stack::new();
+        let (tx, _) = async_channel::unbounded();
+        let form = Form::new(
+            &window,
+            &stack,
+            &tx,
+            false,
+            Some(Defaults {
+                client_id: Some(DEFAULT_CLIENT_ID.into()),
+                ..Defaults::default()
+            }),
+        );
+        let account = form.account(false).unwrap();
+        assert!(account.remember && !account.browser && !account.fresh);
+        window.destroy();
+    }
+
+    #[gtk::test]
+    #[ignore = "needs a GTK display"]
     fn graphical_choices_preserve_access_and_prevent_unattended_memory_only_sign_in() {
         let window = gtk::Window::new();
         let stack = gtk::Stack::new();
@@ -696,9 +720,14 @@ mod tests {
         form.new_profile(&["personal".into()]);
         assert_eq!(form.name.text(), "personal-2");
         assert_eq!(form.mountpoint.text(), "~/OneDrive - personal-2");
+        form.tenant.set_text("consumers");
         form.kind.set_selected(1);
+        assert_eq!(form.tenant.text(), "organizations");
         assert_eq!(form.name.text(), "work");
+        form.tenant.set_text("example.org");
         form.kind.set_selected(0);
+        assert_eq!(form.tenant.text(), "example.org");
+        form.tenant.set_text("common");
         form.name.set_text("work");
         assert_eq!(form.mountpoint.text(), "~/OneDrive - work");
         form.client.set_text(DEFAULT_CLIENT_ID);
