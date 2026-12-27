@@ -496,6 +496,7 @@ impl Mount {
                     let mut cached = parent.listing.lock();
                     let mut contents = node.listing.lock();
                     cache.publish_folder(path, &item, &children)?;
+                    parent.invalidations.fetch_add(1, Ordering::Relaxed);
                     if let Some((_, listing)) = cached.as_mut() {
                         listing.insert(name.into(), item);
                     }
@@ -530,6 +531,10 @@ impl Mount {
                 cache
                     .commit_move(path, &moved, confirmed)
                     .inspect_err(|err| cache.move_failed(path, err))?;
+                src.invalidations.fetch_add(1, Ordering::Relaxed);
+                if !Arc::ptr_eq(&src, &dst) {
+                    dst.invalidations.fetch_add(1, Ordering::Relaxed);
+                }
                 if let Some((_, listing)) = src.listing.lock().as_mut() {
                     crate::moves::remove_source(listing, src_name, &old);
                 }
@@ -573,6 +578,8 @@ impl Mount {
                 // uploads. Apply only this member to the persistent snapshot.
                 let mut cached = parent.listing.lock();
                 cache.commit_upload(path, &item)?;
+                // A cold prefetch has no snapshot to patch or compare.
+                parent.invalidations.fetch_add(1, Ordering::Relaxed);
                 if let Some((_, listing)) = cached.as_mut() {
                     listing.insert(name.into(), item);
                 }

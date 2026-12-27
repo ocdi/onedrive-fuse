@@ -84,8 +84,10 @@ impl Queue {
     // root job can expand the frontier; speculative children never do.
     pub(super) fn ahead(&self, children: Vec<Arc<Node>>, root: bool) {
         let mut state = self.state.lock();
-        if let Some((ino, _, Priority::Ahead)) = state.active {
-            state.superseded = !children.iter().any(|child| child.ino == ino);
+        if let Some((ino, _, priority)) = state.active {
+            state.superseded = (priority == Priority::Ahead
+                || (priority == Priority::Warm && !children.is_empty()))
+                && !children.iter().any(|child| child.ino == ino);
         }
         state.pending.retain_mut(|j| {
             if j.priority != Priority::Ahead {
@@ -315,6 +317,12 @@ impl Refresh {
                     }
                     state.retry.remove(&job.node.ino);
                     if let Err(err) = result {
+                        if speculative
+                            && job.node.path == root
+                            && err.is::<super::actions::ListingBusy>()
+                        {
+                            jobs.insert(&mut state, &job.node, Priority::Warm, true);
+                        }
                         let now = Instant::now();
                         if let Some(delay) = err.downcast_ref::<RetryAfter>() {
                             state.paused = now.checked_add(delay.0);
@@ -422,6 +430,51 @@ mod tests {
         queue.reset_flight();
         assert!(queue.join(&old).is_none());
         assert!(!queue.allow_page(&old, 0));
+    }
+
+    #[test]
+    fn completed_upload_invalidates_a_cold_listing() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let remote = tmp.path().join("remote");
+        std::fs::create_dir(&remote)?;
+        let mount = Mount::new(
+            Box::new(Local(remote.clone())),
+            Cache::open(&tmp.path().join("cache"), 0)?,
+            true,
+            Duration::from_secs(60),
+        )?
+        .with_write_back()?;
+        let path = "/new";
+        let file = mount.cache.acquire(&*mount.drive, path, None, true, true)?;
+        mount.cache.enqueue(path, &file, None)?;
+        mount.cache.release(path)?;
+        let root = mount.index.lock().nodes[0].clone();
+        let queue = Queue::default();
+        let generation = root.invalidations.load(Ordering::Relaxed);
+        let sender = queue.begin(&root, generation);
+        mount.uploads.as_ref().unwrap().schedule(path);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while root.invalidations.load(Ordering::Relaxed) == generation {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(remote.join("new").exists());
+        sender.send(Ok(Page::default())).unwrap();
+        assert!(queue.join(&root).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn idle_pages_yield_to_new_lookahead() {
+        let mut index = Index::default();
+        let queue = Queue::default();
+        let node = index.register("/idle".into());
+        queue.enqueue(&node, Priority::Warm);
+        let _job = queue.next().unwrap();
+        let _sender = queue.begin(&node, 0);
+        assert!(queue.allow_page(&node, 0));
+        queue.ahead(vec![index.register("/active".into())], false);
+        assert!(!queue.allow_page(&node, 0));
     }
 
     #[test]

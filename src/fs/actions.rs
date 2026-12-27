@@ -33,6 +33,15 @@ pub(super) enum Fetch<'a> {
     Rmdir(&'a Arc<super::Node>, u64),
 }
 
+#[derive(Debug)]
+pub(super) struct ListingBusy;
+
+impl std::fmt::Display for ListingBusy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Listing busy")
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum Action {
@@ -218,7 +227,7 @@ impl Actions {
             let cached = node
                 .listing
                 .try_lock_for(Duration::from_millis(50))
-                .context("Listing busy")?;
+                .context(ListingBusy)?;
             if let Some((Some(when), listing)) = cached.as_ref()
                 && *when >= start
             {
@@ -297,11 +306,17 @@ impl Actions {
         let mut cached = node
             .listing
             .try_lock_for(Duration::from_millis(50))
-            .context("Listing busy")?;
+            .context(ListingBusy)?;
         ensure!(
             node.invalidations.load(Ordering::Relaxed) == generation,
             "Folder changed"
         );
+        if matches!(source, Fetch::Rmdir(..))
+            && let Some((Some(when), items)) = cached.as_ref()
+            && *when >= start
+        {
+            return Ok(items.clone());
+        }
         let (listing, links) = if let Fetch::Prefetch(_, _, queue) = source {
             // A lookup that joined the flight may have populated the root
             // without a readdir. Expand from its current listing.
