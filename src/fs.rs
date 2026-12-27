@@ -428,6 +428,9 @@ impl Mount {
                 return Ok(());
             }
             let (dir, name) = split(path);
+            if office_lock(path) && job.superseded() {
+                return Ok(());
+            }
             if cache.deleting(path)? {
                 let relative = cache.relative(path)?;
                 let Some(delete) = cache.claim_delete(path)? else {
@@ -1625,6 +1628,19 @@ impl Mount {
         {
             uploads.forget_lock(&n.path);
             self.index.lock().relocate(&n.path, None);
+            return Ok(());
+        }
+        if let Some(uploads) = &self.uploads
+            && office_lock(&n.path)
+            && n.live.lock().as_ref().is_some_and(|l| {
+                !l.writer && !l.dirty && matches!(l.contents, Contents::Complete(_))
+            })
+        {
+            self.cache.require_clean(&n.path)?;
+            let version = self.cache.cached_version(&n.path)?;
+            self.cache.queue_delete(&n.path, false, &version)?;
+            self.index.lock().relocate(&n.path, None);
+            uploads.schedule(&n.path);
             return Ok(());
         }
         if let Some(uploads) = &self.uploads

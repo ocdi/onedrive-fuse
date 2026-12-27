@@ -191,6 +191,12 @@ impl Reservation<'_> {
         }
     }
 
+    // A foreground unlink can replace a scheduled upload while the worker
+    // is waiting to enter the namespace. Let the newer timer run instead.
+    pub fn superseded(&self) -> bool {
+        self.queue.state.lock().deadlines.contains_key(&self.path)
+    }
+
     /// The last child has finished. This also runs while draining on unmount,
     /// before releasing the worker that can service the parent.
     pub fn wake_parent(&self, parent: &str) {
@@ -550,6 +556,22 @@ mod tests {
         assert_eq!(state.take_due().as_deref(), Some("/recent"));
         assert_eq!(state.take_due().as_deref(), Some("/last"));
         assert!(state.delete_limits.is_empty());
+    }
+
+    #[test]
+    fn old_upload_reservation_yields_to_recreated_lock_timer() {
+        let queue = Queue::default();
+        let path = "/.~lock.sheet.xlsx#";
+        queue.state.lock().schedule(path.into(), Instant::now());
+        let upload = queue.next(&|| Ok(())).unwrap();
+        assert!(!upload.superseded());
+        let later = Instant::now() + DELAY;
+        queue.state.lock().schedule(path.into(), later);
+        assert!(upload.superseded());
+        drop(upload);
+        let mut state = queue.state.lock();
+        assert_eq!(state.deadlines[path], later);
+        assert!(state.take_due().is_none());
     }
 
     #[test]

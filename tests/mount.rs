@@ -354,6 +354,15 @@ fn calc_lock_recreation_commits_offline_and_respects_remote_changes() -> Result<
     let remote = root.join("remote").join(name);
     fs::write(&remote, b"original")?;
     fs::write(root.join("remote/ordinary"), b"data")?;
+    assert!(
+        client(root)
+            .arg("--state")
+            .arg(root.join("state"))
+            .args(["cache", "pin", "/.~lock.copy.xlsx#", "--local"])
+            .arg(root.join("remote"))
+            .status()?
+            .success()
+    );
     {
         let _session = start_cached(root)?;
         assert_eq!(fs::read(&lock)?, b"original");
@@ -369,8 +378,12 @@ fn calc_lock_recreation_commits_offline_and_respects_remote_changes() -> Result<
         if pass == 0 {
             fs::remove_file(mount.join("ordinary"))?;
             assert!(File::create_new(mount.join("ordinary")).is_err());
+            let original = File::open(&lock)?;
             fs::remove_file(&lock)?;
             File::create_new(&lock)?.write_all(b"first")?;
+            let mut initial = [0; 8];
+            original.read_exact_at(&mut initial, 0)?;
+            assert_eq!(&initial, b"original");
             let reader = File::open(&lock)?;
             fs::remove_file(&lock)?;
             assert!(!lock.try_exists()?);
