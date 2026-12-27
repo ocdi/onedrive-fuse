@@ -212,10 +212,15 @@ impl Reservation<'_> {
     pub fn uploaded(&self) {
         let mut state = self.queue.state.lock();
         state.locks.remove(&self.path);
-        // Retire this batch before unlocking the inode. Eviction can take
-        // long enough for another writer to commit before the job drops.
-        if !state.deadlines.contains_key(&self.path) {
-            state.saves.pending.remove(&self.path);
+        // Publication still owns the inode, so a save scheduled between
+        // reservation and inode acquisition was included in this upload.
+        // A duplicate timer can already be waiting on this reservation.
+        if state.saves.pending.remove(&self.path).is_some()
+            && let Some(when) = state.deadlines.remove(&self.path)
+            && !state.timers.remove(&(when, self.path.clone()))
+            && let Some(waiters) = state.waiting.get_mut(&self.path)
+        {
+            waiters.retain(|waiter| waiter != &self.path);
         }
         if state.paused.is_none() {
             state.backoff = Duration::ZERO;

@@ -286,6 +286,31 @@ mod tests {
     }
 
     #[test]
+    fn publication_retires_duplicate_before_next_writer_commits() {
+        for waiting in [false, true] {
+            let uploads = WriteBack::default();
+            let now = Instant::now();
+            let path = "/doc";
+            uploads.queue.state.lock().save_at(path, None, now - DELAY);
+            let job = uploads.queue.next(&|| unreachable!()).unwrap();
+            uploads
+                .queue
+                .state
+                .lock()
+                .save_at(path, Some(now - DELAY), now);
+            if waiting {
+                assert!(uploads.queue.state.lock().take_due().is_none());
+            }
+            job.uploaded();
+            assert!(!uploads.queue.state.lock().deadlines.contains_key(path));
+            uploads.queue.state.lock().save_at(path, Some(now), now);
+            drop(job);
+            assert_eq!(uploads.deadline(path), now + QUIET);
+            assert!(uploads.queue.state.lock().take_due().is_none());
+        }
+    }
+
+    #[test]
     fn reservation_keeps_due_save_eligible_even_if_writer_commits_first() {
         let mut state = State::default();
         let now = Instant::now();
