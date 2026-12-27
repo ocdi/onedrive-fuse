@@ -173,6 +173,14 @@ impl Queue {
 }
 
 impl Reservation<'_> {
+    pub fn newer_save_waiting(&self) -> bool {
+        let state = self.queue.state.lock();
+        state.saves.pending.contains_key(&self.path)
+            && state
+                .deadlines
+                .get(&self.path)
+                .is_some_and(|when| *when > Instant::now())
+    }
     pub fn reconnect(&self, after: Duration) {
         self.queue.reconnect(&self.path, after);
     }

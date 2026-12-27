@@ -25,7 +25,6 @@ pub enum Choice {
 
 #[derive(Serialize, Deserialize)]
 pub enum Request {
-    SyncNow,
     Review,
     ReviewSelection(Vec<String>),
     Apply {
@@ -49,7 +48,6 @@ pub struct Conflict {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub enum Reply {
-    Expedited { saves: usize },
     Review { files: Vec<Conflict>, manual: usize },
     Applied { queued: usize, skipped: usize },
     Restored { restored: usize, skipped: usize },
@@ -68,7 +66,7 @@ pub fn send(state: &Path, request: &Request) -> Result<Reply> {
         "Unsafe state directory"
     );
     let stream = UnixStream::connect(socket(&dir))
-        .context("Start an online write-back mount with the updated client")?;
+        .context("Start an online write-back mount with the updated client to review conflicts")?;
     exchange(stream, request)
 }
 

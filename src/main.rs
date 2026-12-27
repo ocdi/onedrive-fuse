@@ -478,10 +478,7 @@ fn main() -> Result<()> {
         return command.run(&state, settings.mountpoint.as_deref());
     }
     if let Command::SyncNow = cli.command {
-        use onedrive_fuse::conflict_protocol::{Reply, Request, send};
-        let Reply::Expedited { saves } = send(&state, &Request::SyncNow)? else {
-            anyhow::bail!("Could not expedite saves. Check the mounted client version.");
-        };
+        let saves = onedrive_fuse::sync_now(&state)?;
         println!(
             "Skipped the delay for {saves} save(s). Uploads run in the background; check status for completion."
         );

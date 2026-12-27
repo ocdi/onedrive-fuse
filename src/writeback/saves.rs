@@ -2,7 +2,7 @@
 //! remain authoritative, including when a hint is missed or out of date.
 use super::{DELAY, State, WriteBack};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::BTreeMap,
     ops::Bound::{Excluded, Unbounded},
     time::{Duration, Instant},
 };
@@ -25,7 +25,7 @@ pub(super) struct Pending {
 
 #[derive(Default)]
 pub(super) struct Saves {
-    office: HashMap<String, Office>,
+    office: BTreeMap<String, Office>,
     pub(super) pending: BTreeMap<String, Pending>,
 }
 
@@ -36,6 +36,24 @@ fn document(lock: &str) -> Option<String> {
 }
 
 impl State {
+    fn forget_office(&mut self, path: &str, now: Instant) {
+        if self.saves.office.is_empty() {
+            return;
+        }
+        let mut docs: Vec<_> = self
+            .saves
+            .office
+            .range(format!("{path}/")..format!("{path}0"))
+            .map(|(doc, _)| doc.clone())
+            .collect();
+        docs.extend(document(path));
+        for doc in docs {
+            if self.saves.office.remove(&doc).is_some() {
+                self.advance_save(&doc, now + DELAY);
+            }
+        }
+    }
+
     fn office_changed(&mut self, path: &str, open: bool, now: Instant) {
         let Some(doc) = document(path) else { return };
         if open {
@@ -90,8 +108,9 @@ impl State {
             |s| s.limit,
         );
         let mut when = limit.min(now + if adaptive { QUIET } else { DELAY });
-        if let Some(existing) = self.deadlines.get(path)
-            && (old.is_none() || !adaptive || *existing <= now)
+        if old.is_some()
+            && let Some(existing) = self.deadlines.get(path)
+            && (!adaptive || *existing <= now)
         {
             when = when.min(*existing);
         }
@@ -112,6 +131,14 @@ impl State {
             && self.deadlines.get(path).is_some_and(|d| *d > when)
         {
             self.schedule(path.into(), when);
+            self.saves.pending.insert(
+                path.into(),
+                Pending {
+                    limit: when,
+                    adaptive: false,
+                    due: when,
+                },
+            );
             return true;
         }
         false
@@ -119,6 +146,17 @@ impl State {
 }
 
 impl WriteBack {
+    pub fn renamed(&self, from: &str, to: &str) {
+        if from == to {
+            return;
+        }
+        let mut state = self.queue.state.lock();
+        let now = Instant::now();
+        state.forget_office(from, now);
+        state.forget_office(to, now);
+        self.queue.changed.notify_one();
+    }
+
     pub fn office_changed(&self, path: &str, open: bool) {
         if !self.workers.is_empty() {
             self.queue
@@ -129,7 +167,7 @@ impl WriteBack {
         }
     }
 
-    pub fn save(&self, path: &str, previous: Option<Instant>) {
+    pub fn save(&self, path: &str, previous: Option<Instant>, deferred: bool) {
         if self.workers.is_empty() {
             return;
         }
@@ -137,10 +175,12 @@ impl WriteBack {
             self.schedule(path);
             return;
         }
-        self.queue
-            .state
-            .lock()
-            .save_at(path, previous, Instant::now());
+        let mut state = self.queue.state.lock();
+        let now = Instant::now();
+        state.save_at(path, previous, now);
+        if deferred {
+            state.advance_save(path, now);
+        }
         self.queue.changed.notify_one();
     }
 
@@ -192,6 +232,20 @@ impl WriteBack {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stale_timer_does_not_expedite_reused_temp_and_rename_forgets_office() {
+        let mut state = State::default();
+        let now = Instant::now();
+        state.schedule("/tmp".into(), now);
+        state.save_at("/tmp", None, now);
+        assert_eq!(state.deadlines["/tmp"], now + DELAY);
+        for path in ["/dir", "/dir/.~lock.doc#"] {
+            state.office_changed("/dir/.~lock.doc#", true, now);
+            state.forget_office(path, now);
+            assert!(state.saves.office.is_empty());
+        }
+    }
 
     #[test]
     fn writer_saves_have_a_fixed_limit_and_close_advances_only_repeats() {
