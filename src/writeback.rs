@@ -108,7 +108,7 @@ impl State {
             if !self.stopping && *when > Instant::now() {
                 break;
             }
-            let (_, path) = self.timers.pop_first().unwrap();
+            let (when, path) = self.timers.pop_first().unwrap();
             if !self.stopping
                 && let (Some(idle), Some(limit)) = (self.delete_idle, self.delete_limits.get(&path))
                 && idle.min(*limit) > Instant::now()
@@ -127,7 +127,7 @@ impl State {
                 parent
             } else {
                 self.deadlines.remove(&path);
-                self.saves.pending.remove(&path);
+                self.saves.reserved(&path, when);
                 self.delete_limits.remove(&path);
                 self.running.insert(path.clone());
                 return Some(path);
@@ -139,6 +139,9 @@ impl State {
 
     fn finish(&mut self, path: &str) {
         self.running.remove(path);
+        if !self.deadlines.contains_key(path) {
+            self.saves.pending.remove(path);
+        }
         if let Some(waiters) = self.waiting.remove(path) {
             for waiter in waiters {
                 self.timers.insert((self.deadlines[&waiter], waiter));

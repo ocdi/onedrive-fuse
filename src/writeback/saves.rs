@@ -29,6 +29,18 @@ pub(super) struct Saves {
     pub(super) pending: BTreeMap<String, Pending>,
 }
 
+impl Saves {
+    // Keep a due save eligible while its worker waits for the inode. A
+    // cancelled or retargeted creation explicitly discards this hint.
+    pub(super) fn reserved(&mut self, path: &str, when: Instant) {
+        if let Some(save) = self.pending.get_mut(path) {
+            save.limit = when;
+            save.due = when;
+            save.adaptive = false;
+        }
+    }
+}
+
 fn document(lock: &str) -> Option<String> {
     let (dir, name) = lock.rsplit_once('/')?;
     let name = name.strip_prefix(".~lock.")?.strip_suffix('#')?;
@@ -92,11 +104,17 @@ impl State {
     }
 
     fn save_at(&mut self, path: &str, previous: Option<Instant>, now: Instant) {
+        // An existing lock timer already schedules the latest journal
+        // revision. Neither extend nor shorten the server's delay.
+        if self.locks.contains_key(path) && self.deadlines.contains_key(path) {
+            return;
+        }
         let office = self
             .saves
             .office
             .get_mut(path)
-            .filter(|o| o.closing.is_none());
+            .filter(|o| o.closing.is_none_or(|until| until > now));
+        let closing = office.as_ref().and_then(|o| o.closing);
         let last = office.and_then(|o| o.last_save.replace(now)).max(previous);
         let repeated = last.is_some_and(|last| now.saturating_duration_since(last) < LIMIT);
         let old = self.saves.pending.get(path).copied();
@@ -114,7 +132,7 @@ impl State {
         {
             when = when.min(*existing);
         }
-        self.schedule(path.into(), when);
+        self.schedule(path.into(), closing.map_or(when, |until| until.min(when)));
         self.saves.pending.insert(
             path.into(),
             Pending {
@@ -191,7 +209,7 @@ impl WriteBack {
                 .saves
                 .office
                 .get(path)
-                .is_none_or(|o| o.closing.is_some())
+                .is_none_or(|o| o.closing.is_some_and(|until| until <= Instant::now()))
             && state.advance_save(path, Instant::now())
         {
             self.queue.changed.notify_one();
@@ -232,6 +250,31 @@ impl WriteBack {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reservation_keeps_due_save_eligible_even_if_writer_commits_first() {
+        let mut state = State::default();
+        let now = Instant::now();
+        state.save_at("/doc", None, now - DELAY);
+        assert_eq!(state.take_due().as_deref(), Some("/doc"));
+        state.save_at("/doc", Some(now - DELAY), now);
+        assert!(state.deadlines["/doc"] <= now);
+        state.finish("/doc");
+        assert_eq!(state.take_due().as_deref(), Some("/doc"));
+        state.finish("/doc");
+        assert!(state.saves.pending.is_empty());
+    }
+
+    #[test]
+    fn repeated_save_does_not_extend_short_server_retry() {
+        let mut state = State::default();
+        let now = Instant::now();
+        let retry = Duration::from_secs(10);
+        state.locks.insert("/doc".into(), retry);
+        state.schedule("/doc".into(), now + retry);
+        state.save_at("/doc", Some(now), now + DELAY);
+        assert_eq!(state.deadlines["/doc"], now + retry);
+    }
 
     #[test]
     fn stale_timer_does_not_expedite_reused_temp_and_rename_forgets_office() {
@@ -285,8 +328,13 @@ mod tests {
         assert_eq!(state.deadlines[path], now + QUIET);
         state.office_changed(lock, false, now);
         assert_eq!(state.deadlines[path], now + DELAY);
+        state.save_at(path, None, now + Duration::from_millis(500));
+        assert_eq!(state.deadlines[path], now + DELAY);
         state.office_changed(lock, true, now + Duration::from_secs(1));
-        assert_eq!(state.deadlines[path], now + QUIET);
+        assert_eq!(
+            state.deadlines[path],
+            now + QUIET + Duration::from_millis(500)
+        );
         state.office_changed(lock, false, now);
         state.office_changed(lock, true, now + DELAY);
         state.save_at(path, None, now + DELAY);
