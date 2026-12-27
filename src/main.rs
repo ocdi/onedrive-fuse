@@ -414,6 +414,10 @@ fn main() -> Result<()> {
         }
         if let Some(tenant) = tenant {
             settings.tenant = tenant;
+        } else if !path.try_exists()?
+            && let Ok(tenant) = std::env::var("ONEDRIVE_TENANT")
+        {
+            settings.tenant = tenant;
         }
         if let Some(state) = cli.state {
             settings.state = Some(std::path::absolute(state)?);

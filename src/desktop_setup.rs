@@ -286,7 +286,13 @@ fn session(profile: Option<&str>, create: bool, override_state: Option<PathBuf>)
             cache.bind(&graph)?;
             unchanged()?;
             if settings.remember {
-                graph.remember_after_bind(&state, write)?;
+                graph.remember_after_bind(&state, write).with_context(|| {
+                    if !exists {
+                        "Could not save sign-in. Keep the cache. In Activity choose Set up profile for this account, unlock the keyring or clear Remember sign-in, and use the same drive and folder."
+                    } else {
+                        "Could not save sign-in. Unlock the keyring and configure this profile again."
+                    }
+                })?;
             }
             Box::new(graph)
         }

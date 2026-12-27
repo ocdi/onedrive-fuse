@@ -36,6 +36,7 @@ impl Default for Defaults {
     }
 }
 
+#[derive(Clone)]
 pub struct CacheControls {
     pub row: gtk::Box,
     mode: gtk::DropDown,
@@ -329,7 +330,10 @@ mod tests {
         let dir = tempdir()?;
         let prefs = Preferences::load(dir.path(), None)?;
         assert!(valid_id(DEFAULT_CLIENT_ID));
-        assert_eq!(prefs.defaults().client_id.as_deref(), Some(DEFAULT_CLIENT_ID));
+        assert_eq!(
+            prefs.defaults().client_id.as_deref(),
+            Some(DEFAULT_CLIENT_ID)
+        );
         assert!(!prefs.path.exists());
         Ok(())
     }

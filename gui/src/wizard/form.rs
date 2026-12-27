@@ -302,6 +302,20 @@ impl Form {
             "Login startup uses a systemd user service and requires a remembered sign-in.",
         ));
         if create {
+            let reset_cache = cache.clone();
+            let reset_pin = pin.clone();
+            let reset_mount = mount.clone();
+            let reset_trash = no_trash.clone();
+            let reset_remote = remote.clone();
+            customize.connect_toggled(move |choice| {
+                if !choice.is_active() {
+                    reset_remote.set_text("/");
+                    reset_pin.set_active(false);
+                    reset_mount.set_active(true);
+                    reset_trash.set_active(defaults.no_trash);
+                    reset_cache.load(defaults.cache_mib, defaults.cache_free_percent);
+                }
+            });
             login.set_sensitive(remember.is_active());
             let startup = login.clone();
             remember.connect_toggled(move |remember| {
@@ -698,6 +712,18 @@ mod tests {
         assert!(!form.fresh.is_sensitive());
         form.browser.set_active(false);
         assert!(form.fresh.is_sensitive());
+        assert_eq!(form.cache.values(), (384, None));
+        form.customize.set_active(true);
+        form.remote.set_text("/Photos");
+        form.cache.load(32, None);
+        form.mount.set_active(false);
+        form.pin.set_active(true);
+        form.no_trash.set_active(false);
+        form.customize.set_active(false);
+        let reset = form.options().unwrap();
+        assert_eq!(reset.folder, "/");
+        assert!(reset.mount && !reset.pin);
+        assert_eq!(reset.no_trash, Some(true));
         assert_eq!(form.cache.values(), (384, None));
         assert!(form.account(false).unwrap().mode == Mode::ReadOnly);
         assert_eq!(form.account(false).unwrap().shared_folders, Some(false));

@@ -105,6 +105,9 @@ use a device code, enable shared folders or choose extra steps after sign-in.
 Use **Back** during sign-in to retry without losing your choices. If consent
 is blocked, ask your administrator to approve the application. If the
 keyring is unavailable, unlock it or clear **Remember sign-in**.
+If saving sign-in fails after the cache is created, use **Set up profile**
+on that entry in Activity with the same drive and folder. This recovery
+path keeps the full setup steps so you can check the previous folder.
 
 For writable profiles, **Storage and startup** also offers
 [Skip Trash in GNOME Files](../docs/filesystem.md#skip-gnome-trash).

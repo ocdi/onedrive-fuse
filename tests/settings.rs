@@ -74,6 +74,7 @@ fn simple_setup_skips_registration_prompts_and_rejects_occupied_folders() -> Res
     let setup = |input: &[u8]| -> Result<std::process::Output> {
         let mut child = client(home)
             .args(["setup", "--tenant", "consumers"])
+            .env("ONEDRIVE_TENANT", "organizations")
             .env("ONEDRIVE_CLIENT_ID", "00001111-aaaa-2222-bbbb-3333cccc4444")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -116,6 +117,14 @@ fn percentage_cache_defaults_and_legacy_profile_overrides() -> Result<()> {
     let setup = |input: &[u8]| -> Result<toml::Value> {
         let mut p = client(home)
             .arg("setup")
+            .env(
+                "ONEDRIVE_TENANT",
+                if path.exists() {
+                    "organizations"
+                } else {
+                    "consumers"
+                },
+            )
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .spawn()?;
@@ -124,12 +133,14 @@ fn percentage_cache_defaults_and_legacy_profile_overrides() -> Result<()> {
         Ok(toml::from_str(&fs::read_to_string(&path)?)?)
     };
     let config = setup(b"~/Drive\n\nn\n")?;
+    assert_eq!(config["tenant"].as_str(), Some("consumers"));
     assert_eq!(
         config["client_id"].as_str(),
         Some("9643f2f6-6b3c-42c3-a52e-5e00d5bd2f96")
     );
     assert_eq!(config["cache_free_percent"].as_integer(), Some(10));
     let config = setup(b"y\n\n\n\n\n\nn\n17%\n-\n")?;
+    assert_eq!(config["tenant"].as_str(), Some("consumers"));
     assert_eq!(config["cache_free_percent"].as_integer(), Some(17));
     let config = setup(b"y\n\n\n\n\n\nn\n128\n-\n")?;
     assert_eq!(config["cache_mib"].as_integer(), Some(128));
