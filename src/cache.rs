@@ -617,10 +617,14 @@ impl Cache {
         ensure!(changed == 1, error(libc::EBUSY));
         tx.execute("DELETE FROM pending_deletes WHERE path=?", [path])?;
         self.clear_ranges(&tx, path)?;
+        if let Some(entry) = &old {
+            Self::record_superseded(&tx, &entry.blob)?;
+        }
         tx.commit()?;
+        drop(db);
         let (file, _) = tmp.keep()?;
         if let Some(old) = old {
-            let _ = fs::remove_file(self.blobs.join(old.blob));
+            self.cleanup_superseded(old.blob);
         }
         event!("write-back lock recreated locally");
         Ok(file)
@@ -643,8 +647,10 @@ impl Cache {
         tx.execute("INSERT INTO pending_deletes SELECT path,parent,0,id,etag,'queued' FROM files WHERE path=?",[path])?;
         tx.execute("DELETE FROM files WHERE path=?", [path])?;
         tx.execute("DELETE FROM delete_notices WHERE path=?", [path])?;
+        Self::record_superseded(&tx, &entry.blob)?;
         tx.commit()?;
-        let _ = fs::remove_file(self.blobs.join(entry.blob));
+        drop(db);
+        self.cleanup_superseded(entry.blob);
         event!("write-back lock delete queued");
         Ok(true)
     }
@@ -700,6 +706,21 @@ impl Cache {
         self.capacity.fail_working_copy.store(true, Relaxed);
     }
 
+    fn record_superseded(tx: &rusqlite::Transaction<'_>, blob: &str) -> Result<()> {
+        ensure!(crate::drive::valid_name(blob), "Invalid cache blob");
+        tx.execute("INSERT OR REPLACE INTO evicted_blobs VALUES(?)", [blob])?;
+        Ok(())
+    }
+
+    // Startup retries the recorded unlink if cleanup fails after commit.
+    fn cleanup_superseded(&self, blob: String) {
+        if fs::remove_file(self.blobs.join(&blob)).is_err()
+            || self.finish_evictions([blob]).is_err()
+        {
+            event!("superseded revision cleanup deferred");
+        }
+    }
+
     /// Keep the acknowledged blob intact until its replacement is durable.
     /// Switching the journal pointer preserves the remote ID, eTag and locks.
     pub(crate) fn enqueue(&self, path: &str, file: &File, working: Option<TempPath>) -> Result<()> {
@@ -716,24 +737,14 @@ impl Cache {
             let old = Self::get(&tx, path)?
                 .filter(Entry::queued)
                 .context("Missing previous save")?;
-            ensure!(crate::drive::valid_name(&old.blob), "Invalid cache blob");
+            Self::record_superseded(&tx, &old.blob)?;
             let changed =
                 tx.execute("UPDATE files SET blob=? WHERE path=?", params![name, path])?;
             ensure!(changed == 1, "Could not replace queued save");
-            tx.execute(
-                "INSERT OR REPLACE INTO evicted_blobs VALUES(?)",
-                [&old.blob],
-            )?;
             tx.commit()?;
             tmp.disable_cleanup(true);
             drop(db);
-            // Cleanup failures must never turn a committed save into a
-            // reported failure. Startup retries the recorded unlink.
-            if fs::remove_file(self.blobs.join(&old.blob)).is_err()
-                || self.finish_evictions([old.blob]).is_err()
-            {
-                event!("superseded revision cleanup deferred");
-            }
+            self.cleanup_superseded(old.blob);
         } else {
             let n = self.db.lock().execute(
                 "UPDATE files SET state='queued' WHERE path=? AND state='editing'",
@@ -1836,6 +1847,45 @@ impl Cache {
 mod tests {
     use super::*;
     use crate::drive::Local;
+
+    #[test]
+    fn lock_recreation_preserves_version_and_never_cancels_claimed_deletes() -> Result<()> {
+        for claimed in [false, true] {
+            let tmp = tempfile::tempdir()?;
+            let drive = Local(tmp.path().join("remote"));
+            fs::create_dir(&drive.0)?;
+            let path = "/.~lock.copy.xlsx#";
+            let remote = drive.0.join(&path[1..]);
+            fs::write(&remote, b"original")?;
+            let cache = Cache::open(&tmp.path().join("state"), 0)?;
+            cache.bind(&drive)?;
+            let item = &drive.list("/")?[&path[1..]];
+            let version = item.version.as_ref().unwrap();
+            cache.queue_delete(path, false, version)?;
+            let staged = cache.stage_for(&drive, path, None, true, true)?;
+            if claimed {
+                let job = cache.claim_delete(path)?.unwrap();
+                let err = cache.recreate_lock(path, staged).unwrap_err();
+                assert_eq!(
+                    err.downcast_ref::<io::Error>().unwrap().raw_os_error(),
+                    Some(libc::EBUSY)
+                );
+                assert_eq!(cache.pending_deletes()?[0].state, "deleting");
+                assert_eq!(&job.version, version);
+                assert!(cache.pending()?.is_empty());
+            } else {
+                let file = cache.recreate_lock(path, staged)?;
+                file.write_all_at(b"new", 0)?;
+                cache.enqueue(path, &file, None)?;
+                cache.release(path)?;
+                assert!(cache.pending_deletes()?.is_empty());
+                assert_eq!(cache.queued(path)?.unwrap().version.as_ref(), Some(version));
+                cache.upload(&drive, path)?;
+                assert_eq!(fs::read(remote)?, b"new");
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn restart_keeps_only_the_committed_revision_after_rollback() -> Result<()> {
