@@ -1216,7 +1216,7 @@ impl Mount {
         if self.uploads.is_some()
             && let Some(entry) = self.cache.queued(&n.path)?
         {
-            if self.drive.offline() {
+            if self.drive.offline() || self.uploads.as_ref().is_some_and(|u| u.reconnecting()) {
                 bail!(error(libc::ENETDOWN));
             }
             if entry.state == "locked" {

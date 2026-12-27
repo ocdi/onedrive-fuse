@@ -173,6 +173,105 @@ fn precommit_disconnect_requeues_but_denial_and_unknown_commit_do_not() -> Resul
 }
 
 #[test]
+fn interrupted_bodies_and_multipart_throttles_only_defer_before_commit() -> Result<()> {
+    fn truncated(mut stream: TcpStream) -> Result<()> {
+        stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 80\r\nConnection: close\r\n\r\n{")?;
+        Ok(())
+    }
+    fn throttle(mut stream: TcpStream, seconds: u32) -> Result<()> {
+        write!(
+            stream,
+            "HTTP/1.1 429 Busy\r\nRetry-After: {seconds}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )?;
+        Ok(())
+    }
+    for stage in [
+        "metadata",
+        "session",
+        "intermediate",
+        "chunk throttle",
+        "check throttle",
+        "guard throttle",
+        "final",
+        "exhausted",
+    ] {
+        let (server, graph, row) = upload_fixture()?;
+        let tmp = tempfile::tempdir()?;
+        let cache = Cache::open(&tmp.path().join("state"), 0)?;
+        cache.bind(&graph)?;
+        let mut file = cache.acquire(&graph, "/file", Some(&item(&row)?), true, true)?;
+        let total = CHUNK + 1;
+        file.write_all(&vec![42; total])?;
+        cache.enqueue("/file", &file, None)?;
+        cache.release("/file")?;
+        let err = run_upload(&cache, &graph, &server, || {
+            let get = || receive(&server, "GET /v1.0/drives/test/root:/file", Some("old"));
+            if stage == "metadata" {
+                return truncated(get()?);
+            }
+            destination(&server, &row)?;
+            if stage == "session" {
+                return truncated(receive(
+                    &server,
+                    "POST /v1.0/drives/test/items/abc/createUploadSession",
+                    Some("old"),
+                )?);
+            }
+            session(&server, "parts")?;
+            let mut uploaded = Vec::new();
+            let first = chunk(&server, "parts", &mut uploaded, total)?;
+            match stage {
+                "intermediate" => return truncated(first),
+                "chunk throttle" => return throttle(first, 120),
+                "exhausted" => {
+                    drop(first);
+                    for _ in 0..3 {
+                        reply(
+                            receive(&server, "GET /v1.0/parts", None)?,
+                            200,
+                            r#"{"nextExpectedRanges":["0-"]}"#,
+                        )?;
+                        drop(chunk(&server, "parts", &mut Vec::new(), total)?);
+                    }
+                    return Ok(());
+                }
+                _ => {}
+            }
+            reply(
+                first,
+                202,
+                &json!({"nextExpectedRanges":[format!("{CHUNK}-")]}).to_string(),
+            )?;
+            if stage == "check throttle" {
+                return throttle(get()?, 120);
+            }
+            destination(&server, &row)?;
+            let last = chunk(&server, "parts", &mut uploaded, total)?;
+            if stage == "guard throttle" {
+                throttle(last, 0)?;
+                return throttle(get()?, 120);
+            }
+            truncated(last)
+        })?
+        .unwrap_err();
+        let deferred = err.downcast_ref::<crate::drive::UploadDeferred>();
+        assert_eq!(deferred.is_some(), stage != "final", "{stage}: {err:#}");
+        if stage.ends_with("throttle") {
+            assert_eq!(deferred.unwrap().0, Duration::from_secs(120));
+        }
+        assert_eq!(
+            cache.pending()?[0].state,
+            if stage == "final" {
+                "pending"
+            } else {
+                "queued"
+            }
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn lost_chunk_response_resumes_at_confirmed_offset_without_duplicate_bytes() -> Result<()> {
     let (server, graph, row) = upload_fixture()?;
     let tmp = tempfile::tempdir()?;

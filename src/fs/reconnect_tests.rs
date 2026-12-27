@@ -101,6 +101,14 @@ fn reconnect_uploads_latest_save_and_preserves_competing_edit() -> Result<()> {
         ));
         mount.finish(&pinned, reader, true)?;
         save(b"latest bytes")?;
+        assert_eq!(
+            mount
+                .mutation_item(&node, true)
+                .unwrap_err()
+                .downcast_ref::<io::Error>()
+                .and_then(io::Error::raw_os_error),
+            Some(libc::ENETDOWN)
+        );
         assert_eq!(attempts.load(Ordering::Relaxed), 1);
         assert_eq!(fs::read(root.join("file"))?, b"original");
         if conflict {

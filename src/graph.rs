@@ -874,6 +874,8 @@ fn send_checked(
         "delta"
             | "reconnect"
             | "check_upload"
+            | "check_commit"
+            | "upload_chunk"
             | CHECK_NEW_UPLOAD
             | "create_upload_session"
             | "upload_status"
@@ -888,6 +890,8 @@ fn send_checked(
         || (matches!(
             operation,
             "check_upload"
+                | "check_commit"
+                | "upload_chunk"
                 | CHECK_NEW_UPLOAD
                 | "create_upload_session"
                 | "reconnect"
@@ -1117,7 +1121,9 @@ impl Graph {
             binding.verify(self)?;
         }
         if let Some(version) = version
-            && let Err(e) = self.checked_file(path, version)
+            && let Err(e) = self
+                .verify_path_for("check_commit", path, version)
+                .and_then(|item| check(Some(&item), Some(version)))
         {
             // Only absence at the expected path is a conflict. A missing
             // upload session or shortcut has its own recovery semantics.
@@ -1134,9 +1140,13 @@ impl Graph {
 
     fn get(&self, operation: &'static str, url: &str) -> Result<Value> {
         let mut request = self.request(Method::GET, url)?;
-        if matches!(operation, "check_upload" | CHECK_NEW_UPLOAD) {
+        if matches!(
+            operation,
+            "check_upload" | "check_commit" | CHECK_NEW_UPLOAD
+        ) {
             // Metadata must not inherit the large upload body timeout.
             request = request.timeout(Duration::from_secs(10));
+            return upload_json(self.send(operation, request)?);
         }
         Ok(self
             .send(operation, request)?
@@ -1145,7 +1155,16 @@ impl Graph {
     }
 
     fn verify_path(&self, path: &str, version: &Version) -> Result<Item> {
-        let row = self.get("check_path", &endpoint(&self.root, path, ""))?;
+        self.verify_path_for("check_path", path, version)
+    }
+
+    fn verify_path_for(
+        &self,
+        operation: &'static str,
+        path: &str,
+        version: &Version,
+    ) -> Result<Item> {
+        let row = self.get(operation, &endpoint(&self.root, path, ""))?;
         if self.shared_writes {
             shared::check_member(&row, &self.drive_id, split(path).1)?;
         }
@@ -1177,12 +1196,9 @@ impl Graph {
     }
 
     fn resume_offset(&self, url: &str, size: u64) -> Result<u64> {
-        let data = self
-            .transfer("upload_status", Method::GET, url, |r| {
-                r.timeout(Duration::from_secs(15))
-            })?
-            .json()
-            .map_err(reqwest::Error::without_url)?;
+        let data = upload_json(self.transfer("upload_status", Method::GET, url, |r| {
+            r.timeout(Duration::from_secs(15))
+        })?)?;
         resume_offset(&data, size)
     }
 }
@@ -1350,6 +1366,13 @@ impl Graph {
     }
 }
 
+// Separate interrupted body reads (including reqwest decode errors) from
+// malformed JSON. Only the caller knows whether a commit was possible.
+fn upload_json(response: Response) -> Result<Value> {
+    let bytes = response.bytes().map_err(reqwest::Error::without_url)?;
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
 // Only use at stages before a committing PUT. An interrupted response
 // after the final chunk must not make a second upload eligible.
 fn before_upload_commit(err: anyhow::Error) -> anyhow::Error {
@@ -1358,9 +1381,9 @@ fn before_upload_commit(err: anyhow::Error) -> anyhow::Error {
         return err.context(crate::drive::UploadDeferred(delay));
     }
     if err.downcast_ref::<Issue>() == Some(&Issue::Temporary)
-        || err
-            .downcast_ref::<reqwest::Error>()
-            .is_some_and(|e| e.is_connect() || e.is_timeout() || e.is_request() || e.is_body())
+        || err.downcast_ref::<reqwest::Error>().is_some_and(|e| {
+            e.is_connect() || e.is_timeout() || e.is_request() || e.is_body() || e.is_decode()
+        })
     {
         return err.context(crate::drive::UploadDeferred(Duration::ZERO));
     }
@@ -1885,7 +1908,10 @@ impl Drive for Graph {
                 .header("Content-Type", "application/octet-stream")
                 .body(Vec::new());
             let row = self
-                .send_checked("upload_empty", put, || self.check_commit(path, version))?
+                .send_checked("upload_empty", put, || {
+                    self.check_commit(path, version)
+                        .map_err(before_upload_commit)
+                })?
                 .json()
                 .map_err(reqwest::Error::without_url)?;
             let saved = self.upload_result(&row, name, version)?;
@@ -1954,9 +1980,8 @@ impl Drive for Graph {
                         .timeout(Duration::from_secs(15))
                         .json(&upload_body(behavior, meta.modified()?)),
                 )
-                .map_err(before_upload_commit)?
-                .json()
-                .map_err(reqwest::Error::without_url)?;
+                .and_then(upload_json)
+                .map_err(before_upload_commit)?;
             let url = text(&session, "uploadUrl")?.to_owned();
             if let Some(store) = sessions {
                 let expiry =
@@ -2001,7 +2026,10 @@ impl Drive for Graph {
                 Ok(response) => response,
                 // A failed lookup did not send a PUT. Do not probe or retry
                 // the upload session as if its response had been lost.
-                Err(e) if e.is::<CommitCheckFailed>() => return Err(e),
+                Err(e) if e.is::<CommitCheckFailed>() => return Err(before_upload_commit(e)),
+                Err(e) if end < size && e.is::<crate::drive::RetryAfter>() => {
+                    return Err(before_upload_commit(e));
+                }
                 Err(e)
                     if failures < 3
                         && (e.is::<reqwest::Error>()
@@ -2029,20 +2057,18 @@ impl Drive for Graph {
                     activity::RETRIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     continue;
                 }
+                Err(e) if end < size => return Err(before_upload_commit(e)),
                 Err(e) => return Err(e),
             };
             let status = response.status();
             progress.advance(end - offset);
-            let data: Value = response
-                .json()
-                .map_err(reqwest::Error::without_url)
-                .map_err(|e| {
-                    if end < size {
-                        before_upload_commit(e.into())
-                    } else {
-                        e.into()
-                    }
-                })?;
+            let data = upload_json(response).map_err(|e| {
+                if end < size {
+                    before_upload_commit(e)
+                } else {
+                    e
+                }
+            })?;
             if end == size && matches!(status, StatusCode::OK | StatusCode::CREATED) {
                 if let Some(store) = sessions
                     && store.update(&key, None).is_err()
