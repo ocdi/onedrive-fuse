@@ -229,13 +229,19 @@ void exchange(QObject *owner, const Mount &mount, bool action, const QJsonArray 
 }
 
 void status(QObject *owner, const Mount &mount, const QString &dir, const Status &previous,
-            std::function<void(Status)> done, bool targets)
+            std::function<void(Status)> done, const QStringList &targets)
 {
     const auto path = mount.relative(dir);
     const Status old = previous.mount == mount ? previous : Status{};
     QJsonArray request{path, old.revision, true};
-    if (targets)
-        request.append(true);
+    if (!targets.isEmpty()) {
+        QJsonArray names;
+        for (const auto &target : targets)
+            names.append(target.section('/', -1));
+        request.append(names);
+        if (QJsonDocument(request).toJson(QJsonDocument::Compact).size() > 32768)
+            request.removeLast(); // Still show a read-only status list.
+    }
     exchange(owner, mount, false, request, [=](const QByteArray &data) {
         const auto reply = QJsonDocument::fromJson(data).array();
         if (reply.size() == 2 && reply[1].isNull() && old.mount && reply[0] == old.revision)

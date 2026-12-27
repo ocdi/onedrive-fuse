@@ -79,6 +79,12 @@ fn checked_actions_bind_to_the_selected_item_not_the_whole_drive() -> Result<()>
     };
     mount.cache.store_directory("/", &listing)?;
     assert_eq!(run(super::Action::Pin)?.done, 1);
+    assert!(
+        mount
+            .cache
+            .remove_selected_pin("/item", "stale", false, false)
+            .is_err()
+    );
     mount.cache.store_directory("/other", &Default::default())?;
     assert_eq!(run(super::Action::Unpin)?.done, 1);
     // A stale cached file may have become a folder before the fresh pin lookup.
@@ -86,7 +92,8 @@ fn checked_actions_bind_to_the_selected_item_not_the_whole_drive() -> Result<()>
     fs::create_dir(root.join("item"))?;
     fs::write(root.join("item/child"), "second")?;
     assert_eq!(run(super::Action::Pin)?.skipped, 1);
-    mount.cache.store_directory("/", &Local(root).list("/")?)?;
+    let replacement = Local(root.clone()).list("/")?;
+    mount.cache.store_directory("/", &replacement)?;
     for action in [
         super::Action::Free,
         super::Action::Pin,
@@ -94,6 +101,20 @@ fn checked_actions_bind_to_the_selected_item_not_the_whole_drive() -> Result<()>
     ] {
         assert!(run(action).is_err());
     }
+    let folder = replacement["item"].version.as_ref().unwrap().id.clone();
+    fs::rename(root.join("item"), root.join("previous"))?;
+    fs::create_dir(root.join("item"))?;
+    fs::write(root.join("item/child"), "third")?;
+    assert!(
+        actions
+            .run(
+                super::Action::Free,
+                vec!["/item".into()],
+                Some(vec![(folder, true)]),
+                &AtomicBool::new(false)
+            )
+            .is_err()
+    );
     Ok(())
 }
 

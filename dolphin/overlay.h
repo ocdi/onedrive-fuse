@@ -17,6 +17,7 @@ class Overlay : public KOverlayIconPlugin {
         QSet<QString> boundaries;
         Status snapshot;
         bool busy = false;
+        int idleSeconds = 0;
 
         QString state(const QString &name) const
         {
@@ -135,7 +136,12 @@ public:
             if (!changed.isEmpty())
                 return;
             for (const auto &dir : std::as_const(recent)) {
-                if (!directories[dir].busy && !pending.contains(dir))
+                auto &entry = directories[dir];
+                // KIO doesn't notify us when a tab closes. Back off for
+                // inactive directories while keeping idle views up to date.
+                if (++entry.idleSeconds > 30 && entry.idleSeconds % 30 != 0)
+                    continue;
+                if (!entry.busy && !pending.contains(dir))
                     pending.enqueue(dir);
             }
             schedule();
@@ -181,6 +187,7 @@ public:
             recent.append(dir);
         }
         auto &entry = directories[dir];
+        entry.idleSeconds = 0;
         if (entry.names.size() >= 50000 && !entry.names.contains(name))
             return {};
         entry.names.insert(name);

@@ -271,20 +271,8 @@ static void mounted()
         }
         return false;
     });
-    for (auto *action : bulkMenu->actions()) {
-        if (action->text() == "Always keep on this device")
-            action->trigger();
-    }
-    until([] {
-        for (auto *window : QApplication::topLevelWidgets()) {
-            if (auto *box = qobject_cast<QMessageBox *>(window); box && box->isVisible()) {
-                CHECK(box->text().contains("Select fewer items"));
-                box->close();
-                return true;
-            }
-        }
-        return false;
-    });
+    CHECK(bulkMenu->actions().last()->text().startsWith("Select fewer items"));
+    CHECK(!bulkMenu->actions().last()->isEnabled());
     const auto run = [&](const QString &state, const QString &title, const QString &success) {
         until([&] { return overlay->getOverlays(url) == icons(state); });
         const auto actions = plugin.plugin->actions(props, &parent);

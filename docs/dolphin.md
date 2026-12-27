@@ -61,7 +61,8 @@ items, **Show status** lists each name and its status.
 The mount computes availability from its [local snapshots](adr/0003-folder-availability.md).
 Overlay requests never read file contents or call Graph. Dolphin's own
 previews can still open files. The plugin batches names by directory and
-checks revisions about once a second for up to 48 recent directories,
+checks revisions about once a second for up to 48 recent directories
+(every 30 seconds after 30 seconds of inactivity),
 tracking up to 50,000 names per directory. For a larger search, reopen
 the folder or press **F5**. Missing status leaves the icon unmarked.
 

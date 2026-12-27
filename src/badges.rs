@@ -60,7 +60,7 @@ impl Drop for Download<'_> {
 enum Request {
     Status(String, Option<i64>),
     WithMenu(String, Option<i64>, bool),
-    WithTargets(String, Option<i64>, bool, bool),
+    WithTargets(String, Option<i64>, bool, Vec<String>),
 }
 
 // Summaries need no timestamps. Avoid parsing RFC 3339 for every descendant.
@@ -347,8 +347,8 @@ impl Source {
     // status by basename or null if unchanged]. One connection per request.
     fn reply(&self, db: &mut Connection, data: &[u8]) -> Result<Vec<u8>> {
         let (path, previous, menu, targets) = match serde_json::from_slice(data)? {
-            Request::Status(path, rev) => (path, rev, false, false),
-            Request::WithMenu(path, rev, menu) => (path, rev, menu, false),
+            Request::Status(path, rev) => (path, rev, false, Vec::new()),
+            Request::WithMenu(path, rev, menu) => (path, rev, menu, Vec::new()),
             Request::WithTargets(path, rev, menu, targets) => (path, rev, menu, targets),
         };
         let dir = scope::absolute(&self.root, &path)?;
@@ -401,16 +401,21 @@ impl Source {
         });
         // Only a context menu needs item identities. Keep the frequent
         // overlay requests and older clients on their original wire format.
-        if targets {
-            let entries = tx
-                .prepare_cached("SELECT name,id,folder FROM members WHERE parent=?")?
-                .query_map([&dir], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        (row.get::<_, String>(1)?, row.get::<_, bool>(2)?),
-                    ))
-                })?
-                .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
+        if !targets.is_empty() {
+            anyhow::ensure!(targets.len() <= 256, "Invalid selection");
+            let mut query =
+                tx.prepare_cached("SELECT id,folder FROM members WHERE parent=? AND name=?")?;
+            let mut entries = BTreeMap::new();
+            for name in targets {
+                if let Some(item) = query
+                    .query_row(params![dir, name], |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
+                    })
+                    .optional()?
+                {
+                    entries.insert(name, item);
+                }
+            }
             hints["targets"] = serde_json::to_value(entries)?;
         }
         Ok(serde_json::to_vec(&(version, statuses, hints))?)

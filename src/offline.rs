@@ -25,6 +25,27 @@ impl Cache {
         Ok(())
     }
 
+    pub(crate) fn remove_selected_pin(
+        &self,
+        path: &str,
+        id: &str,
+        folder: bool,
+        offline: bool,
+    ) -> Result<()> {
+        let (parent, name) = crate::drive::split(path);
+        // Test identity and delete in one statement, even if the listing
+        // changed while waiting for the namespace lock.
+        let count = self.db.lock().execute(
+            "DELETE FROM pins WHERE path=? AND EXISTS (
+                SELECT 1 FROM members m JOIN directories d ON d.path=m.parent
+                WHERE m.parent=? AND m.name=? AND m.id=? AND m.folder=?
+                AND (d.checked>=0 OR (d.checked=-1 AND ?)))",
+            rusqlite::params![path, parent, name, id, folder, offline],
+        )?;
+        ensure!(count == 1, "Pin or selection changed");
+        Ok(())
+    }
+
     pub fn pin(&self, drive: &dyn Drive, path: &str) -> Result<()> {
         let count = self.pin_with_progress(drive, path, |i, count, size| {
             eprintln!("Pinning file {i}/{count} ({size} bytes)");

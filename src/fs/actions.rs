@@ -208,7 +208,13 @@ impl Actions {
             } else if matches!(action, Action::Unpin) {
                 // Serialize removal with the final check of a staged refresh.
                 let _names = self.namespace.write();
-                self.cache.remove_pin(&path).is_ok()
+                match expected.get(&path) {
+                    Some((id, folder)) => self
+                        .cache
+                        .remove_selected_pin(&path, id, *folder, self.drive.offline())
+                        .is_ok(),
+                    None => self.cache.remove_pin(&path).is_ok(),
+                }
             } else {
                 match self.pin_checked(&path, None, stop, expected.get(&path)) {
                     Ok(pin::Outcome::Complete) => true,
@@ -433,7 +439,27 @@ impl Actions {
     ) -> Result<Report> {
         let mut report = Report::default();
         let mut groups = BTreeMap::<String, Vec<String>>::new();
-        for path in self.cache.space_candidates(paths)? {
+        let candidates = self.cache.space_candidates(paths)?;
+        // Verify the roots after taking the candidate snapshot. A replacement
+        // folder can have clean descendants at exactly the same paths.
+        let mut parents = BTreeMap::new();
+        for (path, (id, folder)) in expected {
+            if !folder {
+                continue;
+            }
+            ensure!(!stop.load(Ordering::Acquire), "Stopping");
+            let (parent, name) = split(path);
+            if !parents.contains_key(parent) {
+                parents.insert(parent, self.drive.list(self.cache.relative(parent)?)?);
+            }
+            ensure!(
+                parents[parent].get(name).is_some_and(
+                    |item| item.folder && item.version.as_ref().is_some_and(|v| v.id == *id)
+                ),
+                "Selection changed"
+            );
+        }
+        for path in candidates {
             if !expected.is_empty()
                 && !expected.contains_key(&path)
                 && !expected.iter().any(|(root, (_, folder))| {

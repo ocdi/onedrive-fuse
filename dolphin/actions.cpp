@@ -136,7 +136,7 @@ void activate(const Selection &selection, const QString &action, const QJsonArra
             return review(selection.mount.device, paths);
         exchange(qApp, selection.mount, true, request,
                  [action](const auto &reply) { report(action, reply); });
-    }, true);
+    }, selection.paths);
 }
 
 void populate(QMenu *menu, const Selection &selection, const Status &current)
@@ -158,6 +158,8 @@ void populate(QMenu *menu, const Selection &selection, const Status &current)
     const auto available = commands(selection, current);
     if (!available.isEmpty())
         menu->addSeparator();
+    if (!available.isEmpty() && !current.hints.contains("targets"))
+        menu->addAction("Select fewer items to manage availability")->setEnabled(false);
     const auto add = [&](const QString &action, const QString &title) {
         const auto paths = available.value(action);
         const auto targets = action == "review" ? QJsonArray{} : targetsFor(selection, current, paths);
@@ -207,7 +209,7 @@ public:
         menu->addAction("Checking OneDrive status…")->setEnabled(false);
         status(menu, selection.mount, selection.directory, {}, [menu, selection](const Status &current) {
             populate(menu, selection, current);
-        }, true);
+        }, selection.paths);
         return {menu->menuAction()};
     }
 };
