@@ -266,15 +266,25 @@ pub(crate) struct Source {
 // A pending checked pin belongs to its original item, even when another
 // file or folder has taken the same path. Share one snapshot across badges
 // and the menu so they agree on which pins apply.
-fn pin_membership(db: &Connection) -> Result<BTreeMap<String, bool>> {
-    let mut query = db.prepare_cached(
-        "SELECT p.path, p.complete<>2 OR EXISTS (
-            SELECT 1 FROM pin_targets t JOIN members m ON m.id=t.id AND m.folder=t.folder
-            WHERE t.path=p.path AND rtrim(m.parent,'/')||'/'||m.name=p.path
-        ) FROM pins p",
-    )?;
+struct PinCoverage {
+    pending: bool,
+    applies: bool,
+    replaced: bool,
+}
+
+fn pin_membership(db: &Connection) -> Result<BTreeMap<String, PinCoverage>> {
+    let mut query = db.prepare_cached("SELECT path,pending,applies,replaced FROM pin_coverage")?;
     Ok(query
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .query_map([], |r| {
+            Ok((
+                r.get(0)?,
+                PinCoverage {
+                    pending: r.get(1)?,
+                    applies: r.get(2)?,
+                    replaced: r.get(3)?,
+                },
+            ))
+        })?
         .collect::<rusqlite::Result<_>>()?)
 }
 
@@ -303,7 +313,7 @@ impl Source {
         db: &Connection,
         dir: &str,
         shared: &mut Vec<String>,
-        pins: &BTreeMap<String, bool>,
+        pins: &BTreeMap<String, PinCoverage>,
     ) -> Result<Badges> {
         let local = db
             .prepare_cached("SELECT path FROM local_dirs")?
@@ -320,7 +330,7 @@ impl Source {
         {
             let inherited = Path::new(dir)
                 .ancestors()
-                .any(|p| pins.get(p.to_str().unwrap()) == Some(&true));
+                .any(|p| pins.get(p.to_str().unwrap()).is_some_and(|pin| pin.applies));
             for (name, item) in listing {
                 let path = format!("{}/{name}", dir.trim_end_matches('/'));
                 if item.shared && !local.contains(&path) {
@@ -329,7 +339,7 @@ impl Source {
                 if result.contains_key(&name) || local.contains(&path) {
                     continue;
                 }
-                let pinned = inherited || pins.get(&path) == Some(&true);
+                let pinned = inherited || pins.get(&path).is_some_and(|pin| pin.applies);
                 let status = if active.contains(&path) {
                     "downloading"
                 } else if item.folder {
@@ -394,18 +404,28 @@ impl Source {
             |r| r.get(0),
         )?;
         let mut inherited = false;
+        let mut protected = false;
         let mut pins = Vec::new();
         let mut blocked = Vec::new();
-        for (pin, applies) in membership {
+        let mut retry = Vec::new();
+        let mut replacements = Vec::new();
+        for (pin, coverage) in membership {
             let (parent, name) = split(&pin);
-            if !applies {
-                if parent == dir {
-                    blocked.push(name.to_owned());
-                }
-            } else if Path::new(&dir).starts_with(&pin) {
-                inherited = true;
+            if Path::new(&dir).starts_with(&pin) {
+                inherited |= coverage.applies;
+                protected |= !coverage.replaced;
             } else if parent == dir {
-                pins.push(name.to_owned());
+                if coverage.applies {
+                    pins.push(name.to_owned());
+                    if coverage.pending {
+                        retry.push(name.to_owned());
+                    }
+                } else {
+                    blocked.push(name.to_owned());
+                    if coverage.replaced {
+                        replacements.push(name.to_owned());
+                    }
+                }
             }
         }
         let mut hints = serde_json::json!({
@@ -414,6 +434,7 @@ impl Source {
             "sharing": self.sharing,
             "recycle_bin": self.recycle_bin,
             "pins": pins, "blocked_pins": blocked, "inherited": inherited, "shared": shared,
+            "retry_pins": retry, "replacements": replacements, "protected_by_pin": protected,
             "shortcuts": self.shortcuts.as_ref().map(|s| s.hints(&path)),
         });
         // Only a context menu needs item identities. Keep the frequent
@@ -483,6 +504,8 @@ mod tests {
             assert_eq!(reply[1]["item"], "cached");
             assert_eq!(reply[2]["pins"], json!([]));
             assert_eq!(reply[2]["blocked_pins"], json!(["item"]));
+            assert_eq!(reply[2]["replacements"], json!(["item"]));
+            assert_eq!(reply[2]["retry_pins"], json!([]));
             db.execute(
                 "UPDATE pin_targets SET id=?",
                 [&items["item"].version.as_ref().unwrap().id],
@@ -491,9 +514,41 @@ mod tests {
             assert_eq!(reply[1]["item"], "pinned");
             assert_eq!(reply[2]["pins"], json!(["item"]));
             assert_eq!(reply[2]["blocked_pins"], json!([]));
+            assert_eq!(reply[2]["retry_pins"], json!(["item"]));
         }
         cache.unpin("/item")?;
         assert!(pin_membership(&cache.db.lock())?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn replacement_badge_and_ancestor_protection_are_independent() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let local = Local(tmp.path().join("remote"));
+        fs::create_dir_all(local.0.join("tree"))?;
+        fs::write(local.0.join("tree/item"), "replacement")?;
+        let cache = Cache::open(&tmp.path().join("state"), 10000)?;
+        cache.bind(&local)?;
+        cache.store_directory("/", &local.list("/")?)?;
+        let items = local.list("/tree")?;
+        cache.store_directory("/tree", &items)?;
+        cache.acquire(&local, "/tree/item", Some(&items["item"]), false, false)?;
+        cache.release("/tree/item")?;
+        let source = Source::new(&cache, false, true);
+        let mut db = cache.db.lock();
+        db.execute_batch(
+            "INSERT INTO pins VALUES('/tree',2);
+            INSERT INTO pin_targets VALUES('/tree','original',1);",
+        )?;
+        for (checked, protected) in [(-2, true), (-1, true), (1, false)] {
+            db.execute("UPDATE directories SET checked=? WHERE path='/'", [checked])?;
+            let reply: Value = serde_json::from_slice(
+                &source.reply(&mut db, br#"["/tree",null,true,["item"]]"#)?,
+            )?;
+            assert_eq!(reply[1]["item"], "cached");
+            assert_eq!(reply[2]["inherited"], false);
+            assert_eq!(reply[2]["protected_by_pin"], protected);
+        }
         Ok(())
     }
 

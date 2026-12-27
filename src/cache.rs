@@ -303,14 +303,42 @@ impl Cache {
             CREATE TABLE IF NOT EXISTS evicted_blobs(blob TEXT PRIMARY KEY);
             CREATE VIEW IF NOT EXISTS disposable_ranges AS SELECT * FROM ranges r
                 WHERE NOT EXISTS(SELECT 1 FROM pending_moves m WHERE m.path=r.path);
-            CREATE VIEW IF NOT EXISTS disposable_files AS SELECT * FROM files f
-                WHERE state='clean' AND pinned=0 AND NOT EXISTS(
-                    SELECT 1 FROM pins p WHERE p.path='/' OR f.path=p.path OR instr(f.path,p.path||'/')=1
-                ) AND NOT EXISTS(SELECT 1 FROM pending_moves m WHERE m.path=f.path);
             UPDATE files SET pinned=0 WHERE pinned=1;
             UPDATE files SET state='interrupted' WHERE state='editing';
         ",
         )?;
+        // Upgrade the old path-only eviction view atomically. Never release
+        // a copy from the original tree on the strength of a new root alone:
+        // the cached file ID must also belong to a current child listing.
+        // Unary + removes SQLite's column affinity so comparisons against
+        // the concatenated path can use the member_path expression index.
+        if !db
+            .prepare("SELECT 1 FROM sqlite_master WHERE type='view' AND name='pin_coverage'")?
+            .exists([])?
+        {
+            db.execute_batch(
+                "BEGIN IMMEDIATE;
+                 CREATE INDEX IF NOT EXISTS member_path ON members(rtrim(parent,'/')||'/'||name);
+                 CREATE VIEW pin_coverage AS
+                    SELECT p.path, p.complete=2 AS pending,
+                        p.complete<>2 OR coalesce(m.id=t.id AND m.folder=t.folder,0) AS applies,
+                        p.complete=2 AND coalesce(d.checked>=0 AND m.id<>'' AND m.id<>t.id,0) AS replaced
+                    FROM pins p LEFT JOIN pin_targets t ON p.path=t.path
+                    LEFT JOIN members m ON rtrim(m.parent,'/')||'/'||m.name=+t.path
+                    LEFT JOIN directories d ON d.path=m.parent;
+                 DROP VIEW IF EXISTS disposable_files;
+                 CREATE VIEW disposable_files AS SELECT * FROM files f
+                    WHERE state='clean' AND pinned=0 AND NOT EXISTS(
+                        SELECT 1 FROM pin_coverage p
+                        WHERE (p.path='/' OR f.path=p.path OR instr(f.path,p.path||'/')=1)
+                        AND (NOT p.replaced OR NOT EXISTS(
+                            SELECT 1 FROM members m JOIN directories d ON d.path=m.parent
+                            WHERE m.parent=f.parent AND m.id=f.id AND m.folder=0 AND d.checked>=0
+                              AND rtrim(m.parent,'/')||'/'||m.name=+f.path))
+                    ) AND NOT EXISTS(SELECT 1 FROM pending_moves m WHERE m.path=f.path);
+                 COMMIT;",
+            )?;
+        }
         // Older ranges only recorded the extent length. A live Free up space
         // request also checks the original file length against OneDrive.
         if !db.column_exists(None, "ranges", "total")? {
