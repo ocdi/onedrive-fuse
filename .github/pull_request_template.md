@@ -2,19 +2,9 @@
 
 ## Summary
 
-<!-- What changed and why? Use “Closes #…” for completed issues or “Part of #…” for partial work. -->
-
-## Review
-
-<!-- Before opening the PR, follow AGENTS.md. Record both independent subagent reviews, even if neither found issues. -->
-
-- Reviewed commits (base...head):
-- Reviewer 1 — correctness, data integrity, recovery and privacy:
-- Reviewer 2 — regressions, responsiveness, user experience and tests:
-- Findings and resolutions:
-  <!-- One line per finding: fixed (how), or left open (why). If none, say so. -->
+<!-- One or two sentences: what changed and why? Use “Closes #…” or “Part of #…” if applicable. -->
+<!-- Mention unresolved risks or migration steps only if relevant. Omit review history. -->
 
 ## Tests
 
-- Ran and results:
-- Skipped and why:
+<!-- One line: final results and any important gaps. -->

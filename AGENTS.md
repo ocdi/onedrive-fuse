@@ -40,9 +40,12 @@ Run these steps without waiting for a reminder, including for draft PRs.
    they remain open, and run the relevant tests. If fixes materially change
    the diff, repeat both reviews on the updated commits. If two independent
    reviews cannot be completed, stop before opening the PR and tell the user.
-4. Use the [PR template](.github/pull_request_template.md). In **Review**,
-   identify each reviewer and the commits reviewed. List each finding and
-   its resolution. In **Tests**, report what ran, the results and any gaps.
+4. Use the [PR template](.github/pull_request_template.md). Aim for under
+   100 words. Summarize the change and why it matters in one or two sentences.
+   Give the final test results and any important gaps in one line. Mention
+   unresolved risks or required migration steps when applicable.
+   Keep reviewer names, commit IDs, resolved findings and earlier test runs
+   out of the PR description.
 
 Use disposable fixtures for checks. Keep real account data, file paths,
 sharing links and credentials out of review prompts, logs and PRs. Do not

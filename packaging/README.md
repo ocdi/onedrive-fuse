@@ -17,11 +17,15 @@ The [Nautilus extension](../docs/nautilus.md) is included under
 **Actions → Build Linux packages → Run workflow** produces direct `.deb`
 downloads and two bundles: `packages-x86_64` and `packages-aarch64`.
 Each bundle contains a Debian package, RPM, Arch package, tar archive and
-`SHA256SUMS-<architecture>`. Pushes to `main` and pull requests also build
+`SHA256SUMS-<architecture>`. Pushes to `main` and tags matching `v*` also build
 the bundles. Untagged builds use a `-dev.<run>.<attempt>` suffix.
 
-Both native Ubuntu 24.04 runners run the locked client and GUI test suites,
-unpack and compare all four formats, and install the `.deb` on the runner.
+For branch protection, require **PR tests** from the **Test Linux** workflow.
+Pull requests and merge queues run the client, GUI, Nautilus extension and
+updater tests on x86_64 and aarch64 without building packages.
+
+Package builds run the same tests first. Both native Ubuntu 24.04 runners
+unpack and compare all four formats and install the `.deb` on the runner.
 The normal tests use temporary profiles and sockets. Tests requiring a
 kernel mount, keyring daemon or live Microsoft account are excluded.
 
