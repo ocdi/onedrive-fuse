@@ -35,6 +35,39 @@ fn office_lock(path: &str) -> bool {
         .and_then(|s| s.strip_suffix('#'))
         .is_some_and(|s| !s.is_empty())
 }
+
+#[test]
+fn recreated_office_lock_respects_retry_after() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let drive = Local(tmp.path().join("remote"));
+    std::fs::create_dir(&drive.0)?;
+    let path = "/.~lock.copy.xlsx#";
+    std::fs::write(drive.0.join(&path[1..]), b"original")?;
+    let mount = Mount::new(
+        Box::new(drive),
+        Cache::open(&tmp.path().join("state"), 0)?,
+        true,
+        Duration::from_secs(60),
+    )?
+    .with_write_back()?;
+    let uploads = mount.uploads.as_ref().unwrap();
+    let node = mount.index.lock().register(path.into());
+    let writer = mount.begin(&node, OpenFlags(libc::O_WRONLY | libc::O_TRUNC), false)?;
+    mount.finish(&node, writer, true)?;
+    mount
+        .cache
+        .db
+        .lock()
+        .execute("UPDATE files SET state='locked' WHERE path=?", [path])?;
+    uploads.simulate_locked(path, Duration::from_secs(180));
+    let deadline = uploads.deadline(path);
+    mount.unlink_file(&node)?;
+    let new = mount.index.lock().register(path.into());
+    let writer = mount.begin(&new, OpenFlags(libc::O_RDWR), true)?;
+    mount.finish(&new, writer, true)?;
+    assert_eq!(uploads.deadline(path), deadline);
+    Ok(())
+}
 const WRITER: FileHandle = FileHandle(1);
 // Outside the index so a later real file or directory gets its own inode.
 const TRASH_MARKER: INodeNo = INodeNo(u64::MAX - 1);
@@ -1571,7 +1604,8 @@ impl Mount {
             && n.live.lock().as_ref().is_none_or(|l| !l.writer && !l.dirty && matches!(l.contents,Contents::Complete(_)))
             && self.cache.unlink_queued_lock(&n.path)?
         {
-            uploads.forget_lock(&n.path);
+            // A replacement still targets the same ID. Keep any 423
+            // deadline through both the delete and a subsequent recreation.
             self.index.lock().relocate(&n.path, None);
             uploads.schedule(&n.path);
             return Ok(());

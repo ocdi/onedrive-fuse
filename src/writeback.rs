@@ -325,6 +325,21 @@ impl WriteBack {
         move || queue.state.lock().paused.is_some()
     }
 
+    #[cfg(test)]
+    pub(crate) fn simulate_locked(&self, path: &str, after: Duration) {
+        Reservation {
+            queue: &self.queue,
+            path: path.into(),
+            backoff: None,
+        }
+        .retry_locked(after);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn deadline(&self, path: &str) -> Instant {
+        self.queue.state.lock().deadlines[path]
+    }
+
     pub fn start(
         probe: impl Fn() -> Result<()> + Send + Sync + 'static,
         upload: impl Fn(&Reservation<'_>) -> Result<()> + Send + Sync + 'static,
@@ -564,7 +579,16 @@ mod tests {
         let start = Instant::now();
         job.retry_locked(Duration::from_secs(300));
         drop(job);
-        assert!(queue.state.lock().deadlines[path] >= start + Duration::from_secs(300));
+        let deadline = queue.state.lock().deadlines[path];
+        assert!(deadline >= start + Duration::from_secs(300));
+        // A replacement lock unlink and recreation both schedule the same ID.
+        for _ in 0..2 {
+            queue
+                .state
+                .lock()
+                .schedule(path.into(), Instant::now() + DELAY);
+            assert_eq!(queue.state.lock().deadlines[path], deadline);
+        }
         queue.state.lock().stopping = true;
         assert!(queue.next(&|| Ok(())).is_none());
     }

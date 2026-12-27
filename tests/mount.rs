@@ -313,6 +313,38 @@ fn write_back_fixture() -> Result<tempfile::TempDir> {
 
 #[test]
 #[ignore = "requires /dev/fuse and fusermount3"]
+fn calc_lock_recreation_syncs_then_releases_with_workers_running() -> Result<()> {
+    let tmp = write_back_fixture()?;
+    let root = tmp.path();
+    let name = ".~lock.copy.xlsx#";
+    let lock = root.join("mnt").join(name);
+    let remote = root.join("remote").join(name);
+    fs::write(&remote, b"original")?;
+    let _session = start_cached(root)?;
+    fs::remove_file(&lock)?;
+    File::create_new(&lock)?.write_all(b"replacement")?;
+    let start = Instant::now();
+    while fs::read(&remote)? != b"replacement" {
+        ensure!(
+            start.elapsed() < Duration::from_secs(10),
+            "lock upload timed out"
+        );
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    fs::remove_file(&lock)?;
+    let start = Instant::now();
+    while remote.try_exists()? {
+        ensure!(
+            start.elapsed() < Duration::from_secs(10),
+            "lock removal timed out"
+        );
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires /dev/fuse and fusermount3"]
 fn calc_lock_recreation_commits_offline_and_respects_remote_changes() -> Result<()> {
     let tmp = write_back_fixture()?;
     let root = tmp.path();
