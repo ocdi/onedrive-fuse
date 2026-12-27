@@ -172,6 +172,13 @@ impl Settings {
         Ok(())
     }
 
+    pub fn setup_client_id(&self) -> String {
+        self.client_id
+            .clone()
+            .or_else(|| std::env::var("ONEDRIVE_CLIENT_ID").ok())
+            .unwrap_or_else(|| crate::setup_protocol::DEFAULT_CLIENT_ID.into())
+    }
+
     pub fn setup(&mut self, path: &Path, profile: Option<&str>, site: Option<&str>) -> Result<()> {
         ensure!(
             self.local.is_none(),
@@ -190,11 +197,7 @@ impl Settings {
                 "Setup cancelled"
             );
         }
-        let id = self
-            .client_id
-            .clone()
-            .or_else(|| std::env::var("ONEDRIVE_CLIENT_ID").ok());
-        self.client_id = Some(ask("Application (client) ID", id.as_deref().unwrap_or(""))?);
+        self.client_id = Some(ask("Application (client) ID", &self.setup_client_id())?);
         self.tenant = ask(
             if library {
                 "Work or school tenant (organizations or directory ID)"

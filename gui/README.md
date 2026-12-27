@@ -43,7 +43,8 @@ to change [Trash behavior](../docs/filesystem.md#skip-gnome-trash).
 Leave the application ID blank for automatic detection. The wizard checks
 `ONEDRIVE_CLIENT_ID`, then `client_id` in the default profile (`config.toml`).
 If neither is available, it reuses an ID only when the named profiles
-with valid IDs agree. No sign-in, tenant or file permissions are copied
+with valid IDs agree. Otherwise it uses the built-in OneDrive Fuse
+registration. No sign-in, tenant or file permissions are copied
 from other profiles. Override the ID for a single profile under **Sign-in
 options**, for example when a work account requires a different registration.
 
@@ -61,7 +62,7 @@ uses your default web browser for Microsoft sign-in.
    Business or SharePoint Online. For SharePoint, enter the **site** URL,
    for example `https://contoso.sharepoint.com/sites/Design`. Check the
    [SharePoint permissions](../docs/setup.md#sharepoint-online) for site discovery.
-2. Choose file access. If prompted, enter the public
+2. Choose file access. To override the suggested registration, enter a public
    [Application (client) ID](../docs/setup.md#register-a-microsoft-application)
    under **Sign-in options**. The app registration must allow public client
    flows. Never enter a password or client secret here. **Sign-in options**
@@ -70,8 +71,8 @@ uses your default web browser for Microsoft sign-in.
    Select **Enable shared folder shortcuts** before signing in to
    [browse or edit shared folders](../docs/sharing.md). Writable access
    requests `Files.ReadWrite.All`. Saves in shared folders wait for Microsoft.
-3. To skip copying a code, [register `http://localhost`](../docs/setup.md#optional-browser-sign-in)
-   and choose **Sign-in options → Sign in with browser instead of a device code**.
+3. To skip copying a code, choose **Sign-in options → Sign in with browser instead of a device code**.
+   Custom registrations need a [localhost redirect](../docs/setup.md#optional-browser-sign-in).
    This starts a fresh sign-in for this session. Select **Sign in** when
    adding a profile or **Continue** when configuring one.
    With the default device-code method, enter the short code on the Microsoft

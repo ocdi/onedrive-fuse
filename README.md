@@ -40,10 +40,9 @@ and choose **Quit tray** before reopening OneDrive Activity.
 
 ## Quick setup
 
-1. Get a [Microsoft Application (client) ID](docs/setup.md#register-a-microsoft-application)
-   with public client flows enabled. For read-only OneDrive access, use the
-   delegated `Files.Read` permission. [SharePoint libraries](docs/setup.md#sharepoint-online)
-   need additional permissions.
+1. Use the built-in OneDrive Fuse application or [choose a custom Microsoft
+   registration](docs/setup.md#register-a-microsoft-application) if your organization
+   requires one. Review the [privacy policy](https://onedrive-fuse.ocdi.au/privacy) before signing in.
 2. As your regular user, open [**OneDrive Activity → Add profile**](gui/README.md#set-up-a-profile).
    The wizard opens Microsoft sign-in in your browser and lets you choose a
    library, folders, permissions, offline downloads and login startup.

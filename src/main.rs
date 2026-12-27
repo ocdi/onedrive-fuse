@@ -203,7 +203,7 @@ struct Source {
     /// Ignore saved credentials and use memory-only sign-in.
     #[arg(long, conflicts_with = "remember")]
     no_remember: bool,
-    /// Microsoft public client application ID.
+    /// Override the saved or built-in Microsoft public client application ID.
     #[arg(long, env = "ONEDRIVE_CLIENT_ID", hide_env_values = true)]
     client_id: Option<String>,
     /// Microsoft sign-in tenant: common, consumers, organizations, or your directory ID/domain.
@@ -284,7 +284,7 @@ impl Source {
             let mut graph = Graph::login_target(
                 self.client_id
                     .or_else(|| settings.client_id.clone())
-                    .context("Run setup or set ONEDRIVE_CLIENT_ID or --client-id")?,
+                    .unwrap_or_else(|| setup_protocol::DEFAULT_CLIENT_ID.into()),
                 self.tenant.as_deref().unwrap_or(&settings.tenant),
                 id.map_or(
                     if mount.is_some() && settings.shared_folders {

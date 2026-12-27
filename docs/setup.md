@@ -6,10 +6,24 @@ Run setup and mounts as your regular Linux user. You need `fusermount3`,
 access to `/dev/fuse` and an empty mount directory outside any existing
 sync tree.
 
+Before signing in, see the [privacy policy](https://onedrive-fuse.ocdi.au/privacy) for what the
+client sends to Microsoft, stores locally and keeps after sign-out.
+
+New installations use the OneDrive Fuse public application
+`9643f2f6-6b3c-42c3-a52e-5e00d5bd2f96`. You can [go straight to setup](#set-up-a-onedrive-profile).
+If your organization requires approval, give your administrator this ID
+and the permissions below. Existing profiles keep their registration.
+
+The project maintainer manages this public registration in Microsoft Entra.
+It uses device code sign-in and the `http://localhost` desktop redirect
+for browser sign-in. Domain verification and [publisher verification](https://learn.microsoft.com/en-us/entra/identity-platform/publisher-verification-overview)
+are separate. Tenant policies can still require administrator approval.
+For older clients that prompt for an ID, paste the public ID above.
+
 ## Register a Microsoft application
 
-If your organization already supplies a public client ID for this use,
-check the permissions below with your administrator. Otherwise:
+This is optional. You can also use a public client ID supplied by your
+organization. To create your own:
 
 1. In the [Microsoft Entra admin center](https://entra.microsoft.com/),
    open **App registrations → New registration** and give the app a name
@@ -42,8 +56,8 @@ global Microsoft Graph endpoint and signs in independently of
 
 ## Optional browser sign-in
 
-To skip copying a device code in OneDrive Activity, add a custom redirect
-URI to the same Microsoft app registration:
+To skip copying a device code in OneDrive Activity, follow step 3. If you
+manage a custom registration, first configure its redirect URI:
 
 1. Open **Authentication → Add a platform → Mobile and desktop applications**.
    If that platform is already present, edit its redirect URIs.
@@ -67,8 +81,8 @@ to use the default device-code flow. CLI and service startup are unchanged.
 
 ## Set up a OneDrive profile
 
-In **OneDrive Activity → Add profile**, enter the application ID under
-**Sign-in options** if prompted. The [desktop wizard](../gui/README.md#set-up-a-profile)
+In **OneDrive Activity → Add profile**, leave **Sign-in options** unchanged
+to accept the suggested ID. The [desktop wizard](../gui/README.md#set-up-a-profile)
 can reuse the ID from your default profile. Set a different default in
 [General settings](../gui/README.md#general-settings) or override it for
 one account in **Sign-in options**. Each account signs in separately.
@@ -81,7 +95,7 @@ onedrive-fuse setup
 
 The terminal prompts for these choices. Press Enter to accept a default.
 
-- **Client ID and tenant:** use the application ID above. `common` accepts
+- **Client ID and tenant:** press Enter to keep the suggested ID. `common` accepts
   both account types with a compatible registration. Use `consumers` for
   personal accounts, `organizations` for work or school, or your directory
   ID for a single-tenant app.
@@ -177,15 +191,13 @@ Create `FuseTest` in OneDrive first. This Bash example uses a fresh profile
 name, an empty local directory and a foreground read-only mount:
 
 ```sh
-read -rp 'Application (client) ID: ' ONEDRIVE_CLIENT_ID
-export ONEDRIVE_CLIENT_ID
 mkdir -p "$HOME/OneDriveTest"
 onedrive-fuse --profile personal-test mount "$HOME/OneDriveTest" \
     --tenant common --folder /FuseTest
 ```
 
-Choose your personal account in the browser. You can pass `--client-id ID`
-instead of setting `ONEDRIVE_CLIENT_ID`. The cache persists after unmounting.
+Choose your personal account in the browser. To override the built-in ID,
+pass `--client-id ID` or set `ONEDRIVE_CLIENT_ID`. The cache persists after unmounting.
 Repeat one-off options on subsequent runs or use `setup` to save them.
 Omit `--folder` on a fresh profile to mount the entire drive.
 
