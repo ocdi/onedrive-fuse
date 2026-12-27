@@ -8,7 +8,7 @@ section: net
 priority: optional
 maintainer: ocdi <ocdi@users.noreply.github.com>
 homepage: https://github.com/ocdi/onedrive-fuse
-license: NOASSERTION
+license: MIT
 archlinux:
   packager: ocdi <ocdi@users.noreply.github.com>
 description: |-

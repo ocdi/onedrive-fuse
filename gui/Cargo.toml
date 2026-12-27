@@ -3,6 +3,7 @@ name = "onedrive-fuse-tray"
 version = "0.5.0"
 edition = "2024"
 rust-version = "1.89"
+license = "MIT"
 description = "Linux tray menu and activity window for onedrive-fuse"
 
 [dependencies]

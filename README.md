@@ -74,3 +74,7 @@ name on every command, for example `onedrive-fuse --profile work status`.
 | Check cached files against OneDrive | [Verify a file or folder](docs/recovery.md#verify-a-file-or-folder) |
 | Retry an upload or rescue a conflicting edit | [Recover unsynced changes](docs/recovery.md) |
 | Build, test or contribute | [Development](docs/development.md) · [Packaging](packaging/README.md) · [Roadmap](ROADMAP.md) · [Decisions](docs/adr/README.md) |
+
+## License
+
+onedrive-fuse is available under the [MIT License](LICENSE).
