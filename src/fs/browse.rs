@@ -45,6 +45,8 @@ struct State {
     speculative_after: Option<Instant>,
     foreground: usize,
     superseded: bool,
+    attempted: bool,
+    cancelled: bool,
     uploads: Option<Weak<super::WriteBack>>,
 }
 
@@ -115,7 +117,7 @@ impl Queue {
         }
         // A reader that joined this listing now needs it in the foreground.
         if self.flight.lock().is_none() {
-            return true;
+            return !self.state.lock().cancelled;
         }
         let state = self.state.lock();
         state
@@ -129,6 +131,7 @@ impl Queue {
     // Register under the listing lock. Hand off before reacquiring any
     // filesystem lock: a cold reader may already hold both locks.
     pub(super) fn begin(&self, node: &Arc<Node>, generation: u64) -> mpsc::Sender<Result<Page>> {
+        self.state.lock().attempted = true;
         let (sender, receiver) = mpsc::channel();
         *self.flight.lock() = Some(Flight {
             node: node.clone(),
@@ -136,6 +139,19 @@ impl Queue {
             receiver,
         });
         sender
+    }
+
+    // Explicit probes own the listing lock here. Retire a speculative
+    // response so it cannot win publication during the newer request.
+    pub(super) fn supersede(&self, node: &Arc<Node>) {
+        if self
+            .flight
+            .lock()
+            .take_if(|f| Arc::ptr_eq(&f.node, node))
+            .is_some()
+        {
+            self.state.lock().cancelled = true;
+        }
     }
 
     pub(super) fn join(&self, node: &Arc<Node>) -> Option<Result<Page>> {
@@ -259,6 +275,8 @@ impl Queue {
                 }
                 let job = state.pending.pop_front().unwrap();
                 state.superseded = false;
+                state.attempted = false;
+                state.cancelled = false;
                 state.active = Some((job.node.ino, job.generation, job.priority));
                 return Some(job);
             } else {
@@ -307,7 +325,12 @@ impl Refresh {
                     }
                     let mut state = jobs.state.lock();
                     state.active = None;
-                    if speculative {
+                    if speculative
+                        && (state.attempted
+                            || result
+                                .as_ref()
+                                .is_err_and(|e| e.is::<super::actions::ListingBusy>()))
+                    {
                         let delay = if job.priority == Priority::Warm {
                             Duration::from_secs(1)
                         } else {
@@ -430,6 +453,30 @@ mod tests {
         queue.reset_flight();
         assert!(queue.join(&old).is_none());
         assert!(!queue.allow_page(&old, 0));
+    }
+
+    #[test]
+    fn explicit_probe_retires_an_older_speculative_response() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let remote = tmp.path().join("remote");
+        std::fs::create_dir(&remote)?;
+        let mut mount = Mount::new(
+            Box::new(Local(remote.clone())),
+            Cache::open(&tmp.path().join("cache"), 0)?,
+            true,
+            Duration::from_secs(60),
+        )?;
+        mount.refresh = Some(Refresh::start(&mount)?);
+        let node = mount.index.lock().nodes[0].clone();
+        let queue = &mount.refresh.as_ref().unwrap().queue;
+        let sender = queue.begin(&node, 0);
+        std::fs::write(remote.join("new"), b"")?;
+        let listing =
+            Actions::new(&mount).fetch("/", Instant::now(), &false.into(), Fetch::Desktop)?;
+        assert!(listing.contains_key("new"));
+        assert!(!queue.allow_page(&node, 0));
+        assert!(sender.send(Ok(Page::default())).is_err());
+        Ok(())
     }
 
     #[test]

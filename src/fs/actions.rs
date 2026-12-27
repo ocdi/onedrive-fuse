@@ -72,6 +72,7 @@ fn is_zero(count: &usize) -> bool {
 }
 
 pub(crate) struct Actions {
+    browse: Option<Arc<super::browse::Queue>>,
     pin_queue: Arc<PinQueue>,
     write: bool,
     recycle_tree: bool,
@@ -86,6 +87,7 @@ pub(crate) struct Actions {
 impl Actions {
     pub(crate) fn new(mount: &Mount) -> Self {
         Self {
+            browse: mount.refresh.as_ref().map(|r| r.queue.clone()),
             write: mount.write,
             pin_queue: mount.pin_queue.clone(),
             recycle_tree: mount.write && mount.drive.can_recycle_tree(),
@@ -204,6 +206,11 @@ impl Actions {
         source: Fetch<'_>,
     ) -> Result<Listing> {
         ensure!(!stop.load(Ordering::Acquire), "Stopping");
+        let explicit = self
+            .browse
+            .as_ref()
+            .filter(|_| matches!(source, Fetch::Desktop | Fetch::Rmdir(..)));
+        let _foreground = explicit.map(|q| q.foreground());
         let (node, stamp, generation, previous, flight) = {
             let _names = self.namespace.read();
             let relative = self.cache.relative(dir)?;
@@ -234,6 +241,9 @@ impl Actions {
                 return Ok(listing.clone());
             }
             let stamp = cached.as_ref().and_then(|p| p.0);
+            if let Some(queue) = explicit {
+                queue.supersede(&node);
+            }
             let previous = self.cache.snapshot(dir)?;
             if matches!(source, Fetch::Background(..)) {
                 ensure!(
@@ -311,7 +321,7 @@ impl Actions {
             node.invalidations.load(Ordering::Relaxed) == generation,
             "Folder changed"
         );
-        if matches!(source, Fetch::Rmdir(..))
+        if matches!(source, Fetch::Rmdir(..) | Fetch::Desktop)
             && let Some((Some(when), items)) = cached.as_ref()
             && *when >= start
         {

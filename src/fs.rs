@@ -357,10 +357,10 @@ impl Mount {
         }
         let (namespace, index) = (self.namespace.clone(), self.index.clone());
         let (cache, notifier) = (self.cache.clone(), self.notifier.clone());
-        let mut pins = actions::Refresh::start(&self)?;
         let refresh = browse::Refresh::start(&self)?;
         let queue = refresh.queue.clone();
         self.refresh = Some(refresh);
+        let mut pins = actions::Refresh::start(&self)?;
         self.delta = Some(crate::delta::Worker::start(
             self.drive.clone(),
             cache.clone(),
@@ -371,13 +371,11 @@ impl Mount {
                 // write lock behind a paged listing would stall other readers.
                 let guard = batch.may_invalidate().then(|| namespace.write());
                 let dirty = cache.apply_delta(root, batch)?;
-                // A cold listing has no membership index yet. Even a single
-                // deletion by ID could belong to the outstanding request.
-                if guard.is_some() {
-                    queue.reset_flight();
-                }
                 pins.schedule(&dirty);
                 if dirty.is_empty() {
+                    if guard.is_some() {
+                        queue.reset_flight();
+                    }
                     return Ok(());
                 }
                 let nodes = index.lock().paths.values().cloned().collect::<Vec<_>>();
@@ -394,6 +392,9 @@ impl Mount {
                         parents.insert(n.path.as_str(), n.ino);
                     }
                 }
+                // A cold listing has no membership index yet. Restart it
+                // after applying all generation changes from this batch.
+                queue.reset_flight();
                 drop(guard);
                 if let Some(notify) = notifier.get() {
                     for n in &nodes {
