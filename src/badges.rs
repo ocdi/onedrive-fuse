@@ -60,6 +60,7 @@ impl Drop for Download<'_> {
 enum Request {
     Status(String, Option<i64>),
     WithMenu(String, Option<i64>, bool),
+    WithTargets(String, Option<i64>, bool, Vec<String>),
 }
 
 // Summaries need no timestamps. Avoid parsing RFC 3339 for every descendant.
@@ -262,6 +263,31 @@ pub(crate) struct Source {
     snapshots: bool,
 }
 
+// A pending checked pin belongs to its original item, even when another
+// file or folder has taken the same path. Share one snapshot across badges
+// and the menu so they agree on which pins apply.
+struct PinCoverage {
+    pending: bool,
+    applies: bool,
+    replaced: bool,
+}
+
+fn pin_membership(db: &Connection) -> Result<BTreeMap<String, PinCoverage>> {
+    let mut query = db.prepare_cached("SELECT path,pending,applies,replaced FROM pin_coverage")?;
+    Ok(query
+        .query_map([], |r| {
+            Ok((
+                r.get(0)?,
+                PinCoverage {
+                    pending: r.get(1)?,
+                    applies: r.get(2)?,
+                    replaced: r.get(3)?,
+                },
+            ))
+        })?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
 impl Source {
     pub(crate) fn new(cache: &Cache, offline: bool, snapshots: bool) -> Self {
         Self {
@@ -279,10 +305,16 @@ impl Source {
 
     #[cfg(test)]
     fn directory(&self, db: &Connection, dir: &str) -> Result<Badges> {
-        self.statuses(db, dir, &mut Vec::new())
+        self.statuses(db, dir, &mut Vec::new(), &pin_membership(db)?)
     }
 
-    fn statuses(&self, db: &Connection, dir: &str, shared: &mut Vec<String>) -> Result<Badges> {
+    fn statuses(
+        &self,
+        db: &Connection,
+        dir: &str,
+        shared: &mut Vec<String>,
+        pins: &BTreeMap<String, PinCoverage>,
+    ) -> Result<Badges> {
         let local = db
             .prepare_cached("SELECT path FROM local_dirs")?
             .query_map([], |row| row.get::<_, String>(0))?
@@ -296,15 +328,9 @@ impl Source {
         if self.snapshots
             && let Some(listing) = availability.children(dir, false)?
         {
-            let pins = db
-                // Even an incomplete pin protects each complete file from
-                // eviction. Availability still checks the listed version.
-                .prepare_cached("SELECT path FROM pins")?
-                .query_map([], |row| row.get::<_, String>(0))?
-                .collect::<rusqlite::Result<HashSet<_>>>()?;
             let inherited = Path::new(dir)
                 .ancestors()
-                .any(|p| pins.contains(p.to_str().unwrap()));
+                .any(|p| pins.get(p.to_str().unwrap()).is_some_and(|pin| pin.applies));
             for (name, item) in listing {
                 let path = format!("{}/{name}", dir.trim_end_matches('/'));
                 if item.shared && !local.contains(&path) {
@@ -313,7 +339,7 @@ impl Source {
                 if result.contains_key(&name) || local.contains(&path) {
                     continue;
                 }
-                let pinned = inherited || pins.contains(&path);
+                let pinned = inherited || pins.get(&path).is_some_and(|pin| pin.applies);
                 let status = if active.contains(&path) {
                     "downloading"
                 } else if item.folder {
@@ -345,9 +371,10 @@ impl Source {
     // JSON [mount-relative directory, previous revision or null] -> [revision,
     // status by basename or null if unchanged]. One connection per request.
     fn reply(&self, db: &mut Connection, data: &[u8]) -> Result<Vec<u8>> {
-        let (path, previous, menu) = match serde_json::from_slice(data)? {
-            Request::Status(path, rev) => (path, rev, false),
-            Request::WithMenu(path, rev, menu) => (path, rev, menu),
+        let (path, previous, menu, targets) = match serde_json::from_slice(data)? {
+            Request::Status(path, rev) => (path, rev, false, Vec::new()),
+            Request::WithMenu(path, rev, menu) => (path, rev, menu, Vec::new()),
+            Request::WithTargets(path, rev, menu, targets) => (path, rev, menu, targets),
         };
         let dir = scope::absolute(&self.root, &path)?;
         // data_version is comparable only on this connection. Sample before
@@ -366,7 +393,8 @@ impl Source {
         }
         let tx = db.transaction()?;
         let mut shared = Vec::new();
-        let statuses = self.statuses(&tx, &dir, &mut shared)?;
+        let membership = pin_membership(&tx)?;
+        let statuses = self.statuses(&tx, &dir, &mut shared, &membership)?;
         if !menu {
             return Ok(serde_json::to_vec(&(version, statuses))?);
         }
@@ -376,27 +404,58 @@ impl Source {
             |r| r.get(0),
         )?;
         let mut inherited = false;
+        let mut protected = false;
         let mut pins = Vec::new();
-        for pin in tx
-            .prepare_cached("SELECT path FROM pins")?
-            .query_map([], |r| r.get::<_, String>(0))?
-        {
-            let pin = pin?;
+        let mut blocked = Vec::new();
+        let mut retry = Vec::new();
+        let mut replacements = Vec::new();
+        for (pin, coverage) in membership {
             let (parent, name) = split(&pin);
             if Path::new(&dir).starts_with(&pin) {
-                inherited = true;
+                inherited |= coverage.applies;
+                protected |= !coverage.replaced;
             } else if parent == dir {
-                pins.push(name.to_owned());
+                if coverage.applies {
+                    pins.push(name.to_owned());
+                    if coverage.pending {
+                        retry.push(name.to_owned());
+                    }
+                } else {
+                    blocked.push(name.to_owned());
+                    if coverage.replaced {
+                        replacements.push(name.to_owned());
+                    }
+                }
             }
         }
-        let hints = serde_json::json!({
+        let mut hints = serde_json::json!({
             "directory": path, "local": local, "offline": self.offline,
             "recycle_tree": self.recycle_tree,
             "sharing": self.sharing,
             "recycle_bin": self.recycle_bin,
-            "pins": pins, "inherited": inherited, "shared": shared,
+            "pins": pins, "blocked_pins": blocked, "inherited": inherited, "shared": shared,
+            "retry_pins": retry, "replacements": replacements, "protected_by_pin": protected,
             "shortcuts": self.shortcuts.as_ref().map(|s| s.hints(&path)),
         });
+        // Only a context menu needs item identities. Keep the frequent
+        // overlay requests and older clients on their original wire format.
+        if !targets.is_empty() {
+            anyhow::ensure!(targets.len() <= 256, "Invalid selection");
+            let mut query =
+                tx.prepare_cached("SELECT id,folder FROM members WHERE parent=? AND name=?")?;
+            let mut entries = BTreeMap::new();
+            for name in targets {
+                if let Some(item) = query
+                    .query_row(params![dir, name], |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
+                    })
+                    .optional()?
+                {
+                    entries.insert(name, item);
+                }
+            }
+            hints["targets"] = serde_json::to_value(entries)?;
+        }
         Ok(serde_json::to_vec(&(version, statuses, hints))?)
     }
 
@@ -420,6 +479,78 @@ mod tests {
             unix::net::{SocketAddr, UnixStream},
         },
     };
+
+    #[test]
+    fn replacement_does_not_inherit_pending_pin_or_unpin_action() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let local = Local(tmp.path().join("remote"));
+        fs::create_dir(&local.0)?;
+        fs::write(local.0.join("item"), "replacement")?;
+        let cache = Cache::open(&tmp.path().join("state"), 10000)?;
+        cache.bind(&local)?;
+        let items = local.list("/")?;
+        cache.store_directory("/", &items)?;
+        cache.acquire(&local, "/item", Some(&items["item"]), false, false)?;
+        cache.release("/item")?;
+        let source = Source::new(&cache, false, true);
+        {
+            let mut db = cache.db.lock();
+            db.execute_batch(
+                "INSERT INTO pins VALUES('/item',2);
+                INSERT INTO pin_targets VALUES('/item','original',0);",
+            )?;
+            let request = br#"["/",null,true,["item"]]"#;
+            let reply: Value = serde_json::from_slice(&source.reply(&mut db, request)?)?;
+            assert_eq!(reply[1]["item"], "cached");
+            assert_eq!(reply[2]["pins"], json!([]));
+            assert_eq!(reply[2]["blocked_pins"], json!(["item"]));
+            assert_eq!(reply[2]["replacements"], json!(["item"]));
+            assert_eq!(reply[2]["retry_pins"], json!([]));
+            db.execute(
+                "UPDATE pin_targets SET id=?",
+                [&items["item"].version.as_ref().unwrap().id],
+            )?;
+            let reply: Value = serde_json::from_slice(&source.reply(&mut db, request)?)?;
+            assert_eq!(reply[1]["item"], "pinned");
+            assert_eq!(reply[2]["pins"], json!(["item"]));
+            assert_eq!(reply[2]["blocked_pins"], json!([]));
+            assert_eq!(reply[2]["retry_pins"], json!(["item"]));
+        }
+        cache.unpin("/item")?;
+        assert!(pin_membership(&cache.db.lock())?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn replacement_badge_and_ancestor_protection_are_independent() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let local = Local(tmp.path().join("remote"));
+        fs::create_dir_all(local.0.join("tree"))?;
+        fs::write(local.0.join("tree/item"), "replacement")?;
+        let cache = Cache::open(&tmp.path().join("state"), 10000)?;
+        cache.bind(&local)?;
+        cache.store_directory("/", &local.list("/")?)?;
+        let items = local.list("/tree")?;
+        cache.store_directory("/tree", &items)?;
+        cache.acquire(&local, "/tree/item", Some(&items["item"]), false, false)?;
+        cache.release("/tree/item")?;
+        let source = Source::new(&cache, false, true);
+        let mut db = cache.db.lock();
+        db.execute_batch(
+            "INSERT INTO pins VALUES('/tree',2);
+            INSERT INTO pin_targets VALUES('/tree','original',1);",
+        )?;
+        for (checked, protected) in [(-2, true), (-1, true), (1, false)] {
+            db.execute("UPDATE directories SET checked=? WHERE path='/'", [checked])?;
+            let reply: Value = serde_json::from_slice(
+                &source.reply(&mut db, br#"["/tree",null,true,["item"]]"#)?,
+            )?;
+            assert_eq!(reply[1]["item"], "cached");
+            assert_eq!(reply[2]["inherited"], false);
+            assert_eq!(reply[2]["protected_by_pin"], protected);
+        }
+        Ok(())
+    }
 
     #[test]
     fn availability_requires_matching_versions_and_whole_files_or_ranges() -> Result<()> {
@@ -463,7 +594,7 @@ mod tests {
         }
         let source = Source::new(&cache, false, true);
         let mut shared = Vec::new();
-        source.statuses(&db, "/", &mut shared)?;
+        source.statuses(&db, "/", &mut shared, &pin_membership(&db)?)?;
         assert_eq!(shared, ["pin"]);
         let states = source.directory(&db, "/")?;
         assert_eq!(states["old"], "online");

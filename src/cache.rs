@@ -278,6 +278,20 @@ impl Cache {
             );
             CREATE INDEX IF NOT EXISTS range_age ON ranges(touched);
             CREATE TABLE IF NOT EXISTS pins(path TEXT PRIMARY KEY, complete INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS pin_targets(path TEXT PRIMARY KEY, id TEXT NOT NULL, folder INTEGER NOT NULL);
+            -- 0: path-only pending, 1: complete, 2: pending with identity.
+            -- Older workers only resume state 0. Keep their invalidations
+            -- from converting checked requests to path-only requests.
+            CREATE TRIGGER IF NOT EXISTS preserve_pin_target AFTER UPDATE OF complete ON pins
+                WHEN new.complete=0 AND EXISTS(SELECT 1 FROM pin_targets WHERE path=new.path)
+                BEGIN UPDATE pins SET complete=2 WHERE path=new.path; END;
+            UPDATE pins SET complete=2 WHERE complete=0 AND path IN (SELECT path FROM pin_targets);
+            CREATE TRIGGER IF NOT EXISTS forget_pin_target AFTER DELETE ON pins
+                BEGIN DELETE FROM pin_targets WHERE path=old.path; END;
+            CREATE TRIGGER IF NOT EXISTS reset_pin_target AFTER INSERT ON pins
+                BEGIN DELETE FROM pin_targets WHERE path=new.path; END;
+            CREATE TRIGGER IF NOT EXISTS clear_pin_target AFTER UPDATE OF complete ON pins
+                WHEN new.complete=1 BEGIN DELETE FROM pin_targets WHERE path=new.path; END;
             CREATE TABLE IF NOT EXISTS pin_failures(path TEXT PRIMARY KEY, reason TEXT NOT NULL);
             CREATE TRIGGER IF NOT EXISTS forget_pin_failure AFTER DELETE ON pins
                 BEGIN DELETE FROM pin_failures WHERE path=old.path; END;
@@ -289,14 +303,42 @@ impl Cache {
             CREATE TABLE IF NOT EXISTS evicted_blobs(blob TEXT PRIMARY KEY);
             CREATE VIEW IF NOT EXISTS disposable_ranges AS SELECT * FROM ranges r
                 WHERE NOT EXISTS(SELECT 1 FROM pending_moves m WHERE m.path=r.path);
-            CREATE VIEW IF NOT EXISTS disposable_files AS SELECT * FROM files f
-                WHERE state='clean' AND pinned=0 AND NOT EXISTS(
-                    SELECT 1 FROM pins p WHERE p.path='/' OR f.path=p.path OR instr(f.path,p.path||'/')=1
-                ) AND NOT EXISTS(SELECT 1 FROM pending_moves m WHERE m.path=f.path);
             UPDATE files SET pinned=0 WHERE pinned=1;
             UPDATE files SET state='interrupted' WHERE state='editing';
         ",
         )?;
+        // Upgrade the old path-only eviction view atomically. Never release
+        // a copy from the original tree on the strength of a new root alone:
+        // the cached file ID must also belong to a current child listing.
+        // Unary + removes SQLite's column affinity so comparisons against
+        // the concatenated path can use the member_path expression index.
+        if !db
+            .prepare("SELECT 1 FROM sqlite_master WHERE type='view' AND name='pin_coverage'")?
+            .exists([])?
+        {
+            db.execute_batch(
+                "BEGIN IMMEDIATE;
+                 CREATE INDEX IF NOT EXISTS member_path ON members(rtrim(parent,'/')||'/'||name);
+                 CREATE VIEW pin_coverage AS
+                    SELECT p.path, p.complete=2 AS pending,
+                        p.complete<>2 OR coalesce(m.id=t.id AND m.folder=t.folder,0) AS applies,
+                        p.complete=2 AND coalesce(d.checked>=0 AND m.id<>'' AND m.id<>t.id,0) AS replaced
+                    FROM pins p LEFT JOIN pin_targets t ON p.path=t.path
+                    LEFT JOIN members m ON rtrim(m.parent,'/')||'/'||m.name=+t.path
+                    LEFT JOIN directories d ON d.path=m.parent;
+                 DROP VIEW IF EXISTS disposable_files;
+                 CREATE VIEW disposable_files AS SELECT * FROM files f
+                    WHERE state='clean' AND pinned=0 AND NOT EXISTS(
+                        SELECT 1 FROM pin_coverage p
+                        WHERE (p.path='/' OR f.path=p.path OR instr(f.path,p.path||'/')=1)
+                        AND (NOT p.replaced OR NOT EXISTS(
+                            SELECT 1 FROM members m JOIN directories d ON d.path=m.parent
+                            WHERE m.parent=f.parent AND m.id=f.id AND m.folder=0 AND d.checked>=0
+                              AND rtrim(m.parent,'/')||'/'||m.name=+f.path))
+                    ) AND NOT EXISTS(SELECT 1 FROM pending_moves m WHERE m.path=f.path);
+                 COMMIT;",
+            )?;
+        }
         // Older ranges only recorded the extent length. A live Free up space
         // request also checks the original file length against OneDrive.
         if !db.column_exists(None, "ranges", "total")? {
@@ -439,7 +481,7 @@ impl Cache {
         for pin in db
             .prepare("SELECT path,complete FROM pins ORDER BY path")?
             .query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
             })?
         {
             let (path, complete) = pin?;
@@ -452,10 +494,10 @@ impl Cache {
             };
             text.push_str(&format!(
                 "Pin {path:?}{view}: {}\n",
-                if complete {
-                    "downloaded"
-                } else {
-                    "incomplete; run cache pin again"
+                match complete {
+                    1 => "downloaded",
+                    2 => "incomplete; remount the original selection online with delta polling to resume the original item, or cancel with cache unpin while unmounted",
+                    _ => "incomplete; run cache pin again",
                 }
             ));
         }
