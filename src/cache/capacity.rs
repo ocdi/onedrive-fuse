@@ -34,6 +34,8 @@ pub(super) struct Capacity {
     #[cfg(test)]
     pub(super) fail_working_copy: std::sync::atomic::AtomicBool,
     #[cfg(test)]
+    pub(super) fail_revision_sync: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
     pub(super) simulated: Mutex<Option<(u64, u64)>>,
 }
 
@@ -52,6 +54,13 @@ struct Space {
 }
 
 impl Cache {
+    #[cfg(test)]
+    pub(crate) fn deny_next_revision_sync(&self) {
+        self.capacity
+            .fail_revision_sync
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
     pub(crate) fn write_span(offset: u64, len: usize) -> u64 {
         (offset % 4096).saturating_add(len as u64)
     }

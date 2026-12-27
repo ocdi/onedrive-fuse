@@ -1010,23 +1010,16 @@ impl Mount {
                 // so an earlier upload timer cannot race this commit. Reacquire
                 // live before scheduling the new timer and clearing dirty.
                 let file = file.clone();
-                let result = if let Some((tmp, previous)) = live.working.take() {
-                    let mut published = false;
-                    let result = MutexGuard::unlocked(guard, || {
-                        self.cache
-                            .enqueue_with_publish(&n.path, &file, Some(tmp), || published = true)
-                    });
-                    // A sync or rename failure before publication leaves the
-                    // previous blob in the journal. Keep readers consistent.
-                    if !published {
-                        let live = guard.as_mut().unwrap();
-                        live.contents = Contents::Complete(previous);
-                        live.dirty = false;
-                    }
-                    result
-                } else {
-                    MutexGuard::unlocked(guard, || self.cache.enqueue(&n.path, &file, None))
-                };
+                let (working, previous) = live.working.take().unzip();
+                let result =
+                    MutexGuard::unlocked(guard, || self.cache.enqueue(&n.path, &file, working));
+                if result.is_err()
+                    && let Some(previous) = previous
+                {
+                    let live = guard.as_mut().unwrap();
+                    live.contents = Contents::Complete(previous);
+                    live.dirty = false;
+                }
                 result.map(|_| uploads.schedule(&n.path))
             } else {
                 self.cache.upload(&*self.drive, &n.path).map(|_| {

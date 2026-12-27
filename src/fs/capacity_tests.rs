@@ -2,6 +2,65 @@ use super::*;
 use crate::drive::Local;
 
 #[test]
+fn failed_revision_directory_sync_resumes_only_the_acknowledged_upload() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let remote = tmp.path().join("remote");
+    std::fs::create_dir(&remote)?;
+    std::fs::write(remote.join("edit"), b"original")?;
+    let mount = Mount::new(
+        Box::new(Local(remote.clone())),
+        Cache::open(&tmp.path().join("state"), 1 << 20)?,
+        true,
+        Duration::from_secs(30),
+    )?
+    .with_write_back()?;
+    let node = mount.index.lock().register("/edit".into());
+    let reader = mount.begin(&node, OpenFlags(libc::O_RDONLY), false)?;
+    let replace = |data: &[u8]| -> Result<_> {
+        let writer = mount.begin(&node, OpenFlags(libc::O_WRONLY | libc::O_TRUNC), false)?;
+        let mut guard = node.live.lock();
+        mount.modify(
+            &node,
+            guard.as_mut().unwrap(),
+            false,
+            Some(data.len() as u64),
+            |file| file.write_all_at(data, 0),
+        )?;
+        Ok(writer)
+    };
+    let writer = replace(b"accepted")?;
+    mount.finish(&node, writer, true)?;
+    let writer = replace(b"failed")?;
+    let uploads = mount.uploads.as_ref().unwrap();
+    uploads.wait_for_folder("/edit");
+    mount.cache.deny_next_revision_sync();
+    assert_eq!(
+        errno(mount.finish(&node, writer, false).unwrap_err()),
+        Errno::ENOSPC
+    );
+    let saved = mount.cache.queued("/edit")?.unwrap();
+    assert_eq!(
+        std::fs::read(mount.cache.blobs.join(saved.blob))?,
+        b"accepted"
+    );
+    assert!(mount.finish(&node, writer, true).is_err());
+    uploads.wait_for_folder("/edit");
+    assert_eq!(std::fs::read(remote.join("edit"))?, b"accepted");
+    assert!(mount.cache.unsynced("/edit")?.is_none());
+    {
+        let guard = node.live.lock();
+        let Contents::Complete(file) = &guard.as_ref().unwrap().contents else {
+            panic!()
+        };
+        let mut buf = [0; 8];
+        file.read_exact_at(&mut buf, 0)?;
+        assert_eq!(&buf, b"accepted");
+    }
+    mount.finish(&node, reader, true)?;
+    Ok(())
+}
+
+#[test]
 fn rejected_first_chunk_blocks_later_writes_and_resumes_previous_upload() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let remote = tmp.path().join("remote");

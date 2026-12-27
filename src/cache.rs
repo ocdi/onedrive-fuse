@@ -24,6 +24,8 @@ const BLOCK: u64 = 256 * 1024;
 const SMALL_FILE: u64 = 2 * BLOCK;
 const HEADER: u64 = 16 * 1024;
 const MAX_READ_AHEAD: u64 = 4 * 1024 * 1024;
+// Older clients unconditionally delete .working- files on startup.
+const REVISION_PREFIX: &str = ".revision-";
 
 /// The current range stays readable via its open descriptor even after LRU
 /// eviction. A seek starts small again so previews don't pull in large gaps.
@@ -236,18 +238,6 @@ impl Cache {
         lock.try_lock().context("State directory already in use")?;
         let blobs = root.join("files");
         fs::create_dir_all(&blobs)?;
-        // Private working copies of already queued files are never indexed.
-        // If killed before the atomic save, the last durable blob still wins.
-        for entry in fs::read_dir(&blobs)? {
-            let entry = entry?;
-            if entry
-                .file_name()
-                .as_encoded_bytes()
-                .starts_with(b".working-")
-            {
-                fs::remove_file(entry.path())?;
-            }
-        }
         let path = root.join("index.sqlite");
         let db = Connection::open(&path)?;
         // Directory monitors probe unrelated names while an editor fsyncs.
@@ -302,8 +292,23 @@ impl Cache {
         if !db.column_exists(None, "ranges", "total")? {
             db.execute("ALTER TABLE ranges ADD COLUMN total INTEGER", [])?;
         }
-        // Only recover names recorded by committed eviction transactions.
-        // Never infer disposability from an unrecognized file on disk.
+        // A crash can leave an unfinished revision beside the acknowledged
+        // one. Only the committed journal decides which revision survived.
+        {
+            let mut referenced = db.prepare(
+                "SELECT 1 FROM files WHERE blob=?1 UNION ALL SELECT 1 FROM ranges WHERE blob=?1",
+            )?;
+            for entry in fs::read_dir(&blobs)? {
+                let entry = entry?;
+                if let Some(name) = entry.file_name().to_str()
+                    && (name.starts_with(REVISION_PREFIX) || name.starts_with(".working-"))
+                    && !referenced.exists([name])?
+                {
+                    fs::remove_file(entry.path())?;
+                }
+            }
+        }
+        // Retry unlinks recorded by committed evictions and replacements.
         let pending = db
             .prepare(
                 "SELECT blob FROM evicted_blobs e
@@ -613,7 +618,7 @@ impl Cache {
             return Err(io::Error::from_raw_os_error(libc::EDQUOT).into());
         }
         let mut tmp = tempfile::Builder::new()
-            .prefix(".working-")
+            .prefix(REVISION_PREFIX)
             .tempfile_in(&self.blobs)?;
         if !truncate {
             let mut previous = File::open(self.blobs.join(entry.blob))?;
@@ -629,25 +634,40 @@ impl Cache {
         self.capacity.fail_working_copy.store(true, Relaxed);
     }
 
-    /// fsync the bytes before acknowledging an edit. Subsequent saves swap
-    /// the blob in place, keeping the original remote ID and eTag.
+    /// Keep the acknowledged blob intact until its replacement is durable.
+    /// Switching the journal pointer preserves the remote ID, eTag and locks.
     pub(crate) fn enqueue(&self, path: &str, file: &File, working: Option<TempPath>) -> Result<()> {
-        self.enqueue_with_publish(path, file, working, || {})
-    }
-
-    pub(crate) fn enqueue_with_publish(
-        &self,
-        path: &str,
-        file: &File,
-        working: Option<TempPath>,
-        published: impl FnOnce(),
-    ) -> Result<()> {
         file.sync_all()?;
-        if let Some(tmp) = working {
-            let entry = self.queued(path)?.context("Missing previous save")?;
-            tmp.persist(self.blobs.join(entry.blob))?;
-            published();
+        if let Some(mut tmp) = working {
+            #[cfg(test)]
+            if self.capacity.fail_revision_sync.swap(false, Relaxed) {
+                return Err(io::Error::from_raw_os_error(libc::ENOSPC).into());
+            }
             File::open(&self.blobs)?.sync_all()?;
+            let name = tmp.file_name().unwrap().to_str().unwrap();
+            let mut db = self.db.lock();
+            let tx = db.transaction()?;
+            let old = Self::get(&tx, path)?
+                .filter(Entry::queued)
+                .context("Missing previous save")?;
+            ensure!(crate::drive::valid_name(&old.blob), "Invalid cache blob");
+            let changed =
+                tx.execute("UPDATE files SET blob=? WHERE path=?", params![name, path])?;
+            ensure!(changed == 1, "Could not replace queued save");
+            tx.execute(
+                "INSERT OR REPLACE INTO evicted_blobs VALUES(?)",
+                [&old.blob],
+            )?;
+            tx.commit()?;
+            tmp.disable_cleanup(true);
+            drop(db);
+            // Cleanup failures must never turn a committed save into a
+            // reported failure. Startup retries the recorded unlink.
+            if fs::remove_file(self.blobs.join(&old.blob)).is_err()
+                || self.finish_evictions([old.blob]).is_err()
+            {
+                event!("superseded revision cleanup deferred");
+            }
         } else {
             let n = self.db.lock().execute(
                 "UPDATE files SET state='queued' WHERE path=? AND state='editing'",
@@ -1503,18 +1523,23 @@ impl Cache {
             deleted.push(blob);
         }
         if !deleted.is_empty() {
-            File::open(&self.blobs)?.sync_all()?;
-            let mut db = self.db.lock();
-            let tx = db.transaction()?;
-            for blob in deleted {
-                tx.execute("DELETE FROM evicted_blobs WHERE blob=?", [blob])?;
-            }
-            tx.commit()?;
+            self.finish_evictions(deleted)?;
         }
         if let Some(err) = failure {
             return Err(err.into());
         }
         Ok(Some(removed))
+    }
+
+    fn finish_evictions(&self, deleted: impl IntoIterator<Item = String>) -> Result<()> {
+        File::open(&self.blobs)?.sync_all()?;
+        let mut db = self.db.lock();
+        let tx = db.transaction()?;
+        for blob in deleted {
+            tx.execute("DELETE FROM evicted_blobs WHERE blob=?", [blob])?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 }
 
@@ -1522,6 +1547,48 @@ impl Cache {
 mod tests {
     use super::*;
     use crate::drive::Local;
+
+    #[test]
+    fn restart_keeps_only_the_committed_revision_after_rollback() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let state = tmp.path().join("state");
+        let drive = Local(tmp.path().join("remote"));
+        fs::create_dir(&drive.0)?;
+        fs::write(drive.0.join("edit"), b"original")?;
+        let item = &drive.list("/")?["edit"];
+        {
+            let cache = Cache::open(&state, 0)?;
+            cache.bind(&drive)?;
+            let file = cache.acquire(&drive, "/edit", Some(item), true, true)?;
+            file.write_all_at(b"first", 0)?;
+            cache.enqueue("/edit", &file, None)?;
+            cache.mark("/edit", "locked")?;
+            let replace = |bytes: &[u8]| -> Result<()> {
+                let (file, working) = cache.working_copy("/edit", true)?.unwrap();
+                file.write_all_at(bytes, 0)?;
+                cache.enqueue("/edit", &file, Some(working))
+            };
+            replace(b"acknowledged")?;
+            // Abort after changing the pointer but before committing it.
+            cache.db.lock().execute_batch(
+                "CREATE TEMP TRIGGER reject_cleanup BEFORE INSERT ON evicted_blobs
+                 BEGIN SELECT RAISE(ABORT,'rollback'); END;",
+            )?;
+            assert!(replace(b"rejected").is_err());
+            assert_eq!(cache.blobs.read_dir()?.count(), 1);
+            // Simulate a crash while writing the next revision.
+            let (file, working) = cache.working_copy("/edit", true)?.unwrap();
+            file.write_all_at(b"unfinished", 0)?;
+            working.keep()?;
+        }
+        let cache = Cache::open(&state, 0)?;
+        let saved = cache.queued("/edit")?.unwrap();
+        assert_eq!(saved.state, "locked");
+        assert_eq!(saved.version, item.version);
+        assert_eq!(fs::read(cache.blobs.join(saved.blob))?, b"acknowledged");
+        assert_eq!(cache.blobs.read_dir()?.count(), 1);
+        Ok(())
+    }
 
     #[test]
     fn restart_after_remote_commit_preserves_both_versions() -> Result<()> {
