@@ -172,7 +172,17 @@ impl Queue {
         let flight = self.flight.lock().take();
         if let Some(flight) = flight {
             flight.node.invalidations.fetch_add(1, Ordering::Relaxed);
-            self.enqueue(&flight.node, Priority::Warm);
+            let mut state = self.state.lock();
+            if !state.superseded
+                && let Some((_, _, priority)) = state.active
+            {
+                self.insert(
+                    &mut state,
+                    &flight.node,
+                    priority,
+                    priority == Priority::Warm,
+                );
+            }
         }
     }
 

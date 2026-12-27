@@ -124,6 +124,7 @@ struct Node {
     invalidations: AtomicU64,
     // A disk snapshot alone never authorizes speculative child requests.
     verified_generation: AtomicU64,
+    requested: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Default)]
@@ -190,6 +191,7 @@ impl Index {
                     listing: Mutex::new(None),
                     invalidations: AtomicU64::new(0),
                     verified_generation: AtomicU64::new(u64::MAX),
+                    requested: false.into(),
                 });
                 self.nodes.push(node.clone());
                 node
@@ -232,6 +234,7 @@ impl Index {
                 listing: Mutex::new(None),
                 invalidations: AtomicU64::new(0),
                 verified_generation: AtomicU64::new(u64::MAX),
+                requested: false.into(),
             });
             self.nodes[old.ino.0 as usize - 1] = node.clone();
             if to.is_some() {
@@ -388,7 +391,8 @@ impl Mount {
                     if dirty.contains(&n.path) {
                         n.invalidations.fetch_add(1, Ordering::Relaxed);
                         let listed = n.listing.lock().take().is_some();
-                        if (listed || queue.refresh_requested(n))
+                        if ((listed && n.requested.load(Ordering::Relaxed))
+                            || queue.refresh_requested(n))
                             && cache.needs_refresh(&n.path).unwrap_or(false)
                         {
                             queue.schedule(n);
@@ -678,6 +682,7 @@ impl Mount {
             bail!(error(libc::ESTALE));
         }
         let recheck = (!browse && self.refresh.is_some()).then(|| dir.recheck.lock());
+        dir.requested.store(true, Ordering::Relaxed);
         let mut cached = dir.listing.lock();
         if let Some(path) = self.local.path(&dir.path)? {
             return Ok(f(&Local(path).list("/")?));
@@ -767,6 +772,9 @@ impl Mount {
                 let fetch = || -> Result<_> {
                     if browse
                         && let Some(refresh) = &self.refresh
+                        // A previously saved root may have been invalidated
+                        // by a synchronous mutation while verification ran.
+                        && self.cache.snapshot(&dir.path)?.is_none()
                         && let Some(result) = refresh.queue.join(dir)
                     {
                         let (items, links) = result?;
@@ -1709,7 +1717,9 @@ impl Mount {
         let removed = self
             .drive
             .remove_file(self.cache.relative(&n.path)?, version);
-        *self.parent(n).listing.lock() = None;
+        let parent = self.parent(n);
+        parent.invalidations.fetch_add(1, Ordering::Relaxed);
+        *parent.listing.lock() = None;
         removed?;
         self.index.lock().relocate(&n.path, None);
         self.cache.discard(&n.path)?;

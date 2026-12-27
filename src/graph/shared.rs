@@ -254,6 +254,7 @@ pub(super) fn inspect_children(
     let mut seen = HashSet::new();
     let mut entries = Listing::new();
     let mut links = Shortcuts::new();
+    let mut remote_names = HashSet::new();
     loop {
         ensure!(seen.insert(url.clone()), "Repeated folder listing page");
         let page = match get(&url) {
@@ -276,6 +277,7 @@ pub(super) fn inspect_children(
             }
             observe(name, row);
             if !row["remoteItem"].is_null() {
+                remote_names.insert(name.to_lowercase());
                 // Do not follow another reference within a target, even to
                 // a third drive. This also cuts all shortcut cycles.
                 if aliases && let Some(link) = shortcut(row, drive) {
@@ -295,6 +297,15 @@ pub(super) fn inspect_children(
             Value::String(link) if graph_url(link) => url = link.clone(),
             _ => bail!("Unexpected folder listing URL"),
         }
+    }
+    // A folder can be replaced between pages. Do not publish an ambiguous
+    // path as an ordinary folder eligible for speculative child requests.
+    if !remote_names.is_empty()
+        && entries
+            .iter()
+            .any(|(name, item)| item.folder && remote_names.contains(&name.to_lowercase()))
+    {
+        return Err(error(libc::ESTALE).context("Graph returned an inconsistent folder listing"));
     }
     if seen.len() > 1 {
         event!(
@@ -540,6 +551,23 @@ mod tests {
             })
         })?;
         assert!(entries["doc"].shared);
+        let folder = json!({"name":"Alias","id":"ordinary","eTag":"v","folder":{},"size":0,
+            "lastModifiedDateTime":"2026-01-02T03:04:05Z","parentReference":{"driveId":"mine"}});
+        let ambiguous = children("root", "/", "mine", true, |url| {
+            Ok(if url == next {
+                json!({"value":[alias]})
+            } else {
+                json!({"value":[folder],"@odata.nextLink":next})
+            })
+        });
+        assert_eq!(
+            ambiguous
+                .unwrap_err()
+                .downcast_ref::<std::io::Error>()
+                .unwrap()
+                .raw_os_error(),
+            Some(libc::ESTALE)
+        );
         assert!(
             children("root", "/old-folder", "other", true, |_| Ok(
                 json!({"value":[file]})
