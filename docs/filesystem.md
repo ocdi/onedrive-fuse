@@ -44,7 +44,8 @@ for unsynced files and a working copy when editing an already queued file.
   in its history.
 - Run `onedrive-fuse sync-now` to skip save delays on a running online
   write-back mount. It returns immediately after scheduling. Check `status`
-  for completion. Network failures, server retry deadlines, missing parent
+  for completion. LibreOffice lock files keep their separate timers.
+  Network failures, server retry deadlines, missing parent
   folders and unfinished writes can still delay an upload. The separate
   `sync` command remains for unmounted recovery.
 - If OneDrive refuses a file upload with **423 Locked**, close the online

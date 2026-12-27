@@ -184,6 +184,7 @@ impl Reservation<'_> {
     pub fn newer_save_waiting(&self) -> bool {
         let state = self.queue.state.lock();
         state.cancelled.contains(&self.path)
+            || state.locks.contains_key(&self.path)
             || state.saves.pending.contains_key(&self.path)
                 && state
                     .deadlines
@@ -239,11 +240,17 @@ impl Reservation<'_> {
     /// Schedule while the caller still owns the inode, then release the
     /// worker and inode for other work throughout the wait.
     pub fn retry_locked(&self, after: Duration) {
-        let mut state = self.queue.state.lock();
+        self.queue.retry_locked(&self.path, self.backoff, after);
+    }
+}
+
+impl Queue {
+    fn retry_locked(&self, path: &str, previous: Option<Duration>, after: Duration) {
+        let mut state = self.state.lock();
         if state.stopping {
             return;
         }
-        let backoff = self.backoff.map_or(Duration::from_secs(10), |old| {
+        let backoff = previous.map_or(Duration::from_secs(10), |old| {
             (old * 2).min(Duration::from_secs(120))
         });
         let delay = backoff.max(after);
@@ -251,8 +258,9 @@ impl Reservation<'_> {
             event!("upload lock retry delay out of range; edit retained");
             return;
         };
-        state.locks.insert(self.path.clone(), backoff);
-        state.schedule(self.path.clone(), when);
+        state.schedule(path.into(), when);
+        state.locks.insert(path.into(), backoff);
+        self.changed.notify_all();
         event!("write-back locked retry_delay_s={}", delay.as_secs());
     }
 }
@@ -364,14 +372,8 @@ impl WriteBack {
         self.queue.state.lock().locks.contains_key(path)
     }
 
-    #[cfg(test)]
-    pub(crate) fn simulate_locked(&self, path: &str, after: Duration) {
-        Reservation {
-            queue: &self.queue,
-            path: path.into(),
-            backoff: None,
-        }
-        .retry_locked(after);
+    pub(crate) fn foreground_locked(&self, path: &str, after: Duration) {
+        self.queue.retry_locked(path, None, after);
     }
 
     #[cfg(test)]

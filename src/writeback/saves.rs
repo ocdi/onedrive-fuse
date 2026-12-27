@@ -3,7 +3,6 @@
 use super::{DELAY, State, WriteBack};
 use std::{
     collections::BTreeMap,
-    ops::Bound::{Excluded, Unbounded},
     time::{Duration, Instant},
 };
 
@@ -220,26 +219,30 @@ impl WriteBack {
         let queue = self.queue.clone();
         move || {
             let mut count = 0;
-            let mut cursor = String::new();
-            // Snapshot a work budget so new saves cannot keep this request
-            // alive indefinitely. Release the foreground lock between batches.
-            let batches = queue.state.lock().saves.pending.len().div_ceil(64);
-            for _ in 0..batches {
+            // Snapshot eligible batches before releasing the queue. A new
+            // copy must neither displace a save nor inherit its request.
+            let saves: Vec<_> = queue
+                .state
+                .lock()
+                .saves
+                .pending
+                .iter()
+                .map(|(path, save)| (path.clone(), save.limit))
+                .collect();
+            for batch in saves.chunks(64) {
                 let mut state = queue.state.lock();
-                let batch: Vec<_> = state
-                    .saves
-                    .pending
-                    .range((Excluded(cursor), Unbounded))
-                    .take(64)
-                    .map(|(path, _)| path.clone())
-                    .collect();
-                let Some(end) = batch.last() else { break };
                 let now = Instant::now();
-                count += batch
-                    .iter()
-                    .filter(|path| state.advance_save(path, now))
-                    .count();
-                cursor = end.clone();
+                for (path, limit) in batch {
+                    if state
+                        .saves
+                        .pending
+                        .get(path)
+                        .is_some_and(|s| s.limit == *limit)
+                        && state.advance_save(path, now)
+                    {
+                        count += 1;
+                    }
+                }
             }
             queue.changed.notify_all();
             count

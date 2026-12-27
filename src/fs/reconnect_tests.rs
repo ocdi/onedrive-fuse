@@ -31,6 +31,9 @@ impl Drive for Intermittent {
     }
     fn upload(&self, path: &str, version: Option<&Version>, source: &Path) -> Result<Item> {
         self.attempts.fetch_add(1, Ordering::Relaxed);
+        if path == "/locked" {
+            return Err(error(libc::EBUSY).context(crate::drive::UploadLocked(self.delay)));
+        }
         if !self.online.load(Ordering::Acquire) {
             return Err(error(libc::ENETDOWN).context(UploadDeferred(self.delay)));
         }
@@ -219,6 +222,47 @@ fn zero_ttl_ignores_folder_identity_from_previous_mount() -> Result<()> {
     );
     assert_eq!(mount.cache.pending()?[0].state, "conflict");
     assert!(!root.join("nested/second").exists());
+    Ok(())
+}
+
+#[test]
+fn foreground_lock_survives_sync_now() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("remote");
+    fs::create_dir(&root)?;
+    fs::write(root.join("locked"), b"before")?;
+    let attempts = Arc::new(AtomicU64::default());
+    let delay = Duration::from_secs(180);
+    let drive = Intermittent {
+        local: Local(root),
+        online: Default::default(),
+        probe: mpsc::channel().0,
+        resume: Mutex::new(mpsc::channel().1),
+        attempts: attempts.clone(),
+        delay,
+    };
+    let state = tmp.path().join("state");
+    let mount = Mount::new(
+        Box::new(drive),
+        Cache::open(&state, 0)?,
+        true,
+        Duration::from_secs(60),
+    )?
+    .with_write_back()?;
+    let node = mount.index.lock().register("/locked".into());
+    let writer = mount.begin(&node, OpenFlags(libc::O_WRONLY | libc::O_TRUNC), false)?;
+    mount.finish(&node, writer, true)?;
+    let start = Instant::now();
+    assert!(
+        mount
+            .mutation_item(&node, false)
+            .unwrap_err()
+            .is::<crate::drive::UploadLocked>()
+    );
+    assert_eq!(crate::sync_now(&state)?, 0);
+    assert!(mount.uploads.as_ref().unwrap().deadline("/locked") >= start + delay);
+    drop(mount);
+    assert_eq!(attempts.load(Ordering::Relaxed), 1);
     Ok(())
 }
 

@@ -103,7 +103,7 @@ fn recreated_office_lock_respects_retry_after() -> Result<()> {
         .db
         .lock()
         .execute("UPDATE files SET state='locked' WHERE path=?", [path])?;
-    uploads.simulate_locked(path, Duration::from_secs(180));
+    uploads.foreground_locked(path, Duration::from_secs(180));
     let deadline = uploads.deadline(path);
     mount.unlink_file(&node)?;
     let new = mount.index.lock().register(path.into());
@@ -1420,6 +1420,8 @@ impl Mount {
                 .inspect_err(|err| {
                     if let Some(deferred) = err.downcast_ref::<crate::drive::UploadDeferred>() {
                         uploads.reconnect(&n.path, deferred.0);
+                    } else if let Some(lock) = err.downcast_ref::<crate::drive::UploadLocked>() {
+                        uploads.foreground_locked(&n.path, lock.0);
                     }
                 })?;
             *self.parent(n).listing.lock() = None;
