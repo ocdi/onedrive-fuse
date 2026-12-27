@@ -69,6 +69,8 @@ struct Wizard {
     create: bool,
     install: bool,
     quick_mount: bool,
+    short_review: bool,
+    open_folder: Option<Action>,
     managed: bool,
     local: bool,
 }
@@ -137,7 +139,14 @@ impl Wizard {
                 .build(),
         );
         let form = Form::new(&window, &stack, &tx, create, defaults);
-        if !create {
+        let existing: Vec<_> = state
+            .profiles
+            .iter()
+            .filter_map(|p| p.name.clone())
+            .collect();
+        if create {
+            form.new_profile(&existing);
+        } else {
             form.name.set_text(name.as_deref().unwrap_or("Default"));
         }
         let waiting = page(&stack, "waiting");
@@ -176,7 +185,7 @@ impl Wizard {
         let reopen = control("Open browser again", &tx, || Input::OpenBrowser);
         reopen.set_halign(Align::Start);
         browser.append(&reopen);
-        browser.append(&note("Finish signing in on this computer within five minutes. If Microsoft reports a redirect error, check that http://localhost is registered under Mobile and desktop applications, or go back and clear browser sign-in to use a device code."));
+        browser.append(&note("Finish on this computer within five minutes. Choose Back to retry with your settings intact. For a redirect error, clear browser sign-in to use a device code."));
         waiting.append(&browser);
         let choice = page(&stack, "library");
         choice.append(&note("Select a document library from your SharePoint site. The profile will remember your selection."));
@@ -231,14 +240,12 @@ impl Wizard {
             session: None,
             tx,
             name,
-            existing: state
-                .profiles
-                .iter()
-                .filter_map(|p| p.name.clone())
-                .collect(),
+            existing,
             create,
             install,
             quick_mount,
+            short_review: false,
+            open_folder: None,
             managed: false,
             local: false,
         }
@@ -250,7 +257,12 @@ impl Wizard {
             Loading => ("waiting", "Opening profile", "", 1),
             Account if self.install => ("account", "Set up login startup", "Continue", 1),
             Account if !self.create => ("account", "Check your account", "Continue", 1),
-            Account => ("account", "Connect your account", "Sign in", 1),
+            Account => (
+                "account",
+                "Connect your account",
+                "Sign in with Microsoft",
+                1,
+            ),
             SigningIn => ("waiting", "Sign in to Microsoft", "", 2),
             Library => ("library", "Choose a library", "Continue", 2),
             Folders => ("folders", "Choose folders", "Next", 3),
@@ -264,6 +276,7 @@ impl Wizard {
                 "Continue in background",
                 5,
             ),
+            Done if self.open_folder.is_some() => ("waiting", "Profile ready", "Open folder", 5),
             Done => ("waiting", "Profile ready", "Done", 5),
             Failed => ("waiting", "Setup could not finish", "Close", 5),
         };
@@ -271,6 +284,9 @@ impl Wizard {
         self.title.set_text(title);
         self.progress.set_fraction(index as f64 / 5.);
         self.stack.set_visible_child_name(id);
+        if self.create && matches!(step, Account | Folders) {
+            self.form.show_destination(step == Account);
+        }
         self.stack.set_sensitive(true);
         self.error.set_visible(false);
         self.next.set_visible(!next.is_empty());
@@ -320,7 +336,8 @@ impl Wizard {
 
     fn connect(&mut self) -> Result<()> {
         if self.create {
-            self.name = Some(form::check_name(&self.form.name.text(), &self.existing)?);
+            self.name = Some(self.form.profile_name(&self.existing)?);
+            self.form.check_mountpoint()?;
         }
         let account = self.form.account(self.local)?;
         if self.form.mountpoint.text().is_empty() {
@@ -351,17 +368,13 @@ impl Wizard {
 
     fn back(&mut self) {
         match self.step {
-            Step::Review => self.show(Step::Options),
+            Step::Review if !self.short_review => self.show(Step::Options),
             Step::Options => self.show(Step::Folders),
             _ => {
                 self.session = None;
                 self.quick_mount = false;
                 self.library.set_model(None::<&gtk::StringList>);
                 self.form.folder_hint("Browse to choose a folder.");
-                if self.create {
-                    self.form.remote.set_text("/");
-                    self.form.mountpoint.set_text("");
-                }
                 self.show(Step::Account);
             }
         }
@@ -466,7 +479,20 @@ impl Wizard {
                 self.form.review(None)?;
                 self.show(Step::Review);
             }
-            Reply::Connected => self.show(Step::Folders),
+            Reply::Connected => {
+                self.short_review = self.create
+                    && self.form.kind.selected() != 2
+                    && !self.form.customize.is_active()
+                    && self.form.remote.text() == "/";
+                if self.short_review {
+                    self.form.preferences(false);
+                    self.form.review(None)?;
+                    self.show(Step::Review);
+                } else {
+                    self.form.customize.set_active(true);
+                    self.show(Step::Folders);
+                }
+            }
             Reply::Folders { names } => {
                 self.stack.set_sensitive(true);
                 self.next.set_sensitive(true);
@@ -478,6 +504,8 @@ impl Wizard {
                     return Ok(());
                 } else if self.step == Step::Saving {
                     self.quick_mount = false;
+                    self.short_review = false;
+                    self.form.customize.set_active(true);
                     self.show(Step::Folders);
                 } else {
                     self.form
@@ -494,8 +522,18 @@ impl Wizard {
                 }
                 self.status.set_text(&message);
             }
-            Reply::Done => {
+            Reply::Done { mountpoint, state } => {
                 self.session = None;
+                if self.create {
+                    self.open_folder =
+                        mountpoint
+                            .zip(state)
+                            .map(|(path, state)| Action::OpenAfterSetup {
+                                path,
+                                state,
+                                startup: self.form.login.is_active(),
+                            });
+                }
                 self.show(Step::Done);
             }
             Reply::Error { message } => self.failure(&message),
@@ -504,6 +542,7 @@ impl Wizard {
     }
 
     fn failure(&mut self, message: &str) {
+        let signing_in = self.step == Step::SigningIn;
         self.session = None;
         if matches!(self.step, Step::Loading | Step::Saving | Step::Downloading) || self.local {
             self.show(Step::Failed);
@@ -511,7 +550,11 @@ impl Wizard {
             self.quick_mount = false;
             self.show(Step::Account);
         }
-        self.error.set_text(message);
+        if self.create && signing_in {
+            self.error.set_text(&format!("{message}\nRetry sign-in, ask your administrator if consent is blocked, or clear Remember sign-in if the keyring is unavailable."));
+        } else {
+            self.error.set_text(message);
+        }
         self.error.set_visible(true);
     }
 
@@ -588,7 +631,7 @@ pub fn open(
     let window = wizard.window.clone();
     if wizard.create {
         wizard.show(Step::Account);
-        wizard.form.name.grab_focus();
+        wizard.form.kind.grab_focus();
     } else {
         wizard.show(Step::Loading);
         if let Err(e) = wizard.start() {
@@ -598,6 +641,12 @@ pub fn open(
     window.present();
     glib::spawn_future_local(async move {
         while let Ok(input) = rx.recv().await {
+            if matches!(input, Input::Next)
+                && wizard.step == Step::Done
+                && let Some(action) = wizard.open_folder.take()
+            {
+                let _ = events.try_send(Event::Action(action));
+            }
             match wizard.handle(input) {
                 Ok(true) => break,
                 Ok(false) => (),
@@ -623,7 +672,7 @@ pub fn open(
             drop(wizard);
             while let Ok(input) = rx.recv().await {
                 match input {
-                    Input::Message(pid, Reply::Done) if Some(pid) == id => break,
+                    Input::Message(pid, Reply::Done { .. }) if Some(pid) == id => break,
                     Input::Message(pid, Reply::Error { message }) if Some(pid) == id => {
                         let _ = events.try_send(Event::Error(message));
                         break;
@@ -640,6 +689,60 @@ pub fn open(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gtk::test]
+    #[ignore = "needs a GTK display"]
+    fn new_account_supports_short_review_retry_and_advanced_settings() {
+        let parent = gtk::Window::new();
+        let (tx, _) = async_channel::unbounded();
+        let mut wizard = Wizard::new(
+            &parent,
+            Action::Add,
+            &Snapshot::default(),
+            tx,
+            Some(Defaults {
+                client_id: Some(crate::setup_protocol::DEFAULT_CLIENT_ID.into()),
+                ..Defaults::default()
+            }),
+        );
+        wizard.show(Step::Account);
+        let account = wizard.form.account(false).unwrap();
+        assert!(account.browser);
+        assert!(account.mode == crate::setup_protocol::Mode::ReadOnly);
+        assert!(!wizard.form.customize.is_active());
+        wizard.form.mountpoint.set_text("~/Selected");
+        wizard.form.login.set_active(true);
+        wizard.show(Step::SigningIn);
+        wizard.back();
+        assert!(wizard.step == Step::Account);
+        assert_eq!(wizard.form.mountpoint.text(), "~/Selected");
+        assert!(wizard.form.login.is_active());
+        wizard.show(Step::SigningIn);
+        wizard.failure("Sign-in cancelled");
+        assert!(wizard.error.text().contains("Retry"));
+        assert_eq!(wizard.form.mountpoint.text(), "~/Selected");
+        wizard.show(Step::SigningIn);
+        wizard.message(Reply::Connected).unwrap();
+        assert!(wizard.step == Step::Review);
+        wizard.back();
+        assert!(wizard.step == Step::Account);
+        wizard.form.customize.set_active(true);
+        wizard.show(Step::SigningIn);
+        wizard.message(Reply::Connected).unwrap();
+        assert!(wizard.step == Step::Folders);
+        wizard.back();
+        assert_eq!(wizard.form.mountpoint.text(), "~/Selected");
+        wizard.show(Step::Saving);
+        wizard
+            .message(Reply::Done {
+                mountpoint: Some("/example".into()),
+                state: Some("/state".into()),
+            })
+            .unwrap();
+        assert_eq!(wizard.next.label().as_deref(), Some("Open folder"));
+        wizard.window.destroy();
+        parent.destroy();
+    }
 
     #[gtk::test]
     #[ignore = "needs a GTK display"]

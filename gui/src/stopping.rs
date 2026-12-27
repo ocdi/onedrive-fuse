@@ -9,6 +9,7 @@ use std::time::Duration;
 #[path = "../../src/shutdown/holders.rs"]
 mod holders;
 use holders::Holder;
+pub(crate) use holders::mount_id;
 
 pub fn start(
     parent: &gtk::ApplicationWindow,

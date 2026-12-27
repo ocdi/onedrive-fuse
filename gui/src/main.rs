@@ -34,6 +34,11 @@ enum Action {
     Refresh,
     Conflicts(Option<String>),
     Open(PathBuf),
+    OpenAfterSetup {
+        path: PathBuf,
+        state: PathBuf,
+        startup: bool,
+    },
     ViewOnline(Option<String>),
     Add,
     Preferences,

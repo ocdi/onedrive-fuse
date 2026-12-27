@@ -21,7 +21,7 @@ fn setup_creates_private_named_profile_and_keeps_existing_settings_on_cancel() -
     let tmp = tempfile::tempdir()?;
     let home = tmp.path();
     let mut setup = client(home)
-        .arg("setup")
+        .args(["setup", "--advanced"])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .spawn()?;
@@ -67,6 +67,78 @@ fn setup_creates_private_named_profile_and_keeps_existing_settings_on_cancel() -
 }
 
 #[test]
+fn simple_setup_skips_registration_prompts_and_rejects_occupied_folders() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let home = tmp.path();
+    let config = home.join("config/onedrive-fuse/profiles/personal.toml");
+    let setup = |input: &[u8]| -> Result<std::process::Output> {
+        let mut child = client(home)
+            .args(["setup", "--tenant", "consumers"])
+            .env("ONEDRIVE_TENANT", "organizations")
+            .env("ONEDRIVE_CLIENT_ID", "00001111-aaaa-2222-bbbb-3333cccc4444")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        child.stdin.take().unwrap().write_all(input)?;
+        Ok(child.wait_with_output()?)
+    };
+    let cancelled = setup(b"\n\n\n")?;
+    assert!(!cancelled.status.success());
+    assert!(!config.exists());
+    fs::create_dir(home.join("taken"))?;
+    fs::write(home.join("taken/keep"), "untouched")?;
+    let occupied = setup(b"~/taken\n\nn\n")?;
+    assert!(!occupied.status.success());
+    assert!(String::from_utf8_lossy(&occupied.stderr).contains("must be empty"));
+    assert!(!config.exists());
+    let result = setup(b"\n\nn\n")?;
+    assert!(result.status.success());
+    let output = String::from_utf8(result.stdout)?;
+    assert!(output.contains("https://onedrive-fuse.ocdi.au/privacy"));
+    assert!(!output.contains("Application (client) ID"));
+    assert!(!output.contains("Local space to keep free"));
+    let saved: toml::Value = toml::from_str(&fs::read_to_string(config)?)?;
+    assert_eq!(saved["mode"].as_str(), Some("read-only"));
+    assert_eq!(saved["tenant"].as_str(), Some("consumers"));
+    assert_eq!(
+        saved["client_id"].as_str(),
+        Some("00001111-aaaa-2222-bbbb-3333cccc4444")
+    );
+    assert!(home.join("OneDrive - personal").is_dir());
+    Ok(())
+}
+
+#[test]
+fn cache_without_configuration_still_prompts_for_remote_folder() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let home = tmp.path();
+    let state = home.join("custom-state");
+    let profile = state.join("profiles/personal");
+    fs::create_dir_all(&profile)?;
+    fs::write(profile.join("index.sqlite"), b"fixture")?;
+    let mut child = client(home)
+        .arg("setup")
+        .env("ONEDRIVE_FUSE_STATE", &state)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"\n\n/Documents\n\n\nn\n\n-\n")?;
+    let result = child.wait_with_output()?;
+    assert!(result.status.success());
+    assert!(String::from_utf8(result.stdout)?.contains("OneDrive folder"));
+    let path = home.join("config/onedrive-fuse/profiles/personal.toml");
+    let config: toml::Value = toml::from_str(&fs::read_to_string(path)?)?;
+    assert_eq!(config["folder"].as_str(), Some("/Documents"));
+    assert_eq!(fs::read(profile.join("index.sqlite"))?, b"fixture");
+    Ok(())
+}
+
+#[test]
 fn percentage_cache_defaults_and_legacy_profile_overrides() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let home = tmp.path();
@@ -74,6 +146,14 @@ fn percentage_cache_defaults_and_legacy_profile_overrides() -> Result<()> {
     let setup = |input: &[u8]| -> Result<toml::Value> {
         let mut p = client(home)
             .arg("setup")
+            .env(
+                "ONEDRIVE_TENANT",
+                if path.exists() {
+                    "organizations"
+                } else {
+                    "consumers"
+                },
+            )
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .spawn()?;
@@ -81,13 +161,15 @@ fn percentage_cache_defaults_and_legacy_profile_overrides() -> Result<()> {
         assert!(p.wait()?.success());
         Ok(toml::from_str(&fs::read_to_string(&path)?)?)
     };
-    let config = setup(b"\n\n\n~/Drive\n\nn\n\n-\n")?;
+    let config = setup(b"~/Drive\n\nn\n")?;
+    assert_eq!(config["tenant"].as_str(), Some("consumers"));
     assert_eq!(
         config["client_id"].as_str(),
         Some("9643f2f6-6b3c-42c3-a52e-5e00d5bd2f96")
     );
     assert_eq!(config["cache_free_percent"].as_integer(), Some(10));
     let config = setup(b"y\n\n\n\n\n\nn\n17%\n-\n")?;
+    assert_eq!(config["tenant"].as_str(), Some("consumers"));
     assert_eq!(config["cache_free_percent"].as_integer(), Some(17));
     let config = setup(b"y\n\n\n\n\n\nn\n128\n-\n")?;
     assert_eq!(config["cache_mib"].as_integer(), Some(128));

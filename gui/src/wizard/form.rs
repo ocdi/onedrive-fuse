@@ -2,7 +2,7 @@ use super::{Input, Tx};
 use crate::{
     preferences::{CacheControls, Defaults, valid_id},
     profiles::valid_name,
-    setup_protocol::{Account, Mode, Options},
+    setup_protocol::{Account, DEFAULT_CLIENT_ID, Mode, Options},
     window::label,
 };
 use anyhow::{Result, ensure};
@@ -54,6 +54,10 @@ pub struct Form {
     pub remote: Entry,
     pub folders: gtk::ScrolledWindow,
     pub mountpoint: Entry,
+    destination: Box,
+    account_slot: Box,
+    folder_slot: Box,
+    pub customize: CheckButton,
     cache: CacheControls,
     pin: CheckButton,
     no_trash: CheckButton,
@@ -80,10 +84,16 @@ impl Form {
         let configured = defaults.is_none();
         let defaults = defaults.unwrap_or_default();
         let account = page(stack, "account");
+        if create {
+            account.set_spacing(9);
+        }
         let name = entry("e.g. personal or work");
         name.set_sensitive(create);
         name.set_max_length(64);
-        account.append(&field("Profile name", &name));
+        let profile = field("Profile name", &name);
+        if !create {
+            account.append(&profile);
+        }
         let kind = DropDown::from_strings(&[
             "OneDrive Personal",
             "OneDrive for Business",
@@ -115,10 +125,17 @@ impl Form {
             CheckButton::with_label("Enable shared folder shortcuts (experimental)");
         let shared_note =
             note("Shared folders require an internet connection and Files.Read.All permission.");
-        account.append(&shared_folders);
-        account.append(&shared_note);
+        let access =
+            note("Read-only lets you browse and download files without changing OneDrive.");
+        account.append(&access);
+        let shared_help = shared_note.clone();
         mode.connect_selected_notify(move |m| {
-            shared_note.set_text(if m.selected() == 0 {
+            access.set_text(match m.selected() {
+                0 => "Read-only lets you browse and download files without changing OneDrive.",
+                1 => "Edits and deletions change files on OneDrive. Saves wait for upload.",
+                _ => "Edits and deletions affect OneDrive. Saves can finish locally before upload.",
+            });
+            shared_help.set_text(if m.selected() == 0 {
                 "Shared folders require an internet connection and Files.Read.All permission."
             } else {
                 "Shared folders request Files.ReadWrite.All. Where you have edit access, saves and deletions affect the owner’s files immediately."
@@ -126,8 +143,10 @@ impl Form {
         });
         let remember = CheckButton::with_label("Remember sign-in in the desktop keyring");
         remember.set_active(defaults.remember);
-        account.append(&remember);
         if !create {
+            account.append(&shared_folders);
+            account.append(&shared_note);
+            account.append(&remember);
             account.append(&note("Continue reuses a remembered sign-in when available. Read-only and writable access use separate sign-ins. Microsoft may ask you to approve new permissions."));
         }
         let fresh = CheckButton::with_label("Sign in again instead of using the saved account");
@@ -135,25 +154,48 @@ impl Form {
         let browser = CheckButton::with_label("Sign in with browser instead of a device code");
         let previous = fresh.clone();
         browser.connect_toggled(move |b| previous.set_sensitive(!b.is_active()));
-        let advanced = gtk::Expander::new(Some("Sign-in options"));
+        if create {
+            browser.set_active(client.text().eq_ignore_ascii_case(DEFAULT_CLIENT_ID));
+            let method = browser.clone();
+            client.connect_changed(move |id| {
+                method.set_active(id.text().trim().eq_ignore_ascii_case(DEFAULT_CLIENT_ID));
+            });
+        }
+        let advanced = gtk::Expander::new(Some(if create {
+            "Advanced settings"
+        } else {
+            "Sign-in options"
+        }));
         advanced.set_expanded(!configured && !valid_id(&client.text()));
         let extra = Box::new(Orientation::Vertical, 8);
         extra.set_margin_top(8);
+        let customize =
+            CheckButton::with_label("Choose folders, offline downloads and cache settings");
+        if create {
+            extra.append(&customize);
+            extra.append(&profile);
+            extra.append(&shared_folders);
+            extra.append(&shared_note);
+        }
+        extra.append(&browser);
+        extra.append(&note("Clear this option to use a device code. Browser sign-in starts a new session on this computer. Custom registrations need the http://localhost redirect."));
         extra.append(&app);
         extra.append(&field("Microsoft tenant", &tenant));
         extra.append(&fresh);
-        extra.append(&browser);
-        extra.append(&note("Starts a new sign-in on this computer. Register http://localhost under Mobile and desktop applications in Microsoft Entra first."));
         advanced.set_child(Some(&extra));
-        account.append(&advanced);
         let directory = tenant.clone();
         kind.connect_selected_notify(move |k| {
             site_field.set_visible(k.selected() == 2 && !configured);
-            directory.set_text(if k.selected() == 0 {
-                "common"
-            } else {
-                "organizations"
-            });
+            if matches!(
+                directory.text().trim().to_ascii_lowercase().as_str(),
+                "common" | "consumers" | "organizations"
+            ) {
+                directory.set_text(if k.selected() == 0 {
+                    "common"
+                } else {
+                    "organizations"
+                });
+            }
         });
 
         let folders = page(stack, "folders");
@@ -220,10 +262,22 @@ impl Form {
                 dialog.destroy();
             });
         });
-        folders.append(&field("Local mount folder", &row));
-        folders.append(&note(
+        let destination = field("Local mount folder", &row);
+        destination.append(&note(
             "Choose an empty folder outside other sync folders. Missing folders will be created.",
         ));
+        let account_slot = Box::new(Orientation::Vertical, 0);
+        let folder_slot = Box::new(Orientation::Vertical, 0);
+        folders.append(&folder_slot);
+        if create {
+            account.append(&account_slot);
+            account_slot.append(&destination);
+            account.append(&remember);
+            let choice = customize.clone();
+            kind.connect_selected_notify(move |k| choice.set_visible(k.selected() != 2));
+        } else {
+            folder_slot.append(&destination);
+        }
 
         let preferences = page(stack, "options");
         let cache = CacheControls::new(&defaults);
@@ -245,10 +299,45 @@ impl Form {
         mount.set_active(true);
         let login = CheckButton::with_label("Mount automatically when I log in");
         preferences.append(&mount);
-        preferences.append(&login);
-        preferences.append(&note(
+        let startup = if create { &account } else { &preferences };
+        startup.append(&login);
+        startup.append(&note(
             "Login startup uses a systemd user service and requires a remembered sign-in.",
         ));
+        if create {
+            let reset_cache = cache.clone();
+            let reset_pin = pin.clone();
+            let reset_mount = mount.clone();
+            let reset_trash = no_trash.clone();
+            let reset_remote = remote.clone();
+            customize.connect_toggled(move |choice| {
+                if !choice.is_active() {
+                    reset_remote.set_text("/");
+                    reset_pin.set_active(false);
+                    reset_mount.set_active(true);
+                    reset_trash.set_active(defaults.no_trash);
+                    reset_cache.load(defaults.cache_mib, defaults.cache_free_percent);
+                }
+            });
+            login.set_sensitive(remember.is_active());
+            let startup = login.clone();
+            remember.connect_toggled(move |remember| {
+                if !remember.is_active() {
+                    startup.set_active(false);
+                }
+                startup.set_sensitive(remember.is_active());
+            });
+            advanced.set_tooltip_text(Some(
+                "Profile name, folders, cache, shared shortcuts and sign-in options",
+            ));
+        }
+        account.append(&advanced);
+        let privacy = gtk::LinkButton::with_label(
+            "https://onedrive-fuse.ocdi.au/privacy",
+            "How OneDrive Fuse handles your data",
+        );
+        privacy.set_halign(Align::Start);
+        account.append(&privacy);
         let review_page = page(stack, "review");
         let review = label("", "body");
         review.set_wrap(true);
@@ -272,6 +361,10 @@ impl Form {
             remote,
             folders: items,
             mountpoint,
+            destination,
+            account_slot,
+            folder_slot,
+            customize,
             cache,
             pin,
             no_trash,
@@ -280,6 +373,63 @@ impl Form {
             review,
             warning,
         }
+    }
+
+    pub fn show_destination(&self, account: bool) {
+        let (from, to) = if account {
+            (&self.folder_slot, &self.account_slot)
+        } else {
+            (&self.account_slot, &self.folder_slot)
+        };
+        if to.first_child().is_none() {
+            from.remove(&self.destination);
+            to.append(&self.destination);
+        }
+    }
+
+    pub fn new_profile(&self, existing: &[String]) {
+        let names = ["personal", "work", "sharepoint"].map(|base| suggested_name(base, existing));
+        self.name.set_text(&names[0]);
+        let folder = format!("~/OneDrive - {}", names[0]);
+        self.mountpoint.set_text(&folder);
+        let destination = self.mountpoint.clone();
+        let previous = std::cell::RefCell::new(folder);
+        let kind = self.kind.downgrade();
+        let suggest = std::rc::Rc::new(move |entry: &Entry| {
+            let Some(kind) = kind.upgrade() else { return };
+            let name = entry.text();
+            if valid_name(name.trim()) && destination.text().as_str() == *previous.borrow() {
+                let provider = if kind.selected() == 2 {
+                    "SharePoint"
+                } else {
+                    "OneDrive"
+                };
+                let folder = format!("~/{provider} - {}", name.trim());
+                destination.set_text(&folder);
+                previous.replace(folder);
+            }
+        });
+        let update = suggest.clone();
+        self.name.connect_changed(move |entry| update(entry));
+        let name = self.name.clone();
+        let previous = std::cell::Cell::new(0);
+        self.kind.connect_selected_notify(move |kind| {
+            let index = kind.selected() as usize;
+            let old = previous.replace(index);
+            if name.text().as_str() == names[old] {
+                name.set_text(&names[index]);
+            } else {
+                suggest(&name);
+            }
+        });
+    }
+
+    pub fn profile_name(&self, existing: &[String]) -> Result<String> {
+        let result = check_name(&self.name.text(), existing);
+        if result.is_err() {
+            self.advanced.set_expanded(true);
+        }
+        result
     }
 
     pub fn folder_hint(&self, text: &str) {
@@ -361,7 +511,7 @@ impl Form {
                 valid_id(&client_id),
                 "Enter the Application (client) ID from your Microsoft Entra app registration."
             );
-            ensure!(!tenant.is_empty(), "Enter a tenant under Sign-in options.");
+            ensure!(!tenant.is_empty(), "Enter a Microsoft tenant.");
         }
         let site = (self.kind.is_sensitive() && self.kind.selected() == 2)
             .then(|| self.site.text().trim().to_string());
@@ -385,14 +535,19 @@ impl Form {
         })
     }
 
-    pub fn options(&self) -> Result<Options> {
-        let folder = self.remote.text().to_string();
-        check_folder(&folder)?;
+    pub fn check_mountpoint(&self) -> Result<PathBuf> {
         let mountpoint = PathBuf::from(self.mountpoint.text().as_str());
         ensure!(
             mountpoint.is_absolute() || mountpoint.starts_with("~"),
             "Choose a local folder, or enter an absolute path or ~/…"
         );
+        Ok(mountpoint)
+    }
+
+    pub fn options(&self) -> Result<Options> {
+        let folder = self.remote.text().to_string();
+        check_folder(&folder)?;
+        let mountpoint = self.check_mountpoint()?;
         let (cache_mib, cache_free_percent) = self.cache.values();
         Ok(Options {
             folder,
@@ -469,6 +624,13 @@ impl Form {
     }
 }
 
+fn suggested_name(base: &str, existing: &[String]) -> String {
+    std::iter::once(base.to_owned())
+        .chain((2..).map(|n| format!("{base}-{n}")))
+        .find(|name| !existing.contains(name))
+        .unwrap()
+}
+
 pub fn check_name(input: &str, existing: &[String]) -> Result<String> {
     let name = input.trim();
     ensure!(
@@ -500,6 +662,11 @@ mod tests {
 
     #[test]
     fn validates_profile_names_and_remote_folders_before_sign_in() {
+        assert_eq!(suggested_name("personal", &[]), "personal");
+        assert_eq!(
+            suggested_name("work", &["work".into(), "work-2".into()]),
+            "work-3"
+        );
         assert_eq!(check_name(" team_docs ", &[]).unwrap(), "team_docs");
         assert!(check_name("team", &["team".into()]).is_err());
         assert!(check_name("../escape", &[]).is_err());
@@ -509,6 +676,27 @@ mod tests {
         for folder in ["", "relative", "//two", "/../escape", "/end/", "/a/./b"] {
             assert!(check_folder(folder).is_err());
         }
+    }
+
+    #[gtk::test]
+    #[ignore = "needs a GTK display"]
+    fn recovering_a_cached_profile_allows_remembered_sign_in() {
+        let window = gtk::Window::new();
+        let stack = gtk::Stack::new();
+        let (tx, _) = async_channel::unbounded();
+        let form = Form::new(
+            &window,
+            &stack,
+            &tx,
+            false,
+            Some(Defaults {
+                client_id: Some(DEFAULT_CLIENT_ID.into()),
+                ..Defaults::default()
+            }),
+        );
+        let account = form.account(false).unwrap();
+        assert!(account.remember && !account.browser && !account.fresh);
+        window.destroy();
     }
 
     #[gtk::test]
@@ -533,6 +721,29 @@ mod tests {
             }),
         );
         assert!(!form.advanced.is_expanded());
+        form.new_profile(&["personal".into()]);
+        assert_eq!(form.name.text(), "personal-2");
+        assert_eq!(form.mountpoint.text(), "~/OneDrive - personal-2");
+        form.tenant.set_text("consumers");
+        form.kind.set_selected(1);
+        assert_eq!(form.tenant.text(), "organizations");
+        assert_eq!(form.name.text(), "work");
+        form.tenant.set_text("example.org");
+        form.kind.set_selected(0);
+        assert_eq!(form.tenant.text(), "example.org");
+        form.tenant.set_text("common");
+        form.name.set_text("team");
+        form.kind.set_selected(2);
+        assert_eq!(form.mountpoint.text(), "~/SharePoint - team");
+        form.mountpoint.set_text("~/Selected");
+        form.kind.set_selected(0);
+        assert_eq!(form.mountpoint.text(), "~/Selected");
+        form.mountpoint.set_text("~/SharePoint - team");
+        form.name.set_text("work");
+        assert_eq!(form.mountpoint.text(), "~/OneDrive - work");
+        form.client.set_text(DEFAULT_CLIENT_ID);
+        assert!(form.account(false).unwrap().browser);
+        form.client.set_text(id);
         assert_eq!(form.account(false).unwrap().client_id, id);
         assert!(!form.account(false).unwrap().remember);
         assert!(!form.account(false).unwrap().browser);
@@ -541,6 +752,18 @@ mod tests {
         assert!(!form.fresh.is_sensitive());
         form.browser.set_active(false);
         assert!(form.fresh.is_sensitive());
+        assert_eq!(form.cache.values(), (384, None));
+        form.customize.set_active(true);
+        form.remote.set_text("/Photos");
+        form.cache.load(32, None);
+        form.mount.set_active(false);
+        form.pin.set_active(true);
+        form.no_trash.set_active(false);
+        form.customize.set_active(false);
+        let reset = form.options().unwrap();
+        assert_eq!(reset.folder, "/");
+        assert!(reset.mount && !reset.pin);
+        assert_eq!(reset.no_trash, Some(true));
         assert_eq!(form.cache.values(), (384, None));
         assert!(form.account(false).unwrap().mode == Mode::ReadOnly);
         assert_eq!(form.account(false).unwrap().shared_folders, Some(false));

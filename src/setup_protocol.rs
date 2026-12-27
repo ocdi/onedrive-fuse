@@ -89,7 +89,12 @@ pub enum Reply {
     Progress {
         message: String,
     },
-    Done,
+    Done {
+        /// Validated, canonical destination when a mount was requested.
+        mountpoint: Option<PathBuf>,
+        /// The profile's private activity socket identifies the intended process.
+        state: Option<PathBuf>,
+    },
     Error {
         message: String,
     },

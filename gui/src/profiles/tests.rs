@@ -460,6 +460,14 @@ fn statuses_distinguish_network_failure_from_idle_and_prioritize_conflicts() {
 }
 
 #[test]
+fn setup_rejects_a_different_profile_or_replaced_mount_at_the_same_path() {
+    assert!(same_setup_mount(42, 210, 210, Some(42)));
+    assert!(!same_setup_mount(42, 210, 211, Some(42)));
+    assert!(!same_setup_mount(42, 210, 210, Some(43)));
+    assert!(!same_setup_mount(42, 210, 210, None));
+}
+
+#[test]
 fn only_offer_our_own_fuse_roots() {
     let line = r"42 33 0:99 / /home/user/My\040Drive\134040 rw,nosuid - fuse onedrive-fuse rw,user_id=1000,group_id=1000";
     let uid = "user_id=1000";

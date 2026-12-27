@@ -11,6 +11,14 @@ existing app registrations may lack.
 
 ## Decision
 
+**Update for [#24](https://github.com/ocdi/onedrive-fuse/issues/24):**
+Use browser sign-in by default for new desktop profiles using the project
+registration. Keep device codes available in Advanced settings and as the
+default for custom registrations and terminal sign-in. Verify personal and
+work consent with the project registration before release.
+
+Original decision:
+
 Keep device codes as the default. For interactive desktop setup only,
 offer a fresh authorization-code sign-in with S256 PKCE. Keep Microsoft's
 tenant, application ID, delegated scopes and cache binding checks unchanged.

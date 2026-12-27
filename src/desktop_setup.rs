@@ -286,7 +286,13 @@ fn session(profile: Option<&str>, create: bool, override_state: Option<PathBuf>)
             cache.bind(&graph)?;
             unchanged()?;
             if settings.remember {
-                graph.remember_after_bind(&state, write)?;
+                graph.remember_after_bind(&state, write).with_context(|| {
+                    if !exists {
+                        "Could not save sign-in. Keep the cache. In Activity choose Set up profile for this account, unlock the keyring or clear Remember sign-in, and use the same drive and folder."
+                    } else {
+                        "Could not save sign-in. Unlock the keyring and configure this profile again."
+                    }
+                })?;
             }
             Box::new(graph)
         }
@@ -339,7 +345,10 @@ fn session(profile: Option<&str>, create: bool, override_state: Option<PathBuf>)
             fs = fs.with_write_back()?;
         }
         return serve(fs, &mount, &state, write, || {
-            let _ = reply(Reply::Done);
+            let _ = reply(Reply::Done {
+                mountpoint: Some(mount.clone()),
+                state: Some(state.clone()),
+            });
         })
         .context(if save {
             "Profile saved, but the mount failed"
@@ -347,7 +356,10 @@ fn session(profile: Option<&str>, create: bool, override_state: Option<PathBuf>)
             "Could not mount this profile"
         });
     }
-    reply(Reply::Done)
+    reply(Reply::Done {
+        mountpoint: options.mount.then_some(mount),
+        state: options.mount.then_some(state),
+    })
 }
 
 pub fn run(profile: Option<&str>, create: bool, state: Option<PathBuf>) -> Result<()> {

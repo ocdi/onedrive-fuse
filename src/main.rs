@@ -54,6 +54,15 @@ enum Command {
     },
     /// Configure this profile interactively.
     Setup {
+        /// Also choose registration, remote folder, cache and logging settings.
+        #[arg(long)]
+        advanced: bool,
+        /// Use a custom Microsoft application registration.
+        #[arg(long)]
+        client_id: Option<String>,
+        /// Use a specific Microsoft tenant or directory ID.
+        #[arg(long)]
+        tenant: Option<String>,
         /// Choose a document library from a SharePoint Online site.
         #[arg(long, value_name = "SITE_URL", conflicts_with = "drive_id")]
         sharepoint: Option<String>,
@@ -383,6 +392,9 @@ fn main() -> Result<()> {
         return Ok(());
     }
     if let Command::Setup {
+        advanced,
+        client_id,
+        tenant,
         sharepoint,
         drive_id,
     } = cli.command
@@ -397,13 +409,20 @@ fn main() -> Result<()> {
             settings.mountpoint =
                 Some(Path::new("~/SharePoint").join(profile.unwrap_or("Documents")));
         }
+        if let Some(id) = client_id {
+            settings.client_id = Some(id);
+        }
+        if let Some(tenant) = tenant {
+            settings.tenant = tenant;
+        } else if !path.try_exists()?
+            && let Ok(tenant) = std::env::var("ONEDRIVE_TENANT")
+        {
+            settings.tenant = tenant;
+        }
         if let Some(state) = cli.state {
             settings.state = Some(std::path::absolute(state)?);
         }
-        settings.setup(&path, profile, sharepoint.as_deref())?;
-        if settings.remember
-            && settings::confirm("Install and start a systemd user service at login", false)?
-        {
+        if settings.setup(&path, profile, sharepoint.as_deref(), advanced)? {
             return service::Action::Install.run(profile);
         }
         let arg = profile

@@ -9,8 +9,9 @@ use std::collections::{BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::os::fd::AsRawFd;
+use std::os::linux::net::SocketAddrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-use std::os::unix::net::UnixStream;
+use std::os::unix::net::{SocketAddr, UnixStream};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -822,6 +823,53 @@ impl Paths {
 // Include ad-hoc command-line mounts even when there is no saved TOML file.
 pub fn mounted_folders() -> Vec<PathBuf> {
     mounts().into_iter().map(|(_, path)| path).collect()
+}
+
+// Like CLI sharing, match the profile socket to the FUSE device's desktop
+// listener. The activity socket alone can exist before the mount is ready.
+pub fn setup_mount_ready(path: &Path, state: &Path) -> Result<bool> {
+    let uid = getuid();
+    let owner = format!("user_id={}", uid.as_raw());
+    let table = fs::read("/proc/self/mountinfo")?;
+    for line in table
+        .split(|&b| b == b'\n')
+        .filter_map(|s| std::str::from_utf8(s).ok())
+    {
+        let Some((id, root)) = mount_entry(line, &owner) else {
+            continue;
+        };
+        if root != path {
+            continue;
+        }
+        let device = line
+            .split_whitespace()
+            .nth(2)
+            .context("Missing FUSE device")?;
+        let addr = SocketAddr::from_abstract_name(format!(
+            "onedrive-fuse.actions.v1.{}.{device}",
+            uid.as_raw()
+        ))?;
+        let dir = File::open(state)?;
+        let activity =
+            UnixStream::connect(format!("/proc/self/fd/{}/activity.sock", dir.as_raw_fd()))?;
+        let actions = UnixStream::connect_addr(&addr)?;
+        let profile = socket_peercred(&activity)?;
+        let mounted = socket_peercred(&actions)?;
+        // Check the visible mount again after both socket connections.
+        return Ok(profile.uid == uid
+            && mounted.uid == uid
+            && same_setup_mount(
+                id,
+                profile.pid.as_raw_pid(),
+                mounted.pid.as_raw_pid(),
+                crate::stopping::mount_id(path),
+            ));
+    }
+    Ok(false)
+}
+
+fn same_setup_mount(id: u64, profile_pid: i32, device_pid: i32, visible: Option<u64>) -> bool {
+    profile_pid == device_pid && visible == Some(id)
 }
 
 pub fn mounts() -> Vec<(u64, PathBuf)> {

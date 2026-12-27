@@ -77,7 +77,7 @@ impl Session {
                 let Some(event) = line.ok().and_then(|s| serde_json::from_str(&s).ok()) else {
                     break;
                 };
-                let done = matches!(event, Reply::Done | Reply::Error { .. });
+                let done = matches!(event, Reply::Done { .. } | Reply::Error { .. });
                 notify(id, event);
                 if done {
                     return;
@@ -121,18 +121,43 @@ impl Drop for Session {
     }
 }
 
+fn open_folder(path: PathBuf) -> Result<()> {
+    let status = Command::new("xdg-open")
+        .arg(path)
+        .status()
+        .context("Cannot launch xdg-open")?;
+    ensure!(status.success(), "Could not open the mounted folder.");
+    Ok(())
+}
+
 pub fn run(action: Action) -> Result<()> {
     match action {
+        Action::OpenAfterSetup {
+            path,
+            state,
+            startup,
+        } => {
+            // Type=exec returns before the service finishes sign-in and mounts.
+            // This runs on the command worker, never on the GTK thread.
+            let retries = if startup { 40 } else { 0 };
+            for attempt in 0..=retries {
+                if profiles::setup_mount_ready(&path, &state).unwrap_or(false) {
+                    return open_folder(path);
+                }
+                if attempt < retries {
+                    thread::sleep(std::time::Duration::from_millis(250));
+                }
+            }
+            bail!(
+                "The profile is saved, but its mount could not be verified. Check OneDrive Activity."
+            )
+        }
         Action::Open(path) => {
             ensure!(
                 profiles::mounted_folders().contains(&path),
                 "This folder is no longer mounted."
             );
-            let status = Command::new("xdg-open")
-                .arg(path)
-                .status()
-                .context("Cannot launch xdg-open")?;
-            ensure!(status.success(), "Could not open the mounted folder.");
+            return open_folder(path);
         }
         Action::Unmount(path) => {
             ensure!(
