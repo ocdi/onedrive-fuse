@@ -28,6 +28,7 @@ pub(super) use refresh::{Queue as PinQueue, Refresh};
 
 pub(super) enum Fetch<'a> {
     Desktop,
+    PinFolder(&'a str),
     Background(&'a Arc<super::Node>, u64),
     Rmdir(&'a Arc<super::Node>, u64),
 }
@@ -275,6 +276,7 @@ impl Actions {
                 .context("Listing busy")?;
             if let Some((Some(when), listing)) = cached.as_ref()
                 && *when >= start
+                && !matches!(source, Fetch::PinFolder(_))
             {
                 return Ok(listing.clone());
             }
@@ -290,7 +292,11 @@ impl Actions {
             (node, stamp, generation, previous)
         };
         let relative = self.cache.relative(dir)?;
-        let (listing, links) = if self.shared.is_some() {
+        let (listing, links) = if let Fetch::PinFolder(id) = source {
+            let (items, links) = self.drive.list_folder_id(relative, id)?;
+            self.drive.verify_folder_id(relative, id)?;
+            (items, self.shared.is_some().then_some(links))
+        } else if self.shared.is_some() {
             let (items, links) = self.drive.list_with_shortcuts(relative)?;
             (items, Some(links))
         } else {

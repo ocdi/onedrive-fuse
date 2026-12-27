@@ -416,7 +416,7 @@ mod tests {
             let actions = Actions::new(&mount);
             let node = mount.index.lock().register("/tree/a".into());
             let reader = mount.begin(&node, fuser::OpenFlags(libc::O_RDONLY), false)?;
-            assert!(actions.pin("/tree", None, &stop).is_err());
+            assert!(actions.pin_checked("/tree", None, &stop, None).is_err());
             let cache = &mount.cache;
             assert!(cache.pin_progress.lock().is_none());
             // A failed manual pin schedules its own retry even with no delta.

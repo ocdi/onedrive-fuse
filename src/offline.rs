@@ -63,11 +63,12 @@ impl Cache {
         self.bind(drive)?;
         self.pin_tree(
             path,
-            |dir| {
+            |dir, _| {
                 let listing = drive.list(self.relative(dir)?)?;
                 self.store_directory(dir, &listing)?;
                 Ok(listing)
             },
+            None,
             None,
             |files| {
                 for (i, (name, item)) in files.iter().enumerate() {
@@ -91,8 +92,9 @@ impl Cache {
     pub(crate) fn pin_tree(
         &self,
         path: &str,
-        mut list: impl FnMut(&str) -> Result<Listing>,
+        mut list: impl FnMut(&str, Option<&str>) -> Result<Listing>,
         resume: Option<i64>,
+        expected: Option<&(String, bool)>,
         save: impl FnOnce(&[(String, Item)]) -> Result<()>,
     ) -> Result<usize> {
         let absolute = scope::absolute(self.root(), path)?;
@@ -114,16 +116,24 @@ impl Cache {
         let mut pending = Vec::new();
         let mut files = Vec::new();
         if path == "/" {
-            pending.push(self.root().to_owned());
+            ensure!(expected.is_none(), "Cannot select the mount root");
+            pending.push((self.root().to_owned(), None));
         } else {
             let mut dir = self.root().to_owned();
             for name in path[1..].split('/') {
-                let listing = list(&dir)?;
+                let listing = list(&dir, None)?;
                 let item = listing.get(name).context("Pin target missing")?;
                 dir = format!("{}/{name}", dir.trim_end_matches('/'));
                 if dir == absolute {
+                    if let Some((id, folder)) = expected {
+                        ensure!(
+                            item.folder == *folder
+                                && item.version.as_ref().is_some_and(|v| v.id == *id),
+                            "Selection changed"
+                        );
+                    }
                     if item.folder {
-                        pending.push(dir.clone());
+                        pending.push((dir.clone(), expected.map(|(id, _)| id.clone())));
                     } else {
                         files.push((dir.clone(), item.clone()));
                     }
@@ -132,40 +142,78 @@ impl Cache {
                 }
             }
         }
-        let row = {
-            let db = self.db.lock();
-            if let Some(row) = resume {
+        let (parent, name) = crate::drive::split(&absolute);
+        let begin = || -> Result<i64> {
+            let mut db = self.db.lock();
+            let row = if let Some(row) = resume {
                 ensure!(
-                    db.prepare("SELECT 1 FROM pins WHERE path=? AND rowid=? AND complete=0")?
-                        .exists(rusqlite::params![absolute, row])?,
+                    db.prepare("SELECT 1 FROM pins p LEFT JOIN pin_targets t ON t.path=p.path
+                        WHERE p.path=? AND p.rowid=? AND p.complete=0 AND t.id IS ? AND t.folder IS ?")?
+                        .exists(rusqlite::params![absolute, row, expected.map(|t| &t.0), expected.map(|t| t.1)])?,
                     "Pin changed"
                 );
                 row
             } else {
-                db.execute("INSERT OR REPLACE INTO pins VALUES(?,0)", [&absolute])?;
-                db.last_insert_rowid()
+                let tx = db.transaction()?;
+                tx.execute("INSERT OR REPLACE INTO pins VALUES(?,0)", [&absolute])?;
+                let row = tx.last_insert_rowid();
+                if let Some((id, folder)) = expected {
+                    tx.execute(
+                        "INSERT INTO pin_targets VALUES(?,?,?)",
+                        rusqlite::params![absolute, id, folder],
+                    )?;
+                }
+                tx.commit()?;
+                row
+            };
+            drop(db);
+            if let Some(p) = self.pin_progress.lock().as_mut() {
+                p.row = row;
             }
+            Ok(row)
         };
-        if let Some(p) = self.pin_progress.lock().as_mut() {
-            p.row = row;
-        }
-        while let Some(dir) = pending.pop() {
-            let listing = list(&dir)?;
+        // Don't publish a new checked pin until identity-bound enumeration succeeds.
+        let row = if expected.is_none() || resume.is_some() {
+            Some(begin()?)
+        } else {
+            None
+        };
+        while let Some((dir, id)) = pending.pop() {
+            let listing = list(&dir, id.as_deref())?;
             for (name, item) in listing {
                 let child = format!("{}/{name}", dir.trim_end_matches('/'));
                 if item.folder {
-                    pending.push(child);
+                    let child_id = if expected.is_some() {
+                        Some(item.version.context("Missing folder identity")?.id)
+                    } else {
+                        None
+                    };
+                    pending.push((child, child_id));
                 } else {
                     files.push((child, item));
                 }
             }
         }
+        let row = match row {
+            Some(row) => row,
+            None => begin()?,
+        };
         let count = files.len();
         save(&files)?;
         ensure!(
             self.db.lock().execute(
-                "UPDATE pins SET complete=1 WHERE path=? AND rowid=?",
-                rusqlite::params![absolute, row]
+                "UPDATE pins SET complete=1 WHERE path=?1 AND rowid=?2 AND complete=0 AND
+                 (?3 IS NULL OR EXISTS(SELECT 1 FROM members m JOIN pin_targets t
+                  ON t.path=?1 AND t.id=m.id AND t.folder=m.folder
+                  WHERE m.parent=?4 AND m.name=?5 AND m.id=?3 AND m.folder=?6))",
+                rusqlite::params![
+                    absolute,
+                    row,
+                    expected.map(|t| &t.0),
+                    parent,
+                    name,
+                    expected.map(|t| t.1)
+                ]
             )? == 1,
             "Pin removed"
         );

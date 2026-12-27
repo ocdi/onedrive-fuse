@@ -278,6 +278,13 @@ impl Cache {
             );
             CREATE INDEX IF NOT EXISTS range_age ON ranges(touched);
             CREATE TABLE IF NOT EXISTS pins(path TEXT PRIMARY KEY, complete INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS pin_targets(path TEXT PRIMARY KEY, id TEXT NOT NULL, folder INTEGER NOT NULL);
+            CREATE TRIGGER IF NOT EXISTS forget_pin_target AFTER DELETE ON pins
+                BEGIN DELETE FROM pin_targets WHERE path=old.path; END;
+            CREATE TRIGGER IF NOT EXISTS reset_pin_target AFTER INSERT ON pins
+                BEGIN DELETE FROM pin_targets WHERE path=new.path; END;
+            CREATE TRIGGER IF NOT EXISTS clear_pin_target AFTER UPDATE OF complete ON pins
+                WHEN new.complete=1 BEGIN DELETE FROM pin_targets WHERE path=new.path; END;
             CREATE TABLE IF NOT EXISTS pin_failures(path TEXT PRIMARY KEY, reason TEXT NOT NULL);
             CREATE TRIGGER IF NOT EXISTS forget_pin_failure AFTER DELETE ON pins
                 BEGIN DELETE FROM pin_failures WHERE path=old.path; END;

@@ -156,16 +156,103 @@ fn repinning_during_resume_reports_progress_without_restarting() -> Result<()> {
     assert_eq!((p.row, p.ready, p.total, p.failed), (7, 38, 100, 0));
     Ok(())
 }
-impl Actions {
-    pub(super) fn pin(
-        &self,
-        path: &str,
-        resume: Option<i64>,
-        stop: &AtomicBool,
-    ) -> Result<Outcome> {
-        self.pin_checked(path, resume, stop, None)
-    }
+#[test]
+fn checked_folder_pin_rejects_replacement_during_walk_and_resume() -> Result<()> {
+    use crate::{
+        cache::Cache,
+        drive::{Drive, Local},
+        fs::Mount,
+    };
+    use std::{fs, time::Duration};
 
+    let tmp = tempfile::tempdir()?;
+    let drive = Local(tmp.path().join("remote"));
+    let tree = drive.0.join("tree");
+    let moved = drive.0.join("moved");
+    fs::create_dir_all(tree.join("nested"))?;
+    fs::write(tree.join("nested/file"), "selected")?;
+    let listing = drive.list("/")?;
+    let target = (listing["tree"].version.as_ref().unwrap().id.clone(), true);
+    let mount = Mount::new(
+        Box::new(Local(drive.0.clone())),
+        Cache::open(&tmp.path().join("state"), 0)?,
+        false,
+        Duration::from_secs(60),
+    )?;
+    let cache = &mount.cache;
+    cache.store_directory("/", &listing)?;
+    let replace = || -> Result<()> {
+        fs::rename(&tree, &moved)?;
+        fs::create_dir(&tree)?;
+        fs::write(tree.join("other"), "replacement")?;
+        Ok(())
+    };
+    let restore = || -> Result<()> {
+        fs::remove_dir_all(&tree)?;
+        fs::rename(&moved, &tree)?;
+        Ok(())
+    };
+    let walk = |dir: &str, id: Option<&str>| {
+        if dir == "/" {
+            drive.list(dir)
+        } else {
+            Ok(drive.list_folder_id(dir, id.expect("folder identity"))?.0)
+        }
+    };
+    let result = cache.pin_tree(
+        "/tree",
+        |dir, id| {
+            if dir == "/tree" {
+                replace()?;
+            }
+            walk(dir, id)
+        },
+        None,
+        Some(&target),
+        |_| panic!("replacement reached download"),
+    );
+    assert!(result.is_err());
+    assert!(!cache.db.lock().prepare("SELECT 1 FROM pins")?.exists([])?);
+    restore()?;
+
+    // Change the listing immediately before commit. A retry must retain
+    // the original identity even though the path is still a folder.
+    let result = cache.pin_tree("/tree", walk, None, Some(&target), |files| {
+        assert_eq!(files[0].0, "/tree/nested/file");
+        replace()?;
+        cache.store_directory("/", &drive.list("/")?)
+    });
+    assert!(result.is_err());
+    let actions = Actions::new(&mount);
+    let stop = AtomicBool::new(false);
+    assert!(actions.resume_pins(&stop)?);
+    assert!(
+        !cache
+            .db
+            .lock()
+            .prepare("SELECT 1 FROM pins WHERE complete=1")?
+            .exists([])?
+    );
+    restore()?;
+    assert!(!actions.resume_pins(&stop)?);
+    assert!(
+        cache
+            .db
+            .lock()
+            .prepare("SELECT 1 FROM pins WHERE complete=1")?
+            .exists([])?
+    );
+    assert!(
+        !cache
+            .db
+            .lock()
+            .prepare("SELECT 1 FROM pin_targets")?
+            .exists([])?
+    );
+    Ok(())
+}
+
+impl Actions {
     pub(super) fn pin_checked(
         &self,
         path: &str,
@@ -200,22 +287,19 @@ impl Actions {
         let result = self.cache.require_clean(path).and_then(|_| {
             self.cache.pin_tree(
                 relative,
-                |dir| {
-                    let listing = self.list(dir, start, stop)?;
-                    let (parent, name) = crate::drive::split(path);
-                    if let Some((id, folder)) = expected
-                        && dir == parent
-                    {
-                        ensure!(
-                            listing.get(name).is_some_and(|item| item.folder == *folder
-                                && item.version.as_ref().is_some_and(|v| v.id == *id)),
-                            "Selection changed"
-                        );
-                    }
-                    Ok(listing)
+                |dir, id| match id {
+                    Some(id) => self.fetch(dir, start, stop, super::Fetch::PinFolder(id)),
+                    None => self.list(dir, start, stop),
                 },
                 resume,
-                |files| self.download_pin(files, stop),
+                expected,
+                |files| {
+                    self.download_pin(files, stop)?;
+                    if let Some((id, true)) = expected {
+                        self.drive.verify_folder_id(relative, id)?;
+                    }
+                    Ok(())
+                },
             )
         });
         let progress = self.cache.pin_progress.lock().take().unwrap();
@@ -298,16 +382,22 @@ impl Actions {
             .cache
             .lookup
             .lock()
-            .prepare("SELECT path,rowid FROM pins WHERE complete=0 ORDER BY rowid")?
-            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get(1)?)))?
+            .prepare("SELECT p.path,p.rowid,t.id,t.folder FROM pins p LEFT JOIN pin_targets t ON t.path=p.path WHERE p.complete=0 ORDER BY p.rowid")?
+            .query_map([], |r| {
+                let target = match r.get::<_, Option<String>>(2)? {
+                    Some(id) => Some((id, r.get(3)?)),
+                    None => None,
+                };
+                Ok((r.get::<_, String>(0)?, r.get(1)?, target))
+            })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let mut deferred = false;
-        for (path, row) in pins {
+        for (path, row, target) in pins {
             ensure!(!stop.load(Ordering::Acquire), "Stopping");
             if self.cache.relative(&path).is_err() {
                 continue;
             }
-            match self.pin(&path, Some(row), stop) {
+            match self.pin_checked(&path, Some(row), stop, target.as_ref()) {
                 Ok(Outcome::Complete) => {}
                 Err(err)
                     if allocation_failed(&err)
