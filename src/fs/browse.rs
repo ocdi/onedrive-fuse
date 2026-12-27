@@ -1,20 +1,36 @@
 //! One low-priority listing at a time. Repeated getattr calls on the same
 //! folder must neither queue duplicate pages nor wait behind a Graph call.
-use super::{Mount, Node, actions::Actions};
-use crate::drive::RetryAfter;
+use super::{
+    Mount, Node,
+    actions::{Actions, Fetch},
+};
+use crate::drive::{Listing, RetryAfter, Shortcuts};
 use anyhow::Result;
 use parking_lot::{Condvar, Mutex};
 use std::{
     collections::{HashMap, VecDeque},
     sync::{
-        Arc,
+        Arc, Weak,
         atomic::{AtomicBool, Ordering},
+        mpsc,
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Priority {
+    Warm,
+    Ahead,
+    Delta,
+    Browse,
+}
+
+pub(super) const CAPACITY: usize = 128;
+
 struct Job {
+    warm: bool,
+    priority: Priority,
     node: Arc<Node>,
     generation: u64,
     queued: Instant,
@@ -23,9 +39,20 @@ struct Job {
 #[derive(Default)]
 struct State {
     pending: VecDeque<Job>,
-    active: Option<(fuser::INodeNo, u64)>,
+    active: Option<(fuser::INodeNo, u64, Priority)>,
     retry: HashMap<fuser::INodeNo, Instant>,
     paused: Option<Instant>,
+    speculative_after: Option<Instant>,
+    foreground: usize,
+    uploads: Option<Weak<super::WriteBack>>,
+}
+
+type Page = (Listing, Shortcuts);
+
+struct Flight {
+    ino: fuser::INodeNo,
+    generation: u64,
+    receiver: mpsc::Receiver<Page>,
 }
 
 #[derive(Default)]
@@ -33,35 +60,155 @@ pub(super) struct Queue {
     state: Mutex<State>,
     ready: Condvar,
     stop: AtomicBool,
+    flight: Mutex<Option<Flight>>,
+}
+
+pub(super) struct Foreground<'a>(&'a Queue);
+
+impl Drop for Foreground<'_> {
+    fn drop(&mut self) {
+        self.0.state.lock().foreground -= 1;
+        self.0.ready.notify_one();
+    }
 }
 
 impl Queue {
+    pub(super) fn warm(&self, mount: &Mount) {
+        self.state.lock().uploads = mount.uploads.as_ref().map(Arc::downgrade);
+        let root = mount.index.lock().nodes[0].clone();
+        self.enqueue(&root, Priority::Warm);
+    }
+
+    // Coalesce bursts of sibling counts. Only a real readdir or the initial
+    // root job can expand the frontier; speculative children never do.
+    pub(super) fn ahead(&self, children: Vec<Arc<Node>>, root: bool) {
+        let mut state = self.state.lock();
+        state.pending.retain_mut(|j| {
+            if j.priority != Priority::Ahead {
+                return true;
+            }
+            j.priority = Priority::Warm;
+            j.warm
+        });
+        state.speculative_after = Some(Instant::now() + Duration::from_millis(150));
+        for child in children {
+            self.insert(&mut state, &child, Priority::Ahead, root);
+        }
+    }
+
+    pub(super) fn foreground(&self) -> Foreground<'_> {
+        self.state.lock().foreground += 1;
+        Foreground(self)
+    }
+
+    pub(super) fn allow_page(&self, node: &Node, generation: u64) -> bool {
+        if self.stop.load(Ordering::Acquire)
+            || node.invalidations.load(Ordering::Relaxed) != generation
+        {
+            return false;
+        }
+        // A reader that joined this listing now needs it in the foreground.
+        if self.flight.lock().is_none() {
+            return true;
+        }
+        let state = self.state.lock();
+        state
+            .pending
+            .front()
+            .is_none_or(|j| j.priority < Priority::Delta)
+            && state.foreground == 0
+    }
+
+    // Register under the listing lock. Hand off before reacquiring any
+    // filesystem lock: a cold reader may already hold both locks.
+    pub(super) fn begin(&self, node: &Node, generation: u64) -> mpsc::Sender<Page> {
+        let (sender, receiver) = mpsc::channel();
+        *self.flight.lock() = Some(Flight {
+            ino: node.ino,
+            generation,
+            receiver,
+        });
+        sender
+    }
+
+    pub(super) fn join(&self, node: &Node) -> Option<Page> {
+        let flight = self.flight.lock().take_if(|f| {
+            f.ino == node.ino && f.generation == node.invalidations.load(Ordering::Relaxed)
+        })?;
+        flight.receiver.recv().ok()
+    }
+
+    pub(super) fn finish(&self, sender: mpsc::Sender<Page>, page: &Page) {
+        if self.flight.lock().take().is_none() {
+            let _ = sender.send(page.clone());
+        }
+    }
+
     pub(super) fn contains(&self, node: &Node) -> bool {
         let state = self.state.lock();
-        state.active.is_some_and(|(ino, _)| ino == node.ino)
+        state.active.is_some_and(|(ino, _, _)| ino == node.ino)
             || state.pending.iter().any(|j| j.node.ino == node.ino)
     }
 
     pub(super) fn schedule(&self, node: &Arc<Node>) {
+        self.enqueue(node, Priority::Delta);
+    }
+
+    pub(super) fn browsed(&self, node: &Arc<Node>) {
+        self.enqueue(node, Priority::Browse);
+    }
+
+    fn enqueue(&self, node: &Arc<Node>, priority: Priority) {
+        self.insert(
+            &mut self.state.lock(),
+            node,
+            priority,
+            priority == Priority::Warm,
+        );
+    }
+
+    fn insert(&self, state: &mut State, node: &Arc<Node>, priority: Priority, warm: bool) {
         let generation = node.invalidations.load(Ordering::Relaxed);
-        let mut state = self.state.lock();
         let queued = Instant::now();
-        if state.active == Some((node.ino, generation))
-            || state.retry.get(&node.ino).is_some_and(|due| *due > queued)
+        state.retry.retain(|_, due| *due > queued);
+        if state.active.is_some_and(|(ino, version, active)| {
+            ino == node.ino
+                && version == generation
+                && (active >= Priority::Delta || priority < Priority::Delta)
+        }) || state.retry.contains_key(&node.ino)
         {
             return;
         }
-        if let Some(job) = state.pending.iter_mut().find(|j| j.node.ino == node.ino) {
+        let pending = &mut state.pending;
+        let job = if let Some(i) = pending.iter().position(|j| j.node.ino == node.ino) {
+            let job = &mut pending[i];
+            job.warm |= warm;
             job.generation = generation;
             job.node = node.clone();
-            return;
-        }
-        if state.pending.len() < 128 {
-            state.pending.push_back(Job {
+            if job.priority >= priority {
+                return;
+            }
+            // A speculative job may predate the snapshot that just expired.
+            // Only a listing obtained after this refresh request satisfies it.
+            job.queued = queued;
+            job.priority = priority;
+            pending.remove(i).unwrap()
+        } else {
+            Job {
+                warm,
+                priority,
                 node: node.clone(),
                 generation,
                 queued,
-            });
+            }
+        };
+        // FIFO within a priority. A full queue may displace only lower-priority work.
+        let i = pending.partition_point(|other| other.priority >= priority);
+        if i < CAPACITY {
+            if pending.len() == CAPACITY {
+                pending.pop_back();
+            }
+            pending.insert(i, job);
             self.ready.notify_one();
         }
     }
@@ -73,8 +220,30 @@ impl Queue {
                 && due > Instant::now()
             {
                 self.ready.wait_until(&mut state, due);
-            } else if let Some(job) = state.pending.pop_front() {
-                state.active = Some((job.node.ino, job.generation));
+            } else if let Some(front) = state.pending.front() {
+                if front.priority < Priority::Delta {
+                    if state.foreground > 0 {
+                        self.ready.wait(&mut state);
+                        continue;
+                    }
+                    if let Some(due) = state.speculative_after
+                        && due > Instant::now()
+                    {
+                        self.ready.wait_until(&mut state, due);
+                        continue;
+                    }
+                    if state
+                        .uploads
+                        .as_ref()
+                        .and_then(Weak::upgrade)
+                        .is_some_and(|u| u.reconnecting())
+                    {
+                        self.ready.wait_for(&mut state, Duration::from_secs(1));
+                        continue;
+                    }
+                }
+                let job = state.pending.pop_front().unwrap();
+                state.active = Some((job.node.ino, job.generation, job.priority));
                 return Some(job);
             } else {
                 self.ready.wait(&mut state);
@@ -92,27 +261,52 @@ pub(super) struct Refresh {
 impl Refresh {
     pub fn start(mount: &Mount) -> Result<Self> {
         let actions = Actions::new(mount);
+        let root = mount.cache.root().to_owned();
+        let index = mount.index.clone();
         let queue = Arc::new(Queue::default());
         let jobs = queue.clone();
         let worker = thread::Builder::new()
             .name("onedrive-list".into())
             .spawn(move || {
                 while let Some(job) = jobs.next() {
-                    let result = actions.fetch(
-                        &job.node.path,
-                        job.queued,
-                        &jobs.stop,
-                        super::actions::Fetch::Background(&job.node, job.generation),
-                    );
+                    let speculative = job.priority < Priority::Delta;
+                    let source = if speculative {
+                        Fetch::Prefetch(&job.node, job.generation, &jobs)
+                    } else {
+                        Fetch::Background(&job.node, job.generation)
+                    };
+                    let result = actions.fetch(&job.node.path, job.queued, &jobs.stop, source);
+                    if speculative
+                        && job.node.path == root
+                        && let Ok(items) = &result
+                        && job.generation == job.node.invalidations.load(Ordering::Relaxed)
+                    {
+                        for (name, _) in items.iter().filter(|(_, item)| item.folder).take(CAPACITY)
+                        {
+                            let path = format!("{}/{name}", root.trim_end_matches('/'));
+                            let child = index.lock().register(path);
+                            jobs.enqueue(&child, Priority::Warm);
+                        }
+                    }
                     let mut state = jobs.state.lock();
                     state.active = None;
+                    if speculative {
+                        let delay = if job.priority == Priority::Warm {
+                            Duration::from_secs(1)
+                        } else {
+                            Duration::from_millis(100)
+                        };
+                        state.speculative_after = Some(Instant::now() + delay);
+                    }
                     state.retry.remove(&job.node.ino);
                     if let Err(err) = result {
                         let now = Instant::now();
                         if let Some(delay) = err.downcast_ref::<RetryAfter>() {
                             state.paused = now.checked_add(delay.0);
                         }
-                        if job.node.invalidations.load(Ordering::Relaxed) == job.generation {
+                        if !speculative
+                            && job.node.invalidations.load(Ordering::Relaxed) == job.generation
+                        {
                             state
                                 .retry
                                 .insert(job.node.ino, now + Duration::from_secs(5));
@@ -138,5 +332,126 @@ impl Drop for Refresh {
         if self.worker.take().unwrap().join().is_err() {
             event!("directory refresh worker stopped unexpectedly");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{cache::Cache, drive::Local, fs::Index};
+
+    #[test]
+    fn warmup_stops_after_two_levels_and_browsing_adds_one() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().join("remote");
+        std::fs::create_dir_all(root.join("a/b/c"))?;
+        std::fs::write(root.join("file"), b"contents")?;
+        let mount = Mount::new(
+            Box::new(Local(root)),
+            Cache::open(&tmp.path().join("cache"), 0)?,
+            false,
+            Duration::from_secs(60),
+        )?;
+        let refresh = Refresh::start(&mount)?;
+        let wait = |path: &str| -> Result<()> {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while mount.cache.browse_snapshot(path)?.is_none() {
+                assert!(Instant::now() < deadline, "missing {path}");
+                thread::sleep(Duration::from_millis(10));
+            }
+            Ok(())
+        };
+        refresh.queue.warm(&mount);
+        wait("/a")?;
+        assert!(
+            mount
+                .cache
+                .browse_snapshot("/")?
+                .unwrap()
+                .items
+                .contains_key("file")
+        );
+        assert!(!mount.index.lock().paths.contains_key("/file"));
+        assert!(!mount.index.lock().paths.contains_key("/a/b"));
+        let child = mount.index.lock().register("/a/b".into());
+        refresh.queue.ahead(vec![child], false);
+        wait("/a/b")?;
+        assert!(!mount.index.lock().paths.contains_key("/a/b/c"));
+        Ok(())
+    }
+
+    #[test]
+    fn latest_browse_supersedes_counts_and_preserves_warmup() {
+        let mut index = Index::default();
+        let queue = Queue::default();
+        queue.ahead(vec![index.register("/root".into())], true);
+        queue.ahead(vec![index.register("/root/old".into())], false);
+        queue.ahead(vec![index.register("/root/new".into())], false);
+        queue.schedule(&index.register("/dirty".into()));
+        let state = queue.state.lock();
+        let paths: Vec<_> = state.pending.iter().map(|j| j.node.path.as_str()).collect();
+        assert_eq!(paths, ["/dirty", "/root/new", "/root"]);
+    }
+
+    #[test]
+    fn foreground_can_take_over_a_matching_flight() {
+        let mut index = Index::default();
+        let queue = Queue::default();
+        let node = index.register("/a".into());
+        let sender = queue.begin(&node, 0);
+        let _foreground = queue.foreground();
+        assert!(!queue.allow_page(&node, 0));
+        assert!(queue.join(&index.register("/other".into())).is_none());
+        thread::scope(|scope| {
+            let reader = scope.spawn(|| queue.join(&node));
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !queue.allow_page(&node, 0) {
+                assert!(Instant::now() < deadline);
+                thread::yield_now();
+            }
+            queue.finish(sender, &Page::default());
+            assert!(reader.join().unwrap().is_some());
+        });
+        let _sender = queue.begin(&node, 0);
+        node.invalidations.fetch_add(1, Ordering::Relaxed);
+        assert!(queue.join(&node).is_none());
+        assert!(!queue.allow_page(&node, 0));
+    }
+
+    #[test]
+    fn browsing_promotes_once_and_keeps_the_latest_generation() {
+        let mut index = Index::default();
+        let first = index.register("/a".into());
+        let second = index.register("/b".into());
+        let queue = Queue::default();
+        queue.schedule(&first);
+        queue.schedule(&second);
+        queue.browsed(&second);
+        second.invalidations.fetch_add(1, Ordering::Relaxed);
+        queue.schedule(&second);
+        let state = queue.state.lock();
+        assert_eq!(state.pending.len(), 2);
+        assert_eq!(state.pending[0].node.ino, second.ino);
+        assert_eq!(state.pending[0].generation, 1);
+        assert_eq!(state.pending[1].node.ino, first.ino);
+    }
+
+    #[test]
+    fn browsing_takes_precedence_even_when_full() {
+        let mut index = Index::default();
+        let queue = Queue::default();
+        for i in 0..CAPACITY {
+            queue.schedule(&index.register(format!("/{i}")));
+        }
+        queue.browsed(&index.register("/active".into()));
+        queue.schedule(&index.register("/overflow".into()));
+        let state = queue.state.lock();
+        assert_eq!(state.pending.len(), CAPACITY);
+        assert_eq!(state.pending[0].node.path, "/active");
+        assert_eq!(state.pending[1].node.path, "/0");
+        assert_eq!(
+            state.pending[CAPACITY - 1].node.path,
+            format!("/{}", CAPACITY - 2)
+        );
     }
 }

@@ -629,6 +629,37 @@ fn delta_reuses_ordinary_listings_but_rechecks_shortcut_parents() -> Result<()> 
 
 #[test]
 #[ignore = "requires /dev/fuse and fusermount3"]
+fn prefetch_follows_browsing_without_contacting_shortcut_owners() -> Result<()> {
+    let (tmp, access) = fixture()?;
+    let home = tmp.path();
+    fs::create_dir_all(home.join("mine/Work/first/second"))?;
+    let mount =
+        mount(home, &access, Duration::from_secs(60))?.with_delta(Duration::from_secs(30))?;
+    let m = home.join("mnt");
+    let session = fuser::Session::new(mount, &m, &fuser::Config::default())?.spawn()?;
+    let wait = |path: &str| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !access.listings.lock().unwrap().contains_key(path) {
+            assert!(Instant::now() < deadline, "missing {path}");
+            thread::sleep(Duration::from_millis(10));
+        }
+    };
+    wait("/Work");
+    assert!(!access.listings.lock().unwrap().contains_key("/Work/first"));
+    fs::read_dir(m.join("Work"))?.collect::<std::io::Result<Vec<_>>>()?;
+    wait("/Work/first");
+    session.umount_and_join()?;
+    let listings = access.listings.lock().unwrap();
+    assert_eq!(listings["/Work"], 1);
+    assert_eq!(listings["/Work/first"], 1);
+    assert!(!listings.contains_key("/Work/first/second"));
+    assert_eq!(access.owner_lists.load(Ordering::Relaxed), 0);
+    assert_eq!(access.bytes.load(Ordering::Relaxed), 0);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires /dev/fuse and fusermount3"]
 fn cached_shortcut_counts_do_not_wait_for_graph_or_override_revocation() -> Result<()> {
     let (tmp, access) = fixture()?;
     let home = tmp.path();

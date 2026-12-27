@@ -719,7 +719,7 @@ impl Mount {
             }
             if let Some((stamp, items)) = cached.as_ref() {
                 if stamp.is_none_or(|when| when.elapsed() >= ttl) {
-                    refresh.queue.schedule(dir);
+                    refresh.queue.browsed(dir);
                 }
                 return Ok(f(items));
             }
@@ -742,6 +742,13 @@ impl Mount {
             } else {
                 let relative = self.cache.relative(&dir.path)?;
                 let fetch = || -> Result<_> {
+                    if browse
+                        && let Some(refresh) = &self.refresh
+                        && let Some((items, links)) = refresh.queue.join(dir)
+                    {
+                        return Ok((items, self.shared.is_some().then_some(links)));
+                    }
+                    let _foreground = self.refresh.as_ref().map(|r| r.queue.foreground());
                     if self.shared.is_some() {
                         let (items, links) = self.drive.list_with_shortcuts(relative)?;
                         Ok((items, Some(links)))
@@ -1975,6 +1982,9 @@ impl Filesystem for Mount {
                 }
             }
         }
+        if let Some(refresh) = &self.refresh {
+            refresh.queue.warm(self);
+        }
         Ok(())
     }
 
@@ -2171,6 +2181,7 @@ impl Filesystem for Mount {
                         .unwrap_or_default();
                     Ok((items, extra))
                 })??;
+                let mut ahead = Vec::new();
                 let mut entries = Vec::with_capacity(items.len() + extra.len() + 2);
                 entries.push((".".into(), ino, FileType::Directory));
                 entries.push(("..".into(), self.parent(&n).ino, FileType::Directory));
@@ -2181,7 +2192,13 @@ impl Filesystem for Mount {
                         FileType::RegularFile
                     };
                     let child = self.child(ino, OsStr::new(name))?;
+                    if item.folder && self.refresh.is_some() && ahead.len() < browse::CAPACITY {
+                        ahead.push(child.clone());
+                    }
                     entries.push((name.clone(), child.ino, kind));
+                }
+                if let Some(refresh) = &self.refresh {
+                    refresh.queue.ahead(ahead, n.path == self.cache.root());
                 }
                 for (name, (child, kind)) in extra {
                     if !items.contains_key(&name) {

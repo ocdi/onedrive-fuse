@@ -278,6 +278,15 @@ pub trait Drive: Send + Sync {
     fn list_with_shortcuts(&self, path: &str) -> Result<(Listing, Shortcuts)> {
         Ok((self.list(path)?, Shortcuts::new()))
     }
+    /// Speculative listings may yield before any page. Never publish a prefix.
+    fn prefetch_listing(
+        &self,
+        path: &str,
+        allow: &dyn Fn() -> bool,
+    ) -> Result<(Listing, Shortcuts)> {
+        anyhow::ensure!(allow(), "Prefetch deferred");
+        self.list_with_shortcuts(path)
+    }
     fn verify_shortcut(&self, _path: &str, _link: &Shortcut) -> Result<()> {
         bail!(error(libc::EOPNOTSUPP))
     }

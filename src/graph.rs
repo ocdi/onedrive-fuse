@@ -1442,6 +1442,7 @@ impl Graph {
     fn list_observed(
         &self,
         path: &str,
+        allow: &dyn Fn() -> bool,
         observe: impl FnMut(&str, &Value),
     ) -> Result<(Listing, crate::drive::Shortcuts)> {
         let preference = shared::listing_preference(&self.root, path, &self.drive_id);
@@ -1451,6 +1452,7 @@ impl Graph {
             &self.drive_id,
             true,
             |url| {
+                ensure!(allow(), "Prefetch deferred");
                 let mut request = self.request(Method::GET, url)?;
                 if let Some(value) = preference {
                     request = request.header("Prefer", value);
@@ -1733,13 +1735,21 @@ impl Drive for Graph {
     }
 
     fn list_with_shortcuts(&self, path: &str) -> Result<(Listing, crate::drive::Shortcuts)> {
-        self.list_observed(path, |_, _| {})
+        self.list_observed(path, &|| true, |_, _| {})
+    }
+
+    fn prefetch_listing(
+        &self,
+        path: &str,
+        allow: &dyn Fn() -> bool,
+    ) -> Result<(Listing, crate::drive::Shortcuts)> {
+        self.list_observed(path, allow, |_, _| {})
     }
 
     fn verification_listing(&self, path: &str) -> Result<crate::drive::VerificationListing> {
         let mut hashes = std::collections::BTreeMap::new();
         let mut duplicate = false;
-        let (items, shortcuts) = self.list_observed(path, |name, row| {
+        let (items, shortcuts) = self.list_observed(path, &|| true, |name, row| {
             // Include folder and alias names so a changing page cannot
             // silently replace an earlier entry or hide its descendants.
             duplicate |= hashes

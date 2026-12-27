@@ -29,6 +29,7 @@ pub(super) use refresh::{Queue as PinQueue, Refresh};
 pub(super) enum Fetch<'a> {
     Desktop,
     Background(&'a Arc<super::Node>, u64),
+    Prefetch(&'a Arc<super::Node>, u64, &'a super::browse::Queue),
     Rmdir(&'a Arc<super::Node>, u64),
 }
 
@@ -194,7 +195,7 @@ impl Actions {
         source: Fetch<'_>,
     ) -> Result<Listing> {
         ensure!(!stop.load(Ordering::Acquire), "Stopping");
-        let (node, stamp, generation, previous) = {
+        let (node, stamp, generation, previous, flight) = {
             let _names = self.namespace.read();
             let relative = self.cache.relative(dir)?;
             ensure!(
@@ -205,7 +206,10 @@ impl Actions {
             );
             let node = self.index.lock().register(dir.into());
             let generation = node.invalidations.load(Ordering::Relaxed);
-            if let Fetch::Background(old, version) | Fetch::Rmdir(old, version) = source {
+            if let Fetch::Background(old, version)
+            | Fetch::Prefetch(old, version, _)
+            | Fetch::Rmdir(old, version) = source
+            {
                 ensure!(
                     Arc::ptr_eq(old, &node) && generation == version,
                     "Folder changed"
@@ -228,11 +232,29 @@ impl Actions {
                     "No reusable listing"
                 );
             }
+            let flight = if let Fetch::Prefetch(_, _, queue) = source {
+                if let Some((_, items)) = cached.as_ref() {
+                    return Ok(items.clone());
+                }
+                if let Some((checked, bytes)) = &previous {
+                    ensure!(*checked >= -1, "Invalidated listing");
+                    return Ok(serde_json::from_slice(bytes)?);
+                }
+                Some((queue, queue.begin(&node, generation)))
+            } else {
+                None
+            };
             drop(cached);
-            (node, stamp, generation, previous)
+            (node, stamp, generation, previous, flight)
         };
         let relative = self.cache.relative(dir)?;
-        let (listing, links) = if self.shared.is_some() {
+        let (listing, links) = if let Some((queue, sender)) = flight {
+            let page = self
+                .drive
+                .prefetch_listing(relative, &|| queue.allow_page(&node, generation))?;
+            queue.finish(sender, &page);
+            (page.0, self.shared.is_some().then_some(page.1))
+        } else if self.shared.is_some() {
             let (items, links) = self.drive.list_with_shortcuts(relative)?;
             (items, Some(links))
         } else {

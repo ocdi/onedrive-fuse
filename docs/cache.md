@@ -252,11 +252,19 @@ moves or disappears, the local tree remains at the path shown by `cache stats`.
 
 ## Directory refresh
 
-The client saves complete listings of visited directories in SQLite.
+The client saves complete directory listings in SQLite.
 With the default settings, browsing and counting entries in a previously
 listed folder use this local copy immediately, even after a remount.
-The count can be briefly out of date. Each subfolder needs its **own**
-listing: opening its parent alone doesn't populate all the subfolders.
+The count can be briefly out of date.
+
+With delta tracking enabled, one background worker warms the mount root
+and its immediate folders, spacing idle listings about a second apart.
+Listing a directory gives its children priority over idle work. Rapid scans
+such as file-manager item counts replace earlier lookahead requests. The
+queue holds up to 128 folders, so some folders may still need a first
+request. Prefetching only reads metadata, skips shared shortcut targets,
+and never recursively expands a prefetched child.
+
 An uncached folder or a folder known to have been replaced waits for
 Microsoft. Opening file contents and changing files use stricter checks.
 
