@@ -63,8 +63,11 @@ Overlay requests never read file contents or call Graph. Dolphin's own
 previews can still open files. The plugin batches names by directory and
 checks revisions about once a second for up to 48 recent directories
 (every 30 seconds after 30 seconds of inactivity),
-tracking up to 50,000 names per directory. For a larger search, reopen
-the folder or press **F5**. Missing status leaves the icon unmarked.
+tracking up to 50,000 distinct names per directory. If a directory drops
+out of the 48 most recent, reopen it or press **F5** to resume tracking.
+If a retained directory reaches the name limit, new names stay unmarked
+until the directory drops out or you restart Dolphin. **F5** does not
+reset this limit. Missing status leaves the icon unmarked.
 
 ## Manage files
 

@@ -46,7 +46,7 @@ install -Dm755 "${CARGO_TARGET_DIR:-gui/target}/release/onedrive-fuse-tray" "$st
 strip --strip-unneeded "$stage"/bin/*
 install -Dm644 "gui/$desktop" "$stage/share/applications/$desktop"
 sh nautilus/install.sh "$stage/share"
-for doc in LICENSE README.md PRIVACY.md ROADMAP.md docs/*.md docs/adr/*.md gui/README.md packaging/README.md; do
+for doc in LICENSE README.md PRIVACY.md ROADMAP.md docs/*.md docs/adr/*.md docs/images/dolphin-*.png gui/README.md packaging/README.md; do
     install -Dm644 "$doc" "$stage/share/doc/onedrive-fuse/$doc"
 done
 
