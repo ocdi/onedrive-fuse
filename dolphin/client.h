@@ -34,7 +34,7 @@ struct Status {
     QJsonObject badges, hints;
 };
 void status(QObject *owner, const Mount &, const QString &dir, const Status &previous,
-            std::function<void(Status)> done);
+            std::function<void(Status)> done, bool targets = false);
 void exchange(QObject *owner, const Mount &, bool action, const QJsonArray &request,
               std::function<void(QByteArray)> done);
 

@@ -229,11 +229,14 @@ void exchange(QObject *owner, const Mount &mount, bool action, const QJsonArray 
 }
 
 void status(QObject *owner, const Mount &mount, const QString &dir, const Status &previous,
-            std::function<void(Status)> done)
+            std::function<void(Status)> done, bool targets)
 {
     const auto path = mount.relative(dir);
     const Status old = previous.mount == mount ? previous : Status{};
-    exchange(owner, mount, false, {path, old.revision, true}, [=](const QByteArray &data) {
+    QJsonArray request{path, old.revision, true};
+    if (targets)
+        request.append(true);
+    exchange(owner, mount, false, request, [=](const QByteArray &data) {
         const auto reply = QJsonDocument::fromJson(data).array();
         if (reply.size() == 2 && reply[1].isNull() && old.mount && reply[0] == old.revision)
             return done(old);

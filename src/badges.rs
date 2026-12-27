@@ -60,6 +60,7 @@ impl Drop for Download<'_> {
 enum Request {
     Status(String, Option<i64>),
     WithMenu(String, Option<i64>, bool),
+    WithTargets(String, Option<i64>, bool, bool),
 }
 
 // Summaries need no timestamps. Avoid parsing RFC 3339 for every descendant.
@@ -345,9 +346,10 @@ impl Source {
     // JSON [mount-relative directory, previous revision or null] -> [revision,
     // status by basename or null if unchanged]. One connection per request.
     fn reply(&self, db: &mut Connection, data: &[u8]) -> Result<Vec<u8>> {
-        let (path, previous, menu) = match serde_json::from_slice(data)? {
-            Request::Status(path, rev) => (path, rev, false),
-            Request::WithMenu(path, rev, menu) => (path, rev, menu),
+        let (path, previous, menu, targets) = match serde_json::from_slice(data)? {
+            Request::Status(path, rev) => (path, rev, false, false),
+            Request::WithMenu(path, rev, menu) => (path, rev, menu, false),
+            Request::WithTargets(path, rev, menu, targets) => (path, rev, menu, targets),
         };
         let dir = scope::absolute(&self.root, &path)?;
         // data_version is comparable only on this connection. Sample before
@@ -389,7 +391,7 @@ impl Source {
                 pins.push(name.to_owned());
             }
         }
-        let hints = serde_json::json!({
+        let mut hints = serde_json::json!({
             "directory": path, "local": local, "offline": self.offline,
             "recycle_tree": self.recycle_tree,
             "sharing": self.sharing,
@@ -397,6 +399,20 @@ impl Source {
             "pins": pins, "inherited": inherited, "shared": shared,
             "shortcuts": self.shortcuts.as_ref().map(|s| s.hints(&path)),
         });
+        // Only a context menu needs item identities. Keep the frequent
+        // overlay requests and older clients on their original wire format.
+        if targets {
+            let entries = tx
+                .prepare_cached("SELECT name,id,folder FROM members WHERE parent=?")?
+                .query_map([&dir], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        (row.get::<_, String>(1)?, row.get::<_, bool>(2)?),
+                    ))
+                })?
+                .collect::<rusqlite::Result<BTreeMap<_, _>>>()?;
+            hints["targets"] = serde_json::to_value(entries)?;
+        }
         Ok(serde_json::to_vec(&(version, statuses, hints))?)
     }
 

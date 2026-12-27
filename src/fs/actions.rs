@@ -43,6 +43,15 @@ enum Action {
     Recycle,
 }
 
+type Target = (String, bool);
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Request {
+    Legacy(Action, Vec<String>),
+    Checked(Action, Vec<String>, Vec<Target>),
+}
+
 #[derive(Default, Serialize)]
 struct Report {
     done: usize,
@@ -92,7 +101,17 @@ impl Actions {
         let mut ticket = None;
         desktop::listen("actions", device, move |data, stop| {
             // Never send arbitrary Graph errors, transfer URLs or paths to the desktop.
-            let (action, paths): (Action, Vec<String>) = serde_json::from_slice(data)?;
+            let (action, paths, targets) = match serde_json::from_slice(data)? {
+                Request::Legacy(action, paths) => (action, paths, None),
+                Request::Checked(action, paths, targets) => {
+                    ensure!(
+                        paths.len() == targets.len()
+                            && !matches!(action, Action::PrepareRecycle | Action::Recycle),
+                        "Invalid selection"
+                    );
+                    (action, paths, Some(targets))
+                }
+            };
             let reply = if matches!(action, Action::PrepareRecycle | Action::Recycle) {
                 self.recycle(action, paths, &mut ticket, stop)
                     .unwrap_or(Report {
@@ -100,13 +119,19 @@ impl Actions {
                         ..Report::default()
                     })
             } else {
-                self.run(action, paths, stop)?
+                self.run(action, paths, targets, stop)?
             };
             Ok(serde_json::to_vec(&reply)?)
         })
     }
 
-    fn run(&self, action: Action, paths: Vec<String>, stop: &AtomicBool) -> Result<Report> {
+    fn run(
+        &self,
+        action: Action,
+        paths: Vec<String>,
+        targets: Option<Vec<Target>>,
+        stop: &AtomicBool,
+    ) -> Result<Report> {
         ensure!(
             !matches!(action, Action::PrepareRecycle | Action::Recycle),
             "Confirmation required"
@@ -122,6 +147,33 @@ impl Actions {
             .iter()
             .map(|p| scope::absolute(self.cache.root(), p))
             .collect::<Result<Vec<_>>>()?;
+        // An action may have waited in the socket queue behind a long pin.
+        // Validate the selected identities at execution, independent of
+        // unrelated revisions in the same drive.
+        let mut expected = BTreeMap::new();
+        if let Some(targets) = targets {
+            let db = self.cache.lookup.lock();
+            let mut check = db.prepare_cached(
+                "SELECT 1 FROM members m JOIN directories d ON d.path=m.parent
+                 WHERE m.parent=? AND m.name=? AND m.id=? AND m.folder=?
+                 AND (d.checked>=0 OR (d.checked=-1 AND ?))",
+            )?;
+            for (path, target) in paths.iter().zip(targets) {
+                let (parent, name) = split(path);
+                ensure!(
+                    !target.0.is_empty()
+                        && check.exists(rusqlite::params![
+                            parent,
+                            name,
+                            target.0,
+                            target.1,
+                            self.drive.offline()
+                        ])?,
+                    "Selection changed"
+                );
+                expected.insert(path.clone(), target);
+            }
+        }
         paths.sort();
         paths.dedup();
         if self.drive.offline() && !matches!(action, Action::Unpin) {
@@ -131,7 +183,7 @@ impl Actions {
             });
         }
         if matches!(action, Action::Free) {
-            return self.free(&paths, stop);
+            return self.free(&paths, &expected, stop);
         }
         let mut report = Report::default();
         if matches!(action, Action::View) {
@@ -158,7 +210,7 @@ impl Actions {
                 let _names = self.namespace.write();
                 self.cache.remove_pin(&path).is_ok()
             } else {
-                match self.pin(&path, None, stop) {
+                match self.pin_checked(&path, None, stop, expected.get(&path)) {
                     Ok(pin::Outcome::Complete) => true,
                     Ok(pin::Outcome::Running) => {
                         report.running += 1;
@@ -373,10 +425,23 @@ impl Actions {
         }
     }
 
-    fn free(&self, paths: &[String], stop: &AtomicBool) -> Result<Report> {
+    fn free(
+        &self,
+        paths: &[String],
+        expected: &BTreeMap<String, Target>,
+        stop: &AtomicBool,
+    ) -> Result<Report> {
         let mut report = Report::default();
         let mut groups = BTreeMap::<String, Vec<String>>::new();
         for path in self.cache.space_candidates(paths)? {
+            if !expected.is_empty()
+                && !expected.contains_key(&path)
+                && !expected.iter().any(|(root, (_, folder))| {
+                    *folder && std::path::Path::new(&path).starts_with(root)
+                })
+            {
+                continue;
+            }
             if self.cache.local_only(&path)? || self.cache.require_clean(&path).is_err() {
                 report.skipped += 1;
                 continue;
@@ -397,6 +462,12 @@ impl Actions {
                 let name = split(&path).1;
                 let release = || -> Result<u64> {
                     let remote = current.get(name).context("Missing online")?;
+                    if let Some((id, folder)) = expected.get(&path) {
+                        ensure!(
+                            !folder && remote.version.as_ref().is_some_and(|v| v.id == *id),
+                            "Selection changed"
+                        );
+                    }
                     let previous = prior.as_ref().and_then(|(_, listing)| listing.get(name));
                     let _names = self.namespace.read();
                     let node = self.index.lock().register(path.clone());

@@ -47,6 +47,57 @@ pub(super) enum Outcome {
 }
 
 #[test]
+fn checked_actions_bind_to_the_selected_item_not_the_whole_drive() -> Result<()> {
+    use crate::{
+        cache::Cache,
+        drive::{Drive, Local},
+        fs::Mount,
+    };
+    use std::{fs, time::Duration};
+
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("remote");
+    fs::create_dir(&root)?;
+    fs::write(root.join("item"), "first")?;
+    let drive = Local(root.clone());
+    let listing = drive.list("/")?;
+    let id = listing["item"].version.as_ref().unwrap().id.clone();
+    let mount = Mount::new(
+        Box::new(drive),
+        Cache::open(&tmp.path().join("state"), 0)?,
+        false,
+        Duration::from_secs(60),
+    )?;
+    let actions = Actions::new(&mount);
+    let run = |action| {
+        actions.run(
+            action,
+            vec!["/item".into()],
+            Some(vec![(id.clone(), false)]),
+            &AtomicBool::new(false),
+        )
+    };
+    mount.cache.store_directory("/", &listing)?;
+    assert_eq!(run(super::Action::Pin)?.done, 1);
+    mount.cache.store_directory("/other", &Default::default())?;
+    assert_eq!(run(super::Action::Unpin)?.done, 1);
+    // A stale cached file may have become a folder before the fresh pin lookup.
+    fs::rename(root.join("item"), root.join("old"))?;
+    fs::create_dir(root.join("item"))?;
+    fs::write(root.join("item/child"), "second")?;
+    assert_eq!(run(super::Action::Pin)?.skipped, 1);
+    mount.cache.store_directory("/", &Local(root).list("/")?)?;
+    for action in [
+        super::Action::Free,
+        super::Action::Pin,
+        super::Action::Unpin,
+    ] {
+        assert!(run(action).is_err());
+    }
+    Ok(())
+}
+
+#[test]
 fn repinning_during_resume_reports_progress_without_restarting() -> Result<()> {
     use crate::{activity::PinProgress, cache::Cache, drive::Local, fs::Mount};
     use std::time::Duration;
@@ -71,6 +122,7 @@ fn repinning_during_resume_reports_progress_without_restarting() -> Result<()> {
     let reply = actions.run(
         super::Action::Pin,
         vec!["/tree".into(), "/tree/sub".into()],
+        None,
         &AtomicBool::new(false),
     )?;
     assert_eq!(
@@ -89,6 +141,16 @@ impl Actions {
         path: &str,
         resume: Option<i64>,
         stop: &AtomicBool,
+    ) -> Result<Outcome> {
+        self.pin_checked(path, resume, stop, None)
+    }
+
+    pub(super) fn pin_checked(
+        &self,
+        path: &str,
+        resume: Option<i64>,
+        stop: &AtomicBool,
+        expected: Option<&super::Target>,
     ) -> Result<Outcome> {
         let relative = self.cache.relative(path)?;
         ensure!(
@@ -117,7 +179,20 @@ impl Actions {
         let result = self.cache.require_clean(path).and_then(|_| {
             self.cache.pin_tree(
                 relative,
-                |dir| self.list(dir, start, stop),
+                |dir| {
+                    let listing = self.list(dir, start, stop)?;
+                    let (parent, name) = crate::drive::split(path);
+                    if let Some((id, folder)) = expected
+                        && dir == parent
+                    {
+                        ensure!(
+                            listing.get(name).is_some_and(|item| item.folder == *folder
+                                && item.version.as_ref().is_some_and(|v| v.id == *id)),
+                            "Selection changed"
+                        );
+                    }
+                    Ok(listing)
+                },
                 resume,
                 |files| self.download_pin(files, stop),
             )

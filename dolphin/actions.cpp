@@ -16,6 +16,8 @@
 #include <QPlainTextEdit>
 #include <QProcess>
 #include <QVBoxLayout>
+#include <sys/mman.h>
+#include <unistd.h>
 
 using namespace OneDrive;
 
@@ -52,21 +54,20 @@ void review(const QString &device, const QJsonArray &paths)
     const auto input = QJsonDocument(QJsonArray{device, paths}).toJson(QJsonDocument::Compact);
     if (input.size() > 32768)
         return inform("Select fewer items and try again.");
-    auto process = new QProcess(qApp);
-    QObject::connect(process, &QProcess::errorOccurred, process, [process](QProcess::ProcessError e) {
-        if (e == QProcess::FailedToStart) {
-            inform("Could not start conflict review. Install onedrive-fuse-tray.");
-            process->deleteLater();
-        }
-    });
-    QObject::connect(process, &QProcess::finished, process, [process](int code, QProcess::ExitStatus exit) {
-        if (code || exit != QProcess::NormalExit)
-            inform("Could not complete conflict review. Check the mount and sync status.");
-        process->deleteLater();
-    });
-    process->start("onedrive-fuse-tray", {"--review-selection"});
-    process->write(input);
-    process->closeWriteChannel();
+    // Keep the selection off the command line and disk. The standalone
+    // review dialog must survive the last Dolphin window closing.
+    const int fd = memfd_create("onedrive-review", MFD_CLOEXEC);
+    if (fd < 0)
+        return inform("Could not prepare conflict review.");
+    QProcess process;
+    process.setProgram("onedrive-fuse-tray");
+    process.setArguments({"--review-selection"});
+    process.setStandardInputFile(QString("/proc/self/fd/%1").arg(fd));
+    const bool started = write(fd, input.constData(), input.size()) == input.size() &&
+        process.startDetached();
+    close(fd);
+    if (!started)
+        inform("Could not start conflict review. Install onedrive-fuse-tray.");
 }
 
 void report(const QString &action, const QByteArray &data)
@@ -100,10 +101,26 @@ void report(const QString &action, const QByteArray &data)
     inform(text);
 }
 
-void activate(const Selection &selection, const QString &action, const QJsonArray &paths,
-              const QJsonValue &revision)
+QJsonArray targetsFor(const Selection &selection, const Status &current, const QJsonArray &paths)
 {
-    if (QJsonDocument(QJsonArray{action, paths}).toJson(QJsonDocument::Compact).size() > 32768)
+    const auto targets = current.hints.value("targets").toObject();
+    QJsonArray result;
+    for (const auto &path : paths) {
+        const auto name = path.toString().section('/', -1);
+        const auto item = targets.value(name).toArray();
+        if (item.size() != 2 || item[0].toString().isEmpty() || !item[1].isBool() ||
+            item[1].toBool() != selection.folders.contains(selection.directory + "/" + name))
+            return {};
+        result.append(item);
+    }
+    return result;
+}
+
+void activate(const Selection &selection, const QString &action, const QJsonArray &paths,
+              const QJsonArray &targets)
+{
+    const QJsonArray request{action, paths, targets};
+    if (QJsonDocument(request).toJson(QJsonDocument::Compact).size() > 32768)
         return inform("Select fewer items and try again.");
     // Menus can outlive the original mount, pin, or journal state.
     if (!selection.valid(mounts()))
@@ -111,14 +128,15 @@ void activate(const Selection &selection, const QString &action, const QJsonArra
     status(qApp, selection.mount, selection.directory, {}, [=](const Status &fresh) {
         // A replacement at the same path can turn a file operation into a
         // recursive one while leaving its badge unchanged.
-        if (fresh.revision != revision || commands(selection, fresh).value(action) != paths ||
+        if ((action != "review" && targetsFor(selection, fresh, paths) != targets) ||
+            commands(selection, fresh).value(action) != paths ||
             !selection.valid(mounts()))
             return inform("Selection changed or unavailable. Select the items again.");
         if (action == "review")
             return review(selection.mount.device, paths);
-        exchange(qApp, selection.mount, true, {action, paths},
+        exchange(qApp, selection.mount, true, request,
                  [action](const auto &reply) { report(action, reply); });
-    });
+    }, true);
 }
 
 void populate(QMenu *menu, const Selection &selection, const Status &current)
@@ -138,13 +156,13 @@ void populate(QMenu *menu, const Selection &selection, const Status &current)
         : QString("Show status for %1 items…").arg(lines.size());
     menu->addAction(caption, [lines] { showStatus(lines); });
     const auto available = commands(selection, current);
-    const auto revision = current.revision;
     if (!available.isEmpty())
         menu->addSeparator();
     const auto add = [&](const QString &action, const QString &title) {
         const auto paths = available.value(action);
-        if (!paths.isEmpty())
-            menu->addAction(title, [=] { activate(selection, action, paths, revision); });
+        const auto targets = action == "review" ? QJsonArray{} : targetsFor(selection, current, paths);
+        if (!paths.isEmpty() && (action == "review" || !targets.isEmpty()))
+            menu->addAction(title, [=] { activate(selection, action, paths, targets); });
     };
     add("review", "Resolve conflicts…");
     add("pin", "Always keep on this device");
@@ -189,7 +207,7 @@ public:
         menu->addAction("Checking OneDrive status…")->setEnabled(false);
         status(menu, selection.mount, selection.directory, {}, [menu, selection](const Status &current) {
             populate(menu, selection, current);
-        });
+        }, true);
         return {menu->menuAction()};
     }
 };

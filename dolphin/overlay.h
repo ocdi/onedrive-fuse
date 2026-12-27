@@ -27,7 +27,7 @@ class Overlay : public KOverlayIconPlugin {
     QHash<QString, QSet<QString>> candidates;
     QString clearing;
     QStringList recent;
-    QSet<QString> pending;
+    QQueue<QString> pending;
     QQueue<QString> changed;
     QTimer batch, refresh, publish;
     std::function<Mounts()> readMounts;
@@ -46,7 +46,7 @@ class Overlay : public KOverlayIconPlugin {
             if (!entry.state(name).isEmpty())
                 changed.enqueue(dir + "/" + name);
         }
-        pending.remove(dir);
+        pending.removeAll(dir);
         recent.removeOne(dir);
         if (!changed.isEmpty() && !publish.isActive())
             publish.start();
@@ -99,12 +99,11 @@ class Overlay : public KOverlayIconPlugin {
             }
             directories[i.key()].names = std::move(i.value());
             recent.append(i.key());
-            pending.insert(i.key());
+            pending.enqueue(i.key());
         }
         candidates.clear();
         while (active < 4 && !pending.isEmpty()) {
-            const QString dir = *pending.begin();
-            pending.remove(dir);
+            const QString dir = pending.dequeue();
             auto it = directories.find(dir);
             if (it == directories.end() || it->busy)
                 continue;
@@ -135,8 +134,10 @@ public:
         connect(&refresh, &QTimer::timeout, this, [this] {
             if (!changed.isEmpty())
                 return;
-            for (const auto &dir : std::as_const(recent))
-                pending.insert(dir);
+            for (const auto &dir : std::as_const(recent)) {
+                if (!directories[dir].busy && !pending.contains(dir))
+                    pending.enqueue(dir);
+            }
             schedule();
         });
         refresh.start(1000);
