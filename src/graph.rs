@@ -2114,7 +2114,7 @@ impl Drive for Graph {
                 Err(e)
                     if end < size
                         && crate::writeback::queue_retry()
-                        && e.is::<crate::drive::RetryAfter>() =>
+                        && (e.is::<crate::drive::RetryAfter>() || e.is::<reqwest::Error>()) =>
                 {
                     return Err(before_upload_commit(e));
                 }

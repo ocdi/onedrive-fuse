@@ -362,7 +362,7 @@ fn queued_creation_rejects_replaced_parent_after_reopen() -> Result<()> {
 }
 
 #[test]
-fn nested_create_defers_when_parent_is_throttled() -> Result<()> {
+fn unbound_nested_create_keeps_delay_but_stays_pending_after_manual_sync() -> Result<()> {
     let (server, mut graph, _) = upload_fixture()?;
     graph.shared_writes = true;
     let addr = server.local_addr()?;
@@ -395,9 +395,14 @@ fn nested_create_defers_when_parent_is_throttled() -> Result<()> {
                 .0,
             Duration::from_secs(120)
         );
-        assert_eq!(cache.pending()?[0].state, "queued");
+        assert_eq!(cache.pending()?[0].state, "pending");
         Ok(())
-    })
+    })?;
+    drop(cache);
+    let reopened = Cache::open(&tmp.path().join("state"), 0)?;
+    reopened.bind(&graph)?;
+    assert!(reopened.queued(path)?.is_none());
+    Ok(())
 }
 
 #[test]

@@ -432,6 +432,22 @@ impl Local {
 }
 
 impl Drive for Local {
+    fn upload_in(
+        &self,
+        path: &str,
+        version: Option<&Version>,
+        source: &Path,
+        parent_id: Option<&str>,
+    ) -> Result<Item> {
+        if let Some(id) = parent_id {
+            let folder = Self::item(&self.path(split(path).0)?)?;
+            if !folder.folder || folder.version.is_none_or(|v| v.id != id) {
+                bail!(error(libc::ESTALE));
+            }
+        }
+        self.upload(path, version, source)
+    }
+
     fn quota(&self) -> Result<Option<(u64, u64)>> {
         Ok(Some(space(&self.0)?))
     }

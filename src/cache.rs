@@ -700,7 +700,7 @@ impl Cache {
             .optional()?)
     }
 
-    fn creation_parent(db: &Connection, path: &str) -> Result<Option<String>> {
+    pub(crate) fn creation_parent(db: &Connection, path: &str) -> Result<Option<String>> {
         Ok(db
             .query_row(
                 "SELECT id FROM creation_parents WHERE path=?",
@@ -1396,12 +1396,12 @@ impl Cache {
                 if entry.queued() && err.is::<crate::drive::UploadDeferred>() {
                     // Legacy or uncached creations may lack an observed
                     // folder ID. Never automatically replay one by path.
-                    if crate::writeback::queue_retry()
-                        && entry.version.is_none()
-                        && split(relative).0 != "/"
-                        && parent_id.is_none()
-                    {
-                        bail!("Cannot confirm the original parent folder; check status");
+                    if entry.version.is_none() && split(relative).0 != "/" && parent_id.is_none() {
+                        // Keep the delay for the mount-wide pause. A timer
+                        // cannot claim this file while it remains pending.
+                        return Err(
+                            err.context("Cannot confirm the original parent folder; check status")
+                        );
                     }
                     // Restore only an already acknowledged revision. A
                     // manual retry of an uncertain commit stays pending.

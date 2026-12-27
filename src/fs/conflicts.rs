@@ -165,6 +165,7 @@ struct Review {
 }
 
 struct Job {
+    parent_id: Option<String>,
     path: String,
     alternative: String,
     target: Option<Item>,
@@ -280,6 +281,29 @@ impl Review {
                 source = Some(cache.relative(&from)?.to_owned());
                 moving = Some(version);
             }
+            // Keep Both creates a new sibling. Bind that decision to the
+            // reviewed folder, including when the original was an edit.
+            let parent_id = if moving.is_none() && parent != cache.root() {
+                let (dir, child) = split(parent);
+                let Some(id) = self
+                    .list(&mut directories, dir)?
+                    .and_then(|items| items.get(child))
+                    .filter(|i| i.folder)
+                    .and_then(|i| i.version.as_ref())
+                    .map(|v| v.id.clone())
+                else {
+                    manual += 1;
+                    continue;
+                };
+                if Cache::creation_parent(&cache.lookup.lock(), &path)?.is_some_and(|old| old != id)
+                {
+                    manual += 1;
+                    continue;
+                }
+                Some(id)
+            } else {
+                None
+            };
             let Some(listing) = self.list(&mut directories, parent)? else {
                 manual += 1;
                 continue;
@@ -319,6 +343,7 @@ impl Review {
             self.tickets.insert(
                 ticket,
                 Job {
+                    parent_id,
                     path,
                     alternative,
                     moving,
@@ -485,6 +510,15 @@ impl Review {
             Cache::rekey(&tx, path, dest, &version, &version)?;
             n
         } else {
+            if dest != path {
+                tx.execute("DELETE FROM creation_parents WHERE path=?", [path])?;
+                if let Some(id) = job.parent_id {
+                    tx.execute(
+                        "INSERT OR REPLACE INTO creation_parents VALUES(?,?)",
+                        params![dest, id],
+                    )?;
+                }
+            }
             tx.execute(
                 "UPDATE files SET path=?,id=?,etag=?,state='queued'
                  WHERE path=? AND state='conflict'",
@@ -524,4 +558,58 @@ impl Review {
         event!("conflict decision queued choice={choice:?}");
         Ok(dest.clone())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn keep_both_checks_creation_parent_before_and_after_review() -> Result<()> {
+    use crate::drive::Local;
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("remote");
+    let folder = root.join("nested");
+    fs::create_dir_all(&folder)?;
+    let id = Local::item(&folder)?.version.unwrap().id;
+    let drive = Arc::new(Local(root.clone()));
+    let cache = Arc::new(Cache::open(&tmp.path().join("state"), 0)?);
+    cache.bind(&*drive)?;
+    cache
+        .db
+        .lock()
+        .execute("INSERT INTO members VALUES('/','nested',?,1)", [&id])?;
+    let path = "/nested/file";
+    let mut file = cache.acquire(&*drive, path, None, true, true)?;
+    file.write_all(b"private")?;
+    cache.enqueue(path, &file, None)?;
+    cache.release(path)?;
+    fs::write(folder.join("file"), b"competing")?;
+    assert!(cache.upload(&*drive, path).is_err());
+    let mut review = Review {
+        cache: cache.clone(),
+        drive: drive.clone(),
+        index: Default::default(),
+        namespace: Default::default(),
+        notifier: Default::default(),
+        tickets: Default::default(),
+    };
+    let original = root.join("original");
+    fs::rename(&folder, &original)?;
+    fs::create_dir(&folder)?;
+    assert!(matches!(review.load(&[])?, Reply::Review { manual: 1, .. }));
+    assert!(review.tickets.is_empty());
+    fs::remove_dir(&folder)?;
+    fs::rename(&original, &folder)?;
+    review.load(&[])?;
+    let job = review.tickets.drain().next().unwrap().1;
+    fs::rename(&folder, &original)?;
+    fs::create_dir(&folder)?;
+    let sibling = review.queue(job, Choice::KeepBoth)?;
+    assert_eq!(Cache::creation_parent(&cache.lookup.lock(), path)?, None);
+    assert_eq!(
+        Cache::creation_parent(&cache.lookup.lock(), &sibling)?,
+        Some(id)
+    );
+    assert!(cache.upload(&*drive, &sibling).is_err());
+    assert_eq!(cache.pending()?[0].state, "conflict");
+    assert!(fs::read_dir(&folder)?.next().is_none());
+    Ok(())
 }
