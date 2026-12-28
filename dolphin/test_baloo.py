@@ -12,7 +12,7 @@ with tempfile.TemporaryDirectory() as tmp:
     original = ("[General]\nexclude folders[$e]=$HOME/Drive/private/,$HOME/unrelated/\n"
                 "folders[$e]=$HOME/,$HOME/Drive/explicit/\n")
     config.write_text(original)
-    env = dict(HOME=tmp, XDG_CONFIG_HOME=tmp, XDG_CONFIG_DIRS=tmp,
+    env = dict(HOME=tmp, XDG_CONFIG_HOME=tmp, XDG_CONFIG_DIRS=tmp, XDG_RUNTIME_DIR=tmp,
                DBUS_SESSION_BUS_ADDRESS="unix:path=" + tmp + "/none", LANG="C.UTF-8")
     with subprocess.Popen([sys.argv[1]], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           env=env) as helper:
@@ -33,8 +33,33 @@ with tempfile.TemporaryDirectory() as tmp:
         assert paths.count("$HOME/Drive/private/") == 1
         paths = apply("Drive/sub")
         assert "$HOME/Drive/" not in paths and "$HOME/Drive/sub/" in paths
+        # Another mount reuses the same path while this session shuts down.
+        with subprocess.Popen([sys.argv[1]], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              env=env) as other:
+            other.stdin.write((json.dumps([str(home / "Drive/sub")]) + "\n").encode())
+            other.stdin.flush()
+            assert other.stdout.read(1) == b"+"
+            assert "$HOME/Drive/sub/" in apply()
+            other.stdin.close()
+            assert other.wait(timeout=4) == 0
+        assert "$HOME/Drive/sub/" not in config.read_text()
+        apply("Drive/sub")
+        # A busy config lock must not tear down the previous exclusion.
+        lock = home / "onedrive-fuse-baloo.lock"
+        lock.touch()
+        helper.stdin.write(b"[]\n")
+        helper.stdin.flush()
+        assert helper.stdout.read(1) == b"-"
+        assert "$HOME/Drive/sub/" in config.read_text()
+        lock.unlink()
+        apply("Drive/sub")
         # Preserve changes made by the user while mounted.
         config.write_text(config.read_text().replace("unrelated/", "new/"))
         helper.stdin.close()
         assert helper.wait(timeout=4) == 0
     assert config.read_text() == original.replace("unrelated/", "new/")
+    custom = original.replace("$HOME/unrelated/", "$PRIVATE/docs/")
+    config.write_text(custom)
+    result = subprocess.run([sys.argv[1]], input=b'["/Drive"]\n', stdout=subprocess.PIPE,
+                            check=True, env=env, timeout=4)
+    assert result.stdout == b"-" and config.read_text() == custom

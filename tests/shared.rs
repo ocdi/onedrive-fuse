@@ -1437,6 +1437,27 @@ fn shortcuts_deduplicate_follow_moves_and_protect_owner_and_direct_paths() -> Re
 
 #[test]
 #[ignore = "requires /dev/fuse and fusermount3"]
+fn shared_shortcut_takes_precedence_over_virtual_search_marker() -> Result<()> {
+    let (tmp, access) = fixture()?;
+    access.add("/.trackerignore", "ref3", "a");
+    let m = tmp.path().join("mnt");
+    let session = fuser::Session::new(
+        mount(tmp.path(), &access, Duration::ZERO)?.with_tracker_ignore(true),
+        &m,
+        &fuser::Config::default(),
+    )?
+    .spawn()?;
+    assert!(fs::read_dir(&m)?.any(|e| e.unwrap().file_name() == ".trackerignore"));
+    assert_eq!(
+        fs::read_link(m.join(".trackerignore"))?,
+        fs::read_link(m.join("Projects"))?
+    );
+    session.umount_and_join()?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires /dev/fuse and fusermount3"]
 fn real_entries_win_and_late_collision_cannot_redirect_old_links() -> Result<()> {
     let (tmp, access) = fixture()?;
     let home = tmp.path();

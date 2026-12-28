@@ -286,7 +286,8 @@ Commands commands(const Selection &selection, const Status &current)
         const bool blocked = h.value("blocked_pins").toArray().contains(name);
         if (pinned && !blocked)
             result["unpin"].append(relative);
-        if (folder && selection.paths.size() == 1 && h.value("search_exclusions").isArray()) {
+        if (folder && selection.paths.size() == 1 && h.value("search_exclusions").isArray()
+            && h.value("search_folders").toArray().contains(name)) {
             if (h.value("search_exclusions").toArray().contains(name))
                 result["removeexclusion"].append(relative);
             else if (!h.value("search_inherited").toBool())

@@ -661,6 +661,7 @@ class OneDriveStatus(GObject.GObject, Nautilus.InfoProvider, Nautilus.ColumnProv
         if online and to_free:
             add("free", "Free up space", "Remove only verified, unpinned local copies", to_free)
         if (len(selection) == 1 and file.is_directory() and state
+                and name in hints.get("search_folders", ())
                 and isinstance(hints.get("search_exclusions"), list)):
             divider(menu, "search")
             if hints.get("search_inherited"):

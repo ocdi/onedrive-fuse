@@ -4,53 +4,92 @@
 #include <KConfig>
 #include <KConfigGroup>
 #include <QCoreApplication>
+#include <QCryptographicHash>
 #include <QDBusConnection>
 #include <QDBusMessage>
 #include <QDir>
+#include <QFile>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QLockFile>
+#include <QMap>
+#include <QRegularExpression>
 #include <QSet>
 #include <QStandardPaths>
 #include <csignal>
 #include <iostream>
+#include <memory>
+#include <sys/file.h>
 
-static bool update(const QSet<QString> &wanted, QSet<QString> &owned)
+// One shared lock per managed path. Overlapping mounts can use the same
+// location while an older detached session is finishing uploads. All lock
+// transitions take place under the configuration lock below.
+using Leases = QMap<QString, std::shared_ptr<QFile>>;
+
+static bool update(const QSet<QString> &wanted, Leases &owned)
 {
     const auto dir = QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation);
     if (!QDir().mkpath(dir))
         return false;
     QLockFile lock(dir + "/onedrive-fuse-baloo.lock");
-    if (!lock.tryLock(1000))
+    if (!lock.tryLock(500))
         return false;
 
     KConfig config("baloofilerc", KConfig::NoGlobals);
     KConfigGroup group(&config, "General");
     const auto key = "exclude folders";
-    if (group.isEntryImmutable(key))
+    // KConfig expands variables before splitting PathLists. Writing those
+    // values back would permanently substitute this process's environment.
+    const auto raw = group.readEntryUntranslated(key);
+    if (group.isEntryImmutable(key) ||
+        raw.contains(QRegularExpression(QStringLiteral(R"(\$(?!HOME/))"))))
+        return false;
+    const auto runtime = QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation);
+    if (runtime.isEmpty())
         return false;
     const auto original = group.readPathEntry(key, QStringList{});
     auto entries = original;
     QSet<QString> included, excluded;
     for (const auto &path : group.readPathEntry("folders", QStringList{QDir::homePath()}))
         included.insert(QDir::cleanPath(path));
-    for (const auto &path : owned) {
-        if (!wanted.contains(path) || included.contains(QDir::cleanPath(path)))
+    Leases next = owned;
+    for (auto it = owned.cbegin(); it != owned.cend(); ++it) {
+        const auto &path = it.key();
+        if (wanted.contains(path) && !included.contains(QDir::cleanPath(path)))
+            continue;
+        next.remove(path);
+        const int fd = it.value()->handle();
+        if (flock(fd, LOCK_EX | LOCK_NB) == 0) {
             entries.removeOne(path);
+        } else if (errno != EWOULDBLOCK || flock(fd, LOCK_SH | LOCK_NB) != 0) {
+            return false;
+        }
     }
     for (const auto &path : entries)
         excluded.insert(QDir::cleanPath(path));
-    QSet<QString> next;
     for (const auto &path : wanted) {
         const auto clean = QDir::cleanPath(path);
         if (included.contains(clean))
             continue;
-        if (!excluded.contains(clean)) {
-            entries.append(path);
-            next.insert(path);
-        } else if (owned.contains(path) && entries.contains(path)) {
-            next.insert(path);
+        if (!next.contains(path)) {
+            const auto digest = QCryptographicHash::hash((dir + '\n' + path).toUtf8(), QCryptographicHash::Sha256).toHex();
+            auto file = std::make_shared<QFile>(runtime + "/onedrive-fuse-baloo-" + digest);
+            if (!file->open(QIODevice::ReadWrite))
+                return false;
+            if (flock(file->handle(), LOCK_EX | LOCK_NB) == 0) {
+                if (excluded.contains(clean)) {
+                    file->remove(); // Existing user exclusion, no other owner.
+                    continue;
+                }
+            } else if (errno != EWOULDBLOCK) {
+                return false;
+            }
+            if (flock(file->handle(), LOCK_SH | LOCK_NB) != 0)
+                return false;
+            next.insert(path, file);
         }
+        if (!excluded.contains(clean))
+            entries.append(path);
     }
     if (entries != original) {
         group.writePathEntry(key, entries);
@@ -60,7 +99,11 @@ static bool update(const QSet<QString> &wanted, QSet<QString> &owned)
         message.setAutoStartService(false);
         QDBusConnection::sessionBus().send(message);
     }
-    owned = next;
+    for (auto it = owned.cbegin(); it != owned.cend(); ++it) {
+        if (!next.contains(it.key()) && flock(it.value()->handle(), LOCK_EX | LOCK_NB) == 0)
+            it.value()->remove();
+    }
+    owned = std::move(next);
     return true;
 }
 
@@ -72,7 +115,7 @@ int main(int argc, char **argv)
     std::signal(SIGHUP, SIG_IGN);
     std::signal(SIGPIPE, SIG_IGN);
     QCoreApplication app(argc, argv);
-    QSet<QString> owned;
+    Leases owned;
     std::string line;
     while (std::getline(std::cin, line)) {
         const auto doc = QJsonDocument::fromJson(QByteArray::fromStdString(line));
@@ -83,11 +126,11 @@ int main(int argc, char **argv)
             const auto path = value.toString();
             if (!QDir::isAbsolutePath(path) || path == "/" || QDir::cleanPath(path) != path)
                 return update({}, owned) ? 1 : 2;
+            if (path.contains('$'))
+                continue;
             wanted.insert(path + '/');
         }
-        if (!update(wanted, owned))
-            break;
-        std::cout << '+' << std::flush;
+        std::cout << (update(wanted, owned) ? '+' : '-') << std::flush;
     }
     return owned.isEmpty() || update({}, owned) ? 0 : 1;
 }

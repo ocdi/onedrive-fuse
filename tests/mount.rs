@@ -181,6 +181,10 @@ entries = {'mnt':'exclusion', 'mnt/docs':'parent', 'mnt/docs/sub':'child'}
 owned = set()
 for line in sys.stdin:
     paths = json.loads(line)
+    if (root / 'busy').exists():
+        (root / 'busy').unlink()
+        print('-', end='', flush=True)
+        continue
     for folder, entry in entries.items():
         flag = root / entry
         if str(root / folder) in paths:
@@ -924,12 +928,26 @@ fn selected_search_exclusions_survive_remount_without_pinning() -> Result<()> {
         wait("child", true)?;
         assert!(m.join("docs/sub/.trackerignore").is_file());
         let view = desktop(&m, "status", json!(["/", null, true, ["docs"]]))?;
+        assert!(
+            view[2]["search_folders"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("docs"))
+        );
+        assert!(
+            !view[2]["search_folders"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("notes"))
+        );
         let target = &view[2]["targets"]["docs"];
+        fs::write(root.join("busy"), "reject next update")?;
         assert_eq!(
             desktop(&m, "actions", json!(["excludeindex", ["/docs"], [target]]))?["done"],
             1
         );
         wait("parent", true)?;
+        assert!(root.join("child").exists());
         assert_eq!(status("/")?[2]["search_exclusions"], json!(["docs"]));
         assert_eq!(status("/docs")?[2]["search_inherited"], true);
         assert_eq!(status("/docs2")?[2]["search_inherited"], false);

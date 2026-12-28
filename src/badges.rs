@@ -453,6 +453,15 @@ impl Source {
             }
             hints["search_exclusions"] = serde_json::json!(excluded);
             hints["search_inherited"] = inherited.into();
+            let mut folders = tx.prepare_cached(
+                "SELECT m.name FROM members m JOIN directories d ON d.path=m.parent
+                 WHERE m.parent=? AND m.folder=1 AND (d.checked>=0 OR (d.checked=-1 AND ?))",
+            )?;
+            hints["search_folders"] = serde_json::json!(
+                folders
+                    .query_map(params![dir, self.offline], |row| row.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?
+            );
         }
         // Only a context menu needs item identities. Keep the frequent
         // overlay requests and older clients on their original wire format.

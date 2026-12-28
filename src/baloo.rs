@@ -28,16 +28,13 @@ impl Session {
         Ok(Self { child, socket })
     }
 
-    fn update(&mut self, paths: &BTreeSet<PathBuf>) -> io::Result<()> {
+    fn update(&mut self, paths: &BTreeSet<PathBuf>) -> io::Result<bool> {
         let mut request = serde_json::to_vec(paths)?;
         request.push(b'\n');
         self.socket.write_all(&request)?;
         let mut ack = [0];
         self.socket.read_exact(&mut ack)?;
-        if ack != [b'+'] {
-            return Err(io::Error::other("KDE settings unavailable"));
-        }
-        Ok(())
+        Ok(ack == [b'+'])
     }
 }
 
@@ -62,31 +59,46 @@ impl Drop for Session {
     }
 }
 
-fn apply(session: &mut Option<Session>, paths: &BTreeSet<PathBuf>) {
+fn apply(session: &mut Option<Session>, paths: &BTreeSet<PathBuf>) -> bool {
     if session.is_none() && !paths.is_empty() {
         *session = Session::start().ok();
     }
-    if let Some(helper) = session
-        && helper.update(paths).is_err()
-    {
-        eprintln!("Could not apply KDE search exclusions. Check File Search settings.");
-        *session = None;
+    let Some(helper) = session else { return true };
+    match helper.update(paths) {
+        Ok(applied) => applied, // Keep previous leases while the config is busy.
+        Err(_) => {
+            *session = None;
+            false
+        }
     }
 }
 
 pub fn exclude(mount: &Path) -> Option<Session> {
     let mut session = None;
-    apply(&mut session, &BTreeSet::from([mount.to_owned()]));
+    if !apply(&mut session, &BTreeSet::from([mount.to_owned()])) {
+        eprintln!("Could not apply KDE search exclusion. Check File Search settings.");
+    }
     session
 }
 
 pub fn folders(mount: &Path, updates: Receiver<(String, bool)>) {
     let mut session = None;
     let mut paths = BTreeSet::new();
-    while let Ok(mut change) = updates.recv() {
+    let mut retry = None;
+    loop {
+        let change = if let Some(delay) = retry {
+            match updates.recv_timeout(delay) {
+                Ok(change) => Some(change),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+            }
+        } else {
+            let Ok(change) = updates.recv() else { return };
+            Some(change)
+        };
         // Coalesce startup replay and discard outstanding work on disconnect.
-        loop {
-            let (relative, add) = change;
+        let mut change = change;
+        while let Some((relative, add)) = change {
             let path = mount.join(relative.trim_start_matches('/'));
             if add {
                 paths.insert(path);
@@ -94,11 +106,20 @@ pub fn folders(mount: &Path, updates: Receiver<(String, bool)>) {
                 paths.remove(&path);
             }
             match updates.try_recv() {
-                Ok(next) => change = next,
+                Ok(next) => change = Some(next),
                 Err(std::sync::mpsc::TryRecvError::Empty) => break,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => return,
             }
         }
-        apply(&mut session, &paths);
+        if apply(&mut session, &paths) {
+            retry = None;
+        } else {
+            if retry.is_none() {
+                eprintln!("Could not apply KDE search exclusions. Retrying.");
+            }
+            retry = Some(retry.map_or(Duration::from_secs(1), |d| {
+                (d * 2).min(Duration::from_secs(60))
+            }));
+        }
     }
 }

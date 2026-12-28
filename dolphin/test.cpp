@@ -130,6 +130,8 @@ static void selection()
     folder.paths = {"/My Drive/a"};
     CHECK(commands(folder, search).isEmpty());
     folder.folders.insert(folder.paths.first());
+    CHECK(commands(folder, search).isEmpty());
+    search.hints["search_folders"] = QJsonArray{"a"};
     CHECK(commands(folder, search).value("excludeindex") == QJsonArray{"/a"});
     search.hints["search_inherited"] = true;
     CHECK(commands(folder, search).isEmpty());

@@ -305,6 +305,10 @@ class StatusTests(unittest.TestCase):
 
         self.assertFalse(menu(folder))
         hints["search_exclusions"] = []
+        provider.cache["/Work"][2]["docs"] = "pending"
+        hints["search_folders"] = []
+        self.assertFalse(menu(folder))
+        hints["search_folders"] = ["docs"]  # confirmed folder with pending children
         self.assertFalse(menu(File("/Work/file")))
         self.assertFalse(menu(folder, File("/Work/file")))
         with patch.object(status, "read_mounts", side_effect=lambda done: done({"/Work": mount})), \

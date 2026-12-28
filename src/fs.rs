@@ -2161,9 +2161,6 @@ impl Filesystem for Mount {
             if self.trash_probe(&n) {
                 return Ok(self.marker_attr(TRASH_MARKER));
             }
-            if self.tracker_name(&n)? {
-                return Ok(self.marker_attr(TRACKER_MARKER));
-            }
             if let Some(shared) = &self.shared
                 && let Some(&(ino, _)) = shared
                     .extra(self, &self.parent(&n), Some(split(&n.path).1))?
@@ -2171,6 +2168,9 @@ impl Filesystem for Mount {
                     .next()
             {
                 return shared.attr(self, ino);
+            }
+            if self.tracker_name(&n)? {
+                return Ok(self.marker_attr(TRACKER_MARKER));
             }
             Err(error(libc::ENOENT))
         })();
