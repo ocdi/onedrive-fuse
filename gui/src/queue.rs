@@ -186,11 +186,13 @@ fn read_with_pin(
             .map(String::from)
     };
     let mut report = Report::default();
-    let timed = db.table_exists(None, "sync_times")?;
+    let timed = db
+        .prepare("SELECT journal,path,at FROM sync_times LIMIT 0")
+        .is_ok();
     let timestamp = |table: &str| {
         if timed {
             format!(
-                "(SELECT at FROM sync_times t WHERE t.journal='{table}' AND t.path={table}.path)"
+                "(SELECT at FROM sync_times t WHERE t.journal='{table}' AND t.path={table}.path AND typeof(at)='integer')"
             )
         } else {
             "NULL".into()
@@ -355,8 +357,9 @@ fn read_with_pin(
     report.more = report.attention.len() + report.operations.len() > 500;
     report.attention.truncate(500);
     report.operations.truncate(500 - report.attention.len());
-    report.history_unavailable = !db.table_exists(None, "sync_history")?;
-    if !report.history_unavailable {
+    // Optional metadata must never hide the recovery journal.
+    let history = || -> Result<Vec<Row>> {
+        let mut completed = Vec::new();
         let mut stmt = db.prepare(
             "SELECT operation,path,source,at FROM sync_history
              WHERE at >= unixepoch()-86400 ORDER BY at DESC,id DESC LIMIT 100",
@@ -386,7 +389,7 @@ fn read_with_pin(
                 Some(from) => format!("{} → {}", display(&from), display(&path)),
                 None => display(&path),
             };
-            report.completed.push(Row {
+            completed.push(Row {
                 progress: None,
                 icon: "object-select-symbolic",
                 title,
@@ -394,6 +397,11 @@ fn read_with_pin(
                 at: row.get(3)?,
             });
         }
+        Ok(completed)
+    };
+    match history() {
+        Ok(rows) => report.completed = rows,
+        Err(_) => report.history_unavailable = true,
     }
     for (path, reason, at) in crate::delete_status::notices(&db)? {
         if let Some(path) = relative(path) {
@@ -441,6 +449,23 @@ mod tests {
         assert_eq!(report.completed[2].detail, "Uploaded");
         assert_eq!(report.completed[3].title, "/");
         assert!(report.completed.iter().all(|r| r.at.is_some()));
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_history_does_not_hide_conflict_review() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let db = Connection::open(tmp.path().join("index.sqlite"))?;
+        db.execute_batch(
+            "CREATE TABLE files(path,state);
+            INSERT INTO files VALUES('/draft','conflict');
+            CREATE TABLE sync_times(bad_schema);
+            CREATE TABLE sync_history(bad_schema);",
+        )?;
+        let report = read(tmp.path())?;
+        assert!(report.review && report.history_unavailable);
+        assert_eq!(report.attention[0].title, "/draft");
+        assert_eq!(report.attention[0].at, None);
         Ok(())
     }
 

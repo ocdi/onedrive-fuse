@@ -51,6 +51,7 @@ pub(crate) struct Pool {
 }
 
 struct Reader {
+    history: std::sync::mpsc::SyncSender<String>,
     namespace: Arc<RwLock<()>>,
     index: Arc<Mutex<Index>>,
     cache: Arc<Cache>,
@@ -74,27 +75,20 @@ fn cancelled_final_range_does_not_enter_history() -> Result<()> {
     )?;
     let node = mount.child(INodeNo(1), OsStr::new("notes"))?;
     let fh = mount.begin(&node, fuser::OpenFlags(libc::O_RDONLY), false)?;
+    let (history, completed) = std::sync::mpsc::sync_channel(1);
     let reader = Reader {
+        history,
         namespace: mount.namespace.clone(),
         index: mount.index.clone(),
         cache: mount.cache.clone(),
         drive: mount.drive.clone(),
         uploads: None,
     };
-    let count = || {
-        mount
-            .cache
-            .db
-            .lock()
-            .query_row("SELECT count(*) FROM sync_history", [], |row| {
-                row.get::<_, i64>(0)
-            })
-    };
     reader.read_at(node.ino, 0, &mut [0; 2], &|| Ok(()), || true)?;
     reader.read_at(node.ino, 2, &mut [0; 2], &|| Ok(()), || false)?;
-    assert_eq!(count()?, 0);
+    assert!(completed.try_recv().is_err());
     reader.read_at(node.ino, 2, &mut [0; 2], &|| Ok(()), || true)?;
-    assert_eq!(count()?, 1);
+    assert_eq!(completed.try_recv()?, "/notes");
     mount.finish(&node, fh, true)
 }
 
@@ -113,8 +107,9 @@ impl Mount {
                     }
                 })?,
         );
-        self.reads.history = Some(history);
+        self.reads.history = Some(history.clone());
         let reader = Arc::new(Reader {
+            history,
             namespace: self.namespace.clone(),
             index: self.index.clone(),
             cache: self.cache.clone(),
@@ -356,7 +351,7 @@ impl Reader {
                     {
                         window.delivered(offset, count);
                         if !n.unlinked && window.take_download(item.size) {
-                            Cache::completed(&self.cache.db.lock(), "download", &n.path, None);
+                            let _ = self.history.try_send(n.path.clone());
                         }
                     }
                     read

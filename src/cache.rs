@@ -1632,7 +1632,7 @@ impl Cache {
                 let planned = window.plan(pos, (count - done) as u64, item.size, self.limit);
                 let get = |source: &str, start, bytes: &mut [u8]| {
                     // A seek to the end is not a nearly finished download.
-                    let partial = offset > window.read_through && start > window.read_through;
+                    let partial = offset > window.read_through;
                     let _transfer =
                         self.live
                             .start(self.relative(path)?, false, item.size, start, partial);

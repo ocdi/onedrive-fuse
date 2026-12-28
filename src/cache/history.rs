@@ -68,7 +68,8 @@ pub(super) fn init(db: &Connection) -> Result<()> {
                 (SELECT 1 FROM {table} AS new WHERE new.path=sync_times.path AND {pending});
              CREATE TEMP TRIGGER time_{table}_insert AFTER INSERT ON main.{table}
              WHEN {pending} BEGIN
-                INSERT OR REPLACE INTO time_changes VALUES('{table}',new.path,unixepoch());
+                INSERT INTO time_changes VALUES('{table}',new.path,unixepoch())
+                    ON CONFLICT(journal,path) DO UPDATE SET at=excluded.at;
              END;
              CREATE TEMP TRIGGER time_{table}_change AFTER UPDATE OF {columns} ON main.{table}
              WHEN ({pending} OR {was_pending}) AND (old.path!=new.path OR {changed}) BEGIN
@@ -128,6 +129,26 @@ impl Cache {
 mod tests {
     use super::*;
     use crate::drive::Local;
+
+    #[test]
+    fn recreated_folder_keeps_timestamp_before_flush() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let cache = Cache::open(&tmp.path().join("state"), 0)?;
+        cache.db.lock().execute_batch(
+            "INSERT OR IGNORE INTO pending_dirs VALUES('/a','/',unixepoch(),'queued');
+             DELETE FROM pending_dirs;
+             INSERT OR IGNORE INTO pending_dirs VALUES('/a','/',unixepoch(),'queued');",
+        )?;
+        cache.flush_times()?;
+        assert!(
+            cache
+                .db
+                .lock()
+                .prepare("SELECT 1 FROM sync_times WHERE path='/a' AND at>0")?
+                .exists([])?
+        );
+        Ok(())
+    }
 
     #[test]
     fn history_write_failures_do_not_block_startup_or_upload_publication() -> Result<()> {
