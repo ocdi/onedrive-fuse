@@ -391,11 +391,13 @@ fn thumbnail_zoom_switch_at_capacity() -> Result<()> {
     let local = Local(root.join("remote"));
     fs::create_dir(&mount)?;
     fs::create_dir(&local.0)?;
-    for name in ["a.jpg", "b.jpg", "c.jpg"] {
+    fs::create_dir(local.0.join("child"))?;
+    for name in ["a.jpg", "b.jpg", "c.jpg", "child/a.jpg", "child/b.jpg"] {
         fs::write(local.0.join(name), b"original")?;
     }
     let drive = Arc::new(Photos(local, Arc::default()));
     let items = drive.list("/")?;
+    let children = drive.list("/child")?;
     let cache = Arc::new(Cache::open(&root.join("state"), 0)?);
     let provider = Provider::start_in(&mount, drive, cache, root, &base, 2)?;
     provider.registry.lock().preferred = Size::Normal;
@@ -412,7 +414,22 @@ fn thumbnail_zoom_switch_at_capacity() -> Result<()> {
         ))
     };
     assert_eq!(provider.registry.lock().slots.len(), 2);
-    assert!(fs::read(large("a.jpg"))?.starts_with(b"\x89PNG"));
+    assert!(large("a.jpg").is_symlink());
+    provider.offer_at(
+        "/child/a.jpg",
+        "/child/a.jpg",
+        &children["a.jpg"],
+        None,
+        true,
+    );
+    assert!(large("child/a.jpg").is_symlink());
+    let cached = base
+        .join("thumbnails/normal")
+        .join(large("b.jpg").file_name().unwrap());
+    fs::write(&cached, b"desktop")?;
+    offer("b.jpg");
+    assert_eq!(fs::read(&cached)?, b"desktop");
+    assert!(fs::read(large("b.jpg"))?.starts_with(b"\x89PNG"));
     assert!(provider.registry.lock().preferred == Size::Large);
     offer("c.jpg");
     assert!(large("c.jpg").is_symlink());

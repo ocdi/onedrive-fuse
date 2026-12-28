@@ -385,7 +385,7 @@ impl Registry {
         let other = &self.sizes[self.preferred.other() as usize];
         let spare = other.iter().copied().find(|id| self.slots[id].opens == 0);
         if let Some(id) = spare
-            && (other.len() > 1 || self.slots[&id].preview.uri.rsplit_once('/')?.0 != incoming)
+            && other.len() > 1
         {
             return Some(id);
         }
@@ -412,7 +412,8 @@ impl Registry {
         {
             // Leave a way into a child when the parent took the entire
             // budget. One child open can then transfer focus to that folder.
-            let (&latest, newest) = self.slots.last_key_value()?;
+            let &latest = self.sizes[self.preferred as usize].last()?;
+            let newest = &self.slots[&latest];
             let dir = newest.preview.uri.rsplit_once('/')?.0;
             if newest.opens != 0 || dir == incoming {
                 return None;
@@ -705,20 +706,43 @@ impl Provider {
             if !primary {
                 return;
             }
-            let Some(old) = registry.victim(uri) else {
-                return;
-            };
-            if class != registry.preferred {
-                let previous = &registry.slots[&old].preview;
-                if self.limit < 2
-                    || !registry.sizes[class as usize].is_empty()
-                    || previous.path == path
-                    || previous.uri.rsplit_once('/').map(|v| v.0)
-                        != uri.rsplit_once('/').map(|v| v.0)
-                {
+            let old = if class != registry.preferred {
+                // Move the spare link independently of preferred-size
+                // navigation, even if the preferred PNG is already cached.
+                let sizes = &registry.sizes[class as usize];
+                let parent = uri.rsplit_once('/').map(|v| v.0);
+                if self.limit < 2 {
                     return;
                 }
-            }
+                if let Some(&id) = sizes.iter().find(|id| registry.slots[id].opens == 0) {
+                    if registry.slots[&id]
+                        .preview
+                        .uri
+                        .rsplit_once('/')
+                        .map(|v| v.0)
+                        == parent
+                    {
+                        return;
+                    }
+                    id
+                } else if sizes.is_empty() {
+                    let Some((&id, _)) = registry
+                        .slots
+                        .iter()
+                        .find(|(_, slot)| slot.opens == 0 && slot.preview.path != path)
+                    else {
+                        return;
+                    };
+                    id
+                } else {
+                    return;
+                }
+            } else {
+                let Some(old) = registry.victim(uri) else {
+                    return;
+                };
+                old
+            };
             if !registry.remove(old) {
                 return;
             }
