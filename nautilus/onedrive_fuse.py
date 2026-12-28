@@ -379,6 +379,8 @@ def activate(_item, action, mount, selection, snapshots=None):
             notify(key, {"pin": "Downloading for offline use…",
                          "refresh": "Refreshing offline copies…",
                          "separate": "Downloading for offline use…",
+                         "excludeindex": "Saving search exclusion…",
+                         "removeexclusion": "Removing search exclusion…",
                          "free": "Checking saved versions on OneDrive…",
                          "unpin": "Removing pins…", "view": "Looking up the online link…"}[action])
             return GLib.SOURCE_REMOVE
@@ -400,7 +402,14 @@ def activate(_item, action, mount, selection, snapshots=None):
                         app.withdraw_notification(key)
                     open_online(reply["url"], key)
                     return
-                if action == "free":
+                if action in ("excludeindex", "removeexclusion"):
+                    if done != 1 or skipped:
+                        message = "Search setting unchanged. Refresh the folder and try again."
+                    elif action == "excludeindex":
+                        message = "Search exclusion saved for this folder."
+                    else:
+                        message = "Search exclusion removed. Parent exclusions still apply."
+                elif action == "free":
                     message = f"Freed {GLib.format_size(size)} from {done} file(s)."
                     if skipped:
                         message += (f" Kept {skipped} open, pinned, unsynced or unverified item(s)."
@@ -651,6 +660,20 @@ class OneDriveStatus(GObject.GObject, Nautilus.InfoProvider, Nautilus.ColumnProv
             add("separate", "Pin separately", "Keep these folders offline even if you unpin the parent", separate)
         if online and to_free:
             add("free", "Free up space", "Remove only verified, unpinned local copies", to_free)
+        if (len(selection) == 1 and file.is_directory() and state
+                and isinstance(hints.get("search_exclusions"), list)):
+            divider(menu, "search")
+            if hints.get("search_inherited"):
+                item = Nautilus.MenuItem.new("OneDriveFuse::inherited",
+                                             "Excluded from search by parent folder", None, None)
+                item.props.sensitive = False
+                menu.append_item(item)
+            if name in hints["search_exclusions"]:
+                add("removeexclusion", "Remove search exclusion",
+                    "Remove this folder’s search exclusion from the profile", selection)
+            elif not hints.get("search_inherited"):
+                add("excludeindex", "Exclude from search indexing",
+                    "Ask desktop search to skip this folder and its contents", selection)
         if online and len(selection) == 1:
             if (hints.get("sharing") is True and not protected
                     and not any(trash_name(part) for part in selection[0][1].split("/"))):

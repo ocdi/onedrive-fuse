@@ -864,6 +864,105 @@ fn desktop(mount: &Path, purpose: &str, request: serde_json::Value) -> Result<se
 
 #[test]
 #[ignore = "requires /dev/fuse and fusermount3"]
+fn selected_search_exclusions_survive_remount_without_pinning() -> Result<()> {
+    use serde_json::json;
+    let tmp = write_back_fixture()?;
+    let root = tmp.path();
+    let m = root.join("mnt");
+    let remote = root.join("remote");
+    fs::create_dir_all(remote.join("docs/sub"))?;
+    fs::create_dir(remote.join("docs2"))?;
+    fs::write(remote.join("docs/sub/file"), "not pinned")?;
+    let tool = root.join("balooctl6");
+    fs::write(
+        &tool,
+        r#"#!/bin/sh
+set -eu
+case "$4" in
+  "$HOME/mnt/docs") entry="$HOME/parent";;
+  "$HOME/mnt/docs/sub") entry="$HOME/child";;
+  *) exit 2;;
+esac
+case "$2" in
+  add) test -d "$4"; echo added > "$entry";;
+  remove) rm "$entry";;
+  *) exit 2;;
+esac
+"#,
+    )?;
+    fs::set_permissions(&tool, fs::Permissions::from_mode(0o700))?;
+    let mount = |flag| {
+        let mut cmd = client(root);
+        cmd.env("PATH", format!("{}:/usr/bin:/bin", root.display()))
+            .arg("--state")
+            .arg(root.join("state"))
+            .arg("mount")
+            .arg(&m)
+            .arg("--local")
+            .arg(&remote)
+            .arg(flag);
+        start_command(cmd, m.clone())
+    };
+    let wait = |entry: &str, present| -> Result<()> {
+        let start = Instant::now();
+        while root.join(entry).try_exists()? != present {
+            ensure!(
+                start.elapsed() < Duration::from_secs(3),
+                "Baloo update timed out"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        Ok(())
+    };
+    let action = |op: &str, path: &str| desktop(&m, "actions", json!([op, [path]]));
+    let status = |path: &str| desktop(&m, "status", json!([path, null, true]));
+    {
+        let _session = mount("--index-selected")?;
+        assert!(!m.join(".trackerignore").try_exists()?);
+        assert!(m.join("docs/sub").is_dir());
+        assert_eq!(action("excludeindex", "/notes")?["done"], 0);
+        assert!(action("excludeindex", "/../outside").is_err());
+        assert_eq!(action("excludeindex", "/docs/sub")?["done"], 1);
+        wait("child", true)?;
+        assert!(m.join("docs/sub/.trackerignore").is_file());
+        let view = desktop(&m, "status", json!(["/", null, true, ["docs"]]))?;
+        let target = &view[2]["targets"]["docs"];
+        assert_eq!(
+            desktop(&m, "actions", json!(["excludeindex", ["/docs"], [target]]))?["done"],
+            1
+        );
+        wait("parent", true)?;
+        assert_eq!(status("/")?[2]["search_exclusions"], json!(["docs"]));
+        assert_eq!(status("/docs")?[2]["search_inherited"], true);
+        assert_eq!(status("/docs2")?[2]["search_inherited"], false);
+        assert_eq!(status("/docs")?[2]["pins"], json!([]));
+        assert!(m.join("docs/.trackerignore").is_file());
+        assert!(!m.join("docs2/.trackerignore").try_exists()?);
+    }
+    assert!(!root.join("parent").exists() && !root.join("child").exists());
+    {
+        let _session = mount("--allow-indexing")?;
+        assert!(status("/")?[2].get("search_exclusions").is_none());
+        assert!(!m.join("docs/.trackerignore").try_exists()?);
+        assert_eq!(action("removeexclusion", "/docs")?["done"], 0);
+    }
+    {
+        let _session = mount("--index-selected")?;
+        wait("child", true)?;
+        wait("parent", true)?;
+        assert_eq!(action("removeexclusion", "/docs")?["done"], 1);
+        wait("parent", false)?;
+        assert!(!m.join("docs/.trackerignore").try_exists()?);
+        assert!(m.join("docs/sub/.trackerignore").is_file());
+        assert_eq!(action("removeexclusion", "/docs/sub")?["done"], 1);
+        wait("child", false)?;
+    }
+    assert!(!remote.join("docs/.trackerignore").exists());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires /dev/fuse and fusermount3"]
 fn desktop_free_requires_current_online_version_and_protects_open_files_and_pins() -> Result<()> {
     use serde_json::json;
     let tmp = write_back_fixture()?;

@@ -70,6 +70,7 @@ selections can hit a 32 KiB message limit; select the parent folder instead.
 | Pin separately | A parent pin already keeps this folder offline. Add a separate pin so it stays offline if you unpin the parent. |
 | Unpin | Remove the explicit pins you selected. A parent pin still protects its children. Unpinned data is eligible for normal cache eviction. |
 | Free up space | Verify the saved versions online, then discard eligible local file data and partial ranges. This leaves cloud files, directory listings and GNOME thumbnails in place. |
+| Exclude from search indexing / Remove search exclusion | Manage one folder and its descendants in [selected folders mode](profiles.md#background-search-indexing). This leaves offline pins unchanged. |
 | Share… | [Inspect access](sharing.md#inspect-and-add-access) and copy existing links for one synced item. On writable mounts, invite people or create a sharing link after review. |
 | View online | Open the current OneDrive or SharePoint item at this path in the default browser. Select one item. No sharing link is created. |
 | View Recycle Bin | Open the full online bin in your browser, where you can select items and choose **Restore**. |
@@ -118,7 +119,8 @@ Downloads and verification run in the background. A pinned file may briefly
 show a cloud after an online edit, until its new version finishes downloading.
 Pinned data can exceed the cache limit. Check **Pinned offline** before
 disconnecting. `cache stats` records the initial download and can still show
-`downloaded` during a refresh. Offline mounts only offer **Unpin** for explicit pins.
+`downloaded` during a refresh. Offline mounts support **Unpin** for explicit pins
+and changes to local search exclusions.
 Use [conflict review](recovery.md#review-file-conflicts) to compare versions.
 If the new name after **Keep both** hasn't appeared, press **F5**.
 

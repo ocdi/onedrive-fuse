@@ -36,6 +36,8 @@ pub(super) enum Fetch<'a> {
 #[derive(Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum Action {
+    ExcludeIndex,
+    RemoveExclusion,
     Pin,
     Unpin,
     Free,
@@ -72,6 +74,7 @@ fn is_zero(count: &usize) -> bool {
 }
 
 pub(crate) struct Actions {
+    folder_indexing: Option<std::sync::mpsc::Sender<(String, bool)>>,
     pin_queue: Arc<PinQueue>,
     write: bool,
     recycle_tree: bool,
@@ -150,6 +153,10 @@ fn free_skips_replaced_folder_and_repopulated_descendants() -> Result<()> {
 impl Actions {
     pub(crate) fn new(mount: &Mount) -> Self {
         Self {
+            folder_indexing: mount
+                .folder_indexing
+                .clone()
+                .filter(|_| !mount.ttl.is_zero()),
             write: mount.write,
             pin_queue: mount.pin_queue.clone(),
             recycle_tree: mount.write && mount.drive.can_recycle_tree(),
@@ -241,6 +248,17 @@ impl Actions {
         }
         paths.sort();
         paths.dedup();
+        if matches!(action, Action::ExcludeIndex | Action::RemoveExclusion) {
+            ensure!(paths.len() == 1, "Select one folder");
+            let path = &paths[0];
+            let added = matches!(action, Action::ExcludeIndex);
+            let changed = self.search_rule(path, expected.get(path), added)?;
+            return Ok(Report {
+                done: usize::from(changed),
+                skipped: usize::from(!changed),
+                ..Report::default()
+            });
+        }
         if self.drive.offline() && !matches!(action, Action::Unpin) {
             return Ok(Report {
                 skipped: paths.len(),
@@ -301,6 +319,56 @@ impl Actions {
             }
         }
         Ok(report)
+    }
+
+    fn search_rule(&self, path: &str, target: Option<&Target>, add: bool) -> Result<bool> {
+        let Some(updates) = &self.folder_indexing else {
+            return Ok(false);
+        };
+        let _names = self.namespace.read();
+        let root = self.cache.root();
+        if path == root || self.cache.local_only(path)? {
+            return Ok(false);
+        }
+        let relative = self.cache.relative(path)?;
+        let (parent, name) = split(path);
+        let mut db = self.cache.db.lock();
+        let tx = db.transaction()?;
+        // Recheck the cached folder in the same transaction as the local rule.
+        // A menu request must never fetch content or mutate the pin journal.
+        if !tx
+            .prepare_cached(
+                "SELECT 1 FROM members m JOIN directories d ON d.path=m.parent
+             WHERE m.parent=?1 AND m.name=?2 AND m.folder=1 AND (?3 IS NULL OR m.id=?3)
+             AND (d.checked>=0 OR (d.checked=-1 AND ?4))",
+            )?
+            .exists(rusqlite::params![
+                parent,
+                name,
+                target.map(|t| &t.0),
+                self.drive.offline()
+            ])?
+        {
+            return Ok(false);
+        }
+        let changed = if add {
+            tx.execute(
+                "INSERT OR IGNORE INTO search_exclusions(root,path)
+                 SELECT ?1,?2 WHERE NOT EXISTS(SELECT 1 FROM search_exclusions
+                 WHERE root=?1 AND instr(?2,path||'/')=1)",
+                [root, path],
+            )?
+        } else {
+            tx.execute(
+                "DELETE FROM search_exclusions WHERE root=? AND path=?",
+                [root, path],
+            )?
+        };
+        tx.commit()?;
+        if changed != 0 {
+            let _ = updates.send((relative.to_owned(), add));
+        }
+        Ok(changed != 0)
     }
 
     // Never hold the namespace, listing, inode or SQLite lock across Graph.

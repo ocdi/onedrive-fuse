@@ -189,7 +189,11 @@ fn session(profile: Option<&str>, create: bool, override_state: Option<PathBuf>)
         cache_free_percent: settings.cache_free_percent,
         fixed_cache: settings.cache_free_percent.is_none(),
         no_trash: Some(settings.no_trash),
-        prevent_indexing: Some(!exists || settings.prevent_indexing),
+        indexing: Some(if exists {
+            settings.indexing
+        } else {
+            settings::Indexing::ExcludeAll
+        }),
         pin: false,
         login: managed,
         mount: true,
@@ -275,9 +279,7 @@ fn session(profile: Option<&str>, create: bool, override_state: Option<PathBuf>)
         settings.cache_free_percent = options.cache_free_percent;
     }
     settings.no_trash = options.no_trash.unwrap_or(settings.no_trash);
-    settings.prevent_indexing = options
-        .prevent_indexing
-        .unwrap_or(!exists || settings.prevent_indexing);
+    settings.indexing = options.indexing.or(saved.indexing).unwrap_or_default();
     let write = settings.mode != Mode::ReadOnly;
     let rules = settings.rules()?;
     onedrive_fuse::logging::init(settings.verbose, settings.log_file.as_deref())?;
@@ -348,7 +350,7 @@ fn session(profile: Option<&str>, create: bool, override_state: Option<PathBuf>)
         if settings.mode == Mode::WriteBack {
             fs = fs.with_write_back()?;
         }
-        return serve(fs, &mount, &state, write, settings.prevent_indexing, || {
+        return serve(fs, &mount, &state, write, settings.indexing, || {
             let _ = reply(Reply::Done {
                 mountpoint: Some(mount.clone()),
                 state: Some(state.clone()),

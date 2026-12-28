@@ -305,6 +305,7 @@ pub struct Mount {
     index: Arc<Mutex<Index>>,
     trash_probe: Option<String>,
     tracker_ignore: bool,
+    folder_indexing: Option<std::sync::mpsc::Sender<(String, bool)>>,
     shared: Option<Arc<shared::Shared>>,
     shared_refresh: Option<shared::browse::Refresh>,
     pub(crate) shared_reads: Option<shared::reads::Pool>,
@@ -334,6 +335,7 @@ impl Mount {
         let mut source =
             crate::badges::Source::new(&self.cache, self.drive.offline(), !self.ttl.is_zero());
         source.shortcuts = self.shared.clone();
+        source.folder_indexing = self.folder_indexing.is_some() && !self.ttl.is_zero();
         source.sharing = self.drive.sharing().is_some() && !self.drive.offline();
         source.recycle_tree = self.write && self.drive.can_recycle_tree();
         source.recycle_bin = self.drive.recycle_bin_url().map(str::to_owned);
@@ -373,6 +375,7 @@ impl Mount {
             index: Arc::new(Mutex::new(index)),
             trash_probe: None,
             tracker_ignore: false,
+            folder_indexing: None,
             shared: None,
             shared_refresh: None,
             shared_reads: None,
@@ -390,6 +393,27 @@ impl Mount {
     pub fn with_tracker_ignore(mut self, enabled: bool) -> Self {
         self.tracker_ignore = enabled;
         self
+    }
+
+    /// Replay saved mount-relative paths to the desktop worker before accepting edits.
+    pub fn with_folder_indexing(
+        mut self,
+        updates: std::sync::mpsc::Sender<(String, bool)>,
+    ) -> Result<Self> {
+        {
+            let db = self.cache.lookup.lock();
+            let mut query = db.prepare("SELECT path FROM search_exclusions WHERE root=?")?;
+            for row in query.query_map([self.cache.root()], |r| r.get::<_, String>(0))? {
+                let path = row?;
+                let relative = self.cache.relative(&path)?;
+                if relative != "/" {
+                    updates.send((relative.to_owned(), true))?;
+                }
+            }
+        }
+        self.tracker_ignore = true;
+        self.folder_indexing = Some(updates);
+        Ok(self)
     }
 
     pub fn with_no_trash(mut self, enabled: bool) -> Self {
@@ -703,7 +727,7 @@ impl Mount {
 
     fn ordinary_write(&self, n: &Node, tree: bool) -> Result<()> {
         self.writable()?;
-        if self.tracker_name(n) && self.visible_attr(n, false)?.is_none() {
+        if self.tracker_name(n)? && self.visible_attr(n, false)?.is_none() {
             bail!(error(libc::EPERM));
         }
         if self.cache.deleting(&n.path)? {
@@ -901,8 +925,20 @@ impl Mount {
             .ok_or_else(|| error(libc::ENOENT))
     }
 
-    fn tracker_name(&self, n: &Node) -> bool {
-        self.tracker_ignore && split(&n.path) == (self.cache.root(), TRACKER_NAME)
+    fn tracker_name(&self, n: &Node) -> Result<bool> {
+        let (parent, name) = split(&n.path);
+        if name != TRACKER_NAME {
+            return Ok(false);
+        }
+        if self.folder_indexing.is_some() {
+            return Ok(self
+                .cache
+                .lookup
+                .lock()
+                .prepare_cached("SELECT 1 FROM search_exclusions WHERE root=? AND path=?")?
+                .exists([self.cache.root(), parent])?);
+        }
+        Ok(self.tracker_ignore && parent == self.cache.root())
     }
 
     // GIO probes .Trash-$uid with lstat; a non-directory disables Trash.
@@ -2125,7 +2161,7 @@ impl Filesystem for Mount {
             if self.trash_probe(&n) {
                 return Ok(self.marker_attr(TRASH_MARKER));
             }
-            if self.tracker_name(&n) {
+            if self.tracker_name(&n)? {
                 return Ok(self.marker_attr(TRACKER_MARKER));
             }
             if let Some(shared) = &self.shared
@@ -2360,7 +2396,7 @@ impl Filesystem for Mount {
         }
         let _guard = self.namespace.read();
         let result = self.child(parent, name).and_then(|n| {
-            if self.trash_probe(&n) || self.tracker_name(&n) {
+            if self.trash_probe(&n) || self.tracker_name(&n)? {
                 bail!(error(libc::EEXIST));
             }
             let fh = self.begin(&n, flags, true)?;

@@ -252,6 +252,7 @@ fn changes(db: &Connection, dir: &str) -> Result<Badges> {
 }
 
 pub(crate) struct Source {
+    pub(crate) folder_indexing: bool,
     pub(crate) sharing: bool,
     downloads: std::sync::Arc<Downloads>,
     pub(crate) shortcuts: Option<std::sync::Arc<crate::fs::shared::Shared>>,
@@ -292,6 +293,7 @@ impl Source {
     pub(crate) fn new(cache: &Cache, offline: bool, snapshots: bool) -> Self {
         Self {
             downloads: cache.downloads.clone(),
+            folder_indexing: false,
             sharing: false,
             shortcuts: None,
             recycle_tree: false,
@@ -437,6 +439,21 @@ impl Source {
             "retry_pins": retry, "replacements": replacements, "protected_by_pin": protected,
             "shortcuts": self.shortcuts.as_ref().map(|s| s.hints(&path)),
         });
+        if self.folder_indexing && !local {
+            let mut excluded = Vec::new();
+            let mut inherited = false;
+            let mut query = tx.prepare_cached("SELECT path FROM search_exclusions WHERE root=?")?;
+            for row in query.query_map([&self.root], |r| r.get::<_, String>(0))? {
+                let rule = row?;
+                let (parent, name) = split(&rule);
+                inherited |= Path::new(&dir).starts_with(&rule);
+                if parent == dir {
+                    excluded.push(name.to_owned());
+                }
+            }
+            hints["search_exclusions"] = serde_json::json!(excluded);
+            hints["search_inherited"] = inherited.into();
+        }
         // Only a context menu needs item identities. Keep the frequent
         // overlay requests and older clients on their original wire format.
         if !targets.is_empty() {

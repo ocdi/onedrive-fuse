@@ -15,6 +15,15 @@ pub enum Mode {
     WriteBack,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Indexing {
+    ExcludeAll,
+    Selected,
+    #[default]
+    Allow,
+}
+
 #[derive(Deserialize, Serialize)]
 pub struct Account {
     pub client_id: String,
@@ -38,7 +47,7 @@ pub struct Options {
     pub fixed_cache: bool,
     // Missing from older helpers: preserve the profile's existing choice.
     pub no_trash: Option<bool>,
-    pub prevent_indexing: Option<bool>,
+    pub indexing: Option<Indexing>,
     pub pin: bool,
     pub login: bool,
     pub mount: bool,

@@ -93,8 +93,10 @@ when `--ttl 0` disables cached listings.
   before downgrading.
 - **Refresh offline copy** checks a directly pinned folder for new or changed files.
 - **Pin separately** keeps a folder offline even if you later unpin its parent.
-- **Unpin** removes explicit pins. A parent pin still applies. This is
-  the only management action available on an offline mount.
+- **Unpin** removes explicit pins. A parent pin still applies.
+- **Exclude from search indexing** and **Remove search exclusion** manage
+  one folder in [selected folders mode](profiles.md#background-search-indexing).
+  These actions and **Unpin** are available offline.
 - **Free up space** asks the mount to verify saved versions before removing
   local copies. Open, pinned, unsynced or unverified files stay protected.
 - **View online** opens a supported OneDrive or SharePoint page for one item.

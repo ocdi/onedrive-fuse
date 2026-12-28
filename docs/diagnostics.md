@@ -178,6 +178,14 @@ The check covers only your own processes visible through `/proc`.
 An empty list can also mean the service is finishing saves or uploads.
 The window closes when the service command finishes.
 
+If `localsearch-ext` keeps opening files, GNOME may be extracting document
+text. On systems running `localsearch-3.service`, check that the service is
+active, temporarily stop it with `systemctl --user stop localsearch-3.service`,
+then retry a normal unmount after your saves finish. Restart it with
+`systemctl --user start localsearch-3.service` even if unmounting fails.
+This pauses search indexing across your desktop. For future mounts, see
+[background search indexing](profiles.md#background-search-indexing).
+
 - **Waiting for FUSE to disconnect:** Linux can detach a mount while a
   process still holds a directory or file open. After two seconds and then
   every ten seconds the client reports progress. When possible it uses

@@ -16,7 +16,7 @@ use onedrive_fuse::{
     fs::Mount,
     graph::{Graph, SignIn, Target},
 };
-use settings::{Mode, Settings};
+use settings::{Indexing, Mode, Settings};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -111,6 +111,9 @@ enum Command {
         /// Ask GNOME LocalSearch and KDE Baloo to skip this mount.
         #[arg(long)]
         prevent_indexing: bool,
+        /// Manage search exclusions per folder in Nautilus or Dolphin.
+        #[arg(long, conflicts_with_all = ["prevent_indexing", "allow_indexing"])]
+        index_selected: bool,
         /// Skip the profile's search exclusions for this mount.
         #[arg(long, conflicts_with = "prevent_indexing")]
         allow_indexing: bool,
@@ -700,6 +703,7 @@ fn main() -> Result<()> {
             polling_only,
             no_trash,
             prevent_indexing,
+            index_selected,
             allow_indexing,
             trash,
             shared_folders,
@@ -779,7 +783,15 @@ fn main() -> Result<()> {
                 &mount,
                 &state,
                 write,
-                prevent_indexing || (settings.prevent_indexing && !allow_indexing),
+                if prevent_indexing {
+                    Indexing::ExcludeAll
+                } else if index_selected {
+                    Indexing::Selected
+                } else if allow_indexing {
+                    Indexing::Allow
+                } else {
+                    settings.indexing
+                },
                 || {},
             )?;
         }
@@ -792,10 +804,16 @@ fn serve(
     mount: &Path,
     state: &Path,
     write: bool,
-    prevent_indexing: bool,
+    indexing: Indexing,
     ready: impl FnOnce(),
 ) -> Result<()> {
-    let fs = fs.with_tracker_ignore(prevent_indexing);
+    let mut fs = fs.with_tracker_ignore(indexing == Indexing::ExcludeAll);
+    let mut updates = None;
+    if indexing == Indexing::Selected {
+        let (tx, rx) = std::sync::mpsc::channel();
+        fs = fs.with_folder_indexing(tx)?;
+        updates = Some(rx);
+    }
     let mut config = Config::default();
     config.n_threads = Some(8);
     config.mount_options = vec![
@@ -810,7 +828,7 @@ fn serve(
             MountOption::RO
         },
     ];
-    let _exclusion = prevent_indexing.then(|| baloo::exclude(mount));
+    let _exclusion = (indexing == Indexing::ExcludeAll).then(|| baloo::exclude(mount));
     // Authentication can take minutes. Check again before covering the directory.
     mountpoint::check_empty(mount)?;
     eprintln!(
@@ -819,5 +837,12 @@ fn serve(
         if write { "read/write" } else { "read-only" }
     );
     let _activity = onedrive_fuse::activity::Server::start(state, &fs)?;
-    onedrive_fuse::shutdown::run_with_ready(fs, mount, &config, ready)
+    std::thread::scope(|scope| {
+        onedrive_fuse::shutdown::run_with_ready(fs, mount, &config, || {
+            if let Some(rx) = updates {
+                scope.spawn(move || baloo::folders(mount, rx));
+            }
+            ready();
+        })
+    })
 }

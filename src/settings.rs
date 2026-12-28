@@ -9,7 +9,25 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use tempfile::NamedTempFile;
 
-pub use crate::setup_protocol::Mode;
+pub use crate::setup_protocol::{Indexing, Mode};
+
+fn allow_indexing(value: &Indexing) -> bool {
+    *value == Indexing::Allow
+}
+
+fn indexing<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Indexing, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Choice {
+        Mode(Indexing),
+        Legacy(bool),
+    }
+    Ok(match Choice::deserialize(d)? {
+        Choice::Mode(mode) => mode,
+        Choice::Legacy(true) => Indexing::ExcludeAll,
+        Choice::Legacy(false) => Indexing::Allow,
+    })
+}
 
 #[derive(Clone, PartialEq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
@@ -31,8 +49,12 @@ pub struct Settings {
     pub polling_only: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub no_trash: bool,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub prevent_indexing: bool,
+    #[serde(
+        alias = "prevent_indexing",
+        deserialize_with = "indexing",
+        skip_serializing_if = "allow_indexing"
+    )]
+    pub indexing: Indexing,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub shared_folders: bool,
     pub local_only: Vec<String>,
@@ -59,7 +81,7 @@ impl Default for Settings {
             delta_interval: 30,
             polling_only: false,
             no_trash: false,
-            prevent_indexing: false,
+            indexing: Indexing::Allow,
             shared_folders: false,
             local_only: Vec::new(),
             ignore_file: None,
@@ -203,7 +225,7 @@ impl Settings {
         );
         let existing = path.try_exists()?;
         if !existing {
-            self.prevent_indexing = true;
+            self.indexing = Indexing::ExcludeAll;
         }
         if existing {
             ensure!(
