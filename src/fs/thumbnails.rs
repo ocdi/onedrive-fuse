@@ -104,6 +104,28 @@ impl<'a> CacheExchange<'a> {
         }
     }
 
+    fn offer(&self, target: &Path) -> Result<()> {
+        // Reserve the same name as a publisher, even when startup had to
+        // skip recovery. Never fill the gap left by an unfinished restore.
+        let lock = File::open(self.link.parent().unwrap())?;
+        lock.try_lock_shared()?;
+        symlink(target, &self.expected)?;
+        let result = (|| -> Result<()> {
+            for path in [&self.saved, &self.pin, &self.current] {
+                ensure!(
+                    Self::metadata(path)?.is_none(),
+                    "Thumbnail recovery pending"
+                );
+            }
+            renameat_with(CWD, &self.expected, CWD, self.link, RenameFlags::NOREPLACE)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&self.expected);
+        }
+        result
+    }
+
     fn recover(&self) -> io::Result<()> {
         let pin = Self::metadata(&self.pin)?;
         let ours = |m: &fs::Metadata| pin.as_ref().is_some_and(|p| p.ino() == m.ino());
@@ -575,7 +597,7 @@ impl Provider {
         registry.next += 1;
         let id = registry.next + 1;
         let target = self.runtime.path().join(id.to_string());
-        if symlink(&target, &link).is_err() {
+        if CacheExchange::new(&link).offer(&target).is_err() {
             return;
         }
         if !primary {

@@ -87,6 +87,30 @@ fn desktop_uri_and_bounded_decode() -> Result<()> {
 }
 
 #[test]
+fn thumbnail_offers_leave_skipped_recovery_pending() -> Result<()> {
+    for marker in [false, true] {
+        let tmp = tempfile::tempdir()?;
+        let dir = File::open(tmp.path())?;
+        let link = tmp.path().join("0123456789abcdef0123456789abcdef.png");
+        let tx = CacheExchange::new(&link);
+        fs::write(&tx.saved, b"desktop")?;
+        if marker {
+            symlink("previous", &tx.expected)?;
+        }
+        dir.try_lock_shared()?;
+        CacheExchange::recover_directory(&dir)?;
+        assert!(tx.offer(Path::new("new")).is_err());
+        assert!(link.symlink_metadata().is_err());
+        assert_eq!(fs::read(&tx.saved)?, b"desktop");
+        dir.unlock()?;
+        CacheExchange::recover_directory(&dir)?;
+        assert_eq!(fs::read(&link)?, b"desktop");
+        assert_eq!(fs::read_dir(tmp.path())?.count(), 1);
+    }
+    Ok(())
+}
+
+#[test]
 fn thumbnail_recovery_respects_other_symlinks_and_active_mounts() -> Result<()> {
     for publish in [false, true] {
         for foreign in [false, true] {
