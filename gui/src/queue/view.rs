@@ -160,7 +160,7 @@ fn rows(mut report: Report, completed_only: bool) -> Vec<Row> {
     result
 }
 
-fn replace(model: &gio::ListStore, previous: &mut Vec<Row>, next: Vec<Row>) {
+fn replace(view: &gtk::ListView, model: &gio::ListStore, previous: &mut Vec<Row>, next: Vec<Row>) {
     let same = previous
         .iter()
         .zip(&next)
@@ -180,11 +180,21 @@ fn replace(model: &gio::ListStore, previous: &mut Vec<Row>, next: Vec<Row>) {
         .cloned()
         .map(glib::BoxedAnyObject::new)
         .collect();
+    // GTK can keep the old first item anchored when rows are prepended.
+    // Check before the splice so browsing older activity stays uninterrupted.
+    let follow = same == 0
+        && !previous.is_empty()
+        && !next.is_empty()
+        && view.vadjustment().is_some_and(|a| a.value() <= a.lower());
     model.splice(
         same as u32,
         (previous.len() - same - tail) as u32,
         &additions,
     );
+    if follow {
+        // GTK 4.8 predates ListView::scroll_to.
+        let _ = view.activate_action("list.scroll-to-item", Some(&0u32.to_variant()));
+    }
     *previous = next;
 }
 
@@ -234,8 +244,9 @@ impl StatusWindow {
         filters.append(&completed);
         body.append(&filters);
         let model = gio::ListStore::new::<glib::BoxedAnyObject>();
+        let activity_list = list(&model);
         let scroll = gtk::ScrolledWindow::builder()
-            .child(&list(&model))
+            .child(&activity_list)
             .hscrollbar_policy(gtk::PolicyType::Never)
             .build();
         let empty = label("Reading operations…", "dim-label");
@@ -369,7 +380,7 @@ impl StatusWindow {
                         Vec::new()
                     }
                 };
-                replace(&model, &mut previous, next);
+                replace(&activity_list, &model, &mut previous, next);
                 if model.n_items() == 0 {
                     stack.set_visible_child(&empty);
                 } else {
@@ -569,6 +580,59 @@ mod tests {
             child = w.next_sibling();
         }
         false
+    }
+
+    #[gtk::test]
+    #[ignore = "needs a GTK display"]
+    async fn history_follows_new_rows_only_at_the_top() {
+        let model = gio::ListStore::new::<glib::BoxedAnyObject>();
+        let view = list(&model);
+        let scroll = gtk::ScrolledWindow::builder().child(&view).build();
+        let window = gtk::Window::builder()
+            .default_width(480)
+            .default_height(250)
+            .child(&scroll)
+            .build();
+        let position = scroll.vadjustment();
+        let mut previous = Vec::new();
+        let mut refresh = |count: usize| {
+            let next = (0..count)
+                .rev()
+                .take(100)
+                .map(|i| Row {
+                    title: format!("/file-{i}"),
+                    icon: COMPLETE,
+                    detail: "Downloaded".into(),
+                    size: Some(512),
+                    retrieved: Some(512),
+                    at: Some(i as i64),
+                    progress: None,
+                })
+                .collect();
+            replace(&view, &model, &mut previous, next);
+        };
+        refresh(40);
+        window.present();
+        let settle = || glib::timeout_future(Duration::from_millis(150));
+        settle().await;
+        assert!(position.upper() > position.page_size());
+        refresh(44);
+        settle().await;
+        assert_eq!(position.value(), 0.);
+        position.set_value(450.);
+        settle().await;
+        refresh(46);
+        settle().await;
+        assert!(position.value() >= 450.);
+        position.set_value(0.);
+        settle().await;
+        refresh(110);
+        settle().await;
+        assert_eq!(position.value(), 0.);
+        refresh(111);
+        settle().await;
+        assert_eq!(position.value(), 0.);
+        window.close();
     }
 
     #[gtk::test]

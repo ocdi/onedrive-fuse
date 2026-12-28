@@ -30,6 +30,8 @@ Choose **Sync status…** on a profile in **Manage profiles** to see conflicts, 
 downloads, uploads, folder creations, moves and deletes. The list updates
 about once a second. Items needing attention stay above a scrolling list
 of active transfers, up to 500 pending items and recent history, newest first.
+Stay at the top to follow new entries. Scroll down to browse older activity
+without jumping back to the top when a download arrives.
 Files of 1 MiB or more show a thin progress bar during sequential transfers.
 Seeking into a file shows a partial read without a percentage.
 Pending rows show when the current state began. **All activity** shows
