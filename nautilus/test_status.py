@@ -73,12 +73,18 @@ class StatusTests(unittest.TestCase):
 
             text = message()
             self.assertIn("Already downloading", text)
+            route = "Manage profiles → Sync status…"
+            self.assertIn(route, text)
             self.assertNotIn("incomplete", text)
             self.assertNotIn("Pinned 0", text)
             reply.update(running=0, busy=1)
             self.assertIn("not started", message())
             reply.update(busy=0, skipped=1)
-            self.assertIn("incomplete", message())
+            text = message()
+            self.assertIn("incomplete", text)
+            self.assertIn(route, text)
+            reply.update(running=1)
+            self.assertEqual(message().count(route), 1)
 
     def test_bin_shortcut_works_in_an_empty_folder_and_rechecks_the_mount(self):
         provider = status.OneDriveStatus()
