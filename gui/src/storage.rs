@@ -91,12 +91,18 @@ impl ProfileFile {
         let mut file = NamedTempFile::new_in(dir)?;
         file.write_all(doc.to_string().as_bytes())?;
         file.as_file().sync_all()?;
+        // Setup uses this same directory lock: a rename changes the
+        // profile inode, so locking the profile itself would not suffice.
+        let directory = std::fs::File::open(dir)?;
+        directory
+            .try_lock()
+            .context("Configuration busy; retry saving")?;
         ensure!(
             private_file(&self.path)? == self.original,
             "Profile changed. Reopen storage settings before saving."
         );
         file.persist(&self.path)?;
-        std::fs::File::open(dir)?.sync_all()?;
+        directory.sync_all()?;
         Ok(())
     }
 }
@@ -261,6 +267,11 @@ mod tests {
         policy.cache_free_percent = Some(15);
         policy.cloud_thumbnails = true;
         policy.thumbnail_limit = 1234u16.try_into()?;
+        let writer = fs::File::open(dir.path())?;
+        writer.try_lock()?;
+        assert!(profile.save(policy.clone()).is_err());
+        assert_eq!(fs::read_to_string(&path)?, original);
+        drop(writer);
         profile.save(policy.clone())?;
         assert!(fs::read_to_string(&path)?.starts_with(original));
         let profile = ProfileFile::load(path.clone())?;

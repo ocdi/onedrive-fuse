@@ -173,12 +173,17 @@ impl Settings {
         let mut tmp = NamedTempFile::new_in(parent)?;
         tmp.write_all(toml::to_string_pretty(self)?.as_bytes())?;
         tmp.as_file().sync_all()?;
+        // Lock the stable directory across replacement, like Storage settings.
+        let directory = File::open(parent)?;
+        directory
+            .try_lock()
+            .context("Configuration busy; retry saving")?;
         if create_only {
             tmp.persist_noclobber(path)?;
         } else {
             tmp.persist(path)?;
         }
-        File::open(parent)?.sync_all()?;
+        directory.sync_all()?;
         Ok(())
     }
 
