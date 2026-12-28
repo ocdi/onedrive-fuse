@@ -46,7 +46,7 @@ static bool update(const QSet<QString> &wanted, Leases &owned)
     // KConfig expands variables before splitting PathLists. Writing those
     // values back would permanently substitute this process's environment.
     const auto raw = group.readEntryUntranslated(key);
-    if (group.isEntryImmutable(key) ||
+    if (group.isEntryImmutable(key) || QDir::homePath().contains(',') ||
         raw.contains(QRegularExpression(QStringLiteral(R"(\$(?!HOME/))"))))
         return false;
     const auto runtime = QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation);
@@ -127,7 +127,7 @@ static bool update(const QSet<QString> &wanted, Leases &owned)
         QSaveFile output(fileName);
         if (!input.open(QIODevice::ReadOnly) || !output.open(QIODevice::WriteOnly))
             return false;
-        if (!QFile::exists(fileName) && !output.setPermissions(QFile::ReadOwner | QFile::WriteOwner))
+        if (!output.setPermissions(QFile::ReadOwner | QFile::WriteOwner))
             return false;
         const auto bytes = input.readAll();
         if (input.error() != QFileDevice::NoError || output.write(bytes) != bytes.size() || !output.commit())
@@ -170,5 +170,10 @@ int main(int argc, char **argv)
         }
         std::cout << (update(wanted, owned) ? '+' : '-') << std::flush;
     }
-    return owned.isEmpty() || update({}, owned) ? 0 : 1;
+    // Three 500 ms lock attempts fit inside the mount's two-second deadline.
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        if (owned.isEmpty() || update({}, owned))
+            return 0;
+    }
+    return 1;
 }

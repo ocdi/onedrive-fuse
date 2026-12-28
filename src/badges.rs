@@ -482,7 +482,15 @@ impl Source {
             }
             hints["targets"] = serde_json::to_value(entries)?;
         }
-        Ok(serde_json::to_vec(&(version, statuses, hints))?)
+        let bytes = serde_json::to_vec(&(&version, &statuses, &hints))?;
+        if bytes.len() > 8 * 1024 * 1024 && hints.get("search_folders").is_some() {
+            // Preserve badges and existing actions for unusually large directories.
+            for key in ["search_folders", "search_exclusions", "search_inherited"] {
+                hints.as_object_mut().unwrap().remove(key);
+            }
+            return Ok(serde_json::to_vec(&(version, statuses, hints))?);
+        }
+        Ok(bytes)
     }
 
     pub(crate) fn listen(self, device: &str) -> Result<desktop::Server> {

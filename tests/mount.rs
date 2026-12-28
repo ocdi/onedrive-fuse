@@ -892,6 +892,7 @@ fn selected_search_exclusions_survive_remount_without_pinning() -> Result<()> {
     fs::create_dir_all(remote.join("docs/sub"))?;
     fs::create_dir(remote.join("docs2"))?;
     fs::write(remote.join("docs/sub/file"), "not pinned")?;
+    fs::write(remote.join("docs/keep"), "pinned content")?;
     fake_search_helper(root)?;
     let mount = |flag| {
         let mut cmd = client(root);
@@ -922,6 +923,7 @@ fn selected_search_exclusions_survive_remount_without_pinning() -> Result<()> {
         let _session = mount("--index-selected")?;
         assert!(!m.join(".trackerignore").try_exists()?);
         assert!(m.join("docs/sub").is_dir());
+        assert_eq!(action("pin", "/docs/keep")?["done"], 1);
         assert_eq!(action("excludeindex", "/notes")?["done"], 0);
         assert!(action("excludeindex", "/../outside").is_err());
         assert_eq!(action("excludeindex", "/docs/sub")?["done"], 1);
@@ -951,7 +953,7 @@ fn selected_search_exclusions_survive_remount_without_pinning() -> Result<()> {
         assert_eq!(status("/")?[2]["search_exclusions"], json!(["docs"]));
         assert_eq!(status("/docs")?[2]["search_inherited"], true);
         assert_eq!(status("/docs2")?[2]["search_inherited"], false);
-        assert_eq!(status("/docs")?[2]["pins"], json!([]));
+        assert_eq!(status("/docs")?[2]["pins"], json!(["keep"]));
         assert!(m.join("docs/.trackerignore").is_file());
         assert!(!m.join("docs2/.trackerignore").try_exists()?);
     }
@@ -972,6 +974,10 @@ fn selected_search_exclusions_survive_remount_without_pinning() -> Result<()> {
         assert!(m.join("docs/sub/.trackerignore").is_file());
         assert_eq!(action("removeexclusion", "/docs/sub")?["done"], 1);
         wait("child", false)?;
+        let hints = &status("/docs")?[2];
+        assert_eq!(hints["pins"], json!(["keep"]));
+        assert_eq!(hints["retry_pins"], json!([]));
+        assert_eq!(fs::read_to_string(m.join("docs/keep"))?, "pinned content");
     }
     assert!(!remote.join("docs/.trackerignore").exists());
     Ok(())

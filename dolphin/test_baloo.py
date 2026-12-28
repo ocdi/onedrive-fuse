@@ -4,6 +4,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 
 
 with tempfile.TemporaryDirectory() as tmp:
@@ -12,6 +13,7 @@ with tempfile.TemporaryDirectory() as tmp:
     original = ("[General]\nexclude folders[$e]=$HOME/Drive/private/,$HOME/unrelated/\n"
                 "folders[$e]=$HOME/,$HOME/Drive/explicit/\n")
     config.write_text(original)
+    config.chmod(0o644)
     env = dict(HOME=tmp, XDG_CONFIG_HOME=tmp, XDG_CONFIG_DIRS=tmp, XDG_RUNTIME_DIR=tmp,
                DBUS_SESSION_BUS_ADDRESS="unix:path=" + tmp + "/none", LANG="C.UTF-8")
     with subprocess.Popen([sys.argv[1]], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -27,6 +29,7 @@ with tempfile.TemporaryDirectory() as tmp:
 
         # The folder need not exist during replay. A later creation is covered.
         assert "$HOME/Drive/sub/" in apply("Drive/sub")
+        assert config.stat().st_mode & 0o777 == 0o600
         (home / "Drive/sub").mkdir(parents=True)
         paths = apply("Drive", "Drive/sub", "Drive/explicit", "Drive/private")
         assert "$HOME/Drive/" in paths and "$HOME/Drive/explicit/" not in paths
@@ -57,8 +60,11 @@ with tempfile.TemporaryDirectory() as tmp:
         helper.stdin.write(b'["/Drive"]\n')
         helper.stdin.flush()
         assert helper.stdout.read(1) == b"+"
+        lock.touch()
         helper.terminate()  # Group SIGTERM is followed by the mount closing stdin.
         helper.stdin.close()
+        time.sleep(0.65)
+        lock.unlink()
         assert helper.wait(timeout=4) == 0
     assert config.read_text() == original.replace("unrelated/", "new/")
     custom = original.replace("$HOME/unrelated/", "$PRIVATE/docs/")
@@ -67,6 +73,9 @@ with tempfile.TemporaryDirectory() as tmp:
                             check=True, env=env, timeout=4)
     assert result.stdout == b"-" and config.read_text() == custom
     config.unlink()
+    result = subprocess.run([sys.argv[1]], input=b'["/Drive"]\n', stdout=subprocess.PIPE,
+                            check=True, env=dict(env, HOME=tmp + ",home"), timeout=4)
+    assert result.stdout == b"-" and not config.exists()
     with subprocess.Popen([sys.argv[1]], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           env=env, umask=0o022) as helper:
         helper.stdin.write(b'["/Drive"]\n')
