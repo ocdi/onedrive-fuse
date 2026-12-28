@@ -28,6 +28,12 @@ Keep the state private and outside other sync trees. It includes
 
 ## Profile settings
 
+Choose **Storage settings…** on a configured cloud profile in the desktop
+window or tray menu to change the local cache policy and GNOME thumbnail
+settings without signing in again. You can save changes while mounted.
+They take effect on the next mount or service restart. Use **Configure
+profile…** for account, folder and offline download choices.
+
 Setup writes a private TOML file (mode `0600`). Here is a OneDrive
 example with remembered sign-in:
 

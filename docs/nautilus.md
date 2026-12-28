@@ -203,8 +203,8 @@ See the [preview measurements and cache policy](adr/0004-free-space-previews.md)
 
 ## Experimental OneDrive thumbnails
 
-In **Configure profile**, enable **Use OneDrive thumbnails in GNOME
-Files** on the cache settings page and remount. For one online session,
+Open **Storage settings…** on the profile, enable **Use OneDrive thumbnails
+in GNOME Files**, save and remount. For one online session,
 use `onedrive-fuse mount --cloud-thumbnails`. The option is off by default.
 It requires a private `XDG_RUNTIME_DIR` and permission to mount a second
 read-only FUSE filesystem there. No Nautilus extension is required.
