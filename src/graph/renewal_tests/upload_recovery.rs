@@ -452,8 +452,17 @@ fn queued_creation_survives_remote_parent_deletion_before_upload() -> Result<()>
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0].path, path);
     assert_eq!(pending[0].state, "conflict");
+    let flagged = || {
+        cache.db.lock().query_row(
+            "SELECT EXISTS(SELECT 1 FROM upload_parent_conflicts WHERE path=?)",
+            [path],
+            |row| row.get::<_, bool>(0),
+        )
+    };
+    assert!(flagged()?);
     let rescued = tmp.path().join("rescued");
     cache.rescue(path, &rescued)?;
+    assert!(!flagged()?);
     assert_eq!(std::fs::read(rescued)?, b"local draft");
     assert!(cache.pending()?.is_empty());
     Ok(())

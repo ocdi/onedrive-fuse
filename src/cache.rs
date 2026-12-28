@@ -265,6 +265,11 @@ impl Cache {
             );
             CREATE INDEX IF NOT EXISTS by_parent ON files(parent,state);
             CREATE TABLE IF NOT EXISTS creation_parents(path TEXT PRIMARY KEY,id TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS upload_parent_conflicts(path TEXT PRIMARY KEY);
+            CREATE TRIGGER IF NOT EXISTS clear_parent_conflict AFTER DELETE ON files WHEN old.state='conflict'
+                BEGIN DELETE FROM upload_parent_conflicts WHERE path=old.path; END;
+            CREATE TRIGGER IF NOT EXISTS resolve_parent_conflict AFTER UPDATE OF state,path,blob ON files WHEN old.state='conflict'
+                BEGIN DELETE FROM upload_parent_conflicts WHERE path=old.path; END;
             CREATE TRIGGER IF NOT EXISTS clear_creation_parent AFTER DELETE ON files
                 BEGIN DELETE FROM creation_parents WHERE path=old.path; END;
             CREATE TRIGGER IF NOT EXISTS finish_creation AFTER UPDATE OF id ON files WHEN new.id IS NOT NULL
@@ -1660,7 +1665,20 @@ impl Cache {
                     self.mark(path, "locked")?;
                     event!("upload locked; edit retained");
                 } else if matches!(code, Some(libc::ESTALE | libc::EEXIST)) {
-                    self.mark(path, "conflict")?;
+                    if err.is::<crate::drive::UploadParentChanged>() {
+                        let mut db = self.db.lock();
+                        let tx = db.transaction()?;
+                        let n =
+                            tx.execute("UPDATE files SET state='conflict' WHERE path=?", [path])?;
+                        ensure!(n == 1, "Missing cache record");
+                        tx.execute(
+                            "INSERT OR REPLACE INTO upload_parent_conflicts VALUES(?)",
+                            [path],
+                        )?;
+                        tx.commit()?;
+                    } else {
+                        self.mark(path, "conflict")?;
+                    }
                     event!("upload conflict; edit retained");
                 } else {
                     event!("upload failed; edit retained");

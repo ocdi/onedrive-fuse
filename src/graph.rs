@@ -1187,9 +1187,10 @@ impl Graph {
     }
 
     fn verify_upload_parent(&self, parent: &str, id: &str) -> Result<()> {
+        let changed = || error(libc::ESTALE).context(crate::drive::UploadParentChanged);
         match self.move_parent(parent, None) {
             Ok(actual) if actual == id => Ok(()),
-            Ok(_) => Err(error(libc::ESTALE)),
+            Ok(_) => Err(changed()),
             Err(e)
                 if matches!(
                     e.downcast_ref::<io::Error>()
@@ -1197,7 +1198,7 @@ impl Graph {
                     Some(libc::ENOENT | libc::ENOTDIR)
                 ) =>
             {
-                Err(error(libc::ESTALE))
+                Err(changed())
             }
             Err(e) => Err(e),
         }
