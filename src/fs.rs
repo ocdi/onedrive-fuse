@@ -20,11 +20,11 @@ mod browse;
 #[cfg(test)]
 mod capacity_tests;
 mod conflicts;
+#[cfg(test)]
+mod office_lock_tests;
 mod reads;
 #[cfg(test)]
 mod reconnect_tests;
-#[cfg(test)]
-mod office_lock_tests;
 pub(crate) mod shared;
 
 const TTL: Duration = Duration::from_secs(1);
@@ -537,6 +537,9 @@ impl Mount {
                     *parent.listing.lock() = None;
                     changed.push((parent.ino, name));
                 }
+                // A waiting CREATE can hold the kernel directory lock needed
+                // by inval_entry. Let it recheck the restored name first.
+                job.delete_restored();
                 drop(guard);
                 if let Some(notify) = notifier.get() {
                     for (ino, name) in changed {
@@ -1141,7 +1144,7 @@ impl Mount {
                         return Err(e);
                     }
                     drop(namespace);
-                    uploads.wait_for_running(&n.path);
+                    uploads.wait_for_publication(&n.path);
                     // Resolve the name again: a failed delete can restore a lock.
                 }
             }

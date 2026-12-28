@@ -29,6 +29,9 @@ struct State {
     locks: HashMap<String, Duration>,
     waiting: HashMap<String, Vec<String>>,
     running: HashSet<String>,
+    // Keep the worker reservation while notifying the kernel, but release
+    // callers that only need the published result.
+    notifying: HashSet<String>,
     // A cancelled creation can still have a timer or a reserved worker.
     // Ignore that job until the reused path schedules its own work.
     cancelled: HashSet<String>,
@@ -143,6 +146,7 @@ impl State {
     }
 
     fn finish(&mut self, path: &str) {
+        self.notifying.remove(path);
         self.running.remove(path);
         if !self.deadlines.contains_key(path) {
             self.cancelled.remove(path);
@@ -182,6 +186,11 @@ impl Queue {
 }
 
 impl Reservation<'_> {
+    pub fn delete_restored(&self) {
+        self.queue.state.lock().notifying.insert(self.path.clone());
+        self.queue.finished.notify_all();
+    }
+
     pub fn newer_save_waiting(&self) -> bool {
         let state = self.queue.state.lock();
         state.cancelled.contains(&self.path)
@@ -467,10 +476,10 @@ impl WriteBack {
         }
     }
 
-    pub fn wait_for_running(&self, path: &str) {
+    pub fn wait_for_publication(&self, path: &str) {
         let until = Instant::now() + Duration::from_secs(30);
         let mut state = self.queue.state.lock();
-        while state.running.contains(path) {
+        while state.running.contains(path) && !state.notifying.contains(path) {
             if self
                 .queue
                 .finished
@@ -605,6 +614,30 @@ mod tests {
         assert_eq!(state.take_due().as_deref(), Some("/recent"));
         assert_eq!(state.take_due().as_deref(), Some("/last"));
         assert!(state.delete_limits.is_empty());
+    }
+
+    #[test]
+    fn restored_delete_releases_create_before_kernel_invalidation() {
+        let uploads = WriteBack::default();
+        let path = "/.~lock.sheet.xlsx#";
+        uploads
+            .queue
+            .state
+            .lock()
+            .schedule(path.into(), Instant::now());
+        let job = uploads.queue.next(&|| unreachable!()).unwrap();
+        job.delete_restored();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                uploads.wait_for_publication(path);
+                tx.send(()).unwrap();
+            });
+            let published = rx.recv_timeout(Duration::from_secs(2));
+            drop(job);
+            published.unwrap();
+        });
+        assert!(uploads.queue.state.lock().notifying.is_empty());
     }
 
     #[test]
