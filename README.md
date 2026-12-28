@@ -18,7 +18,8 @@ FUSE client fetches the parts your apps read and caches them across mounts.
 Shown in [KDE Dolphin](docs/dolphin.md) with separately built plugins.
 The [GNOME Files extension](docs/nautilus.md) ships with the Linux packages.
 
-**Experimental and read-only by default.** Try [writable mounts](docs/filesystem.md)
+**OneDrive Fuse is in beta.** Mounts start read-only by default.
+Keep independent backups and try [writable mounts](docs/filesystem.md)
 with disposable files first. In write-back mode, saves on your own drive
 can finish locally before upload. Edits through shared shortcuts require
 a connection and affect the owner's files. Check `onedrive-fuse status`
