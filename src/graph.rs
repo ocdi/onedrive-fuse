@@ -2141,7 +2141,8 @@ impl Drive for Graph {
                 .body(Vec::new());
             let row = self
                 .send_checked("upload_empty", put, || {
-                    self.check_commit(path, version, parent_id, content.as_ref())
+                    // Replaying the PUT retains its original If-Match.
+                    self.check_commit(path, version, parent_id, None)
                         .map_err(before_upload_commit)
                 })?
                 .json()

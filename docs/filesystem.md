@@ -19,10 +19,13 @@ Both writable modes allow one writer per file. Opening an existing file
 for editing generally needs a [full download](cache.md#how-reads-use-the-cache).
 Nonempty uploads use a Graph session with sequential 3.125 MiB fragments.
 Empty files use a single PUT. The client checks the remote version before
-uploading and sends conditional headers. If the eTag changes between that
-check and a final upload check, the client can continue when the same file
-at the same path still has the same size and matching valid content tags
-(`cTag`). Missing content tags leave the original eTag check in force.
+uploading and sends conditional headers. An empty replacement and its retries
+require the original eTag (`If-Match`). A metadata change can therefore cause
+a conflict even if the content is unchanged. Write-back keeps the local edit.
+
+If the eTag changes during a nonempty upload session, the final check can
+still pass when the file ID, path and size are unchanged and both valid
+content tags (`cTag`) match. Missing tags leave the original eTag check in force.
 
 ## Background uploads
 

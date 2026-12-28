@@ -157,6 +157,38 @@ fn final_upload_check_accepts_only_unchanged_content_on_the_same_file() -> Resul
 }
 
 #[test]
+fn empty_put_does_not_replay_stale_if_match_after_metadata_change() -> Result<()> {
+    let (server, graph, mut row) = upload_fixture()?;
+    row["name"] = json!("file");
+    row["cTag"] = json!("\"c:abc,1\"");
+    let tmp = tempfile::tempdir()?;
+    let cache = Cache::open(&tmp.path().join("state"), 0)?;
+    cache.bind(&graph)?;
+    let file = cache.acquire(&graph, "/file", Some(&item(&row)?), true, true)?;
+    cache.enqueue("/file", &file, None)?;
+    cache.release("/file")?;
+    let err = run_upload(&cache, &graph, &server, || {
+        destination(&server, &row)?;
+        let (mut put, headers, bytes) = read_request(
+            &server, "PUT /v1.0/drives/test/items/abc/content", Some("old"),
+        )?;
+        assert!(headers.contains("\r\nif-match: original\r\n"));
+        assert!(bytes.is_empty());
+        put.write_all(b"HTTP/1.1 429 Busy\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?;
+        drop(put);
+        row["eTag"] = json!("metadata");
+        destination(&server, &row)
+    })?.unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<io::Error>()
+            .and_then(io::Error::raw_os_error),
+        Some(libc::ESTALE)
+    );
+    assert_eq!(cache.pending()?[0].state, "conflict");
+    Ok(())
+}
+
+#[test]
 fn multipart_upload_keeps_initial_if_match_across_metadata_change() -> Result<()> {
     let (server, graph, mut row) = upload_fixture()?;
     row["name"] = json!("file");
