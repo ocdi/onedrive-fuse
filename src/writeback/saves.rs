@@ -45,7 +45,9 @@ impl Saves {
         {
             office.refresh_limit = None;
         }
-        if let Some(save) = self.pending.get_mut(path) {
+        if let Some(save) = self.pending.get_mut(path)
+            && !office_temp(path)
+        {
             save.limit = when;
             save.due = when;
             save.adaptive = false;
@@ -210,6 +212,30 @@ impl State {
             return true;
         }
         false
+    }
+}
+
+impl super::Reservation<'_> {
+    // An empty placeholder's timer can fire while the editor is filling it.
+    // Preserve the original cap so the next close can still precede a rename.
+    pub fn defer_writing_temp(&self) -> bool {
+        if !office_temp(&self.path) {
+            return false;
+        }
+        let mut state = self.queue.state.lock();
+        let now = Instant::now();
+        if state.stopping
+            || state.locks.contains_key(&self.path)
+            || !state
+                .saves
+                .pending
+                .get(&self.path)
+                .is_some_and(|s| s.limit > now)
+        {
+            return false;
+        }
+        state.save_at(&self.path, None, now);
+        true
     }
 }
 
@@ -438,6 +464,28 @@ mod tests {
         drop(state);
         uploads.writer_closed(path);
         assert!(uploads.queue.state.lock().deadlines[path] <= Instant::now());
+    }
+
+    #[test]
+    fn dirty_temp_expiry_preserves_rename_window_and_original_limit() {
+        let uploads = WriteBack::default();
+        let path = "/lu12345678abc12.tmp";
+        let start = Instant::now() - QUIET;
+        uploads.queue.state.lock().save_at(path, None, start);
+        let job = uploads.queue.next(&|| unreachable!()).unwrap();
+        assert!(job.defer_writing_temp());
+        drop(job);
+        let close = Instant::now();
+        uploads.queue.state.lock().save_at(path, None, close);
+        uploads.writer_closed(path);
+        assert_eq!(uploads.deadline(path), close + QUIET);
+        assert_eq!(
+            uploads.queue.state.lock().saves.pending[path].limit,
+            start + LIMIT
+        );
+        assert_eq!(uploads.sync_now()(), 1);
+        let job = uploads.queue.next(&|| unreachable!()).unwrap();
+        assert!(!job.defer_writing_temp());
     }
 
     #[test]

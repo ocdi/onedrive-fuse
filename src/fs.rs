@@ -642,7 +642,7 @@ impl Mount {
                 && l.writer
                 && (l.dirty || l.failed)
             {
-                l.upload_deferred = true;
+                l.upload_deferred = l.failed || !job.defer_writing_temp();
                 return Ok(());
             }
             if cache.queued(path)?.is_none() || job.yield_if_paused() {
