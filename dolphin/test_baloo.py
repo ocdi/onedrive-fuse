@@ -45,16 +45,19 @@ with tempfile.TemporaryDirectory() as tmp:
         assert "$HOME/Drive/sub/" not in config.read_text()
         apply("Drive/sub")
         # A busy config lock must not tear down the previous exclusion.
-        lock = home / "onedrive-fuse-baloo.lock"
+        lock = home / "baloofilerc.lock"
         lock.touch()
         helper.stdin.write(b"[]\n")
         helper.stdin.flush()
         assert helper.stdout.read(1) == b"-"
         assert "$HOME/Drive/sub/" in config.read_text()
-        lock.unlink()
-        apply("Drive/sub")
         # Preserve changes made by the user while mounted.
         config.write_text(config.read_text().replace("unrelated/", "new/"))
+        lock.unlink()
+        helper.stdin.write(b'["/Drive"]\n')
+        helper.stdin.flush()
+        assert helper.stdout.read(1) == b"+"
+        helper.terminate()  # Group SIGTERM is followed by the mount closing stdin.
         helper.stdin.close()
         assert helper.wait(timeout=4) == 0
     assert config.read_text() == original.replace("unrelated/", "new/")
@@ -63,3 +66,18 @@ with tempfile.TemporaryDirectory() as tmp:
     result = subprocess.run([sys.argv[1]], input=b'["/Drive"]\n', stdout=subprocess.PIPE,
                             check=True, env=env, timeout=4)
     assert result.stdout == b"-" and config.read_text() == custom
+    config.unlink()
+    result = subprocess.run([sys.argv[1]], input=b'["/Drive"]\n', stdout=subprocess.PIPE,
+                            check=True, env=env, timeout=4)
+    assert result.stdout == b"+" and not config.read_text().strip()
+    config.write_text("[General]\nother=true\n")
+    system = home / "system"
+    system.mkdir()
+    env["XDG_CONFIG_DIRS"] = str(system)
+    for inherited in (False, True):
+        if inherited:
+            (system / "baloofilerc").write_text(original)
+        result = subprocess.run([sys.argv[1]], input=b'["/Drive"]\n', stdout=subprocess.PIPE,
+                                check=True, env=env, timeout=4)
+        assert result.stdout == (b"-" if inherited else b"+")
+        assert config.read_text() == "[General]\nother=true\n"

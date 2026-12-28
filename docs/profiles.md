@@ -120,7 +120,7 @@ folder created at the old path inherits that path's rule.
   and ensure `onedrive-fuse-baloo` is on the mount process's `PATH`. The
   helper uses KDE's configuration library to add paths to Baloo's excluded
   folders without removing existing rules. Explicit inclusions take precedence.
-  If a path contains a dollar sign or the existing exclusion list uses
+  If a path contains a dollar sign, or the exclusion list is inherited or uses
   variables other than `$HOME/`, the helper can skip the update to avoid
   rewriting those settings. Use KDE File Search settings in that case.
   Normal shutdown removes exclusions added by the mount. After

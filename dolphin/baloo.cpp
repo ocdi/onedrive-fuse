@@ -14,8 +14,10 @@
 #include <QLockFile>
 #include <QMap>
 #include <QRegularExpression>
+#include <QSaveFile>
 #include <QSet>
 #include <QStandardPaths>
+#include <QTemporaryDir>
 #include <csignal>
 #include <iostream>
 #include <memory>
@@ -31,8 +33,11 @@ static bool update(const QSet<QString> &wanted, Leases &owned)
     const auto dir = QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation);
     if (!QDir().mkpath(dir))
         return false;
-    QLockFile lock(dir + "/onedrive-fuse-baloo.lock");
+    const auto fileName = dir + "/baloofilerc";
+    QLockFile lock(fileName + ".lock");
     if (!lock.tryLock(500))
+        return false;
+    if (QFileInfo(fileName).isSymLink())
         return false;
 
     KConfig config("baloofilerc", KConfig::NoGlobals);
@@ -48,6 +53,10 @@ static bool update(const QSet<QString> &wanted, Leases &owned)
     if (runtime.isEmpty())
         return false;
     const auto original = group.readPathEntry(key, QStringList{});
+    // Avoid shadowing inherited exclusions with a permanent user override.
+    KConfig local(fileName, KConfig::SimpleConfig);
+    if (group.hasKey(key) && !local.group("General").hasKey(key))
+        return false;
     auto entries = original;
     QSet<QString> included, excluded;
     for (const auto &path : group.readPathEntry("folders", QStringList{QDir::homePath()}))
@@ -92,8 +101,26 @@ static bool update(const QSet<QString> &wanted, Leases &owned)
             entries.append(path);
     }
     if (entries != original) {
-        group.writePathEntry(key, entries);
-        if (!config.sync())
+        // KConfig::sync takes the same lock internally. Serialize a private
+        // copy, then atomically publish it while holding the writer lock.
+        QTemporaryDir temp(dir + "/.onedrive-baloo-XXXXXX");
+        const auto staged = temp.filePath("baloofilerc");
+        if (!temp.isValid() || (QFile::exists(fileName) && !QFile::copy(fileName, staged)))
+            return false;
+        KConfig copy(staged, KConfig::SimpleConfig);
+        auto general = copy.group("General");
+        if (entries.isEmpty())
+            general.deleteEntry(key);
+        else
+            general.writePathEntry(key, entries);
+        if (!copy.sync())
+            return false;
+        QFile input(staged);
+        QSaveFile output(fileName);
+        if (!input.open(QIODevice::ReadOnly) || !output.open(QIODevice::WriteOnly))
+            return false;
+        const auto bytes = input.readAll();
+        if (input.error() != QFileDevice::NoError || output.write(bytes) != bytes.size() || !output.commit())
             return false;
         auto message = QDBusMessage::createMethodCall("org.kde.baloo", "/", "org.kde.baloo.main", "updateConfig");
         message.setAutoStartService(false);
@@ -112,6 +139,7 @@ int main(int argc, char **argv)
     // A foreground mount and its helper receive terminal signals together.
     // Let the mount close the socket so we can still restore exclusions.
     std::signal(SIGINT, SIG_IGN);
+    std::signal(SIGTERM, SIG_IGN);
     std::signal(SIGHUP, SIG_IGN);
     std::signal(SIGPIPE, SIG_IGN);
     QCoreApplication app(argc, argv);
