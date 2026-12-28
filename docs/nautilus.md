@@ -255,7 +255,12 @@ version. The client accepts JPEG or PNG preview images regardless of
 the original file format. Up to three
 requests can run concurrently. A successful fetch writes a private PNG
 and atomically renames it over the link. A normal unmount removes pending
-links owned by that mount. A crash can leave dangling links.
+links owned by that mount. A crash can leave dangling links. If a crash
+interrupts replacement of a desktop PNG, the next thumbnail-enabled mount
+checks the `large` cache for interrupted operations and restores displaced
+PNGs unless a newer desktop entry has appeared. This requires hard links
+and file locking in the thumbnail cache. Clearing the cache also removes
+the recovery files.
 
 This also works inside shared folder shortcuts. The client checks the
 shortcut before and after fetching a preview, obtains a fresh preview URL

@@ -87,6 +87,53 @@ fn desktop_uri_and_bounded_decode() -> Result<()> {
 }
 
 #[test]
+fn thumbnail_recovery_after_interrupted_desktop_replacement() -> Result<()> {
+    for stage in [
+        "cleanup",
+        "staged",
+        "published",
+        "moved",
+        "newer",
+        "visible",
+    ] {
+        let tmp = tempfile::tempdir()?;
+        let dir = File::open(tmp.path())?;
+        let link = tmp.path().join("0123456789abcdef0123456789abcdef.png");
+        let tx = CacheExchange::new(&link);
+        fs::write(&link, b"desktop")?;
+        if stage == "cleanup" {
+            fs::rename(&link, &tx.saved)?;
+        } else {
+            fs::write(&tx.pin, b"provider")?;
+            fs::hard_link(&tx.pin, &tx.saved)?;
+            if stage != "staged" {
+                renameat_with(CWD, &tx.saved, CWD, &link, RenameFlags::EXCHANGE)?;
+            }
+            if matches!(stage, "moved" | "newer" | "visible") {
+                fs::rename(&link, &tx.current)?;
+            }
+            if stage == "newer" {
+                fs::remove_file(&tx.current)?;
+                fs::write(&tx.current, b"newer")?;
+            }
+            if stage == "visible" {
+                fs::write(&link, b"newer")?;
+            }
+        }
+        CacheExchange::recover_directory(&dir)?;
+        CacheExchange::recover_directory(&dir)?;
+        let expected = if matches!(stage, "newer" | "visible") {
+            "newer"
+        } else {
+            "desktop"
+        };
+        assert_eq!(fs::read_to_string(&link)?, expected, "{stage}");
+        assert_eq!(fs::read_dir(tmp.path())?.count(), 1);
+    }
+    Ok(())
+}
+
+#[test]
 fn preserve_entries_replaced_by_the_desktop() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let p = Preview {

@@ -2,6 +2,7 @@
 //! namespace keeps cache lookups out of the sync tree and its worker pool.
 use super::*;
 use md5::{Digest, Md5};
+use rustix::fs::{CWD, RenameFlags, renameat_with};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Cursor, Write};
@@ -62,6 +63,101 @@ fn encode(bytes: &[u8], uri: &str, modified: SystemTime, size: u64) -> Result<Ve
     Ok(out)
 }
 
+// Keep the destination in the temporary names so an interrupted exchange
+// can be rolled back on the next mount. A hard link pins our PNG across
+// process exit. Only the short local rename sequence holds the directory
+// lock; other mounts cannot mistake an active exchange for a crashed one.
+struct CacheExchange<'a> {
+    link: &'a Path,
+    saved: PathBuf,
+    pin: PathBuf,
+    current: PathBuf,
+}
+
+impl<'a> CacheExchange<'a> {
+    fn new(link: &'a Path) -> Self {
+        let name = link.file_name().unwrap().to_str().unwrap();
+        let side = |kind| link.with_file_name(format!(".onedrive-{kind}-{name}"));
+        Self {
+            link,
+            saved: side("saved"),
+            pin: side("pin"),
+            current: side("current"),
+        }
+    }
+
+    fn metadata(path: &Path) -> io::Result<Option<fs::Metadata>> {
+        match path.symlink_metadata() {
+            Ok(m) => Ok(Some(m)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn restore(&self, path: &Path) -> io::Result<()> {
+        match renameat_with(CWD, path, CWD, self.link, RenameFlags::NOREPLACE) {
+            Ok(()) => Ok(()),
+            Err(rustix::io::Errno::EXIST) => fs::remove_file(path),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    fn recover(&self, startup: bool) -> io::Result<()> {
+        let pin = Self::metadata(&self.pin)?;
+        let ours = |m: &fs::Metadata| pin.as_ref().is_some_and(|p| p.ino() == m.ino());
+        if let Some(saved) = Self::metadata(&self.saved)? {
+            if ours(&saved) || (startup && saved.is_symlink()) {
+                // Before exchange, or after displacing a placeholder.
+                fs::remove_file(&self.saved)?;
+            } else {
+                if Self::metadata(&self.link)?.as_ref().is_some_and(ours) {
+                    // Check again after the move: a desktop writer may
+                    // have won between the stat and the rename.
+                    match renameat_with(CWD, self.link, CWD, &self.current, RenameFlags::NOREPLACE)
+                    {
+                        Ok(()) | Err(rustix::io::Errno::NOENT) => (),
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+                if let Some(current) = Self::metadata(&self.current)? {
+                    if ours(&current) {
+                        fs::remove_file(&self.current)?;
+                    } else {
+                        self.restore(&self.current)?;
+                    }
+                }
+                self.restore(&self.saved)?;
+            }
+        }
+        if pin.is_some() {
+            fs::remove_file(&self.pin)?;
+        }
+        Ok(())
+    }
+
+    fn recover_directory(directory: &File) -> io::Result<()> {
+        let dir = PathBuf::from(format!("/proc/self/fd/{}", directory.as_raw_fd()));
+        for entry in fs::read_dir(&dir)? {
+            let name = entry?.file_name();
+            let Some(file) = name.to_str().and_then(|s| {
+                s.strip_prefix(".onedrive-saved-")
+                    .or_else(|| s.strip_prefix(".onedrive-pin-"))
+            }) else {
+                continue;
+            };
+            if file
+                .strip_suffix(".png")
+                .is_some_and(|hash| hash.len() == 32 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+            {
+                let lock = File::open(&dir)?;
+                lock.lock()?;
+                CacheExchange::new(&dir.join(file)).recover(true)?;
+            }
+        }
+        Ok(())
+    }
+}
+
 struct Preview {
     path: String,
     item: Item,
@@ -100,62 +196,34 @@ impl Preview {
         png: Option<NamedTempFile>,
         mut before_restore: impl FnMut(),
     ) -> Result<()> {
-        use rustix::fs::{CWD, RenameFlags, renameat_with};
-        let exchange = |path: &Path| {
-            renameat_with(CWD, path, CWD, &self.link, RenameFlags::EXCHANGE)
-                .map_err(io::Error::from)
-        };
-        // Move the current entry aside without allocating another inode.
-        let take_current = || -> Result<PathBuf> {
-            let nonce = getrandom::u64().map_err(|_| io::Error::other("Missing randomness"))?;
-            let path = self.link.with_file_name(format!(".preview-{nonce:016x}"));
-            renameat_with(CWD, &self.link, CWD, &path, RenameFlags::NOREPLACE)
-                .map_err(io::Error::from)?;
-            Ok(path)
-        };
-        let (file, path) = if let Some(file) = png {
-            let (file, path) = file.keep()?;
-            if let Err(e) = exchange(&path) {
-                let _ = fs::remove_file(path);
+        let lock = File::open(self.link.parent().unwrap())?;
+        lock.lock()?;
+        let change = CacheExchange::new(&self.link);
+        if let Some(file) = png {
+            file.persist_noclobber(&change.pin)?;
+            if let Err(e) = fs::hard_link(&change.pin, &change.saved) {
+                fs::remove_file(&change.pin)?;
                 return Err(e.into());
             }
-            (Some(file), path)
+            if let Err(e) =
+                renameat_with(CWD, &change.saved, CWD, &self.link, RenameFlags::EXCHANGE)
+            {
+                change.recover(false)?;
+                return Err(io::Error::from(e).into());
+            }
         } else {
-            (None, take_current()?)
-        };
-        if fs::read_link(&path).is_ok_and(|p| p == self.target) {
-            fs::remove_file(path)?;
+            renameat_with(CWD, &self.link, CWD, &change.saved, RenameFlags::NOREPLACE)
+                .map_err(io::Error::from)?;
+        }
+        if fs::read_link(&change.saved).is_ok_and(|p| p == self.target) {
+            fs::remove_file(&change.saved)?;
+            if change.pin.try_exists()? {
+                fs::remove_file(&change.pin)?;
+            }
             return Ok(());
         }
-        // Only the collision path briefly vacates the cache name. Restore
-        // newest first, so any concurrent writer wins without another swap.
-        let restore = |candidate: &Path| -> io::Result<()> {
-            match renameat_with(CWD, candidate, CWD, &self.link, RenameFlags::NOREPLACE) {
-                Ok(()) => Ok(()),
-                Err(rustix::io::Errno::EXIST) => fs::remove_file(candidate),
-                Err(e) => Err(e.into()),
-            }
-        };
-        if let Some(file) = file {
-            before_restore();
-            // The open PNG pins its inode. No desktop inode is ever
-            // compared across renames. On inspection failure keep the
-            // visible candidate rather than deleting an unknown file.
-            if let Ok(current) = take_current() {
-                let ours = file
-                    .metadata()
-                    .and_then(|m| Ok(fs::symlink_metadata(&current)?.ino() == m.ino()));
-                let result = if matches!(ours, Ok(true)) {
-                    fs::remove_file(current)
-                } else {
-                    restore(&current)
-                };
-                restore(&path)?;
-                result?;
-                bail!("Thumbnail link changed");
-            }
-        }
-        restore(&path)?;
+        before_restore();
+        change.recover(false)?;
         bail!("Thumbnail link changed")
     }
 
@@ -366,6 +434,7 @@ impl Provider {
             );
         }
         let directory = File::open(desktop)?;
+        CacheExchange::recover_directory(&directory)?;
         let runtime = tempfile::Builder::new()
             .permissions(fs::Permissions::from_mode(0o700))
             .prefix(".onedrive-previews-")
