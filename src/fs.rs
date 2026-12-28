@@ -777,6 +777,13 @@ impl Mount {
                 && let Some(snapshot) = self.cache.browse_snapshot(&dir.path)?
             {
                 let mut age = snapshot.age;
+                if self.thumbnails.is_some()
+                    && snapshot.items.values().any(|i| !i.folder)
+                    && !snapshot.items.values().any(|i| i.has_thumbnail.is_some())
+                {
+                    // Delta can otherwise renew an old listing without previews.
+                    age = None;
+                }
                 if let Some(shared) = &self.shared {
                     if snapshot
                         .links
@@ -2063,6 +2070,9 @@ impl Filesystem for Mount {
     }
 
     fn init(&mut self, _: &Request, config: &mut KernelConfig) -> io::Result<()> {
+        if let (Some(provider), Some(uploads)) = (&self.thumbnails, &self.uploads) {
+            provider.watch_reconnect(uploads);
+        }
         let _ = config.add_capabilities(InitFlags::FUSE_ATOMIC_O_TRUNC);
         self.start_reads()?;
         if let Some(shared) = &self.shared

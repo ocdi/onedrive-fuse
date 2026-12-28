@@ -355,8 +355,10 @@ fn thumbnail_returns_server_backoff_without_retrying() -> Result<()> {
 
 #[test]
 fn thumbnail_checks_versions_and_does_not_send_bearer_to_cdn() -> Result<()> {
-    for changed in [false, true] {
+    for changed in ["", "version", "drive", "name"] {
         let (server, graph, mut row) = upload_fixture()?;
+        row["name"] = json!("sample.jpg");
+        row["parentReference"] = json!({"driveId":"test"});
         let addr = server.local_addr()?;
         let version = item(&row)?.version.unwrap();
         row["thumbnails"] = json!([{"medium":{"url":"https://cdn.example.org/medium"}}]);
@@ -368,12 +370,15 @@ fn thumbnail_checks_versions_and_does_not_send_bearer_to_cdn() -> Result<()> {
             let path = "GET /v1.0/drives/test/root:/sample.jpg";
             reply(receive(&server, path, Some("old"))?, 200, &row.to_string())?;
             reply(receive(&server, "GET /medium", None)?, 200, "preview")?;
-            if changed {
-                row["eTag"] = json!("edited");
+            match changed {
+                "version" => row["eTag"] = json!("edited"),
+                "drive" => row["parentReference"]["driveId"] = json!("other"),
+                "name" => row["name"] = json!("different.jpg"),
+                _ => {}
             }
             reply(receive(&server, path, Some("old"))?, 200, &row.to_string())?;
             let result = worker.join().unwrap();
-            if changed {
+            if !changed.is_empty() {
                 assert!(result.is_err());
             } else {
                 assert_eq!(result?, b"preview");

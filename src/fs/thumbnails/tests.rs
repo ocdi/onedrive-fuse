@@ -159,7 +159,14 @@ fn thumbnail_refresh_and_child_navigation_at_capacity() -> Result<()> {
     let local = Local(root.join("remote"));
     fs::create_dir_all(local.0.join("child"))?;
     fs::create_dir(local.0.join("sibling"))?;
-    for name in ["a.jpg", "b.jpg", "sibling/d.jpg", "child/c.jpg"] {
+    for name in [
+        "a.jpg",
+        "b.jpg",
+        "sibling/d.jpg",
+        "child/c.jpg",
+        "child/e.jpg",
+        "child/f.jpg",
+    ] {
         fs::write(local.0.join(name), b"original")?;
     }
     let drive = Arc::new(Photos(local, Arc::default()));
@@ -196,6 +203,23 @@ fn thumbnail_refresh_and_child_navigation_at_capacity() -> Result<()> {
             .join(format!("{:x}.png", Md5::digest(uri.as_bytes())));
         assert!(fs::read(path)?.starts_with(b"\x89PNG"));
     }
+    offer("/a.jpg", &updated["a.jpg"]);
+    let children = drive.list("/child")?;
+    offer("/child/e.jpg", &children["e.jpg"]);
+    let uri = file_uri(&mount.join("child/e.jpg"));
+    let _open = File::open(
+        base.join("thumbnails/large")
+            .join(format!("{:x}.png", Md5::digest(uri.as_bytes()))),
+    )?;
+    offer("/child/f.jpg", &children["f.jpg"]);
+    assert!(
+        provider
+            .registry
+            .lock()
+            .slots
+            .values()
+            .any(|slot| slot.preview.path == "/child/f.jpg")
+    );
     Ok(())
 }
 

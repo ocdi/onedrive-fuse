@@ -158,11 +158,9 @@ impl Graph {
     fn preview_metadata(&self, path: &str, version: &Version, expand: &str) -> Result<Value> {
         let address = endpoint(&self.root, path, "") + expand;
         let row = self.thumbnail_row(&address)?;
+        shared::check_member(&row, &self.drive_id, crate::drive::split(path).1)?;
         ensure!(
-            row["remoteItem"].is_null()
-                && row["deleted"].is_null()
-                && row["file"].is_object()
-                && item(&row)?.version.as_ref() == Some(version),
+            row["file"].is_object() && item(&row)?.version.as_ref() == Some(version),
             "Stale preview"
         );
         Ok(row)

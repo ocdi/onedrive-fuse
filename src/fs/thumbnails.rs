@@ -197,6 +197,7 @@ struct Slot {
 
 #[derive(Default)]
 struct Registry {
+    uploads: std::sync::Weak<WriteBack>,
     next: u64,
     slots: BTreeMap<u64, Slot>,
     alternate: std::collections::BTreeSet<u64>,
@@ -219,6 +220,10 @@ impl Registry {
         if incoming
             .strip_prefix(parent)
             .is_some_and(|rest| rest.starts_with('/'))
+            && !self
+                .last_open
+                .as_ref()
+                .is_some_and(|(dir, when)| dir == incoming && when.elapsed() < TTL)
             && (slot.created.elapsed() < TTL
                 || self.last_open.as_ref().is_some_and(|(dir, when)| {
                     dir == parent && when.elapsed() < Duration::from_secs(30)
@@ -243,6 +248,7 @@ impl Registry {
 
     fn throttled(&self) -> bool {
         self.retry_at > crate::boottime()
+            || self.uploads.upgrade().is_some_and(|u| u.reconnecting())
     }
 
     fn remove(&mut self, id: u64) -> bool {
@@ -287,6 +293,10 @@ pub(super) struct Provider {
 }
 
 impl Provider {
+    pub(super) fn watch_reconnect(&self, uploads: &Arc<WriteBack>) {
+        self.registry.lock().uploads = Arc::downgrade(uploads);
+    }
+
     pub(super) fn start(
         mount: &Path,
         drive: Arc<dyn Drive>,
@@ -494,9 +504,17 @@ impl Targets {
         match entry.fetch(&*self.drive, &self.cache) {
             Ok(data) => Some(data),
             Err(err) => {
-                if let Some(after) = err.downcast_ref::<crate::drive::RetryAfter>() {
+                let delay = err
+                    .downcast_ref::<crate::drive::RetryAfter>()
+                    .map(|d| d.0)
+                    .or_else(|| {
+                        err.downcast_ref::<reqwest::Error>()
+                            .filter(|e| e.is_connect() || e.is_timeout())
+                            .map(|_| Duration::from_secs(5))
+                    });
+                if let Some(after) = delay {
                     let mut map = self.registry.lock();
-                    map.retry_at = map.retry_at.max(crate::boottime().saturating_add(after.0));
+                    map.retry_at = map.retry_at.max(crate::boottime().saturating_add(after));
                 }
                 None
             }
