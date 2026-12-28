@@ -124,6 +124,10 @@ fn start_command(mut cmd: Command, mount: PathBuf) -> Result<Session> {
             Ok(true) => break,
             Ok(false) => {}
             Err(e) if e.raw_os_error() == Some(libc::ENOTCONN) => {}
+            // The mount can become visible before the new FUSE session is
+            // ready. Keep this grace period short so real denials still fail.
+            Err(e) if e.raw_os_error() == Some(libc::EACCES)
+                && start.elapsed() < Duration::from_millis(500) => {}
             Err(e) => return Err(e.into()),
         }
         ensure!(
