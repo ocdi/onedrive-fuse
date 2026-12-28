@@ -211,6 +211,25 @@ impl Profile {
         }
     }
 
+    pub fn connection(&self) -> String {
+        if self.starting.is_some()
+            || self.stopping
+            || self.problem.is_some()
+            || self.auth_issue().is_some()
+            || self.shared_recovery > 0
+        {
+            return self.description();
+        }
+        match &self.live {
+            None => "Stopped",
+            Some(a) if a.reconnecting => "Reconnecting",
+            Some(a) if a.offline => "Offline",
+            Some(a) if a.disconnected => "Connection failed",
+            Some(_) => "Mounted",
+        }
+        .into()
+    }
+
     pub fn description(&self) -> String {
         if self.starting.is_some() {
             return "Starting service…".into();

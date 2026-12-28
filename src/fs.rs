@@ -1292,6 +1292,12 @@ impl Mount {
             }
             if live.refs == 0 {
                 let native = live.native;
+                if !n.unlinked
+                    && let Contents::Ranged(item, window) = &live.contents
+                    && window.downloaded(item.size)
+                {
+                    Cache::completed(&self.cache.db.lock(), "download", &n.path, None);
+                }
                 *guard = None;
                 if !n.unlinked && !native {
                     self.cache.release(&n.path)?;

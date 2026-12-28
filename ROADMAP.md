@@ -35,7 +35,7 @@ maintenance.
 
 1. [x] [Queue write-back deletions](docs/adr/0017-queued-deletes.md),
    restore affected branches on conflicts and show pending operations and
-   cancellation advice in **Activity → Sync status…**.
+   cancellation advice in **Manage profiles → Sync status…**.
 2. [x] Add **Recycle folder…** and **View Recycle Bin** to the
    [Nautilus menu](docs/nautilus.md#right-click-menu) and a Skip Trash
    default for new profiles.

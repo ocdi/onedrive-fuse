@@ -8,6 +8,7 @@ use std::{cell::RefCell, rc::Rc};
 pub struct StatusWindow {
     window: gtk::ApplicationWindow,
     selector: gtk::DropDown,
+    all: gtk::ToggleButton,
     profiles: Rc<RefCell<Vec<Profile>>>,
     heading: gtk::Label,
     totals: gtk::Label,
@@ -75,7 +76,30 @@ fn list(model: &gio::ListStore) -> gtk::ListView {
     view
 }
 
-fn rows(report: Report) -> Vec<Row> {
+fn rows(mut report: Report, completed_only: bool) -> Vec<Row> {
+    if completed_only {
+        report.attention.clear();
+        report.operations.clear();
+        report.cancelled.clear();
+        report.more = false;
+    }
+    let empty_history = report.completed.is_empty();
+    if empty_history {
+        report.completed.push(Row {
+            icon: "document-open-recent-symbolic",
+            title: if report.history_unavailable {
+                "History is not available for this profile yet."
+            } else {
+                "No completed transfers in the last 24 hours."
+            }.into(),
+            detail: if report.history_unavailable {
+                "Start the profile with the updated OneDrive client to record new operations."
+            } else {
+                "New uploads, downloads and other synced changes will appear here. Cached reads and partial previews are excluded."
+            }.into(),
+            at: None,
+        });
+    }
     let mut result = Vec::new();
     for (section, group) in [
         ("Needs attention", report.attention),
@@ -89,7 +113,11 @@ fn rows(report: Report) -> Vec<Row> {
         result.push(Row {
             icon: "",
             title: section.into(),
-            detail: group.len().to_string(),
+            detail: if empty_history && section == "Recently completed · Last 24 hours" {
+                String::new()
+            } else {
+                group.len().to_string()
+            },
             at: None,
         });
         for mut row in group {
@@ -151,9 +179,14 @@ impl StatusWindow {
         let selector = gtk::DropDown::from_strings(&[]);
         selector.set_tooltip_text(Some("Switch profile"));
         header.set_title_widget(Some(&label("Sync status", "heading")));
-        header.pack_start(&selector);
         let body = gtk::Box::new(Vertical, 0);
         window.set_child(Some(&body));
+        let profile = padded(Horizontal, 12, 14);
+        profile.set_margin_bottom(0);
+        profile.append(&label("Profile", "dim-label"));
+        selector.set_hexpand(true);
+        profile.append(&selector);
+        body.append(&profile);
         let top = padded(Horizontal, 16, 18);
         let cloud = gtk::Image::new();
         cloud.set_pixel_size(46);
@@ -165,6 +198,19 @@ impl StatusWindow {
         summary.append(&totals);
         top.append(&summary);
         body.append(&top);
+        let filters = gtk::Box::new(Horizontal, 0);
+        filters.set_homogeneous(true);
+        filters.add_css_class("linked");
+        filters.set_margin_start(14);
+        filters.set_margin_end(14);
+        filters.set_margin_bottom(12);
+        let all = gtk::ToggleButton::with_label("All activity");
+        let completed = gtk::ToggleButton::with_label("Completed");
+        completed.set_group(Some(&all));
+        all.set_active(true);
+        filters.append(&all);
+        filters.append(&completed);
+        body.append(&filters);
         let model = gio::ListStore::new::<glib::BoxedAnyObject>();
         let scroll = gtk::ScrolledWindow::builder()
             .child(&list(&model))
@@ -180,7 +226,7 @@ impl StatusWindow {
         body.append(&stack);
         body.append(&gtk::Separator::new(Horizontal));
         let footer = padded(Horizontal, 8, 14);
-        let activity = gtk::Button::with_label("View activity");
+        let activity = gtk::Button::with_label("Manage profiles");
         let tx = events.clone();
         activity.connect_clicked(move |_| {
             let _ = tx.try_send(Event::Action(Action::Show));
@@ -208,6 +254,7 @@ impl StatusWindow {
         let view = Self {
             window,
             selector,
+            all: all.clone(),
             profiles,
             heading,
             totals,
@@ -227,8 +274,17 @@ impl StatusWindow {
             view.totals.clone(),
         );
         let (wake, changes) = async_channel::bounded(1);
+        let reload = wake.clone();
+        let position = scroll.vadjustment();
+        completed.connect_toggled(move |_| {
+            position.set_value(0.);
+            let _ = reload.try_send(());
+        });
+        let filter = completed.clone();
         view.selector.connect_selected_notify(move |choice| {
             clear.remove_all();
+            filter.set_label("Completed");
+            all.set_active(true);
             message.set_text("Reading operations…");
             pages.set_visible_child(&message);
             action.set_visible(false);
@@ -264,18 +320,20 @@ impl StatusWindow {
                 if model.n_items() == 0 {
                     previous.clear();
                 }
-                let report = match result {
+                let next = match result {
                     Some(report) => {
-                        empty.set_text("No pending operations");
-                        report
+                        completed.set_label(&format!("Completed ({})", report.completed.len()));
+                        review.set_visible(report.review && !completed.is_active());
+                        rows(report, completed.is_active())
                     }
                     None => {
                         empty.set_text("Sync details unavailable. Retrying…");
-                        Report::default()
+                        completed.set_label("Completed");
+                        review.set_visible(false);
+                        Vec::new()
                     }
                 };
-                review.set_visible(report.review);
-                replace(&model, &mut previous, rows(report));
+                replace(&model, &mut previous, next);
                 if model.n_items() == 0 {
                     stack.set_visible_child(&empty);
                 } else {
@@ -358,6 +416,7 @@ impl StatusWindow {
             && let Some(index) = self.profiles.borrow().iter().position(|p| p.name == name)
         {
             self.selector.set_selected(index as u32);
+            self.all.set_active(true);
         }
         self.window.present();
     }
@@ -366,6 +425,26 @@ impl StatusWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn completed_filter_shows_history_even_with_a_full_queue() {
+        let row = |title: &str| Row {
+            icon: "go-up-symbolic",
+            title: title.into(),
+            detail: String::new(),
+            at: Some(123),
+        };
+        let report = Report {
+            operations: vec![row("queued"); 500],
+            more: true,
+            completed: vec![row("done")],
+            ..Default::default()
+        };
+        let filtered = rows(report, true);
+        assert_eq!(filtered.len(), 2);
+        assert_eq!(filtered[1].title, "done");
+        assert!(rows(Report::default(), true)[1].title.contains("24 hours"));
+    }
 
     fn contains(widget: &gtk::Widget, text: &str) -> bool {
         if widget
@@ -450,6 +529,7 @@ mod tests {
             glib::timeout_future(Duration::from_millis(20)).await;
         }
         assert!(contains(view.window.upcast_ref(), "Recently completed"));
+        assert!(contains(view.window.upcast_ref(), "Completed (1)"));
         assert!(!contains(view.window.upcast_ref(), "Upload · queued"));
         view.window.close();
     }

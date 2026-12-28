@@ -66,7 +66,7 @@ type Sender = async_channel::Sender<Event>;
 
 fn main() -> gtk::glib::ExitCode {
     const USAGE: &str =
-        "Usage: onedrive-fuse-tray [--show]\n  --show    Open the activity window on launch";
+        "Usage: onedrive-fuse-tray [--show]\n  --show    Open Manage profiles on launch";
     let mut args = std::env::args().skip(1);
     let show = match (args.next().as_deref(), args.next()) {
         (None, _) => false,

@@ -81,11 +81,11 @@ impl Mount {
     fn local_read(&self, ino: INodeNo, offset: u64, size: usize) -> Result<Option<Vec<u8>>> {
         let _names = self.namespace.read();
         let n = self.node(ino)?;
-        let Some(guard) = n.live.try_lock() else {
+        let Some(mut guard) = n.live.try_lock() else {
             return Ok(None);
         };
-        let live = guard.as_ref().ok_or_else(|| error(libc::EBADF))?;
-        match &live.contents {
+        let live = guard.as_mut().ok_or_else(|| error(libc::EBADF))?;
+        match &mut live.contents {
             Contents::Complete(file) => {
                 let mut buf = vec![0; size];
                 let len = file.read_at(&mut buf, offset)?;

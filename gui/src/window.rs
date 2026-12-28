@@ -1,7 +1,7 @@
 use crate::profiles::{Paths, Profile, Snapshot};
-use crate::{Action, Event, Sender, commands, icon, preferences::Preferences, tray, wizard};
+use crate::{Action, Event, Sender, commands, preferences::Preferences, tray, wizard};
 use gtk::prelude::*;
-use gtk::{Align, Box, Button, Label, Orientation, gdk, glib};
+use gtk::{Align, Box, Button, Label, Orientation, glib};
 use ksni::blocking::TrayMethods;
 use std::sync::mpsc;
 use std::thread;
@@ -81,7 +81,11 @@ fn profile_row(p: &Profile, state: &Snapshot, events: &Sender, delta: &Label) ->
     } else {
         heading.append(&gtk::Image::from_icon_name(p.status().symbol()));
     }
-    heading.append(&label(&p.description(), "body"));
+    let status = p.connection();
+    let badge = label(&status, "body");
+    badge.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    badge.set_tooltip_text(Some(&status));
+    heading.append(&badge);
     body.append(&heading);
 
     let mut details = p.kind.to_string();
@@ -101,38 +105,20 @@ fn profile_row(p: &Profile, state: &Snapshot, events: &Sender, delta: &Label) ->
         warning.set_max_width_chars(60);
         body.append(&warning);
     }
-    if let Some(live) = &p.live {
-        body.append(&label(
-            &format!(
-                "↑ {} sent    ↓ {} received    ·    {} unsynced",
-                bytes(live.sent),
-                bytes(live.received),
-                p.unsynced
-            ),
-            "caption",
-        ));
+    if p.live.is_some() {
         delta.set_wrap(true);
         delta.set_tooltip_text(Some("Last successful check for remote changes, in local time. The polling interval adjusts to filesystem activity."));
         body.append(delta);
     }
-    if p.incomplete_pins > 0 && p.live.as_ref().is_none_or(|a| a.pin.is_none()) {
-        let warning = label(
-            &format!(
-                "Incomplete offline downloads: {} · Check Sync status.",
-                p.incomplete_pins
-            ),
+    if p.conflicts > 0
+        || p.cancelled > 0
+        || p.live.as_ref().is_some_and(|a| a.space.is_some())
+        || p.incomplete_pins > 0 && p.live.as_ref().is_none_or(|a| a.pin.is_none())
+    {
+        body.append(&label(
+            "Check Sync status for items needing attention.",
             "warning",
-        );
-        warning.set_wrap(true);
-        body.append(&warning);
-    }
-    if p.cancelled > 0 {
-        let warning = label(
-            "Recent deletion cancelled. Check Sync status for details.",
-            "warning",
-        );
-        warning.set_wrap(true);
-        body.append(&warning);
+        ));
     }
     let actions = tray::profile_actions(p, state);
     if !actions.is_empty() {
@@ -195,8 +181,6 @@ fn monitor(events: Sender) -> mpsc::SyncSender<()> {
 
 struct View {
     window: gtk::ApplicationWindow,
-    summary: Label,
-    cloud: gtk::Image,
     rows: Box,
     delta_labels: Vec<Label>,
 }
@@ -205,13 +189,13 @@ impl View {
     fn new(app: &gtk::Application, events: &Sender) -> Self {
         let window = gtk::ApplicationWindow::builder()
             .application(app)
-            .title("OneDrive")
+            .title("OneDrive · Manage profiles")
             .default_width(500)
             .default_height(540)
             .build();
         let bar = gtk::HeaderBar::new();
         let refresh = Button::from_icon_name("view-refresh-symbolic");
-        refresh.set_tooltip_text(Some("Refresh activity"));
+        refresh.set_tooltip_text(Some("Refresh profiles"));
         on_click(&refresh, events, Action::Refresh);
         bar.pack_start(&refresh);
         let settings = Button::from_icon_name("preferences-system-symbolic");
@@ -221,19 +205,8 @@ impl View {
         window.set_titlebar(Some(&bar));
         let body = Box::new(Orientation::Vertical, 0);
         window.set_child(Some(&body));
-        let top = padded(Orientation::Horizontal, 16, 20);
-        let cloud = gtk::Image::new();
-        cloud.set_pixel_size(52);
-        top.append(&cloud);
-        let title = Box::new(Orientation::Vertical, 4);
-        title.set_valign(Align::Center);
-        title.append(&label("Activity", "title-1"));
-        let summary = label("Checking profiles…", "dim-label");
-        title.append(&summary);
-        top.append(&title);
-        body.append(&top);
         let rows = padded(Orientation::Vertical, 10, 20);
-        rows.set_margin_top(0);
+        rows.append(&label("Checking profiles…", "dim-label"));
         let scroll = gtk::ScrolledWindow::builder()
             .hscrollbar_policy(gtk::PolicyType::Never)
             .child(&rows)
@@ -259,8 +232,6 @@ impl View {
         });
         Self {
             window,
-            summary,
-            cloud,
             rows,
             delta_labels: Vec::new(),
         }
@@ -269,16 +240,9 @@ impl View {
     fn update_delta(&self, state: &Snapshot) {
         for (label, p) in self.delta_labels.iter().zip(&state.profiles) {
             let Some(a) = &p.live else { continue };
-            let caption = [
-                a.pin.as_ref().map(|p| p.caption.as_str()),
-                a.delta.as_deref(),
-            ]
-            .into_iter()
-            .flatten()
-            .collect::<Vec<_>>()
-            .join("\n");
+            let caption = a.delta.as_deref().unwrap_or_default();
             label.set_visible(!caption.is_empty());
-            label.set_text(&caption);
+            label.set_text(caption);
         }
     }
 
@@ -288,15 +252,6 @@ impl View {
         if !self.window.is_mapped() {
             return;
         }
-        self.summary.set_text(&state.summary());
-        let image = icon::cloud(state.status(), 104);
-        self.cloud.set_paintable(Some(&gdk::MemoryTexture::new(
-            image.width,
-            image.height,
-            gdk::MemoryFormat::A8r8g8b8,
-            &glib::Bytes::from_owned(image.data),
-            (image.width * 4) as usize,
-        )));
         while let Some(row) = self.rows.first_child() {
             self.rows.remove(&row);
         }

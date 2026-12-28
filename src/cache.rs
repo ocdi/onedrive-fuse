@@ -33,11 +33,25 @@ const REVISION_PREFIX: &str = ".revision-";
 #[derive(Default)]
 pub struct Window {
     current: Option<Extent>,
+    fetched: bool,
+    read_through: u64,
 }
 
 impl Window {
+    // Track bytes actually delivered. Read-ahead alone can fetch the entire
+    // file for a thumbnail, and a cache hit needs no transfer history.
+    fn delivered(&mut self, offset: u64, count: usize) {
+        if offset <= self.read_through {
+            self.read_through = self.read_through.max(offset + count as u64);
+        }
+    }
+
+    pub(crate) fn downloaded(&self, size: u64) -> bool {
+        self.fetched && self.read_through == size
+    }
+
     pub(crate) fn read_cached(
-        &self,
+        &mut self,
         offset: u64,
         len: usize,
         size: u64,
@@ -55,6 +69,7 @@ impl Window {
         };
         let mut buf = vec![0; len as usize];
         e.read(&mut buf, offset - e.start)?;
+        self.delivered(offset, buf.len());
         Ok(Some(buf))
     }
 
@@ -1399,7 +1414,7 @@ impl Cache {
 
     fn extent(
         &self,
-        fetch: &impl Fn(&str, u64, &mut [u8]) -> Result<()>,
+        mut fetch: impl FnMut(&str, u64, &mut [u8]) -> Result<()>,
         path: &str,
         item: &Item,
         offset: u64,
@@ -1574,7 +1589,12 @@ impl Cache {
                 .is_none_or(|e| pos < e.start || pos >= e.end())
             {
                 let planned = window.plan(pos, (count - done) as u64, item.size, self.limit);
-                window.current = Some(self.extent(&fetch, path, item, pos, planned)?);
+                let get = |source: &str, start, bytes: &mut [u8]| {
+                    fetch(source, start, bytes)?;
+                    window.fetched = true;
+                    Ok(())
+                };
+                window.current = Some(self.extent(get, path, item, pos, planned)?);
             }
             let e = window.current.as_ref().unwrap();
             let len = (count - done).min((e.end() - pos) as usize);
@@ -1584,6 +1604,7 @@ impl Cache {
             }
             done += len;
         }
+        window.delivered(offset, count);
         Ok(count)
     }
 

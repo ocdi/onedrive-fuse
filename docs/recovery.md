@@ -16,7 +16,7 @@ upload can block further writes. Some applications ignore errors on close.
    named profile, use e.g. `onedrive-fuse --profile work status` and include
    `--profile work` on every command. Repeat any custom `--state` option.
 
-If Activity shows **Reconnecting**, keep the online write-back mount running.
+If **Sync status** shows **Reconnecting**, keep the online write-back mount running.
 It [resumes queued saves](cache.md#connection-lost-during-write-back) when
 the connection returns. Check `status` again for conflicts or uncertain
 operations requiring review.

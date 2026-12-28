@@ -101,7 +101,7 @@ both eligible and protected files. Notifications report the amount freed
 and skipped items. Close open files, wait for sync and retry if necessary.
 To free a pinned file, first **Unpin** it at the pin's origin.
 
-**Activity → Sync status…** shows the selected path, scanning and file
+**Manage profiles → Sync status…** shows the selected path, scanning and file
 progress for offline downloads. Each selected folder counts as one operation,
 including all its descendants. An incomplete folder stays in the queue with
 retry advice. Separate pins on subfolders remain in effect if you unpin
@@ -120,7 +120,7 @@ If the new name after **Keep both** hasn't appeared, press **F5**.
 | Emblem | OneDrive column | Meaning |
 | --- | --- | --- |
 | Blue cloud | Needs download | No file data for the listed versions is cached. |
-| White down arrow on blue | Downloading for offline use | The selected folder is being scanned or downloaded, or this file is transferring. Check **Activity → Sync status…** for progress. |
+| White down arrow on blue | Downloading for offline use | The selected folder is being scanned or downloaded, or this file is transferring. Check **Manage profiles → Sync status…** for progress. |
 | Half-blue circle | Partially downloaded | Some bytes or files are on this computer and some still need downloading. |
 | Half-blue circle | Some downloaded · rest unknown | Some files are cached, but the rest of the tree cannot be verified. |
 | Green check in a ring | Fully downloaded / Empty file | All bytes are available locally. Unpinned data can be evicted. |

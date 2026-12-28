@@ -83,6 +83,45 @@ fn start_cached(root: &Path) -> Result<Session> {
     start_config(root, true, "60", true)
 }
 
+#[test]
+#[ignore = "requires FUSE"]
+fn completion_history_includes_full_reads_but_not_previews_or_cache_hits() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let mount = root.join("mnt");
+    let remote = root.join("remote");
+    fs::create_dir(&mount)?;
+    fs::create_dir(&remote)?;
+    let contents = vec![42; 320 * 1024];
+    fs::write(remote.join("notes"), &contents)?;
+    fs::write(remote.join("preview"), &contents)?;
+    {
+        let _session = start_with_ttl(root, true, "60")?;
+        File::open(mount.join("preview"))?.read_exact_at(&mut [0; 16], 0)?;
+        assert_eq!(fs::read(mount.join("notes"))?, contents);
+        fs::write(mount.join("created"), b"saved")?;
+    }
+    {
+        let _session = start_with_ttl(root, true, "60")?;
+        assert_eq!(fs::read(mount.join("notes"))?, contents);
+    }
+    let db = rusqlite::Connection::open(root.join("state/index.sqlite"))?;
+    let rows = db
+        .prepare("SELECT operation,path FROM sync_history WHERE at>0 ORDER BY operation")?
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    assert_eq!(
+        rows,
+        [
+            ("download".into(), "/notes".into()),
+            ("upload".into(), "/created".into())
+        ]
+    );
+    Ok(())
+}
+
 fn start_config(root: &Path, write: bool, ttl: &str, write_back: bool) -> Result<Session> {
     let mount = root.join("mnt");
     let mut cmd = client(root);

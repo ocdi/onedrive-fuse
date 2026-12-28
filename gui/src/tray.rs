@@ -198,7 +198,7 @@ impl Tray for Indicator {
         let mut items = vec![
             info(&format!("OneDrive  ·  {}", self.snapshot.summary())),
             button("Sync status…", "view-refresh", Action::SyncStatus),
-            button("View activity…", "utilities-system-monitor", Action::Show),
+            button("Manage profiles…", "preferences-system-users", Action::Show),
         ];
         match self.snapshot.folders.as_slice() {
             [] => (),

@@ -24,12 +24,13 @@ pub fn notify(app: &gtk::Application, old: &Snapshot, new: &Snapshot) {
         let before = previous.and_then(|p| p.live.as_ref()?.space);
         let now = p.live.as_ref().and_then(|a| a.space);
         let id = disk_id(p.name.as_deref());
+        let profile = p.name.as_deref().unwrap_or("").to_variant();
         if let Some(space) = now
             && now != before
         {
             let note = gio::Notification::new("OneDrive · Local disk space");
             note.set_body(Some(&format!("{} · {}", p.label(), space.message())));
-            note.set_default_action("app.show-activity");
+            note.set_default_action_and_target_value("app.review-conflicts", Some(&profile));
             app.send_notification(Some(&id), &note);
         } else if before.is_some() && now.is_none() {
             app.withdraw_notification(&id);
@@ -37,10 +38,10 @@ pub fn notify(app: &gtk::Application, old: &Snapshot, new: &Snapshot) {
         if previous.is_some_and(|o| p.cancelled > o.cancelled) {
             let note = gio::Notification::new("OneDrive · Deletion cancelled");
             note.set_body(Some(&format!(
-                "{} · Open Sync status in Activity to check what happened.",
+                "{} · Open Sync status to check what happened.",
                 p.label()
             )));
-            note.set_default_action("app.show-activity");
+            note.set_default_action_and_target_value("app.review-conflicts", Some(&profile));
             app.send_notification(Some(&format!("delete:{}", p.label())), &note);
         }
     }
@@ -59,6 +60,7 @@ struct Report {
     attention: Vec<Row>,
     operations: Vec<Row>,
     completed: Vec<Row>,
+    history_unavailable: bool,
     cancelled: Vec<Row>,
     review: bool,
     more: bool,
@@ -279,7 +281,8 @@ fn read_with_pin(
     report.more = report.attention.len() + report.operations.len() > 500;
     report.attention.truncate(500);
     report.operations.truncate(500 - report.attention.len());
-    if db.table_exists(None, "sync_history")? {
+    report.history_unavailable = !db.table_exists(None, "sync_history")?;
+    if !report.history_unavailable {
         let mut stmt = db.prepare(
             "SELECT operation,path,source,at FROM sync_history
              WHERE at >= unixepoch()-86400 ORDER BY at DESC,id DESC LIMIT 100",
@@ -297,6 +300,7 @@ fn read_with_pin(
             };
             let detail = match operation.as_str() {
                 "upload" => "Uploaded",
+                "download" => "Downloaded",
                 "move" => "Moved or renamed",
                 "folder" => "Folder synced",
                 "delete" => "File deleted",
@@ -409,7 +413,9 @@ mod tests {
                 .contains("Close open files")
         );
         db.execute("UPDATE pins SET complete=1", [])?;
-        assert_eq!(read(tmp.path())?, Report::default());
+        let empty = read(tmp.path())?;
+        assert!(empty.history_unavailable);
+        assert!(empty.operations.is_empty() && empty.attention.is_empty());
         assert!(
             read_with_pin(tmp.path(), None, Some(crate::profiles::DiskSpace::Deferred))?.attention
                 [0]

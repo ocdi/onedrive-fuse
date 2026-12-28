@@ -1,7 +1,7 @@
 # OneDrive tray for Linux
 
 This companion uses `ksni` (StatusNotifierItem over D-Bus) for the panel menu
-and GTK 4 for the activity window. It runs independently of the FUSE processes.
+and GTK 4 for the desktop windows. It runs independently of the FUSE processes.
 **Quit tray** leaves your mounts running.
 
 ## Run from the checkout
@@ -18,24 +18,26 @@ cargo run --locked --manifest-path gui/Cargo.toml
 
 Click the cloud to open **Sync status**. Right-click for the menu. Some
 panels always show a menu; choose **Sync status…** there. With multiple
-profiles, switch accounts in the window header. If no profile has a local
-sync journal yet, the cloud opens Activity instead.
+profiles, switch accounts below the title bar. If no profile has a local
+sync journal yet, the cloud opens **Manage profiles** instead.
 
-Choose **View activity** for profile controls,
+Choose **Manage profiles** for account setup, service controls and settings,
 or pass `-- --show` to `cargo run`. Running the app again opens the existing
 window. With a tray, closing the window hides it. Without a tray, the window
 opens automatically and closing it quits the app.
 
-Choose **Sync status…** on a profile in Activity to see conflicts, offline
+Choose **Sync status…** on a profile in **Manage profiles** to see conflicts, offline
 downloads, uploads, folder creations, moves and deletes. The list updates
 every second and shows up to 500 items, with **Needs attention** first.
-Pending rows show when the current state began. **Recently completed** shows
-the latest 100 confirmed operations per profile from the last 24 hours, newest
-first, including uploads, moves, folder syncs, deletions and offline pins.
+Pending rows show when the current state began. Select **Completed** to skip
+past pending work and see the latest 100 confirmed operations per profile
+from the last 24 hours, newest first. History includes uploads, moves,
+folder syncs, deletions, pins and files read from start to finish through
+on-demand downloads. Downloads appear when the last reader closes the file.
 Times are local. Hover over a timestamp for the full date and time zone.
 The history survives restart and includes changes made while the window was
-closed. Operations from before the update may lack timestamps. Individual
-preview reads and remote changes from other devices are excluded.
+closed. Operations from before the update may lack timestamps. Partial
+previews, cache hits and remote changes from other devices are excluded.
 Cancelled deletions appear separately with recovery advice for up to a day.
 File names stay out of tray menus and
 desktop notifications. Use `onedrive-fuse status --watch` for the full queue.
@@ -46,7 +48,7 @@ if you want the panel icon.
 
 ## General settings
 
-Use the gear in Activity or choose **General settings** in the tray. Set
+Use the gear in **Manage profiles** or choose **General settings** in the tray. Set
 the public Microsoft application ID, cache limit per profile, whether
 to remember sign-in and **Skip Trash in GNOME Files** (`no_trash`).
 These defaults apply to new profiles created from the desktop. For an
@@ -67,7 +69,7 @@ the original configuration until you finish creating a profile.
 
 ## Set up a profile
 
-Choose **Add profile** in the menu or the Activity window. Both binaries
+Choose **Add profile** in the menu or **Manage profiles**. Both binaries
 must be from the same build. The wizard runs entirely on the desktop and
 uses your default web browser for Microsoft sign-in.
 
@@ -80,7 +82,7 @@ uses your default web browser for Microsoft sign-in.
    login. Read-only is the default. The wizard suggests a unique profile
    name and a folder for each account.
 3. Choose **Sign in with Microsoft**. New profiles using the built-in
-   registration open your system browser. Return to Activity, review the
+   registration open your system browser. Return to the setup window, review the
    profile and choose **Finish**, then **Open folder**.
 
 ### Advanced settings
@@ -119,7 +121,7 @@ Use **Back** during sign-in to retry without losing your choices. If consent
 is blocked, ask your administrator to approve the application. If the
 keyring is unavailable, unlock it or clear **Remember sign-in**.
 If saving sign-in fails after the cache is created, use **Set up profile**
-on that entry in Activity with the same drive and folder. This recovery
+on that entry in **Manage profiles** with the same drive and folder. This recovery
 path keeps the full setup steps so you can check the previous folder.
 
 For writable profiles, **Storage and startup** also offers
@@ -149,10 +151,10 @@ and keeps `common` for the saved sign-in.
   check describes the local mount; it does not certify cloud availability.
 - **Sign-in required** and **Check keyring** show a red warning. **Sign-in
   refresh delayed** shows amber for a temporary problem. Click the desktop
-  notification to open Activity and see [recovery steps](../docs/diagnostics.md#authentication-warnings)
+  notification to open **Manage profiles** and see [recovery steps](../docs/diagnostics.md#authentication-warnings)
   for the affected profile. You get one notification while the same warning
   persists, including during repeated login service attempts. The tray
-  withdraws it when the warning clears. Opening Activity leaves mounts running.
+  withdraws it when the warning clears. Opening **Manage profiles** leaves mounts running.
 - **Open folder** opens a mounted directory in the default file manager.
 - **View online** opens the profile’s last connected folder or library in
   your default browser, even when stopped. If the client hasn’t saved a
@@ -161,8 +163,8 @@ and keeps `common` for the saved sign-in.
   cloud profile, **View online** is also on the main tray menu.
 - The profile menu offers start, stop and restart for installed user services.
   **Start service** shows **Starting service…** in the tray and a spinner
-  in Activity until the mount is ready. If the mount hasn’t appeared after
-  30 seconds, Activity reports the delay and the service can keep trying.
+  in **Manage profiles** until the mount is ready. If the mount hasn’t appeared after
+  30 seconds, **Manage profiles** reports the delay and the service can keep trying.
   For a stopped profile with a saved mountpoint and keyring sign-in, **Install
   login service** offers to start it now and at login. Choose **Stop service**
   followed by **Disable startup** to remove the service and keep the profile,
@@ -193,10 +195,10 @@ session. The monitor checks every three seconds with a live profile and
 every ten seconds otherwise; opening the menu or selecting **Refresh**
 requests a fresh check.
 
-For mounts with [adaptive polling](../docs/cache.md#directory-refresh), Activity
+For mounts with [adaptive polling](../docs/cache.md#directory-refresh), **Manage profiles**
 shows the last successful delta check in local time and the current interval.
 While a check is running or waiting to retry, the same line shows that status.
-A successful check can find zero changes. Viewing Activity does not trigger a
+A successful check can find zero changes. Viewing **Manage profiles** does not trigger a
 delta check or keep the mount on its faster schedule.
 
 An ad hoc mount with a custom `--state` directory is still listed under

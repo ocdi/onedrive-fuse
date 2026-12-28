@@ -47,7 +47,8 @@ Work and school accounts may also be subject to your organization's policies.
 - **Local files:** The client keeps directory listings, file names, identifiers,
   cached file contents, pending changes and recovery information across
   sessions. Sync status stores operation times and up to 100 recent completed
-  operations per profile, including file paths and both names for moves.
+  operations per profile, including paths of files downloaded on demand
+  and both names for moves.
   Entries older than 24 hours are hidden and removed the next time the
   client opens the cache or records a completion.
   **The client does not encrypt the cache or write journal.**
