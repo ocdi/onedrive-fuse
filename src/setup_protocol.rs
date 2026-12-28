@@ -5,6 +5,8 @@ use std::path::PathBuf;
 
 /// Public Microsoft application registration shared by the CLI and desktop.
 pub const DEFAULT_CLIENT_ID: &str = "9643f2f6-6b3c-42c3-a52e-5e00d5bd2f96";
+pub const DEFAULT_THUMBNAIL_LIMIT: std::num::NonZeroU16 =
+    std::num::NonZeroU16::new(10_000).unwrap();
 
 #[derive(Clone, Copy, Default, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -48,6 +50,8 @@ pub struct Options {
     // Missing from older helpers: preserve the profile's existing choice.
     pub no_trash: Option<bool>,
     pub indexing: Option<Indexing>,
+    pub cloud_thumbnails: Option<bool>,
+    pub thumbnail_limit: Option<std::num::NonZeroU16>,
     pub pin: bool,
     pub login: bool,
     pub mount: bool,

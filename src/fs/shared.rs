@@ -40,6 +40,42 @@ struct Alias {
     key: String,
 }
 
+pub(super) struct PreviewFolder {
+    shared: Arc<Shared>,
+    alias: String,
+    owner: Alias,
+    revision: u64,
+}
+
+impl PreviewFolder {
+    pub(super) fn check(&self, path: &str) -> Result<()> {
+        self.shared.writers.available(&self.owner.key, path)?;
+        let reg = self.shared.registry.read();
+        ensure!(
+            reg.revision(&self.owner.key) == self.revision
+                && reg
+                    .aliases
+                    .get(&self.alias)
+                    .is_some_and(|a| a.key == self.owner.key && a.link.id == self.owner.link.id),
+            error(libc::ESTALE)
+        );
+        Ok(())
+    }
+
+    pub(super) fn fetch(&self, drive: &dyn Drive, path: &str, item: &Item) -> Result<Vec<u8>> {
+        let verify = || {
+            self.check(path)?;
+            drive.verify_thumbnail_shortcut(&self.alias, &self.owner.link)?;
+            self.check(path)
+        };
+        verify()?;
+        let bytes = drive.shared_thumbnail(&self.owner.link, path, item)?;
+        verify()?;
+        Ok(bytes)
+    }
+}
+
+#[derive(Clone)]
 struct Entry {
     ino: INodeNo,
     parent: INodeNo,
@@ -82,6 +118,18 @@ struct Registry {
     entries: Vec<Arc<Entry>>,
 }
 
+#[test]
+fn refreshed_thumbnail_keeps_shared_inode() {
+    let mut reg = Registry::default();
+    let mut item = Shared::placeholder(SystemTime::now(), false);
+    item.has_thumbnail = Some(false);
+    let first = reg.register(CATALOG, "key", "/photo.jpg", None, item.clone());
+    item.has_thumbnail = Some(true);
+    let refreshed = reg.register(CATALOG, "key", "/photo.jpg", None, item);
+    assert_eq!(first.ino, refreshed.ino);
+    assert_eq!(refreshed.item.has_thumbnail, Some(true));
+}
+
 impl Registry {
     fn revision(&self, key: &str) -> u64 {
         self.revisions.get(key).copied().unwrap_or_default()
@@ -99,13 +147,16 @@ impl Registry {
         let index = (parent, name.to_owned());
         let mut children = None;
         if let Some(&ino) = self.index.get(&index) {
-            let old = &self.entries[(ino.0 - FIRST - 1) as usize];
+            let old = &mut self.entries[(ino.0 - FIRST - 1) as usize];
             if old.key == key
                 && old.path == path
                 && old.link.as_deref() == link
                 && old.item.version == item.version
                 && old.item.folder == item.folder
             {
+                if old.item.has_thumbnail != item.has_thumbnail {
+                    Arc::make_mut(old).item.has_thumbnail = item.has_thumbnail;
+                }
                 return old.clone();
             }
             // An edit below a folder may also change its eTag. Keep the new
@@ -449,6 +500,7 @@ impl Shared {
     fn placeholder(started: SystemTime, folder: bool) -> Item {
         Item {
             version: None,
+            has_thumbnail: None,
             shared: true,
             modified: started,
             size: 0,
@@ -515,6 +567,44 @@ impl Shared {
         if let Some(size) = self.writers.size(ino) {
             attr.size = size;
             attr.blocks = size.div_ceil(512);
+        } else if let (Some(provider), Some(shared)) = (&mount.thumbnails, &mount.shared)
+            && super::thumbnails::eligible(&entry.path, &entry.item)
+        {
+            let reg = self.registry.read();
+            let revision = reg.revision(&entry.key);
+            let aliases: Vec<_> = reg
+                .aliases
+                .iter()
+                .filter(|(_, a)| a.key == entry.key)
+                .take(3)
+                .map(|(path, a)| (path.clone(), a.clone()))
+                .collect();
+            drop(reg);
+            // FUSE sees the resolved path. GIO can use either spelling.
+            for (index, (alias, owner)) in aliases.into_iter().enumerate() {
+                let source = Arc::new(PreviewFolder {
+                    shared: shared.clone(),
+                    alias: alias.clone(),
+                    owner,
+                    revision,
+                });
+                provider.offer_at(
+                    &entry.path,
+                    &format!("{alias}{}", entry.path),
+                    &entry.item,
+                    Some(source.clone()),
+                    index == 0,
+                );
+                if index == 0 {
+                    provider.offer_at(
+                        &entry.path,
+                        &format!("{BASE}/{}{}", entry.key, entry.path),
+                        &entry.item,
+                        Some(source),
+                        false,
+                    );
+                }
+            }
         }
         if entry.link.is_some() {
             attr.kind = FileType::Symlink;
@@ -599,6 +689,17 @@ impl Shared {
             }
             if cached.is_none() && revision == 0 {
                 *cached = browse::Snapshot::restore(&mount.cache, &entry)?;
+                // Older snapshots can be renewed by delta indefinitely without
+                // ever asking the owner for thumbnail metadata.
+                if mount.thumbnails.is_some()
+                    && cached.as_ref().is_some_and(|s| {
+                        s.listing.values().any(|i| !i.folder)
+                            && !s.listing.values().any(|i| i.has_thumbnail.is_some())
+                    })
+                {
+                    // Keep counts available while the background worker relists.
+                    cached.as_mut().unwrap().generation = None;
+                }
             }
         }
         let reuse = cached.as_mut().is_some_and(|snapshot| {

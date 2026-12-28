@@ -111,8 +111,33 @@ impl Cache {
         entries: &Listing,
         links: Option<&Shortcuts>,
     ) -> Result<Vec<String>> {
+        self.store_verified_listing(path, entries, links, None)
+    }
+
+    /// A cold child has no row for a concurrent parent refresh to expire.
+    /// Check its original identity under the same write transaction that
+    /// installs the listing. If the parent changes later, it expires our row.
+    pub(crate) fn store_verified_listing(
+        &self,
+        path: &str,
+        entries: &Listing,
+        links: Option<&Shortcuts>,
+        expected_folder: Option<&str>,
+    ) -> Result<Vec<String>> {
         let mut db = self.db.lock();
-        let tx = db.transaction()?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        if let Some(id) = expected_folder {
+            let (parent, name) = split(path);
+            let current = tx
+                .prepare_cached(
+                    "SELECT 1 FROM members m JOIN directories d ON d.path=m.parent
+                 WHERE m.parent=? AND m.name=? AND m.folder=1 AND m.id=? AND d.checked>=0",
+                )?
+                .exists(params![parent, name, id])?;
+            if !current {
+                return Err(crate::drive::error(libc::ESTALE));
+            }
+        }
         let detached = Self::store_listing(&tx, path, entries)?;
         if let Some(links) = links {
             tx.execute(

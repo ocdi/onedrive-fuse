@@ -2,7 +2,9 @@ use super::{Input, Tx};
 use crate::{
     preferences::{CacheControls, Defaults, valid_id},
     profiles::valid_name,
-    setup_protocol::{Account, DEFAULT_CLIENT_ID, Indexing, Mode, Options},
+    setup_protocol::{
+        Account, DEFAULT_CLIENT_ID, DEFAULT_THUMBNAIL_LIMIT, Indexing, Mode, Options,
+    },
     window::label,
 };
 use anyhow::{Result, ensure};
@@ -61,6 +63,8 @@ pub struct Form {
     cache: CacheControls,
     pin: CheckButton,
     no_trash: CheckButton,
+    cloud_thumbnails: CheckButton,
+    thumbnail_limit: gtk::SpinButton,
     indexing: DropDown,
     pub login: CheckButton,
     mount: CheckButton,
@@ -295,6 +299,22 @@ impl Form {
         let pin = CheckButton::with_label("Download the selected folder for offline use");
         preferences.append(&pin);
         preferences.append(&note("Pinned files can exceed a fixed limit. Existing pins and unsynced edits are protected."));
+        let cloud_thumbnails =
+            CheckButton::with_label("Use OneDrive thumbnails in GNOME Files (experimental)");
+        preferences.append(&cloud_thumbnails);
+        let thumbnail_limit = gtk::SpinButton::with_range(1., f64::from(u16::MAX), 1.);
+        thumbnail_limit.set_value(f64::from(DEFAULT_THUMBNAIL_LIMIT.get()));
+        thumbnail_limit.set_numeric(true);
+        thumbnail_limit.set_increments(100., 1000.);
+        let limit_row = field("Maximum pending thumbnails", &thumbnail_limit);
+        cloud_thumbnails
+            .bind_property("active", &limit_row, "visible")
+            .sync_create()
+            .build();
+        preferences.append(&limit_row);
+        preferences.append(&note(
+            "Browsing can fetch previews for photos, documents, videos and other supported files. The desktop keeps them after unmounting. Files may still download originals.",
+        ));
         let indexing = DropDown::from_strings(&INDEXING);
         indexing.set_selected(if create {
             Indexing::ExcludeAll
@@ -326,6 +346,8 @@ impl Form {
             let reset_pin = pin.clone();
             let reset_mount = mount.clone();
             let reset_trash = no_trash.clone();
+            let reset_thumbnails = cloud_thumbnails.clone();
+            let reset_limit = thumbnail_limit.clone();
             let reset_indexing = indexing.clone();
             let reset_remote = remote.clone();
             customize.connect_toggled(move |choice| {
@@ -334,6 +356,8 @@ impl Form {
                     reset_pin.set_active(false);
                     reset_mount.set_active(true);
                     reset_trash.set_active(defaults.no_trash);
+                    reset_thumbnails.set_active(false);
+                    reset_limit.set_value(f64::from(DEFAULT_THUMBNAIL_LIMIT.get()));
                     reset_indexing.set_selected(Indexing::ExcludeAll as u32);
                     reset_cache.load(defaults.cache_mib, defaults.cache_free_percent);
                 }
@@ -387,6 +411,8 @@ impl Form {
             cache,
             pin,
             no_trash,
+            cloud_thumbnails,
+            thumbnail_limit,
             indexing,
             login,
             mount,
@@ -508,6 +534,11 @@ impl Form {
         self.shared_folders
             .set_active(a.shared_folders == Some(true));
         self.no_trash.set_active(o.no_trash.unwrap_or(false));
+        self.cloud_thumbnails
+            .set_active(o.cloud_thumbnails.unwrap_or(false));
+        self.thumbnail_limit.set_value(f64::from(
+            o.thumbnail_limit.unwrap_or(DEFAULT_THUMBNAIL_LIMIT).get(),
+        ));
         self.indexing
             .set_selected(o.indexing.unwrap_or_default() as u32);
         self.remember.set_sensitive(!managed);
@@ -578,6 +609,8 @@ impl Form {
             cache_free_percent,
             fixed_cache: cache_free_percent.is_none(),
             no_trash: Some(self.no_trash.is_active()),
+            cloud_thumbnails: Some(self.cloud_thumbnails.is_active()),
+            thumbnail_limit: std::num::NonZeroU16::new(self.thumbnail_limit.value_as_int() as u16),
             indexing: Some(match self.indexing.selected() {
                 0 => Indexing::ExcludeAll,
                 1 => Indexing::Selected,
@@ -624,8 +657,18 @@ impl Form {
             ),
             None => String::new(),
         };
-        self.review.set_text(&format!("{heading}{text}"));
+        let previews = self.cloud_thumbnails.is_active();
+        self.review.set_text(&format!(
+            "{heading}{text}\nOneDrive thumbnails: {} (maximum pending: {})",
+            yes(previews),
+            self.thumbnail_limit.value_as_int()
+        ));
         let mut warning = String::new();
+        if previews {
+            warning.push_str(
+                "Desktop previews can remain cached after unmount or loss of shared access.\n",
+            );
+        }
         if o.pin {
             warning.push_str("All files under the selected folder will be downloaded. This may take a long time and use significant disk space.\n");
         }
@@ -787,6 +830,10 @@ mod tests {
         form.mount.set_active(false);
         form.pin.set_active(true);
         form.no_trash.set_active(false);
+        form.cloud_thumbnails.set_active(true);
+        form.thumbnail_limit.set_value(2345.);
+        assert_eq!(form.options().unwrap().thumbnail_limit.unwrap().get(), 2345);
+        assert_eq!(form.options().unwrap().cloud_thumbnails, Some(true));
         form.indexing.set_selected(1);
         assert!(form.options().unwrap().indexing == Some(Indexing::Selected));
         form.customize.set_active(false);
@@ -794,6 +841,8 @@ mod tests {
         assert_eq!(reset.folder, "/");
         assert!(reset.mount && !reset.pin);
         assert_eq!(reset.no_trash, Some(true));
+        assert_eq!(reset.cloud_thumbnails, Some(false));
+        assert_eq!(reset.thumbnail_limit.unwrap().get(), 10_000);
         assert!(reset.indexing == Some(Indexing::ExcludeAll));
         assert_eq!(form.cache.values(), (384, None));
         assert!(form.account(false).unwrap().mode == Mode::ReadOnly);

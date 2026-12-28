@@ -194,6 +194,8 @@ fn session(profile: Option<&str>, create: bool, override_state: Option<PathBuf>)
         } else {
             settings::Indexing::ExcludeAll
         }),
+        cloud_thumbnails: Some(settings.cloud_thumbnails),
+        thumbnail_limit: Some(settings.thumbnail_limit),
         pin: false,
         login: managed,
         mount: true,
@@ -280,6 +282,10 @@ fn session(profile: Option<&str>, create: bool, override_state: Option<PathBuf>)
     }
     settings.no_trash = options.no_trash.unwrap_or(settings.no_trash);
     settings.indexing = options.indexing.or(saved.indexing).unwrap_or_default();
+    settings.cloud_thumbnails = options
+        .cloud_thumbnails
+        .unwrap_or(settings.cloud_thumbnails);
+    settings.thumbnail_limit = options.thumbnail_limit.unwrap_or(settings.thumbnail_limit);
     let write = settings.mode != Mode::ReadOnly;
     let rules = settings.rules()?;
     onedrive_fuse::logging::init(settings.verbose, settings.log_file.as_deref())?;
@@ -343,6 +349,11 @@ fn session(profile: Option<&str>, create: bool, override_state: Option<PathBuf>)
             .with_rules(rules)
             .with_no_trash(settings.no_trash)
             .with_shared_folders(settings.shared_folders)?
+            .with_cloud_thumbnails(
+                &mount,
+                settings.cloud_thumbnails && settings.local.is_none(),
+                settings.thumbnail_limit,
+            )
             .with_delta_options(
                 Duration::from_secs(settings.delta_interval),
                 settings.polling_only,
