@@ -99,14 +99,20 @@ impl Cache {
         {
             return Ok(());
         }
-        let tx = db.unchecked_transaction()?;
-        tx.execute_batch(
-            "DELETE FROM sync_times WHERE (journal,path) IN
+        let result = db.unchecked_transaction().and_then(|tx| {
+            tx.execute_batch(
+                "DELETE FROM sync_times WHERE (journal,path) IN
                 (SELECT journal,path FROM temp.time_changes WHERE at IS NULL);
              INSERT OR REPLACE INTO sync_times SELECT * FROM temp.time_changes WHERE at IS NOT NULL;
              DELETE FROM temp.time_changes;",
-        )?;
-        tx.commit()?;
+            )?;
+            tx.commit()
+        });
+        if result.is_err() {
+            // Persistent disk failures must not grow the in-memory backlog.
+            let _ = db.execute("DELETE FROM temp.time_changes", []);
+        }
+        result?;
         Ok(())
     }
 
@@ -170,6 +176,13 @@ mod tests {
         cache.upload(&drive, "/save")?;
         assert!(cache.pending()?.is_empty());
         assert!(cache.flush_times().is_err());
+        assert!(
+            !cache
+                .db
+                .lock()
+                .prepare("SELECT 1 FROM temp.time_changes")?
+                .exists([])?
+        );
         cache
             .db
             .lock()
