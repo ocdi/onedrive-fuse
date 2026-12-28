@@ -104,18 +104,30 @@ fn completion_history_survives_open_handles_and_reordered_reads() -> Result<()> 
             |row| row.get(0),
         )
     };
+    let wait_for_history = |path: &str| -> Result<()> {
+        let start = Instant::now();
+        while count(path)? == 0 {
+            ensure!(
+                start.elapsed() < Duration::from_secs(3),
+                "missing completion while reader is open"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(count(path)?, 1);
+        Ok(())
+    };
     let mut buf = vec![0; 64 * 1024];
     let open = File::open(mount.join("notes"))?;
     open.read_exact_at(&mut buf, 0)?;
     assert_eq!(count("/notes")?, 0);
     open.read_exact_at(&mut buf, 65536)?;
-    assert_eq!(count("/notes")?, 1, "reader still open");
+    wait_for_history("/notes")?;
     open.read_exact_at(&mut buf, 0)?;
     drop(open);
     let reordered = File::open(mount.join("reordered"))?;
     reordered.read_exact_at(&mut buf, 65536)?;
     reordered.read_exact_at(&mut buf, 0)?;
-    assert_eq!(count("/reordered")?, 1);
+    wait_for_history("/reordered")?;
     let _editor = OpenOptions::new()
         .read(true)
         .write(true)

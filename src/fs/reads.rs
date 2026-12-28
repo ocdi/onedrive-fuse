@@ -44,6 +44,7 @@ struct Queue {
 
 #[derive(Default)]
 pub(crate) struct Pool {
+    history: Option<std::sync::mpsc::SyncSender<String>>,
     next: AtomicU64,
     queue: Arc<Queue>,
     workers: Vec<JoinHandle<()>>,
@@ -59,6 +60,20 @@ struct Reader {
 
 impl Mount {
     pub(super) fn start_reads(&mut self) -> io::Result<()> {
+        // The last bytes can be a local window hit. Never queue that read
+        // behind network requests or wait for SQLite on the dispatch thread.
+        let (history, completed) = std::sync::mpsc::sync_channel::<String>(100);
+        let cache = self.cache.clone();
+        self.reads.workers.push(
+            thread::Builder::new()
+                .name("onedrive-history".into())
+                .spawn(move || {
+                    for path in completed {
+                        Cache::completed(&cache.db.lock(), "download", &path, None);
+                    }
+                })?,
+        );
+        self.reads.history = Some(history);
         let reader = Arc::new(Reader {
             namespace: self.namespace.clone(),
             index: self.index.clone(),
@@ -92,7 +107,17 @@ impl Mount {
                 buf.truncate(len);
                 Ok(Some(buf))
             }
-            Contents::Ranged(item, window) => window.read_cached(offset, size, item.size),
+            Contents::Ranged(item, window) => {
+                let hit = window.read_cached(offset, size, item.size)?;
+                if hit.is_some()
+                    && !n.unlinked
+                    && window.take_download(item.size)
+                    && let Some(history) = &self.reads.history
+                {
+                    let _ = history.try_send(n.path.clone());
+                }
+                Ok(hit)
+            }
         }
     }
 
@@ -180,6 +205,7 @@ impl Pool {
 
 impl Drop for Pool {
     fn drop(&mut self) {
+        self.history.take();
         self.queue.state.lock().stopping = true;
         self.queue.ready.notify_all();
         self.cancel(|_, _| true);

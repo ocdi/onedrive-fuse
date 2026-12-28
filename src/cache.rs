@@ -64,7 +64,7 @@ impl Window {
             if first < last {
                 let merged = offset.min(self.ahead[first].start)..end.max(self.ahead[last - 1].end);
                 self.ahead.splice(first..last, [merged]);
-            } else if self.ahead.len() < 128 {
+            } else if self.ahead.len() < 4096 {
                 self.ahead.insert(first, offset..end);
             }
         }
@@ -87,20 +87,6 @@ impl Window {
         let len = size.saturating_sub(offset).min(len as u64);
         if len == 0 {
             return Ok(Some(Vec::new()));
-        }
-        // Route the closing read through the worker so the FUSE dispatch
-        // thread never has to wait for a history write.
-        if self.fetched
-            && !self.recorded
-            && offset <= self.read_through
-            && offset + len
-                >= self
-                    .ahead
-                    .last()
-                    .filter(|r| r.end == size)
-                    .map_or(size, |r| r.start)
-        {
-            return Ok(None);
         }
         let Some(e) = self
             .current

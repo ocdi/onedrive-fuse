@@ -81,6 +81,44 @@ mod tests {
     use crate::drive::Local;
 
     #[test]
+    fn last_cached_bytes_need_no_range_worker() -> Result<()> {
+        let mut window = Window {
+            fetched: true,
+            read_through: 2,
+            current: Some(Extent {
+                start: 0,
+                size: 4,
+                data: RangeData::Memory(Preview {
+                    bytes: vec![1, 2, 3, 4],
+                    budget: None,
+                }),
+            }),
+            ..Default::default()
+        };
+        assert_eq!(window.read_cached(2, 2, 4)?, Some(vec![3, 4]));
+        assert!(window.take_download(4));
+        Ok(())
+    }
+
+    #[test]
+    fn fragmented_downloads_never_report_unread_gaps_as_complete() {
+        for runs in [129, 4096, 4097] {
+            let mut window = Window {
+                fetched: true,
+                ..Default::default()
+            };
+            for i in 0..runs {
+                window.delivered(i * 2 + 1, 1);
+            }
+            for i in 0..runs {
+                assert!(!window.take_download(runs * 2));
+                window.delivered(i * 2, 1);
+            }
+            assert_eq!(window.take_download(runs * 2), runs <= 4096);
+        }
+    }
+
+    #[test]
     fn reordered_reads_must_cover_every_byte_and_complete_only_once() {
         let mut window = Window {
             fetched: true,
