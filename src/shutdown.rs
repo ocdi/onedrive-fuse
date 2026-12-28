@@ -133,12 +133,21 @@ fn monitor(rx: Receiver<Event>, mut unmount: SessionUnmounter, id: Option<u64>, 
                     Ok((0, _, _, _, 0)) => {
                         progress!("OneDrive {outcome}: 0 unsynced files.")
                     }
-                    Ok((count, _, _, _, 0)) => progress!(
-                        "OneDrive {outcome}: {count} unsynced file(s) remain. Check `status` before continuing."
-                    ),
-                    Ok((count, _, _, _, folders)) => progress!(
-                        "OneDrive {outcome}: {count} unsynced file(s) and {folders} folder(s) remain. Check `status` before continuing."
-                    ),
+                    Ok((count, _, _, conflicts, folders)) => {
+                        let folders = if folders == 0 {
+                            String::new()
+                        } else {
+                            format!(" and {folders} folder(s)")
+                        };
+                        let conflicts = if conflicts == 0 {
+                            String::new()
+                        } else {
+                            format!(" ({conflicts} in conflict)")
+                        };
+                        progress!(
+                            "OneDrive {outcome}: {count} unsynced file(s){folders} remain{conflicts}. Check `status` before continuing."
+                        );
+                    }
                     Err(_) => progress!(
                         "OneDrive {outcome}: could not verify unsynced files. Check `status`."
                     ),

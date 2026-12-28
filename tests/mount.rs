@@ -126,8 +126,9 @@ fn start_command(mut cmd: Command, mount: PathBuf) -> Result<Session> {
             Err(e) if e.raw_os_error() == Some(libc::ENOTCONN) => {}
             // The mount can become visible before the new FUSE session is
             // ready. Keep this grace period short so real denials still fail.
-            Err(e) if e.raw_os_error() == Some(libc::EACCES)
-                && start.elapsed() < Duration::from_millis(500) => {}
+            Err(e)
+                if e.raw_os_error() == Some(libc::EACCES)
+                    && start.elapsed() < Duration::from_millis(500) => {}
             Err(e) => return Err(e.into()),
         }
         ensure!(
@@ -1679,6 +1680,21 @@ fn write_back_recovers_the_last_fsync_after_a_crash() -> Result<()> {
     }
     assert_eq!(fs::read(&remote)?, b"one two");
     assert_eq!(fs::read(&path)?, b"one two");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires /dev/fuse and fusermount3"]
+fn shutdown_reports_conflict_during_drain() -> Result<()> {
+    let tmp = write_back_fixture()?;
+    let root = tmp.path();
+    {
+        let _session = start_cached(root)?;
+        fs::write(root.join("mnt/notes"), b"local")?;
+        fs::write(root.join("remote/notes"), b"remote change")?;
+    }
+    let log = fs::read_to_string(root.join("events.log"))?;
+    assert!(log.contains("OneDrive stopped: 1 unsynced file(s) remain (1 in conflict)"));
     Ok(())
 }
 
