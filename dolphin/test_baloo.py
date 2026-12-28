@@ -67,15 +67,28 @@ with tempfile.TemporaryDirectory() as tmp:
         lock.unlink()
         assert helper.wait(timeout=4) == 0
     assert config.read_text() == original.replace("unrelated/", "new/")
+    # Fail cleanup visibly rather than rewriting a newly added variable.
+    with subprocess.Popen([sys.argv[1]], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          env=env) as helper:
+        helper.stdin.write(b'["/Drive"]\n')
+        helper.stdin.flush()
+        assert helper.stdout.read(1) == b"+"
+        edited = config.read_text().replace("$HOME/new/", "$PRIVATE/docs/")
+        config.write_text(edited)
+        helper.stdin.close()
+        assert helper.wait(timeout=4) == 1
+        assert config.read_text() == edited
     custom = original.replace("$HOME/unrelated/", "$PRIVATE/docs/")
     config.write_text(custom)
     result = subprocess.run([sys.argv[1]], input=b'["/Drive"]\n', stdout=subprocess.PIPE,
                             check=True, env=env, timeout=4)
     assert result.stdout == b"-" and config.read_text() == custom
+    config.write_text(original)
+    for separator in (",", "\\"):
+        result = subprocess.run([sys.argv[1]], input=b'["/Drive"]\n', stdout=subprocess.PIPE,
+                                check=True, env=dict(env, HOME=tmp + separator + "home"), timeout=4)
+        assert result.stdout == b"-" and config.read_text() == original
     config.unlink()
-    result = subprocess.run([sys.argv[1]], input=b'["/Drive"]\n', stdout=subprocess.PIPE,
-                            check=True, env=dict(env, HOME=tmp + ",home"), timeout=4)
-    assert result.stdout == b"-" and not config.exists()
     with subprocess.Popen([sys.argv[1]], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           env=env, umask=0o022) as helper:
         helper.stdin.write(b'["/Drive"]\n')

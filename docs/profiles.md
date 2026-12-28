@@ -121,12 +121,20 @@ folder created at the old path inherits that path's rule.
   helper uses KDE's configuration library to add paths to Baloo's excluded
   folders without removing existing rules. Explicit inclusions take precedence.
   The helper sets `baloofilerc` to owner-only access when writing folder paths.
-  If the home path contains a comma, a path contains a dollar sign, or the exclusion list is inherited or uses
+  If the home path contains a comma or backslash, a path contains a dollar
+  sign, or the exclusion list is inherited or uses
   variables other than `$HOME/`, the helper can skip the update to avoid
   rewriting those settings. Use KDE File Search settings in that case.
-  Normal shutdown removes exclusions added by the mount. After
-  a crash or forced termination, check **System Settings → File Search**
-  for a leftover exclusion. You can also exclude the folder there manually.
+  Whole-drive exclusion runs before mounting to cover the first scan. A
+  stalled helper can delay startup by about four seconds. If KDE settings
+  are busy, check **System Settings → File Search** and retry by remounting.
+  Each managed folder needs an open file descriptor to coordinate overlapping
+  mounts. If the helper reaches its limit, it keeps the last successful
+  selection. Prefer a parent exclusion for large collections of folders.
+  Normal shutdown removes exclusions added by the mount. After a crash,
+  forced termination or cleanup warning, check File Search for leftover
+  exclusions. Adding a custom variable to the list while mounted can
+  prevent cleanup even on a normal unmount.
 
 Changes take effect when the indexer next checks a folder. Allowing
 indexing leaves your own desktop exclusions intact. These settings don't

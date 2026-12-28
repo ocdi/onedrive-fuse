@@ -46,7 +46,7 @@ static bool update(const QSet<QString> &wanted, Leases &owned)
     // KConfig expands variables before splitting PathLists. Writing those
     // values back would permanently substitute this process's environment.
     const auto raw = group.readEntryUntranslated(key);
-    if (group.isEntryImmutable(key) || QDir::homePath().contains(',') ||
+    if (group.isEntryImmutable(key) || QDir::homePath().contains(',') || QDir::homePath().contains('\\') ||
         raw.contains(QRegularExpression(QStringLiteral(R"(\$(?!HOME/))"))))
         return false;
     const auto runtime = QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation);
