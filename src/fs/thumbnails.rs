@@ -77,10 +77,8 @@ impl Preview {
         fs::read_link(&self.link).is_ok_and(|p| p == self.target)
     }
 
-    fn unlink(&self) {
-        if self.owns_link() {
-            let _ = self.claim(None);
-        }
+    fn unlink(&self) -> bool {
+        !self.owns_link() || self.claim(None).is_ok() || !self.owns_link()
     }
 
     // Inspect the entry actually displaced by rename, not just the name we
@@ -91,21 +89,25 @@ impl Preview {
             renameat_with(CWD, path, CWD, &self.link, RenameFlags::EXCHANGE)
                 .map_err(io::Error::from)
         };
-        let (temp, published) = if let Some(file) = png {
+        let (file, path) = if let Some(file) = png {
             exchange(file.path())?;
-            (file, true)
+            let (file, path) = file.keep()?;
+            (Some(file), path)
         } else {
-            let temp = NamedTempFile::new_in(self.link.parent().unwrap())?;
-            fs::rename(&self.link, temp.path())?;
-            (temp, false)
+            // Cleanup must also work when no more inodes can be allocated.
+            let nonce = getrandom::u64().map_err(|_| io::Error::other("Missing randomness"))?;
+            let path = self.link.with_file_name(format!(".preview-{nonce:016x}"));
+            renameat_with(CWD, &self.link, CWD, &path, RenameFlags::NOREPLACE)
+                .map_err(io::Error::from)?;
+            (None, path)
         };
-        if fs::read_link(temp.path()).is_ok_and(|p| p == self.target) {
+        if fs::read_link(&path).is_ok_and(|p| p == self.target) {
+            fs::remove_file(path)?;
             return Ok(());
         }
         // A desktop writer won the race. Don't drop its entry on rollback
         // failure. Prefer an even newer desktop replacement if one appeared.
-        let (file, path) = temp.keep()?;
-        if published
+        if let Some(file) = file
             && fs::symlink_metadata(&self.link).is_ok_and(|m| {
                 file.metadata()
                     .is_ok_and(|ours| ours.ino() == m.ino() && ours.dev() == m.dev())
@@ -198,7 +200,12 @@ impl Registry {
                     dir == parent && when.elapsed() < Duration::from_secs(30)
                 }))
         {
-            return None;
+            // Leave a way into a child when the parent took the entire
+            // budget. One child open can then transfer focus to that folder.
+            let newest = self.slots.last_key_value()?.1;
+            if newest.preview.uri.rsplit_once('/')?.0 != parent || newest.opens != 0 {
+                return None;
+            }
         }
         Some(id)
     }
@@ -207,11 +214,17 @@ impl Registry {
         self.retry_at > crate::boottime()
     }
 
-    fn remove(&mut self, id: u64) {
-        self.alternate.remove(&id);
-        if let Some(slot) = self.slots.remove(&id) {
-            slot.preview.unlink();
+    fn remove(&mut self, id: u64) -> bool {
+        if self
+            .slots
+            .get(&id)
+            .is_some_and(|slot| !slot.preview.unlink())
+        {
+            return false;
         }
+        self.alternate.remove(&id);
+        self.slots.remove(&id);
+        true
     }
 }
 
@@ -272,6 +285,15 @@ impl Provider {
             runtime.is_absolute() && !desktop.starts_with(mount) && !runtime.starts_with(mount),
             "Overlapping thumbnail directories"
         );
+        for ancestor in desktop.ancestors() {
+            if ancestor.try_exists()? {
+                ensure!(
+                    !ancestor.canonicalize()?.starts_with(mount),
+                    "Overlapping thumbnail directories"
+                );
+                break;
+            }
+        }
         fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
@@ -332,7 +354,27 @@ impl Provider {
         // Pin the directory even if a cache cleaner moves it during this mount.
         let dir = PathBuf::from(format!("/proc/self/fd/{}", self.directory.as_raw_fd()));
         let link = dir.join(&filename);
-        if link.symlink_metadata().is_ok() {
+        if let Ok(meta) = link.symlink_metadata() {
+            // Refresh the target in place, without disturbing open handles
+            // or following a link supplied by another process.
+            if meta.is_symlink()
+                && let Ok(target) = fs::read_link(&link)
+                && let Some(id) = target
+                    .file_name()
+                    .and_then(OsStr::to_str)
+                    .and_then(|s| s.parse::<u64>().ok())
+                && let Some(slot) = self.registry.lock().slots.get_mut(&id)
+                && slot.opens == 0
+                && let Some(preview) = Arc::get_mut(&mut slot.preview)
+                && preview.target == target
+                && preview.uri == uri
+                && preview.link == link
+            {
+                preview.item = item.clone();
+                preview.path = path.into();
+                preview.shared = shared;
+                preview.data.take();
+            }
             return;
         }
         // Never follow a size directory symlink back into the mount.
@@ -366,7 +408,9 @@ impl Provider {
             let Some(old) = registry.victim(&uri) else {
                 return;
             };
-            registry.remove(old);
+            if !registry.remove(old) {
+                return;
+            }
         }
         registry.next += 1;
         let id = registry.next + 1;

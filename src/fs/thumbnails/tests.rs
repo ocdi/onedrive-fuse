@@ -139,6 +139,55 @@ fn preserve_entries_replaced_by_the_desktop() -> Result<()> {
 
 #[test]
 #[ignore = "requires /dev/fuse and fusermount3"]
+fn thumbnail_refresh_and_child_navigation_at_capacity() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    fs::set_permissions(root, fs::Permissions::from_mode(0o700))?;
+    let mount = root.join("Drive");
+    fs::create_dir(&mount)?;
+    let local = Local(root.join("remote"));
+    fs::create_dir_all(local.0.join("child"))?;
+    for name in ["a.jpg", "b.jpg", "child/c.jpg"] {
+        fs::write(local.0.join(name), b"original")?;
+    }
+    let drive = Arc::new(Photos(local, Arc::default()));
+    let cache = Arc::new(Cache::open(&root.join("state"), 0)?);
+    symlink(&mount, root.join("alias"))?;
+    assert!(
+        Provider::start_in(
+            &mount,
+            drive.clone(),
+            cache.clone(),
+            root,
+            &root.join("alias/cache"),
+            2
+        )
+        .is_err()
+    );
+    assert_eq!(fs::read_dir(&mount)?.count(), 0);
+    let base = root.join("cache");
+    let provider = Provider::start_in(&mount, drive.clone(), cache, root, &base, 2)?;
+    let offer = |path: &str, item: &Item| provider.offer_at(path, path, item, None, true);
+    let initial = drive.list("/")?;
+    offer("/a.jpg", &initial["a.jpg"]);
+    offer("/b.jpg", &initial["b.jpg"]);
+    fs::write(drive.0.0.join("b.jpg"), b"new version")?;
+    let updated = drive.list("/")?;
+    assert_ne!(initial["b.jpg"].version, updated["b.jpg"].version);
+    offer("/b.jpg", &updated["b.jpg"]);
+    offer("/child/c.jpg", &drive.list("/child")?["c.jpg"]);
+    for name in ["child/c.jpg", "b.jpg"] {
+        let uri = file_uri(&mount.join(name));
+        let path = base
+            .join("thumbnails/large")
+            .join(format!("{:x}.png", Md5::digest(uri.as_bytes())));
+        assert!(fs::read(path)?.starts_with(b"\x89PNG"));
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires /dev/fuse and fusermount3"]
 fn shared_thumbnails_verify_shortcuts_before_publication() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let root = tmp.path();
