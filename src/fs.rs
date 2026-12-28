@@ -2,7 +2,7 @@ use crate::cache::{Cache, Window};
 use crate::drive::Local;
 use crate::drive::{Drive, Item, Listing, Replacement, error, split, valid_name};
 use crate::local_only::{Overlay, Rules};
-use crate::writeback::WriteBack;
+use crate::writeback::{OfficeLock, WriteBack};
 use anyhow::{Context, Result, bail, ensure};
 use fuser::*;
 use parking_lot::{Condvar, Mutex, MutexGuard, RwLock};
@@ -20,6 +20,8 @@ mod browse;
 #[cfg(test)]
 mod capacity_tests;
 mod conflicts;
+#[cfg(test)]
+mod office_lock_tests;
 mod reads;
 #[cfg(test)]
 mod reconnect_tests;
@@ -31,7 +33,7 @@ mod upload_race_tests;
 const TTL: Duration = Duration::from_secs(1);
 const DIRECT: FopenFlags = FopenFlags::FOPEN_DIRECT_IO;
 
-fn office_lock(path: &str) -> bool {
+pub(crate) fn office_lock(path: &str) -> bool {
     split(path)
         .1
         .strip_prefix(".~lock.")
@@ -544,7 +546,11 @@ impl Mount {
                 if result.is_ok() {
                     let parent = index.lock().register(dir.into());
                     parent.invalidations.fetch_add(1, Ordering::Relaxed);
-                    if let Some((_, listing)) = parent.listing.lock().as_mut() {
+                    if !delete.folder && office_lock(path) {
+                        // Match finish_delete's disk invalidation even when
+                        // CREATE arrives too late to wait for this worker.
+                        *parent.listing.lock() = None;
+                    } else if let Some((_, listing)) = parent.listing.lock().as_mut() {
                         crate::moves::remove_source(listing, name, &delete.version);
                     }
                     if cache.delete_ready(dir)? {
@@ -562,6 +568,9 @@ impl Mount {
                     *parent.listing.lock() = None;
                     changed.push((parent.ino, name));
                 }
+                // A waiting CREATE can hold the kernel directory lock needed
+                // by inval_entry. Let it recheck the restored name first.
+                job.delete_restored();
                 drop(guard);
                 if let Some(notify) = notifier.get() {
                     for (ino, name) in changed {
@@ -664,7 +673,7 @@ impl Mount {
                 && l.writer
                 && (l.dirty || l.failed)
             {
-                l.upload_deferred = true;
+                l.upload_deferred = l.failed || !job.defer_writing_temp();
                 return Ok(());
             }
             if cache.queued(path)?.is_none() || job.yield_if_paused() {
@@ -1155,6 +1164,61 @@ impl Mount {
         }
     }
 
+    fn create_file(
+        &self,
+        parent: INodeNo,
+        name: &OsStr,
+        flags: OpenFlags,
+    ) -> Result<(FileAttr, FileHandle)> {
+        let mut retry = self.uploads.as_ref();
+        loop {
+            let namespace = self.namespace.read();
+            let n = self.child(parent, name)?;
+            if self.trash_probe(&n) {
+                bail!(error(libc::EEXIST));
+            }
+            match self.begin(&n, flags, true) {
+                Ok(fh) => return Ok((self.attr(&n)?, fh)),
+                Err(e) => {
+                    let Some(uploads) = retry.take() else {
+                        return Err(e);
+                    };
+                    // The worker can claim the delete even during recreate_lock.
+                    // It needs the namespace exclusively to publish the result.
+                    if !office_lock(&n.path)
+                        || e.downcast_ref::<io::Error>()
+                            .and_then(io::Error::raw_os_error)
+                            != Some(libc::EBUSY)
+                        || !self.cache.deleting(&n.path)?
+                        || self.cache.delete_ready(&n.path)?
+                    {
+                        return Err(e);
+                    }
+                    drop(namespace);
+                    uploads.wait_for_publication(&n.path);
+                    // A successful delete evicts the cached name. Another
+                    // editor may already have claimed it on OneDrive.
+                    if self.cache.deleting(&n.path)? {
+                        return Err(e);
+                    }
+                    let occupied = self.drive.lock_exists(self.cache.relative(&n.path)?);
+                    if !matches!(occupied, Ok(false)) {
+                        // A second CREATE must not reuse the deletion's cached
+                        // absence, even if verification failed.
+                        let _guard = self.namespace.write();
+                        let dir = self.parent(&n);
+                        dir.invalidations.fetch_add(1, Ordering::Relaxed);
+                        *dir.listing.lock() = None;
+                        self.cache.invalidate(&n.path)?;
+                        occupied?;
+                        bail!(error(libc::EEXIST));
+                    }
+                    // Resolve the name again: a failed delete can restore a lock.
+                }
+            }
+        }
+    }
+
     fn begin(&self, n: &Node, flags: OpenFlags, create: bool) -> Result<FileHandle> {
         if n.unlinked {
             bail!(error(libc::ESTALE));
@@ -1309,7 +1373,14 @@ impl Mount {
             && office_lock(&n.path)
             && let Some(uploads) = &self.uploads
         {
-            uploads.office_changed(&n.path, true);
+            uploads.office_changed(
+                &n.path,
+                if recreate {
+                    OfficeLock::Recreated
+                } else {
+                    OfficeLock::Created
+                },
+            );
         }
         Ok(if write { WRITER } else { self.reads.handle() })
     }
@@ -1532,7 +1603,7 @@ impl Mount {
                     if office_lock(&dst.path)
                         && let Some(uploads) = &self.uploads
                     {
-                        uploads.office_changed(&dst.path, false);
+                        uploads.office_changed(&dst.path, OfficeLock::Removed);
                     }
                     return Ok(());
                 };
@@ -2232,6 +2303,9 @@ impl Filesystem for Mount {
     }
 
     fn destroy(&self) {
+        if let Some(refresh) = &self.refresh {
+            refresh.stop();
+        }
         if let Some(tx) = &self.shutdown {
             let _ = tx.send(crate::shutdown::Event::Disconnected);
         }
@@ -2552,15 +2626,7 @@ impl Filesystem for Mount {
                 Err(e) => reply.error(self.save_errno(e)),
             };
         }
-        let _guard = self.namespace.read();
-        let result = self.child(parent, name).and_then(|n| {
-            if self.trash_probe(&n) {
-                bail!(error(libc::EEXIST));
-            }
-            let fh = self.begin(&n, flags, true)?;
-            Ok((self.attr(&n)?, fh))
-        });
-        match result {
+        match self.create_file(parent, name, flags) {
             Ok((attr, fh)) => reply.created(&TTL, &attr, Generation(0), fh, DIRECT),
             Err(e) => reply.error(self.save_errno(e)),
         }

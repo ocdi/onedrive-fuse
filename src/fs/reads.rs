@@ -389,7 +389,7 @@ impl Reader {
             }
             drop(guard);
             wanted()?;
-            uploads.wait_for_move(&n.path);
+            uploads.wait_for_publication(&n.path);
             if self.cache.move_source(&n.path)?.is_some() {
                 return result;
             }

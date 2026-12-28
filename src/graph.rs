@@ -35,6 +35,7 @@ pub use target::{Library, Target};
 const GRAPH: &str = "https://graph.microsoft.com/v1.0";
 const CHUNK: usize = 10 * 320 * 1024;
 const CHECK_NEW_UPLOAD: &str = "check_new_upload";
+const CHECK_LOCK: &str = "check_lock";
 const MOVE_PARENT: &str = "move_parent";
 
 fn graph_url(url: &str) -> bool {
@@ -614,6 +615,30 @@ fn item(row: &Value) -> Result<Item> {
     })
 }
 
+// Only compare content within an upload whose initial eTag was verified.
+// A folder cTag describes its children, and a shortcut has a separate owner.
+#[derive(PartialEq, Eq)]
+struct UploadContent {
+    tag: String,
+    size: u64,
+}
+
+impl UploadContent {
+    fn from_row(row: &Value) -> Option<Self> {
+        if !row["file"].is_object()
+            || !row["folder"].is_null()
+            || !row["remoteItem"].is_null()
+            || !row["deleted"].is_null()
+        {
+            return None;
+        }
+        Some(Self {
+            tag: row["cTag"].as_str().filter(|tag| single_tag(tag))?.into(),
+            size: row["size"].as_u64()?,
+        })
+    }
+}
+
 fn matching_folder(row: &Value, name: &str) -> Result<Item> {
     // Don't send children to a shortcut, a renamed item or a case alias.
     if row["name"].as_str() != Some(name)
@@ -749,7 +774,7 @@ fn retry_delay(attempt: u32, after: Option<&str>) -> Option<Duration> {
 // Only a new file is expected to be absent. The same response when
 // replacing a file is evidence of a conflict and needs full diagnostics.
 fn expected_absence(operation: &str, status: StatusCode, body: &Value) -> bool {
-    operation == CHECK_NEW_UPLOAD
+    matches!(operation, CHECK_NEW_UPLOAD | CHECK_LOCK)
         && status == StatusCode::NOT_FOUND
         && body["error"]["code"] == "itemNotFound"
 }
@@ -860,7 +885,10 @@ fn send_checked(
             .and_then(|r| r.headers().get("retry-after")?.to_str().ok());
         // Discovery and reconnect already have interruptible backoff.
         if retry
-            && !matches!(operation, "socket_io" | "reconnect" | "thumbnail")
+            && !matches!(
+                operation,
+                "socket_io" | "reconnect" | "thumbnail" | CHECK_LOCK
+            )
             && !(crate::writeback::queue_retry()
                 && matches!(
                     operation,
@@ -899,7 +927,10 @@ fn send_checked(
         && !unmodified
         && status != StatusCode::TOO_MANY_REQUESTS
         && !(operation == "upload_chunk" && matches!(status.as_u16(), 408 | 500 | 502 | 503 | 504))
-        && graph_url(response.url().as_str())
+        && (graph_url(response.url().as_str())
+            || (cfg!(test)
+                && operation == CHECK_LOCK
+                && response.url().host_str() == Some("127.0.0.1")))
     {
         body = serde_json::from_reader(response.by_ref().take(16 * 1024)).unwrap_or_default();
         if expected_absence(operation, status, &body) {
@@ -920,6 +951,10 @@ fn send_checked(
         || (operation == "socket_io" && matches!(status.as_u16(), 400 | 403 | 404 | 405 | 501))
     {
         return Err(error(libc::EOPNOTSUPP));
+    }
+    // Only the validated itemNotFound response above proves a lock is free.
+    if operation == CHECK_LOCK && status == StatusCode::NOT_FOUND {
+        return Err(error(libc::EIO));
     }
     let err = graph_error(status, &body);
     if authenticated && status == StatusCode::UNAUTHORIZED {
@@ -1220,6 +1255,7 @@ impl Graph {
         path: &str,
         version: Option<&Version>,
         parent_id: Option<&str>,
+        content: Option<&UploadContent>,
     ) -> Result<()> {
         if let Some(id) = parent_id {
             self.verify_upload_parent(split(path).0, id)?;
@@ -1229,8 +1265,11 @@ impl Graph {
         }
         if let Some(version) = version
             && let Err(e) = self
-                .verify_path_for("check_commit", path, version)
-                .and_then(|item| check(Some(&item), Some(version)))
+                .verify_path_for("check_commit", path, version, content)
+                .and_then(|item| {
+                    ensure!(!item.folder, error(libc::ESTALE));
+                    Ok(())
+                })
         {
             // Only absence at the expected path is a conflict. A missing
             // upload session or shortcut has its own recovery semantics.
@@ -1249,7 +1288,7 @@ impl Graph {
         let mut request = self.request(Method::GET, url)?;
         if matches!(
             operation,
-            "check_upload" | "check_commit" | CHECK_NEW_UPLOAD
+            "check_upload" | "check_commit" | CHECK_NEW_UPLOAD | CHECK_LOCK
         ) {
             // Metadata must not inherit the large upload body timeout.
             request = request.timeout(Duration::from_secs(10));
@@ -1262,7 +1301,7 @@ impl Graph {
     }
 
     fn verify_path(&self, path: &str, version: &Version) -> Result<Item> {
-        self.verify_path_for("check_path", path, version)
+        self.verify_path_for("check_path", path, version, None)
     }
 
     fn verify_path_for(
@@ -1270,13 +1309,31 @@ impl Graph {
         operation: &'static str,
         path: &str,
         version: &Version,
+        content: Option<&UploadContent>,
     ) -> Result<Item> {
         let row = self.get(operation, &endpoint(&self.root, path, ""))?;
         if self.shared_writes {
             shared::check_member(&row, &self.drive_id, split(path).1)?;
         }
         let current = item(&row)?;
-        if current.version.as_ref() != Some(version) || !row["remoteItem"].is_null() {
+        let observed = current.version.as_ref().context("Missing item version")?;
+        if observed.id != version.id || !row["remoteItem"].is_null() || !row["deleted"].is_null() {
+            bail!(error(libc::ESTALE));
+        }
+        if let Some(before) = content
+            && let Some(after) = UploadContent::from_row(&row)
+        {
+            ensure!(before == &after, error(libc::ESTALE));
+            if observed.etag != version.etag {
+                // Graph path resolution is case-insensitive. A case-only
+                // rename keeps the ID and content but changes the destination.
+                ensure!(
+                    row["name"].as_str() == Some(split(path).1),
+                    error(libc::ESTALE)
+                );
+                event!("upload recheck: eTag changed with unchanged file content");
+            }
+        } else if observed.etag != version.etag {
             bail!(error(libc::ESTALE));
         }
         Ok(current)
@@ -1463,6 +1520,7 @@ impl Graph {
         let root = folder_id.map(|id| self.by_id(id));
         let links = self.thumbnail_links.get();
         let mut previews = thumbnails::Batch::default();
+        let mut requests = 0;
         let entries = shared::inspect_children(
             root.as_deref().unwrap_or(&self.root),
             if folder_id.is_some() { "/" } else { path },
@@ -1471,6 +1529,10 @@ impl Graph {
             links.is_some(),
             |url| {
                 ensure!(allow(), "Prefetch deferred");
+                requests += 1;
+                if requests > 1 {
+                    event!("directory listing continuing request={requests}");
+                }
                 let mut request = self.request(Method::GET, url)?;
                 if let Some(value) = preference {
                     request = request.header("Prefer", value);
@@ -1524,6 +1586,20 @@ fn before_upload_commit(err: anyhow::Error) -> anyhow::Error {
 }
 
 impl Drive for Graph {
+    fn lock_exists(&self, path: &str) -> Result<bool> {
+        match self.get(CHECK_LOCK, &endpoint(&self.root, path, "")) {
+            Ok(_) => Ok(true),
+            Err(e)
+                if e.downcast_ref::<io::Error>()
+                    .and_then(io::Error::raw_os_error)
+                    == Some(libc::ENOENT) =>
+            {
+                Ok(false)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     fn probe_connection(&self) -> Result<()> {
         let request = self
             .request(Method::GET, &format!("{}?$select=id", self.root))?
@@ -2064,6 +2140,7 @@ impl Drive for Graph {
         } else {
             "check_upload"
         };
+        let mut content = None;
         let current = match self.get(operation, &endpoint(&self.root, path, "")) {
             Ok(row) => {
                 // A same-named item in a replacement folder cannot be
@@ -2080,6 +2157,7 @@ impl Drive for Graph {
                 if !row["remoteItem"].is_null() {
                     bail!(error(libc::EEXIST));
                 }
+                content = UploadContent::from_row(&row);
                 Some(item(&row)?)
             }
             Err(e)
@@ -2132,7 +2210,8 @@ impl Drive for Graph {
                 .body(Vec::new());
             let row = self
                 .send_checked("upload_empty", put, || {
-                    self.check_commit(path, version, parent_id)
+                    // Replaying the PUT retains its original If-Match.
+                    self.check_commit(path, version, parent_id, None)
                         .map_err(before_upload_commit)
                 })?
                 .json()
@@ -2250,7 +2329,7 @@ impl Drive for Graph {
             // Graph accepts If-Match at session creation. Recheck before
             // sending a committing chunk after a multi-part transfer.
             if end == size && (offset > 0 || failures > 0 || parent_id.is_some()) {
-                self.check_commit(path, version, parent_id)
+                self.check_commit(path, version, parent_id, content.as_ref())
                     .map_err(before_upload_commit)?;
             }
             let result = self.transfer_checked(
@@ -2265,7 +2344,7 @@ impl Drive for Graph {
                 },
                 || {
                     if end == size {
-                        self.check_commit(path, version, parent_id)
+                        self.check_commit(path, version, parent_id, content.as_ref())
                             .context(CommitCheckFailed)?;
                     }
                     Ok(())

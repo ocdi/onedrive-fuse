@@ -236,6 +236,11 @@ fn start_command(mut cmd: Command, mount: PathBuf) -> Result<Session> {
             Ok(true) => break,
             Ok(false) => {}
             Err(e) if e.raw_os_error() == Some(libc::ENOTCONN) => {}
+            // The mount can become visible before the new FUSE session is
+            // ready. Keep this grace period short so real denials still fail.
+            Err(e)
+                if e.raw_os_error() == Some(libc::EACCES)
+                    && start.elapsed() < Duration::from_millis(500) => {}
             Err(e) => return Err(e.into()),
         }
         ensure!(
@@ -504,6 +509,33 @@ fn adaptive_editor_saves_flush_on_request_and_lock_removal() -> Result<()> {
 
 #[test]
 #[ignore = "requires /dev/fuse and fusermount3"]
+fn writer_temp_stays_local_across_slow_save_and_rename() -> Result<()> {
+    let tmp = write_back_fixture()?;
+    let root = tmp.path();
+    let temp = "lu12345678abc12.tmp";
+    let local = root.join("mnt").join(temp);
+    let remote = root.join("remote").join(temp);
+    {
+        let _session = start_cached(root)?;
+        File::create_new(&local)?;
+        std::thread::sleep(Duration::from_secs(3));
+        assert!(!remote.try_exists()?);
+        fs::write(&local, b"latest edit")?;
+        std::thread::sleep(Duration::from_secs(3));
+        assert!(!remote.try_exists()?);
+        fs::rename(&local, root.join("mnt/notes"))?;
+        assert_eq!(fs::read(root.join("mnt/notes"))?, b"latest edit");
+    }
+    assert!(!remote.try_exists()?);
+    assert_eq!(fs::read(root.join("remote/notes"))?, b"latest edit");
+    let events = fs::read_to_string(root.join("events.log"))?;
+    assert!(events.contains("write-back retargeted"));
+    assert_eq!(events.matches("upload committed").count(), 1);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires /dev/fuse and fusermount3"]
 fn calc_lock_recreation_syncs_then_releases_with_workers_running() -> Result<()> {
     let tmp = write_back_fixture()?;
     let root = tmp.path();
@@ -522,10 +554,15 @@ fn calc_lock_recreation_syncs_then_releases_with_workers_running() -> Result<()>
         );
         std::thread::sleep(Duration::from_millis(30));
     }
-    // Save again and close before the next upload. Only the original
-    // replacement should have reached the remote.
-    fs::remove_file(&lock)?;
-    File::create_new(&lock)?.write_all(b"short lived")?;
+    // Calc saves repeatedly. The existing lock stays visible even after
+    // the normal upload delay, and closing cancels the whole batch.
+    for i in 0..10 {
+        fs::remove_file(&lock)?;
+        File::create_new(&lock)?.write_all(&[i])?;
+        assert_eq!(fs::read(&lock)?, [i]);
+    }
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(fs::read(&remote)?, b"replacement");
     fs::remove_file(&lock)?;
     let start = Instant::now();
     while remote.try_exists()? {
@@ -1760,6 +1797,21 @@ fn write_back_recovers_the_last_fsync_after_a_crash() -> Result<()> {
 
 #[test]
 #[ignore = "requires /dev/fuse and fusermount3"]
+fn shutdown_reports_conflict_during_drain() -> Result<()> {
+    let tmp = write_back_fixture()?;
+    let root = tmp.path();
+    {
+        let _session = start_cached(root)?;
+        fs::write(root.join("mnt/notes"), b"local")?;
+        fs::write(root.join("remote/notes"), b"remote change")?;
+    }
+    let log = fs::read_to_string(root.join("events.log"))?;
+    assert!(log.contains("OneDrive stopped: 1 unsynced file(s) remain (1 in conflict)"));
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires /dev/fuse and fusermount3"]
 fn write_back_preserves_remote_and_local_versions_on_conflict() -> Result<()> {
     let tmp = write_back_fixture()?;
     let root = tmp.path();
@@ -1784,6 +1836,7 @@ fn write_back_preserves_remote_and_local_versions_on_conflict() -> Result<()> {
     assert!(status(root)?.contains("conflict"));
     assert_eq!(fs::read(&remote)?, b"remote change");
     let log = fs::read_to_string(root.join("events.log"))?;
+    assert!(log.contains("1 in conflict, 0 other"));
     assert!(log.contains("OneDrive stopped: 1 unsynced file(s) remain"));
     Ok(())
 }

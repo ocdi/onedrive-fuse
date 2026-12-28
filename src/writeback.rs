@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 const DELAY: Duration = Duration::from_secs(2);
 const WORKERS: usize = 3;
 mod saves;
+pub(crate) use saves::OfficeLock;
 
 #[derive(Default)]
 struct State {
@@ -28,6 +29,9 @@ struct State {
     locks: HashMap<String, Duration>,
     waiting: HashMap<String, Vec<String>>,
     running: HashSet<String>,
+    // Keep the worker reservation while notifying the kernel, but release
+    // callers that only need the published result.
+    notifying: HashSet<String>,
     // A cancelled creation can still have a timer or a reserved worker.
     // Ignore that job until the reused path schedules its own work.
     cancelled: HashSet<String>,
@@ -142,6 +146,7 @@ impl State {
     }
 
     fn finish(&mut self, path: &str) {
+        self.notifying.remove(path);
         self.running.remove(path);
         if !self.deadlines.contains_key(path) {
             self.cancelled.remove(path);
@@ -181,10 +186,18 @@ impl Queue {
 }
 
 impl Reservation<'_> {
+    pub fn delete_restored(&self) {
+        self.queue.state.lock().notifying.insert(self.path.clone());
+        self.queue.finished.notify_all();
+    }
+
     pub fn newer_save_waiting(&self) -> bool {
         let state = self.queue.state.lock();
         state.cancelled.contains(&self.path)
-            || (state.locks.contains_key(&self.path) && state.deadlines.contains_key(&self.path))
+            // A queued delete can become a replacement after the worker's
+            // first check but before it acquires the inode.
+            || ((crate::fs::office_lock(&self.path) || state.locks.contains_key(&self.path))
+                && state.deadlines.contains_key(&self.path))
             || state.saves.pending.contains_key(&self.path)
                 && state
                     .deadlines
@@ -211,6 +224,7 @@ impl Reservation<'_> {
 
     pub fn uploaded(&self) {
         let mut state = self.queue.state.lock();
+        state.saves.uploaded(&self.path);
         state.locks.remove(&self.path);
         // Publication still owns the inode, so a save scheduled between
         // reservation and inode acquisition was included in this upload.
@@ -466,10 +480,10 @@ impl WriteBack {
         }
     }
 
-    pub fn wait_for_move(&self, path: &str) {
+    pub fn wait_for_publication(&self, path: &str) {
         let until = Instant::now() + Duration::from_secs(30);
         let mut state = self.queue.state.lock();
-        while state.running.contains(path) {
+        while state.running.contains(path) && !state.notifying.contains(path) {
             if self
                 .queue
                 .finished
@@ -607,6 +621,30 @@ mod tests {
     }
 
     #[test]
+    fn restored_delete_releases_create_before_kernel_invalidation() {
+        let uploads = WriteBack::default();
+        let path = "/.~lock.sheet.xlsx#";
+        uploads
+            .queue
+            .state
+            .lock()
+            .schedule(path.into(), Instant::now());
+        let job = uploads.queue.next(&|| unreachable!()).unwrap();
+        job.delete_restored();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                uploads.wait_for_publication(path);
+                tx.send(()).unwrap();
+            });
+            let published = rx.recv_timeout(Duration::from_secs(2));
+            drop(job);
+            published.unwrap();
+        });
+        assert!(uploads.queue.state.lock().notifying.is_empty());
+    }
+
+    #[test]
     fn old_upload_reservation_yields_to_recreated_lock_timer() {
         let queue = Queue::default();
         let path = "/.~lock.sheet.xlsx#";
@@ -616,6 +654,7 @@ mod tests {
         let later = Instant::now() + DELAY;
         queue.state.lock().schedule(path.into(), later);
         assert!(upload.superseded());
+        assert!(upload.newer_save_waiting());
         drop(upload);
         let mut state = queue.state.lock();
         assert_eq!(state.deadlines[path], later);

@@ -500,6 +500,10 @@ impl Refresh {
                     let still_speculative =
                         state.active.is_some_and(|(_, _, p)| p < Priority::Delta);
                     state.active = None;
+                    if jobs.stop.load(Ordering::Acquire) {
+                        progress!("Background directory refresh stopped.");
+                        break;
+                    }
                     // Give the first foreground lookup time to request an
                     // expired root refresh before starting cold siblings.
                     if (job.warm && job.node.path == root)
@@ -542,15 +546,21 @@ impl Refresh {
             worker: Some(worker),
         })
     }
+
+    pub(super) fn stop(&self) {
+        let state = self.queue.state.lock();
+        if !self.queue.stop.swap(true, Ordering::AcqRel) && state.active.is_some() {
+            progress!(
+                "Stopping an active background directory refresh. Waiting for the current request to finish."
+            );
+        }
+        self.queue.ready.notify_one();
+    }
 }
 
 impl Drop for Refresh {
     fn drop(&mut self) {
-        {
-            let _guard = self.queue.state.lock();
-            self.queue.stop.store(true, Ordering::Release);
-            self.queue.ready.notify_one();
-        }
+        self.stop();
         if self.worker.take().unwrap().join().is_err() {
             event!("directory refresh worker stopped unexpectedly");
         }
@@ -561,6 +571,96 @@ impl Drop for Refresh {
 mod tests {
     use super::*;
     use crate::{cache::Cache, drive::Local, fs::Index};
+
+    #[test]
+    fn disconnect_stops_background_refresh_before_the_next_page() -> Result<()> {
+        use crate::drive::{Drive, Item, Replacement, Version};
+        use fuser::Filesystem;
+        use std::{fs::File, path::Path};
+
+        struct Paged {
+            local: Local,
+            started: mpsc::Sender<()>,
+            resume: Mutex<mpsc::Receiver<()>>,
+            cancelled: mpsc::Sender<bool>,
+        }
+        impl Drive for Paged {
+            fn identity(&self) -> String {
+                self.local.identity()
+            }
+            fn list(&self, path: &str) -> Result<Listing> {
+                self.local.list(path)
+            }
+            fn prefetch_listing(
+                &self,
+                _: &str,
+                folder: Option<&str>,
+                allow: &dyn Fn() -> bool,
+            ) -> Result<(Listing, Shortcuts)> {
+                assert!(folder.is_none() && allow());
+                self.started.send(())?;
+                self.resume.lock().recv_timeout(Duration::from_secs(5))?;
+                self.cancelled.send(!allow())?;
+                anyhow::bail!("interrupted listing")
+            }
+            fn download(&self, _: &str, _: &Version, _: &mut File) -> Result<()> {
+                unreachable!()
+            }
+            fn read_range(&self, _: &str, _: &Item, _: u64, _: &mut [u8]) -> Result<()> {
+                unreachable!()
+            }
+            fn upload(&self, _: &str, _: Option<&Version>, _: &Path) -> Result<Item> {
+                unreachable!()
+            }
+            fn mkdir(&self, _: &str) -> Result<()> {
+                unreachable!()
+            }
+            fn rename(
+                &self,
+                _: &str,
+                _: &str,
+                _: &Version,
+                _: Option<Replacement<'_>>,
+            ) -> Result<Item> {
+                unreachable!()
+            }
+            fn remove_file(&self, _: &str, _: &Version) -> Result<()> {
+                unreachable!()
+            }
+        }
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().join("remote");
+        std::fs::create_dir(&root)?;
+        std::fs::write(root.join("existing"), b"saved")?;
+        let (started, first) = mpsc::channel();
+        let (resume, next) = mpsc::channel();
+        let (cancelled, result) = mpsc::channel();
+        let drive = Paged {
+            local: Local(root),
+            started,
+            resume: Mutex::new(next),
+            cancelled,
+        };
+        let mut mount = Mount::new(
+            Box::new(drive),
+            Cache::open(&tmp.path().join("cache"), 0)?,
+            false,
+            Duration::from_secs(60),
+        )?;
+        let root = mount.index.lock().nodes[0].clone();
+        mount.with_listing(&root, true, |_| ())?;
+        let cache = mount.cache.clone();
+        let before = cache.snapshot("/")?.unwrap();
+        mount.refresh = Some(Refresh::start(&mount)?);
+        mount.refresh.as_ref().unwrap().queue.schedule(&root);
+        first.recv_timeout(Duration::from_secs(5))?;
+        mount.destroy();
+        resume.send(())?;
+        assert!(result.recv_timeout(Duration::from_secs(5))?);
+        drop(mount);
+        assert_eq!(cache.snapshot("/")?, Some(before));
+        Ok(())
+    }
 
     #[test]
     fn warmup_stops_after_two_levels_and_browsing_adds_one() -> Result<()> {
