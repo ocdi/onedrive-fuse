@@ -171,6 +171,78 @@ fn saved_profile_mount_and_read_only_override() -> Result<()> {
 }
 
 #[test]
+#[ignore = "requires /dev/fuse and fusermount3"]
+fn search_exclusions_are_scoped_to_the_mount() -> Result<()> {
+    let tmp = write_back_fixture()?;
+    let root = tmp.path();
+    let m = root.join("mnt");
+    let remote = root.join("remote");
+    fs::create_dir(remote.join("nested"))?;
+    let marker = m.join(".trackerignore");
+    let config = root.join("config/onedrive-fuse/config.toml");
+    fs::create_dir_all(config.parent().unwrap())?;
+    fs::write(&config, "local = '~/remote'\nprevent_indexing = true\n")?;
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o600))?;
+    // Keep KDE configuration entirely inside the fixture.
+    let tool = root.join("balooctl6");
+    fs::write(
+        &tool,
+        r#"#!/bin/sh
+set -eu
+test "$1" = config && test "$3" = excludeFolders && test "$4" = "$HOME/mnt" || exit 2
+case "$2" in
+  add) set -C; echo added > "$HOME/exclusion";;
+  remove) rm "$HOME/exclusion";;
+  *) exit 2;;
+esac
+"#,
+    )?;
+    fs::set_permissions(&tool, fs::Permissions::from_mode(0o700))?;
+    let exclusion = root.join("exclusion");
+    let mount = |flags: &[&str]| {
+        let mut cmd = client(root);
+        cmd.env("PATH", format!("{}:/usr/bin:/bin", root.display()))
+            .arg("mount")
+            .arg(&m)
+            .args(["--ttl", "0"])
+            .args(flags);
+        start_command(cmd, m.clone())
+    };
+    {
+        let _session = mount(&["--allow-indexing"])?;
+        assert!(!marker.try_exists()? && !exclusion.try_exists()?);
+    }
+    {
+        let _session = mount(&["--write", "--write-back"])?;
+        assert!(exclusion.is_file());
+        assert!(!fs::read_dir(&m)?.any(|e| e.unwrap().path() == marker));
+        assert_eq!(fs::read(&marker)?, b"");
+        assert!(!m.join("nested/.trackerignore").try_exists()?);
+        assert!(fs::write(&marker, "blocked").is_err());
+        assert!(fs::remove_file(&marker).is_err());
+        assert!(fs::rename(&marker, m.join("copy")).is_err());
+        assert!(fs::rename(m.join("notes"), &marker).is_err());
+        assert_eq!(fs::read(m.join("notes"))?, b"before");
+    }
+    assert!(!exclusion.try_exists()?);
+    assert!(!remote.join(".trackerignore").try_exists()?);
+    fs::write(&exclusion, "existing")?;
+    fs::write(remote.join(".trackerignore"), "real")?;
+    {
+        let _session = mount(&["--read-only"])?;
+        assert_eq!(fs::read(&marker)?, b"real");
+        assert_eq!(
+            fs::read_dir(&m)?
+                .filter(|e| e.as_ref().unwrap().path() == marker)
+                .count(),
+            1
+        );
+    }
+    assert_eq!(fs::read(&exclusion)?, b"existing");
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires /dev/fuse, fusermount3 and gio"]
 fn no_trash_is_opt_in_and_never_uploads_a_marker() -> Result<()> {
     let tmp = write_back_fixture()?;

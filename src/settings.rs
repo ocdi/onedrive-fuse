@@ -32,6 +32,8 @@ pub struct Settings {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub no_trash: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub prevent_indexing: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub shared_folders: bool,
     pub local_only: Vec<String>,
     pub ignore_file: Option<PathBuf>,
@@ -57,6 +59,7 @@ impl Default for Settings {
             delta_interval: 30,
             polling_only: false,
             no_trash: false,
+            prevent_indexing: false,
             shared_folders: false,
             local_only: Vec::new(),
             ignore_file: None,
@@ -199,6 +202,9 @@ impl Settings {
             path.display()
         );
         let existing = path.try_exists()?;
+        if !existing {
+            self.prevent_indexing = true;
+        }
         if existing {
             ensure!(
                 confirm("Update this profile (rewrites the TOML file)", false)?,

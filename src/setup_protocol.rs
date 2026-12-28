@@ -38,6 +38,7 @@ pub struct Options {
     pub fixed_cache: bool,
     // Missing from older helpers: preserve the profile's existing choice.
     pub no_trash: Option<bool>,
+    pub prevent_indexing: Option<bool>,
     pub pin: bool,
     pub login: bool,
     pub mount: bool,

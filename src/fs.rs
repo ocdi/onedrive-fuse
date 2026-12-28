@@ -125,6 +125,8 @@ fn recreated_office_lock_respects_retry_after() -> Result<()> {
 const WRITER: FileHandle = FileHandle(1);
 // Outside the index so a later real file or directory gets its own inode.
 const TRASH_MARKER: INodeNo = INodeNo(u64::MAX - 1);
+const TRACKER_MARKER: INodeNo = INodeNo(u64::MAX - 2);
+const TRACKER_NAME: &str = ".trackerignore";
 struct DirectoryPage {
     entries: Vec<(String, INodeNo, FileType)>,
     owner_revision: Option<u64>,
@@ -302,6 +304,7 @@ pub struct Mount {
     namespace: Arc<RwLock<()>>,
     index: Arc<Mutex<Index>>,
     trash_probe: Option<String>,
+    tracker_ignore: bool,
     shared: Option<Arc<shared::Shared>>,
     shared_refresh: Option<shared::browse::Refresh>,
     pub(crate) shared_reads: Option<shared::reads::Pool>,
@@ -369,6 +372,7 @@ impl Mount {
             namespace: Arc::new(RwLock::new(())),
             index: Arc::new(Mutex::new(index)),
             trash_probe: None,
+            tracker_ignore: false,
             shared: None,
             shared_refresh: None,
             shared_reads: None,
@@ -380,6 +384,11 @@ impl Mount {
 
     pub fn with_rules(mut self, rules: Rules) -> Self {
         self.local.rules = rules;
+        self
+    }
+
+    pub fn with_tracker_ignore(mut self, enabled: bool) -> Self {
+        self.tracker_ignore = enabled;
         self
     }
 
@@ -694,6 +703,9 @@ impl Mount {
 
     fn ordinary_write(&self, n: &Node, tree: bool) -> Result<()> {
         self.writable()?;
+        if self.tracker_name(n) && self.visible_attr(n, false)?.is_none() {
+            bail!(error(libc::EPERM));
+        }
         if self.cache.deleting(&n.path)? {
             bail!(error(libc::EBUSY));
         }
@@ -889,13 +901,17 @@ impl Mount {
             .ok_or_else(|| error(libc::ENOENT))
     }
 
-    // GIO probes .Trash-$uid with lstat. A missing name on a writable
-    // mount means "can create Trash"; a non-directory means "cannot trash".
-    // Only synthesize a stat result after an ordinary lookup proves absence.
-    // Keep it out of readdir, cache snapshots, journals and backend operations.
-    fn trash_attr(&self) -> FileAttr {
+    fn tracker_name(&self, n: &Node) -> bool {
+        self.tracker_ignore && split(&n.path) == (self.cache.root(), TRACKER_NAME)
+    }
+
+    // GIO probes .Trash-$uid with lstat; a non-directory disables Trash.
+    // LocalSearch checks .trackerignore by name before descending. Keep both
+    // markers out of directory copies, cache snapshots and pin traversal.
+    // An ordinary lookup must establish absence before returning either one.
+    fn marker_attr(&self, ino: INodeNo) -> FileAttr {
         let mut attr = self.item_attr(
-            TRASH_MARKER,
+            ino,
             Item {
                 shared: false,
                 size: 0,
@@ -904,7 +920,7 @@ impl Mount {
                 version: None,
             },
         );
-        attr.perm = 0;
+        attr.perm = if ino == TRACKER_MARKER { 0o444 } else { 0 };
         attr
     }
 
@@ -944,6 +960,12 @@ impl Mount {
             return shared.open(self, ino, flags);
         }
         let write = flags.0 & (libc::O_ACCMODE | libc::O_TRUNC) != libc::O_RDONLY;
+        if ino == TRACKER_MARKER && self.tracker_ignore {
+            if write {
+                bail!(error(libc::EROFS));
+            }
+            return Ok(FileHandle(0));
+        }
         let deadline = Instant::now() + Duration::from_millis(50);
         loop {
             let names = self.namespace.read();
@@ -2101,7 +2123,10 @@ impl Filesystem for Mount {
                 return Ok(attr);
             }
             if self.trash_probe(&n) {
-                return Ok(self.trash_attr());
+                return Ok(self.marker_attr(TRASH_MARKER));
+            }
+            if self.tracker_name(&n) {
+                return Ok(self.marker_attr(TRACKER_MARKER));
             }
             if let Some(shared) = &self.shared
                 && let Some(&(ino, _)) = shared
@@ -2114,7 +2139,10 @@ impl Filesystem for Mount {
             Err(error(libc::ENOENT))
         })();
         match result {
-            Ok(attr) if attr.ino == TRASH_MARKER || shared::virtual_ino(attr.ino) => {
+            Ok(attr)
+                if matches!(attr.ino, TRASH_MARKER | TRACKER_MARKER)
+                    || shared::virtual_ino(attr.ino) =>
+            {
                 reply.entry(&Duration::ZERO, &attr, Generation(0))
             }
             Ok(attr) => reply.entry(&TTL, &attr, Generation(0)),
@@ -2124,8 +2152,10 @@ impl Filesystem for Mount {
 
     fn getattr(&self, _: &Request, ino: INodeNo, _: Option<FileHandle>, reply: ReplyAttr) {
         self.request_activity();
-        if ino == TRASH_MARKER && self.trash_probe.is_some() {
-            return reply.attr(&Duration::ZERO, &self.trash_attr());
+        if (ino == TRASH_MARKER && self.trash_probe.is_some())
+            || (ino == TRACKER_MARKER && self.tracker_ignore)
+        {
+            return reply.attr(&Duration::ZERO, &self.marker_attr(ino));
         }
         if let Some(shared) = &self.shared
             && shared::virtual_ino(ino)
@@ -2330,7 +2360,7 @@ impl Filesystem for Mount {
         }
         let _guard = self.namespace.read();
         let result = self.child(parent, name).and_then(|n| {
-            if self.trash_probe(&n) {
+            if self.trash_probe(&n) || self.tracker_name(&n) {
                 bail!(error(libc::EEXIST));
             }
             let fh = self.begin(&n, flags, true)?;
@@ -2495,6 +2525,9 @@ impl Filesystem for Mount {
         reply: ReplyData,
     ) {
         self.request_activity();
+        if ino == TRACKER_MARKER && self.tracker_ignore {
+            return reply.data(&[]);
+        }
         if let Some(reads) = &self.shared_reads
             && shared::virtual_ino(ino)
         {
@@ -2577,6 +2610,9 @@ impl Filesystem for Mount {
 
     fn fsync(&self, _: &Request, ino: INodeNo, fh: FileHandle, _: bool, reply: ReplyEmpty) {
         self.request_activity();
+        if ino == TRACKER_MARKER && self.tracker_ignore {
+            return reply.ok();
+        }
         if let Some(shared) = &self.shared
             && shared::virtual_ino(ino)
         {
@@ -2600,6 +2636,9 @@ impl Filesystem for Mount {
         reply: ReplyEmpty,
     ) {
         self.request_activity();
+        if ino == TRACKER_MARKER && self.tracker_ignore {
+            return reply.ok();
+        }
         if let Some(shared) = &self.shared
             && shared::virtual_ino(ino)
         {

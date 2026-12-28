@@ -61,6 +61,7 @@ pub struct Form {
     cache: CacheControls,
     pin: CheckButton,
     no_trash: CheckButton,
+    prevent_indexing: CheckButton,
     pub login: CheckButton,
     mount: CheckButton,
     pub review: Label,
@@ -288,6 +289,12 @@ impl Form {
         let pin = CheckButton::with_label("Download the selected folder for offline use");
         preferences.append(&pin);
         preferences.append(&note("Pinned files can exceed a fixed limit. Existing pins and unsynced edits are protected."));
+        let prevent_indexing = CheckButton::with_label("Prevent background search indexing");
+        prevent_indexing.set_active(create);
+        preferences.append(&prevent_indexing);
+        preferences.append(&note(
+            "Ask GNOME LocalSearch and KDE Baloo to skip this mount so searches don’t download files in the background.",
+        ));
         let no_trash = CheckButton::with_label("Skip Trash in GNOME Files");
         no_trash.set_active(defaults.no_trash);
         preferences.append(&no_trash);
@@ -309,6 +316,7 @@ impl Form {
             let reset_pin = pin.clone();
             let reset_mount = mount.clone();
             let reset_trash = no_trash.clone();
+            let reset_indexing = prevent_indexing.clone();
             let reset_remote = remote.clone();
             customize.connect_toggled(move |choice| {
                 if !choice.is_active() {
@@ -316,6 +324,7 @@ impl Form {
                     reset_pin.set_active(false);
                     reset_mount.set_active(true);
                     reset_trash.set_active(defaults.no_trash);
+                    reset_indexing.set_active(true);
                     reset_cache.load(defaults.cache_mib, defaults.cache_free_percent);
                 }
             });
@@ -368,6 +377,7 @@ impl Form {
             cache,
             pin,
             no_trash,
+            prevent_indexing,
             login,
             mount,
             review,
@@ -488,6 +498,8 @@ impl Form {
         self.shared_folders
             .set_active(a.shared_folders == Some(true));
         self.no_trash.set_active(o.no_trash.unwrap_or(false));
+        self.prevent_indexing
+            .set_active(o.prevent_indexing.unwrap_or(false));
         self.remember.set_sensitive(!managed);
         self.remote.set_text(&o.folder);
         self.mountpoint
@@ -556,6 +568,7 @@ impl Form {
             cache_free_percent,
             fixed_cache: cache_free_percent.is_none(),
             no_trash: Some(self.no_trash.is_active()),
+            prevent_indexing: Some(self.prevent_indexing.is_active()),
             pin: self.pin.is_active(),
             login: self.login.is_active(),
             mount: self.mount.is_active(),
@@ -575,7 +588,7 @@ impl Form {
         let o = self.options()?;
         let yes = |v| if v { "Yes" } else { "No" };
         let text = format!(
-            "Profile: {}\n\nRemote: {}\nLocal: {}\n\nAccess: {}\nCache: {}\nDownload for offline use: {}\n\nRemember sign-in: {}\nMount now: {}\nStart at login: {}",
+            "Profile: {}\n\nRemote: {}\nLocal: {}\n\nAccess: {}\nCache: {}\nDownload for offline use: {}\nPrevent background search indexing: {}\n\nRemember sign-in: {}\nMount now: {}\nStart at login: {}",
             self.name.text(),
             o.folder,
             o.mountpoint.display(),
@@ -585,6 +598,7 @@ impl Form {
                 |p| format!("keep {p}% free")
             ),
             yes(o.pin),
+            yes(self.prevent_indexing.is_active()),
             yes(self.remember.is_active()),
             yes(o.mount),
             yes(o.login)
@@ -759,11 +773,14 @@ mod tests {
         form.mount.set_active(false);
         form.pin.set_active(true);
         form.no_trash.set_active(false);
+        form.prevent_indexing.set_active(false);
+        assert_eq!(form.options().unwrap().prevent_indexing, Some(false));
         form.customize.set_active(false);
         let reset = form.options().unwrap();
         assert_eq!(reset.folder, "/");
         assert!(reset.mount && !reset.pin);
         assert_eq!(reset.no_trash, Some(true));
+        assert_eq!(reset.prevent_indexing, Some(true));
         assert_eq!(form.cache.values(), (384, None));
         assert!(form.account(false).unwrap().mode == Mode::ReadOnly);
         assert_eq!(form.account(false).unwrap().shared_folders, Some(false));

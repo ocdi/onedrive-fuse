@@ -39,6 +39,7 @@ mountpoint = "~/OneDriveMount"
 remember = true
 mode = "read-only"
 cache_free_percent = 10
+prevent_indexing = true
 ttl = 15
 delta_interval = 30
 verbose = false
@@ -58,6 +59,10 @@ again; it rewrites the file after confirmation.
 - `no_trash = true` asks [GNOME Files to skip Trash](filesystem.md#skip-gnome-trash)
   on writable mounts. The default is `false`. An existing Trash directory
   takes precedence. Upgrade older service executables before adding this key.
+- `prevent_indexing = true` asks GNOME LocalSearch and KDE Baloo to
+  [skip this mount during background searches](#background-search-indexing).
+  New profiles created by setup enable this by default. Existing profiles
+  without the key keep their current behavior.
 - `shared_folders = true` enables experimental [shared folder shortcuts](sharing.md)
   on online mounts. OneDrive requests delegated `Files.Read.All` for reading
   or `Files.ReadWrite.All` for editing. Shared saves always wait for Microsoft.
@@ -80,6 +85,31 @@ For foreground commands, explicit flags take precedence over
 override saved settings. An explicit `--local` test mount ignores profile
 TOML. The systemd unit clears those three environment overrides and runs
 `mount --non-interactive` using the saved profile.
+
+## Background search indexing
+
+Search indexers can read documents to extract text even when you haven't
+opened them. This can cause **Partial read** entries in Activity. To reduce
+these reads, enable **Prevent background search indexing** in the profile's
+storage settings and remount. For one session, use `mount --prevent-indexing`
+or `mount --allow-indexing`. Upgrade older service executables before adding
+`prevent_indexing` to a profile.
+
+- **GNOME:** When LocalSearch checks for `.trackerignore` at the mount root,
+  it sees an empty read-only file. The virtual marker stays out of directory
+  listings and OneDrive. A real entry with that name takes precedence.
+  LocalSearch ignores markers on explicitly configured search roots. Check
+  `localsearch index` and remove any explicit inclusion of the mount or
+  its subfolders in GNOME Search Locations if necessary.
+- **KDE:** When available, `balooctl6` or `balooctl` adds the mount path to
+  Baloo's excluded folders. Existing exclusions and explicit inclusions stay
+  in place. Normal shutdown removes the exclusion added by the mount. After
+  a crash or forced termination, check **System Settings → File Search**
+  for a leftover exclusion. You can also exclude the folder there manually.
+
+Allowing indexing leaves your own exclusions intact. These settings don't
+clear existing search results, block file previews or prevent reads by
+other applications.
 
 ## Remembered sign-in
 

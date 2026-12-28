@@ -27,7 +27,7 @@ const FIRST: u64 = (1 << 62) - (1 << 30);
 pub(super) const CATALOG: INodeNo = INodeNo(FIRST);
 
 pub(super) fn virtual_ino(ino: INodeNo) -> bool {
-    (FIRST..super::TRASH_MARKER.0).contains(&ino.0)
+    (FIRST..super::TRACKER_MARKER.0).contains(&ino.0)
 }
 
 fn join(dir: &str, name: &str) -> String {

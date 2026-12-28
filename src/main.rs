@@ -1,3 +1,4 @@
+mod baloo;
 mod desktop_setup;
 mod mountpoint;
 mod service;
@@ -107,6 +108,12 @@ enum Command {
         /// Allow desktop Trash even if the profile sets no_trash.
         #[arg(long, conflicts_with = "no_trash")]
         trash: bool,
+        /// Ask GNOME LocalSearch and KDE Baloo to skip this mount.
+        #[arg(long)]
+        prevent_indexing: bool,
+        /// Skip the profile's search exclusions for this mount.
+        #[arg(long, conflicts_with = "prevent_indexing")]
+        allow_indexing: bool,
         /// Enable shared shortcuts. Writable mounts request Files.ReadWrite.All and save shared edits synchronously.
         #[arg(long, conflicts_with_all = ["offline", "local"])]
         shared_folders: bool,
@@ -692,6 +699,8 @@ fn main() -> Result<()> {
             delta_interval,
             polling_only,
             no_trash,
+            prevent_indexing,
+            allow_indexing,
             trash,
             shared_folders,
             offline,
@@ -765,13 +774,28 @@ fn main() -> Result<()> {
             } else {
                 fs
             };
-            serve(fs, &mount, &state, write, || {})?;
+            serve(
+                fs,
+                &mount,
+                &state,
+                write,
+                prevent_indexing || (settings.prevent_indexing && !allow_indexing),
+                || {},
+            )?;
         }
     }
     Ok(())
 }
 
-fn serve(fs: Mount, mount: &Path, state: &Path, write: bool, ready: impl FnOnce()) -> Result<()> {
+fn serve(
+    fs: Mount,
+    mount: &Path,
+    state: &Path,
+    write: bool,
+    prevent_indexing: bool,
+    ready: impl FnOnce(),
+) -> Result<()> {
+    let fs = fs.with_tracker_ignore(prevent_indexing);
     let mut config = Config::default();
     config.n_threads = Some(8);
     config.mount_options = vec![
@@ -786,6 +810,7 @@ fn serve(fs: Mount, mount: &Path, state: &Path, write: bool, ready: impl FnOnce(
             MountOption::RO
         },
     ];
+    let _exclusion = prevent_indexing.then(|| baloo::exclude(mount));
     // Authentication can take minutes. Check again before covering the directory.
     mountpoint::check_empty(mount)?;
     eprintln!(

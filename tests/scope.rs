@@ -458,7 +458,7 @@ fn sibling_mounts_keep_same_named_files_and_pins_separate() -> Result<()> {
 
 #[test]
 #[ignore = "requires /dev/fuse and fusermount3"]
-fn no_trash_follows_the_mounted_folder_online_and_offline() -> Result<()> {
+fn desktop_markers_follow_the_mounted_folder_online_and_offline() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let m = tmp.path().join("mnt");
     fs::create_dir(&m)?;
@@ -468,9 +468,13 @@ fn no_trash_follows_the_mounted_folder_online_and_offline() -> Result<()> {
     let state = tmp.path().join("state");
     let marker = format!(".Trash-{}", rustix::process::geteuid().as_raw());
     let check = |mount: Mount| -> Result<()> {
-        let mount = mount.with_no_trash(true).with_write_back()?;
+        let mount = mount
+            .with_no_trash(true)
+            .with_tracker_ignore(true)
+            .with_write_back()?;
         let session = fuser::Session::new(mount, &m, &fuser::Config::default())?.spawn()?;
         assert!(m.join(&marker).is_file());
+        assert!(m.join(".trackerignore").is_file());
         assert_eq!(fs::read_dir(&m)?.count(), 0);
         session.umount_and_join()?;
         Ok(())
@@ -485,6 +489,7 @@ fn no_trash_follows_the_mounted_folder_online_and_offline() -> Result<()> {
     let cache = Cache::open(&state, LIMIT)?;
     check(Mount::new(cache.offline()?, cache, true, Duration::MAX)?)?;
     assert!(!folder.join(marker).try_exists()?);
+    assert!(!folder.join(".trackerignore").try_exists()?);
     Ok(())
 }
 
