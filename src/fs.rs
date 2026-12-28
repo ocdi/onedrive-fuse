@@ -748,6 +748,33 @@ impl Mount {
         Ok(())
     }
 
+    // A parent refresh can commit a replacement between a successful
+    // handoff and publication. Only retry an ordinary, still-listed member.
+    fn replacement_folder_id(&self, path: &str) -> Result<String> {
+        let (parent, name) = split(path);
+        let snapshot = self
+            .cache
+            .browse_snapshot(parent)?
+            .ok_or_else(|| error(libc::ESTALE))?;
+        let relative = self.cache.relative(path)?;
+        if snapshot.age.is_none()
+            || snapshot
+                .links
+                .as_ref()
+                .is_some_and(|links| links.contains_key(name))
+            || self.shared.as_ref().is_some_and(|s| s.protected(relative))
+        {
+            bail!(error(libc::ESTALE));
+        }
+        snapshot
+            .items
+            .get(name)
+            .filter(|item| item.folder)
+            .and_then(|item| item.version.as_ref())
+            .map(|v| v.id.clone())
+            .ok_or_else(|| error(libc::ESTALE))
+    }
+
     fn with_listing<T>(
         &self,
         dir: &Arc<Node>,
@@ -845,6 +872,14 @@ impl Mount {
                     r.queue.supersede(dir);
                     guard
                 });
+                let by_path = || -> Result<_> {
+                    if self.shared.is_some() {
+                        let (items, links) = self.drive.list_with_shortcuts(relative)?;
+                        Ok((items, Some(links)))
+                    } else {
+                        Ok((self.drive.list(relative)?, None))
+                    }
+                };
                 let fetch = || -> Result<_> {
                     if browse
                         && let Some(refresh) = &self.refresh
@@ -861,14 +896,10 @@ impl Mount {
                         .as_ref()
                         .filter(|_| browse)
                         .map(|r| r.queue.foreground());
-                    if self.shared.is_some() {
-                        let (items, links) = self.drive.list_with_shortcuts(relative)?;
-                        Ok((items, Some(links), None))
-                    } else {
-                        Ok((self.drive.list(relative)?, None, None))
-                    }
+                    let (items, links) = by_path()?;
+                    Ok((items, links, None))
                 };
-                let (items, links, folder_id) = if recheck.is_some() {
+                let (mut items, mut links, folder_id) = if recheck.is_some() {
                     let previous = self.cache.snapshot(&dir.path)?;
                     let start = Instant::now();
                     let result = MutexGuard::unlocked(&mut cached, fetch);
@@ -887,12 +918,45 @@ impl Mount {
                     fetch()?
                 };
                 if !self.ttl.is_zero() {
-                    let detached = self.cache.store_verified_listing(
+                    let stored = self.cache.store_verified_listing(
                         &dir.path,
                         &items,
                         links.as_ref(),
                         folder_id.as_deref(),
-                    )?;
+                    );
+                    let detached = match stored {
+                        Err(err)
+                            if browse
+                                && folder_id.is_some()
+                                && generation == dir.invalidations.load(Ordering::Relaxed)
+                                && err
+                                    .downcast_ref::<io::Error>()
+                                    .and_then(io::Error::raw_os_error)
+                                    == Some(libc::ESTALE) =>
+                        {
+                            let id = self.replacement_folder_id(&dir.path)?;
+                            let _foreground = self.refresh.as_ref().map(|r| r.queue.foreground());
+                            (items, links) = by_path()?;
+                            self.drive.verify_folder_id(relative, &id).map_err(|e| {
+                                if e.is::<crate::drive::FolderChanged>() {
+                                    err
+                                } else {
+                                    e
+                                }
+                            })?;
+                            ensure!(
+                                generation == dir.invalidations.load(Ordering::Relaxed),
+                                error(libc::ESTALE)
+                            );
+                            self.cache.store_verified_listing(
+                                &dir.path,
+                                &items,
+                                links.as_ref(),
+                                Some(&id),
+                            )?
+                        }
+                        other => other?,
+                    };
                     Index::forget(&self.index, &self.cache, self.shared.as_deref(), &detached);
                 } else if self.write {
                     let detached = self.cache.observe_folders(&dir.path, &items);

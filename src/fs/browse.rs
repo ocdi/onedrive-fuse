@@ -36,6 +36,22 @@ struct Job {
     queued: Instant,
 }
 
+impl Job {
+    fn update(&mut self, node: &Arc<Node>, generation: u64, priority: Priority, queued: Instant) {
+        // A listing obtained before invalidation or promotion cannot
+        // satisfy the newer request. Plain duplicates keep their cutoff.
+        if generation != self.generation
+            || priority > self.priority
+            || !Arc::ptr_eq(node, &self.node)
+        {
+            self.queued = queued;
+        }
+        self.generation = generation;
+        self.node = node.clone();
+        self.priority = self.priority.max(priority);
+    }
+}
+
 #[derive(Default)]
 struct State {
     pending: VecDeque<Job>,
@@ -233,7 +249,12 @@ impl Queue {
                 .iter_mut()
                 .find(|job| Arc::ptr_eq(&job.node, &flight.node) && job.priority >= Priority::Delta)
             {
-                job.generation = flight.node.invalidations.load(Ordering::Relaxed);
+                job.update(
+                    &flight.node,
+                    flight.node.invalidations.load(Ordering::Relaxed),
+                    job.priority,
+                    Instant::now(),
+                );
                 job.warm |= warm;
             } else if !state.superseded
                 && let Some((_, _, priority)) = state.active
@@ -310,9 +331,7 @@ impl Queue {
         let warm = warm || state.active == Some((node.ino, generation, Priority::Warm));
         let queued = Instant::now();
         if let Some(job) = state.rerun.as_mut().filter(|j| j.node.ino == node.ino) {
-            job.generation = generation;
-            job.node = node.clone();
-            job.priority = job.priority.max(priority);
+            job.update(node, generation, priority, queued);
             job.warm |= warm;
             return;
         }
@@ -329,15 +348,11 @@ impl Queue {
         let job = if let Some(i) = pending.iter().position(|j| j.node.ino == node.ino) {
             let job = &mut pending[i];
             job.warm |= warm;
-            job.generation = generation;
-            job.node = node.clone();
-            if job.priority >= priority {
+            let promoted = priority > job.priority;
+            job.update(node, generation, priority, queued);
+            if !promoted {
                 return;
             }
-            // A speculative job may predate the snapshot that just expired.
-            // Only a listing obtained after this refresh request satisfies it.
-            job.queued = queued;
-            job.priority = priority;
             pending.remove(i).unwrap()
         } else {
             Job {
@@ -622,7 +637,7 @@ mod tests {
     }
 
     #[test]
-    fn replaced_folder_rejects_late_publication_and_foreground_adoption() -> Result<()> {
+    fn replaced_folder_rejects_late_page_and_retries_current_path() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let remote = tmp.path().join("remote");
         std::fs::create_dir_all(remote.join("child"))?;
@@ -644,16 +659,14 @@ mod tests {
         // Index::forget. The child's in-memory generation is still current.
         std::fs::rename(remote.join("child"), remote.join("former"))?;
         std::fs::create_dir(remote.join("child"))?;
+        std::fs::write(remote.join("child/current"), b"new")?;
         let replacement = mount.drive.list("/")?;
         assert_ne!(id, replacement["child"].version.as_ref().unwrap().id);
-        mount.cache.store_directory("/", &replacement)?;
-        assert!(
-            mount
-                .cache
-                .store_verified_listing("/child", &old, None, Some(&id))
-                .is_err()
-        );
-        sender.send(Ok((old, Shortcuts::new(), Some(id)))).unwrap();
+        // Do not follow a path that the latest parent no longer contains.
+        mount.cache.store_directory("/", &Listing::new())?;
+        sender
+            .send(Ok((old.clone(), Shortcuts::new(), Some(id.clone()))))
+            .unwrap();
         let err = mount.with_listing(&child, true, |_| ()).unwrap_err();
         assert_eq!(
             err.downcast_ref::<std::io::Error>().unwrap().raw_os_error(),
@@ -661,6 +674,39 @@ mod tests {
         );
         assert!(mount.cache.snapshot("/child")?.is_none());
         assert!(child.listing.lock().is_none());
+
+        // A second replacement during recovery must not publish an
+        // unverified path result, even if the path is readable.
+        let mut stale = replacement.clone();
+        stale.get_mut("child").unwrap().version.as_mut().unwrap().id = "intermediate".into();
+        mount.cache.store_directory("/", &stale)?;
+        let sender = mount.refresh.as_ref().unwrap().queue.begin(&child, 0);
+        sender
+            .send(Ok((old.clone(), Shortcuts::new(), Some(id.clone()))))
+            .unwrap();
+        let err = mount.with_listing(&child, true, |_| ()).unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<std::io::Error>().unwrap().raw_os_error(),
+            Some(libc::ESTALE)
+        );
+        assert!(mount.cache.snapshot("/child")?.is_none());
+        assert!(child.listing.lock().is_none());
+
+        let sender = mount.refresh.as_ref().unwrap().queue.begin(&child, 0);
+        mount.cache.store_directory("/", &replacement)?;
+        assert!(
+            mount
+                .cache
+                .store_verified_listing("/child", &old, None, Some(&id))
+                .is_err()
+        );
+        assert!(mount.cache.snapshot("/child")?.is_none());
+        sender.send(Ok((old, Shortcuts::new(), Some(id)))).unwrap();
+        let items = mount.with_listing(&child, true, Clone::clone)?;
+        assert!(items.contains_key("current"));
+        assert!(!items.contains_key("old"));
+        assert_eq!(mount.cache.browse_snapshot("/child")?.unwrap().items, items);
+
         Ok(())
     }
 
@@ -1045,6 +1091,8 @@ mod tests {
             queue.member_changed(&parent);
             queue.state.lock().active = None;
             assert!(queue.refresh_requested(&parent));
+            let changed = Instant::now();
+            queue.state.lock().rerun.as_mut().unwrap().queued = changed - Duration::from_secs(1);
             queue.member_changed(&parent);
             assert_eq!(queue.state.lock().pending.len(), CAPACITY);
             for i in 0..CAPACITY {
@@ -1055,6 +1103,7 @@ mod tests {
             assert!(Arc::ptr_eq(&retry.node, &parent));
             assert!(retry.priority == priority);
             assert_eq!(retry.generation, 2);
+            assert!(retry.queued >= changed);
             assert!(queue.state.lock().rerun.is_none());
         }
     }
@@ -1115,12 +1164,15 @@ mod tests {
         queue.schedule(&first);
         queue.schedule(&second);
         queue.browsed(&second);
+        let changed = Instant::now();
+        queue.state.lock().pending[0].queued = changed - Duration::from_secs(1);
         second.invalidations.fetch_add(1, Ordering::Relaxed);
         queue.schedule(&second);
         let state = queue.state.lock();
         assert_eq!(state.pending.len(), 2);
         assert_eq!(state.pending[0].node.ino, second.ino);
         assert_eq!(state.pending[0].generation, 1);
+        assert!(state.pending[0].queued >= changed);
         assert_eq!(state.pending[1].node.ino, first.ino);
     }
 
