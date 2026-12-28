@@ -609,6 +609,30 @@ fn item(row: &Value) -> Result<Item> {
     })
 }
 
+// Only compare content within an upload whose initial eTag was verified.
+// A folder cTag describes its children, and a shortcut has a separate owner.
+#[derive(PartialEq, Eq)]
+struct UploadContent {
+    tag: String,
+    size: u64,
+}
+
+impl UploadContent {
+    fn from_row(row: &Value) -> Option<Self> {
+        if !row["file"].is_object()
+            || !row["folder"].is_null()
+            || !row["remoteItem"].is_null()
+            || !row["deleted"].is_null()
+        {
+            return None;
+        }
+        Some(Self {
+            tag: row["cTag"].as_str().filter(|tag| single_tag(tag))?.into(),
+            size: row["size"].as_u64()?,
+        })
+    }
+}
+
 fn matching_folder(row: &Value, name: &str) -> Result<Item> {
     // Don't send children to a shortcut, a renamed item or a case alias.
     if row["name"].as_str() != Some(name)
@@ -1211,6 +1235,7 @@ impl Graph {
         path: &str,
         version: Option<&Version>,
         parent_id: Option<&str>,
+        content: Option<&UploadContent>,
     ) -> Result<()> {
         if let Some(id) = parent_id {
             self.verify_upload_parent(split(path).0, id)?;
@@ -1220,8 +1245,11 @@ impl Graph {
         }
         if let Some(version) = version
             && let Err(e) = self
-                .verify_path_for("check_commit", path, version)
-                .and_then(|item| check(Some(&item), Some(version)))
+                .verify_path_for("check_commit", path, version, content)
+                .and_then(|item| {
+                    ensure!(!item.folder, error(libc::ESTALE));
+                    Ok(())
+                })
         {
             // Only absence at the expected path is a conflict. A missing
             // upload session or shortcut has its own recovery semantics.
@@ -1253,7 +1281,7 @@ impl Graph {
     }
 
     fn verify_path(&self, path: &str, version: &Version) -> Result<Item> {
-        self.verify_path_for("check_path", path, version)
+        self.verify_path_for("check_path", path, version, None)
     }
 
     fn verify_path_for(
@@ -1261,13 +1289,25 @@ impl Graph {
         operation: &'static str,
         path: &str,
         version: &Version,
+        content: Option<&UploadContent>,
     ) -> Result<Item> {
         let row = self.get(operation, &endpoint(&self.root, path, ""))?;
         if self.shared_writes {
             shared::check_member(&row, &self.drive_id, split(path).1)?;
         }
         let current = item(&row)?;
-        if current.version.as_ref() != Some(version) || !row["remoteItem"].is_null() {
+        let observed = current.version.as_ref().context("Missing item version")?;
+        if observed.id != version.id || !row["remoteItem"].is_null() || !row["deleted"].is_null() {
+            bail!(error(libc::ESTALE));
+        }
+        if let Some(before) = content
+            && let Some(after) = UploadContent::from_row(&row)
+        {
+            ensure!(before == &after, error(libc::ESTALE));
+            if observed.etag != version.etag {
+                event!("upload recheck: eTag changed with unchanged file content");
+            }
+        } else if observed.etag != version.etag {
             bail!(error(libc::ESTALE));
         }
         Ok(current)
@@ -2006,6 +2046,7 @@ impl Drive for Graph {
         } else {
             "check_upload"
         };
+        let mut content = None;
         let current = match self.get(operation, &endpoint(&self.root, path, "")) {
             Ok(row) => {
                 if self.shared_writes {
@@ -2014,6 +2055,7 @@ impl Drive for Graph {
                 if !row["remoteItem"].is_null() {
                     bail!(error(libc::EEXIST));
                 }
+                content = UploadContent::from_row(&row);
                 Some(item(&row)?)
             }
             Err(e)
@@ -2066,7 +2108,7 @@ impl Drive for Graph {
                 .body(Vec::new());
             let row = self
                 .send_checked("upload_empty", put, || {
-                    self.check_commit(path, version, parent_id)
+                    self.check_commit(path, version, parent_id, content.as_ref())
                         .map_err(before_upload_commit)
                 })?
                 .json()
@@ -2184,7 +2226,7 @@ impl Drive for Graph {
             // Graph accepts If-Match at session creation. Recheck before
             // sending a committing chunk after a multi-part transfer.
             if end == size && (offset > 0 || failures > 0 || parent_id.is_some()) {
-                self.check_commit(path, version, parent_id)
+                self.check_commit(path, version, parent_id, content.as_ref())
                     .map_err(before_upload_commit)?;
             }
             let result = self.transfer_checked(
@@ -2199,7 +2241,7 @@ impl Drive for Graph {
                 },
                 || {
                     if end == size {
-                        self.check_commit(path, version, parent_id)
+                        self.check_commit(path, version, parent_id, content.as_ref())
                             .context(CommitCheckFailed)?;
                     }
                     Ok(())

@@ -19,7 +19,10 @@ Both writable modes allow one writer per file. Opening an existing file
 for editing generally needs a [full download](cache.md#how-reads-use-the-cache).
 Nonempty uploads use a Graph session with sequential 3.125 MiB fragments.
 Empty files use a single PUT. The client checks the remote version before
-uploading and sends conditional headers.
+uploading and sends conditional headers. If the eTag changes between that
+check and a final upload check, the client can continue when the same file
+at the same path still has the same size and matching valid content tags
+(`cTag`). Missing content tags leave the original eTag check in force.
 
 ## Background uploads
 
