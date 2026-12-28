@@ -59,6 +59,19 @@ fn document(lock: &str) -> Option<String> {
     crate::drive::valid_name(name).then(|| format!("{dir}/{name}"))
 }
 
+// LibreOffice can close an empty placeholder, reopen it for writing and
+// finally rename it over the document. This is a timer hint, never an exclusion.
+fn office_temp(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or_default();
+    name.strip_prefix("lu")
+        .and_then(|s| s.strip_suffix(".tmp"))
+        .is_some_and(|s| {
+            s.len() >= 6
+                && s.as_bytes()[0].is_ascii_digit()
+                && s.bytes().all(|b| b.is_ascii_alphanumeric())
+        })
+}
+
 impl State {
     fn forget_office(&mut self, path: &str, now: Instant) {
         if self.saves.office.is_empty() {
@@ -152,17 +165,20 @@ impl State {
         let last = office.and_then(|o| o.last_save.replace(now)).max(previous);
         let repeated = last.is_some_and(|last| now.saturating_duration_since(last) < LIMIT);
         let old = self.saves.pending.get(path).copied();
-        let adaptive = repeated && old.is_none_or(|s| s.adaptive);
-        // Never postpone the first save to start batching. Subsequent saves
-        // share a fixed upper bound even under continuous fsync.
+        // A temporary file needs the quiet period even on its first close.
+        // Keep it out of writer_closed's early flush until the rename.
+        let temporary = office_temp(path);
+        let adaptive = !temporary && repeated && old.is_none_or(|s| s.adaptive);
+        let batch = temporary || adaptive;
+        // Subsequent saves share a fixed upper bound even under continuous fsync.
         let limit = old.map_or_else(
             || last.filter(|_| adaptive).unwrap_or(now) + LIMIT,
             |s| s.limit,
         );
-        let mut when = limit.min(now + if adaptive { QUIET } else { DELAY });
+        let mut when = limit.min(now + if batch { QUIET } else { DELAY });
         if old.is_some()
             && let Some(existing) = self.deadlines.get(path)
-            && (!adaptive || *existing <= now)
+            && (!batch || *existing <= now)
         {
             when = when.min(*existing);
         }
@@ -422,6 +438,31 @@ mod tests {
         drop(state);
         uploads.writer_closed(path);
         assert!(uploads.queue.state.lock().deadlines[path] <= Instant::now());
+    }
+
+    #[test]
+    fn office_temp_waits_across_close_and_reopen_but_can_be_flushed() {
+        let uploads = WriteBack::default();
+        let path = "/dir/lu12345678abc12.tmp";
+        let now = Instant::now();
+        for sec in (0..60).step_by(5) {
+            let at = now + Duration::from_secs(sec);
+            uploads.queue.state.lock().save_at(path, None, at);
+            uploads.writer_closed(path);
+            assert_eq!(uploads.deadline(path), (at + QUIET).min(now + LIMIT));
+        }
+        assert_eq!(uploads.sync_now()(), 1);
+        assert!(uploads.deadline(path) <= Instant::now());
+        let mut state = uploads.queue.state.lock();
+        for ordinary in [
+            "/dir/temp.tmp",
+            "/lunchbox.tmp",
+            "/lu123456.odt",
+            "/lu123456.tmp/doc",
+        ] {
+            state.save_at(ordinary, None, now);
+            assert_eq!(state.deadlines[ordinary], now + DELAY);
+        }
     }
 
     #[test]

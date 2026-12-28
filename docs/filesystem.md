@@ -64,6 +64,9 @@ for unsynced files and a working copy when editing an already queued file.
   starts, the journal switches to the final name and keeps the document's
   original ID and eTag. Only the final contents need uploading. Removing
   a new file before upload cancels it.
+  LibreOffice-style temporary names such as `lu12345678abc12.tmp` get
+  15 seconds of quiet after creation or a save, up to one minute, to allow
+  a slow save to finish the rename. Files left under those names still sync.
 - `rmdir` cancels an empty queued folder locally. It returns “Device or
   resource busy” while the request is in flight. Wait for the folder and
   its contents to sync before renaming it.
