@@ -37,14 +37,19 @@ pub(super) struct Saves {
 }
 
 impl Saves {
-    // Keep a due save eligible while its worker waits for the inode. A
-    // cancelled or retargeted creation explicitly discards this hint.
-    pub(super) fn reserved(&mut self, path: &str, when: Instant) {
+    // A reservation can be superseded while waiting for the namespace.
+    // Only publication starts a new replacement window for the same lock.
+    pub(super) fn uploaded(&mut self, path: &str) {
         if let Some(doc) = document(path)
             && let Some(office) = self.office.get_mut(&doc)
         {
             office.refresh_limit = None;
         }
+    }
+
+    // Keep a due save eligible while its worker waits for the inode. A
+    // cancelled or retargeted creation explicitly discards this hint.
+    pub(super) fn reserved(&mut self, path: &str, when: Instant) {
         if let Some(save) = self.pending.get_mut(path)
             && !office_temp(path)
         {
@@ -511,6 +516,39 @@ mod tests {
             state.save_at(ordinary, None, now);
             assert_eq!(state.deadlines[ordinary], now + DELAY);
         }
+    }
+
+    #[test]
+    fn superseded_lock_reservation_keeps_the_original_refresh_limit() {
+        let uploads = WriteBack::default();
+        let lock = "/.~lock.report.xlsx#";
+        let now = Instant::now();
+        let start = now - LIMIT;
+        let replace = |at| {
+            let mut state = uploads.queue.state.lock();
+            state.schedule(lock.into(), at + DELAY);
+            state.office_changed(lock, OfficeLock::Removed, at);
+            state.office_changed(lock, OfficeLock::Recreated, at);
+            state.save_at(lock, None, at);
+        };
+        uploads
+            .queue
+            .state
+            .lock()
+            .office_changed(lock, OfficeLock::Created, start);
+        replace(start);
+        replace(now - DELAY);
+        assert_eq!(uploads.deadline(lock), now);
+        let job = uploads.queue.next(&|| unreachable!()).unwrap();
+        replace(now);
+        assert!(job.superseded());
+        drop(job);
+        assert_eq!(uploads.deadline(lock), now);
+        let job = uploads.queue.next(&|| unreachable!()).unwrap();
+        job.uploaded();
+        drop(job);
+        replace(now);
+        assert_eq!(uploads.deadline(lock), now + QUIET);
     }
 
     #[test]

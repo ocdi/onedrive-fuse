@@ -221,6 +221,7 @@ impl Reservation<'_> {
 
     pub fn uploaded(&self) {
         let mut state = self.queue.state.lock();
+        state.saves.uploaded(&self.path);
         state.locks.remove(&self.path);
         // Publication still owns the inode, so a save scheduled between
         // reservation and inode acquisition was included in this upload.
