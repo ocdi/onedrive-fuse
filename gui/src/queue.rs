@@ -49,6 +49,7 @@ pub fn notify(app: &gtk::Application, old: &Snapshot, new: &Snapshot) {
 
 #[derive(Clone, Debug, PartialEq)]
 struct Row {
+    size: Option<u64>,
     icon: &'static str,
     title: String,
     detail: String,
@@ -60,7 +61,7 @@ struct Row {
 struct Report {
     attention: Vec<Row>,
     operations: Vec<Row>,
-    completed: Vec<Row>,
+    history: Vec<Row>,
     history_unavailable: bool,
     cancelled: Vec<Row>,
     review: bool,
@@ -118,6 +119,10 @@ impl Report {
         let mut live = Vec::new();
         for transfer in active {
             let title = display(&transfer.path);
+            if !transfer.upload {
+                self.history
+                    .retain(|row| row.icon != PARTIAL || row.title != title);
+            }
             let icon = if transfer.upload {
                 "go-up-symbolic"
             } else {
@@ -148,6 +153,7 @@ impl Report {
                 None => format!("{action} · {}", bytes(transfer.total)),
             };
             live.push(Row {
+                size: None,
                 icon,
                 title,
                 detail,
@@ -200,6 +206,7 @@ fn read_with_pin(
     };
     if let Some(space) = space {
         report.attention.push(Row {
+            size: None,
             progress: None,
             icon: "drive-harddisk-symbolic",
             title: "Local disk space".into(),
@@ -209,6 +216,7 @@ fn read_with_pin(
     }
     if let Some(p) = pin.filter(|p| p.row == 0) {
         report.operations.push(Row {
+            size: None,
             progress: None,
             icon: "folder-download-symbolic",
             title: "Offline download".into(),
@@ -260,6 +268,7 @@ fn read_with_pin(
                 &mut report.attention
             };
             group.push(Row {
+                size: None,
                 progress: None,
                 icon: "folder-download-symbolic",
                 title: display(&path),
@@ -337,6 +346,7 @@ fn read_with_pin(
                 _ => format!("{action} · {state}"),
             };
             let item = Row {
+                size: None,
                 progress: None,
                 icon,
                 title,
@@ -359,11 +369,16 @@ fn read_with_pin(
     report.operations.truncate(500 - report.attention.len());
     // Optional metadata must never hide the recovery journal.
     let history = || -> Result<Vec<Row>> {
-        let mut completed = Vec::new();
-        let mut stmt = db.prepare(
-            "SELECT operation,path,source,at FROM sync_history
+        let mut entries = Vec::new();
+        let size = if db.column_exists(None, "sync_history", "size")? {
+            "size"
+        } else {
+            "NULL"
+        };
+        let mut stmt = db.prepare(&format!(
+            "SELECT operation,path,source,at,{size} FROM sync_history
              WHERE at >= unixepoch()-86400 ORDER BY at DESC,id DESC LIMIT 100",
-        )?;
+        ))?;
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
             let operation: String = row.get(0)?;
@@ -378,6 +393,7 @@ fn read_with_pin(
             let detail = match operation.as_str() {
                 "upload" => "Uploaded",
                 "download" => "Downloaded",
+                "partial" => "Partially downloaded",
                 "move" => "Moved or renamed",
                 "folder" => "Folder synced",
                 "delete" => "File deleted",
@@ -389,23 +405,29 @@ fn read_with_pin(
                 Some(from) => format!("{} → {}", display(&from), display(&path)),
                 None => display(&path),
             };
-            completed.push(Row {
+            entries.push(Row {
+                size: row.get::<_, i64>(4).ok().and_then(|n| n.try_into().ok()),
                 progress: None,
-                icon: "object-select-symbolic",
+                icon: if operation == "partial" {
+                    PARTIAL
+                } else {
+                    "object-select-symbolic"
+                },
                 title,
                 detail: detail.into(),
                 at: row.get(3)?,
             });
         }
-        Ok(completed)
+        Ok(entries)
     };
     match history() {
-        Ok(rows) => report.completed = rows,
+        Ok(rows) => report.history = rows,
         Err(_) => report.history_unavailable = true,
     }
     for (path, reason, at) in crate::delete_status::notices(&db)? {
         if let Some(path) = relative(path) {
             report.cancelled.push(Row {
+                size: None,
                 progress: None,
                 icon: "edit-undo-symbolic",
                 title: display(&path),
@@ -417,6 +439,7 @@ fn read_with_pin(
     Ok(report)
 }
 
+const PARTIAL: &str = "onedrive-fuse-partial";
 mod view;
 pub use view::StatusWindow;
 
@@ -443,12 +466,12 @@ mod tests {
         )?;
         let report = read(tmp.path())?;
         assert_eq!(report.operations[0].at, Some(123));
-        assert_eq!(report.completed.len(), 4);
-        assert_eq!(report.completed[0].title, "/incoming");
-        assert_eq!(report.completed[1].title, "/note → /new");
-        assert_eq!(report.completed[2].detail, "Uploaded");
-        assert_eq!(report.completed[3].title, "/");
-        assert!(report.completed.iter().all(|r| r.at.is_some()));
+        assert_eq!(report.history.len(), 4);
+        assert_eq!(report.history[0].title, "/incoming");
+        assert_eq!(report.history[1].title, "/note → /new");
+        assert_eq!(report.history[2].detail, "Uploaded");
+        assert_eq!(report.history[3].title, "/");
+        assert!(report.history.iter().all(|r| r.at.is_some()));
         Ok(())
     }
 

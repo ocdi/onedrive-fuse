@@ -182,8 +182,8 @@ conflict review leave these copies alone. See [ADR 0013](adr/0013-shared-writes.
   five seconds while the same handle continues reading in order. Set
   `ttl = 0` to disable this buffering and directory reuse. The owner's
   file bytes stay out of the persistent drive cache. **Sync status** shows
-  active downloads and records a completed read under a verified shortcut
-  path. Several shortcuts can lead to the same destination, so this may
+  active downloads and records partial and completed reads under a verified
+  shortcut path. Several shortcuts can lead to the same destination, so this may
   differ from the shortcut you used. Applications can
   still save copies or thumbnails. Offline mounts and recursive pins skip
   shortcuts. Availability summaries cover ordinary descendants only.

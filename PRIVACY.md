@@ -46,11 +46,13 @@ Work and school accounts may also be subject to your organization's policies.
   may be able to read them.
 - **Local files:** The client keeps directory listings, file names, identifiers,
   cached file contents, pending changes and recovery information across
-  sessions. Sync status stores operation times and up to 100 recent completed
-  operations per profile, including paths of files downloaded on demand
+  sessions. Sync status stores operation times and up to 100 recent
+  entries per profile, including paths of files downloaded on demand
   and both names for moves. For shared downloads this includes the shortcut
   name and the path below it. These names can remain in recent history
-  after access is removed.
+  after access is removed. Partial reads, including previews, can appear
+  in history. File sizes and a fingerprint of the file ID and version
+  let the client match a partial download with its completion.
   While Sync status is open, the tray requests active file names and byte
   counts over a local socket restricted to your user. Live progress stays in memory.
   Entries older than 24 hours are hidden and removed the next time the

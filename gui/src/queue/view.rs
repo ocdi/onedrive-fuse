@@ -30,20 +30,38 @@ fn list(model: &gio::ListStore) -> gtk::ListView {
         let item = object.downcast_ref::<gtk::ListItem>().unwrap();
         let data = item.item().and_downcast::<glib::BoxedAnyObject>().unwrap();
         let row = data.borrow::<Row>();
-        let body = padded(Horizontal, 12, 12);
-        let icon = gtk::Image::from_icon_name(row.icon);
-        icon.set_pixel_size(20);
+        let body = padded(Horizontal, 10, 12);
+        body.set_margin_top(6);
+        body.set_margin_bottom(6);
+        let icon = if row.icon == PARTIAL {
+            let svg = glib::Bytes::from_static(include_bytes!(
+                "../../../nautilus/icons/onedrive-fuse-partial.svg"
+            ));
+            gtk::Image::from_gicon(&gio::BytesIcon::new(&svg))
+        } else {
+            gtk::Image::from_icon_name(row.icon)
+        };
+        icon.set_pixel_size(17);
         if row.icon == "dialog-warning-symbolic" {
             icon.add_css_class("warning");
         } else if row.icon == "object-select-symbolic" {
             icon.add_css_class("success");
         }
         body.append(&icon);
-        let column = gtk::Box::new(Vertical, 4);
+        let column = gtk::Box::new(Vertical, 1);
         let title = caption(&row.title, "body");
         title.set_selectable(true);
+        if matches!(row.icon, PARTIAL | "object-select-symbolic") {
+            title.set_wrap(false);
+            title.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+            title.set_tooltip_text(Some(&row.title));
+        }
         column.append(&title);
-        column.append(&caption(&row.detail, "dim-label"));
+        let detail = caption(&row.detail, "dim-label");
+        if row.icon != "dialog-warning-symbolic" {
+            detail.add_css_class("caption");
+        }
+        column.append(&detail);
         if let Some(fraction) = row.progress {
             let bar = gtk::ProgressBar::new();
             bar.set_fraction(fraction);
@@ -51,6 +69,12 @@ fn list(model: &gio::ListStore) -> gtk::ListView {
             column.append(&bar);
         }
         body.append(&column);
+        if let Some(size) = row.size {
+            let value = label(&bytes(size), "caption");
+            value.add_css_class("dim-label");
+            value.set_tooltip_text(Some(&format!("File size: {size} bytes")));
+            body.append(&value);
+        }
         if let Some(at) = row.at
             && let Ok(local) = glib::DateTime::from_unix_local(at)
             && let Ok(stamp) = local.format("%b %e\n%H:%M:%S")
@@ -81,12 +105,15 @@ fn rows(mut report: Report, completed_only: bool) -> Vec<Row> {
         }
         result.append(&mut report.operations);
         result.append(&mut report.cancelled);
+    } else {
+        report.history.retain(|row| row.icon != PARTIAL);
     }
-    if report.completed.is_empty()
+    if report.history.is_empty()
         && result.is_empty()
         && (completed_only || report.attention.is_empty())
     {
-        report.completed.push(Row {
+        report.history.push(Row {
+            size: None,
             progress: None,
             icon: "document-open-recent-symbolic",
             title: if report.history_unavailable {
@@ -97,12 +124,12 @@ fn rows(mut report: Report, completed_only: bool) -> Vec<Row> {
             detail: if report.history_unavailable {
                 "Start the profile with the updated OneDrive client to record new operations."
             } else {
-                "New uploads, downloads and other synced changes will appear here. Cached reads and partial previews are excluded."
+                "New uploads, downloads and other synced changes will appear here. Partial downloads appear in All activity."
             }.into(),
             at: None,
         });
     }
-    result.append(&mut report.completed);
+    result.append(&mut report.history);
     // Stable order for same-second changes; retain the journal's completion order.
     result.sort_by_key(|row| std::cmp::Reverse(row.at));
     // Keep recovery actions reachable even after a burst of downloads.
@@ -111,6 +138,7 @@ fn rows(mut report: Report, completed_only: bool) -> Vec<Row> {
     }
     if !completed_only && report.more {
         result.push(Row {
+            size: None,
             progress: None,
             icon: "dialog-information-symbolic",
             title: "Showing the first 500 pending items".into(),
@@ -312,7 +340,14 @@ impl StatusWindow {
                 }
                 let next = match result {
                     Some(report) => {
-                        completed.set_label(&format!("Completed ({})", report.completed.len()));
+                        completed.set_label(&format!(
+                            "Completed ({})",
+                            report
+                                .history
+                                .iter()
+                                .filter(|row| row.icon != PARTIAL)
+                                .count()
+                        ));
                         review.set_visible(report.review && !completed.is_active());
                         rows(report, completed.is_active())
                     }
@@ -440,6 +475,7 @@ mod tests {
     #[test]
     fn completed_filter_shows_history_even_with_a_full_queue() {
         let row = |title: &str| Row {
+            size: None,
             progress: None,
             icon: "go-up-symbolic",
             title: title.into(),
@@ -449,7 +485,13 @@ mod tests {
         let report = Report {
             operations: vec![row("queued"); 500],
             more: true,
-            completed: vec![row("done")],
+            history: vec![
+                Row {
+                    icon: PARTIAL,
+                    ..row("preview")
+                },
+                row("done"),
+            ],
             ..Default::default()
         };
         let filtered = rows(report, true);
@@ -462,6 +504,7 @@ mod tests {
     fn live_rows_replace_pending_uploads_and_sort_with_history() {
         let mut report = Report::default();
         let pending = Row {
+            size: None,
             icon: "go-up-symbolic",
             title: "/a".into(),
             detail: "queued".into(),
@@ -469,7 +512,7 @@ mod tests {
             progress: None,
         };
         report.operations.push(pending.clone());
-        report.completed.push(Row {
+        report.history.push(Row {
             title: "/previous".into(),
             at: Some(3),
             ..pending
@@ -609,9 +652,9 @@ mod tests {
         db.execute_batch(
             "BEGIN;
              DELETE FROM files;
-             CREATE TABLE sync_history(id INTEGER PRIMARY KEY,operation,path,source,at);
-             INSERT INTO sync_history VALUES(1,'upload','/notes',NULL,unixepoch());
-             INSERT INTO sync_history VALUES(2,'download','/movie',NULL,unixepoch());
+             CREATE TABLE sync_history(id INTEGER PRIMARY KEY,operation,path,source,at,size);
+             INSERT INTO sync_history VALUES(1,'upload','/notes',NULL,unixepoch(),512);
+             INSERT INTO sync_history VALUES(2,'partial','/movie',NULL,unixepoch(),8388608);
              COMMIT;",
         )
         .unwrap();
@@ -620,7 +663,20 @@ mod tests {
             assert!(start.elapsed() < Duration::from_secs(5));
             glib::timeout_future(Duration::from_millis(20)).await;
         }
-        assert!(contains(view.window.upcast_ref(), "Completed (2)"));
+        assert!(contains(view.window.upcast_ref(), "Completed (1)"));
+        assert!(contains(view.window.upcast_ref(), "Partially downloaded"));
+        assert!(contains(view.window.upcast_ref(), "8.0 MiB"));
+        db.execute(
+            "UPDATE sync_history SET operation='download',at=unixepoch() WHERE id=2",
+            [],
+        )
+        .unwrap();
+        let start = std::time::Instant::now();
+        while !contains(view.window.upcast_ref(), "Completed (2)") {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            glib::timeout_future(Duration::from_millis(20)).await;
+        }
+        assert!(!contains(view.window.upcast_ref(), "Partially downloaded"));
         assert!(contains(view.window.upcast_ref(), "Downloaded"));
         assert_eq!(progress(view.window.upcast_ref()), None);
         assert!(!contains(view.window.upcast_ref(), "Upload · queued"));

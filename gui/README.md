@@ -32,12 +32,13 @@ about once a second. Items needing attention stay above a scrolling list
 of active transfers, up to 500 pending items and recent history, newest first.
 Files of 1 MiB or more show a thin progress bar during sequential transfers.
 Seeking into a file shows a partial read without a percentage.
-Pending rows show when the current state began. Select **Completed** to skip
-past pending work and see the latest 100 confirmed operations per profile
-from the last 24 hours, newest first. History includes uploads, moves,
-folder syncs, deletions, pins and on-demand downloads. Downloads enter
-history when the full file has been read or installed in the cache, even
-if an application keeps it open.
+Pending rows show when the current state began. **All activity** shows
+partial downloads with a half-filled circle, including previews. Reading
+the full version or installing it in the cache replaces its partial row
+with a checkmark and the completion time. The size beside the timestamp is
+the total file size. **Completed** hides partial and pending work.
+History keeps the latest 100 entries per profile from the last 24 hours,
+including uploads, moves, folder syncs, deletions, pins and downloads.
 Shared downloads use a verified shortcut path. When several shortcuts point
 to the same folder, the displayed name can differ from the one you opened.
 Each shared reader must read the entire file to count as a completion.
@@ -45,8 +46,8 @@ History is best effort: a file read in more than 4,096 disjoint ranges
 or a burst of completions while the journal is busy can leave entries out.
 Times are local. Hover over a timestamp for the full date and time zone.
 The history survives restart and includes changes made while the window was
-closed. Operations from before the update may lack timestamps. Partial
-previews, cache hits and remote changes from other devices are excluded.
+closed. Older entries may lack timestamps or sizes. Cache hits alone do
+not create entries. Remote changes from other devices are excluded.
 Cancelled deletions appear in **All activity** with recovery advice for up to a day.
 File names stay out of tray menus and
 desktop notifications. Use `onedrive-fuse status --watch` for the full queue.

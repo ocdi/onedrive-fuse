@@ -43,6 +43,13 @@ pub(super) fn init(db: &Connection) -> Result<()> {
             PRIMARY KEY(journal,path)
          ) WITHOUT ROWID;",
     )?;
+    for (column, kind) in [("size", "INTEGER"), ("revision", "BLOB")] {
+        if !db.column_exists(None, "sync_history", column)? {
+            db.execute_batch(&format!(
+                "ALTER TABLE sync_history ADD COLUMN {column} {kind}"
+            ))?;
+        }
+    }
     // Keep old journal layouts readable by older clients. Timestamp the
     // current state, never a cache hit, and leave pre-upgrade times unknown.
     for (table, columns, changed, pending) in [
@@ -86,6 +93,83 @@ pub(super) fn init(db: &Connection) -> Result<()> {
     Ok(())
 }
 
+pub(crate) type DownloadSender = std::sync::mpsc::SyncSender<DownloadEvent>;
+
+pub(crate) struct DownloadEvent {
+    pub(crate) path: String,
+    pub(crate) full: bool,
+    fetched: bool,
+    size: u64,
+    revision: Option<[u8; 32]>,
+    at: i64,
+}
+
+impl DownloadEvent {
+    pub(super) fn new(path: &str, item: &Item, full: bool, fetched: bool) -> Self {
+        use sha2::{Digest, Sha256};
+        // Match a later read without keeping the raw remote identifiers.
+        let revision = item.version.as_ref().map(|v| {
+            Sha256::new()
+                .chain_update((v.id.len() as u64).to_le_bytes())
+                .chain_update(&v.id)
+                .chain_update(&v.etag)
+                .finalize()
+                .into()
+        });
+        Self {
+            path: path.into(),
+            full,
+            fetched,
+            size: item.size,
+            revision,
+            at: now() / 1_000_000_000,
+        }
+    }
+
+    pub(crate) fn record(&self, db: &Connection) {
+        if self.save(db).is_err() {
+            event!("sync history unavailable");
+        }
+    }
+
+    fn save(&self, db: &Connection) -> Result<()> {
+        let tx = db.unchecked_transaction()?;
+        let size = i64::try_from(self.size)?;
+        let key = params![self.path, self.revision, size];
+        // A delayed preview must not downgrade a full read. A cache hit
+        // can finish a preview, but normally needs no write transaction.
+        let exists = |operation: &str| -> Result<bool> {
+            Ok(tx
+                .prepare_cached(
+                    "SELECT 1 FROM sync_history WHERE path=? AND revision IS ? AND size=?
+                 AND operation=? AND at>=unixepoch()-86400",
+                )?
+                .exists(params![self.path, self.revision, size, operation])?)
+        };
+        if (!self.full && exists("download")?) || (!self.fetched && !exists("partial")?) {
+            return Ok(());
+        }
+        // Reinsert atomically so promotion also refreshes the retention order.
+        tx.execute(
+            "DELETE FROM sync_history WHERE path=? AND revision IS ? AND size=?
+             AND operation='partial' AND at>=unixepoch()-86400",
+            key,
+        )?;
+        tx.execute(
+            "INSERT INTO sync_history(operation,path,size,revision,at) VALUES(?,?,?,?,?)",
+            params![
+                if self.full { "download" } else { "partial" },
+                self.path,
+                size,
+                self.revision,
+                self.at
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+}
+
 impl Cache {
     // Stage changes transactionally in memory so rolled-back edits leave no
     // timestamps. Persist them separately from recovery and remote commits.
@@ -119,10 +203,25 @@ impl Cache {
     /// Record only confirmed operations. A history failure must never roll
     /// back the journal or cause a successful remote change to be replayed.
     pub(crate) fn completed(db: &Connection, operation: &str, path: &str, source: Option<&str>) {
+        Self::completed_size(db, operation, path, source, None)
+    }
+
+    pub(super) fn completed_size(
+        db: &Connection,
+        operation: &str,
+        path: &str,
+        source: Option<&str>,
+        size: Option<u64>,
+    ) {
         if db
             .execute(
-                "INSERT INTO sync_history(operation,path,source) VALUES(?,?,?)",
-                params![operation, path, source],
+                "INSERT INTO sync_history(operation,path,source,size) VALUES(?,?,?,?)",
+                params![
+                    operation,
+                    path,
+                    source,
+                    size.and_then(|s| i64::try_from(s).ok())
+                ],
             )
             .is_err()
         {
@@ -135,6 +234,80 @@ impl Cache {
 mod tests {
     use super::*;
     use crate::drive::Local;
+
+    impl DownloadCoverage {
+        fn take_download(&mut self, size: u64) -> bool {
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            let item = Item {
+                size,
+                version: None,
+                folder: false,
+                shared: false,
+                modified: UNIX_EPOCH,
+            };
+            self.report("/test", &item, &tx);
+            rx.try_recv().is_ok_and(|event| event.full && event.fetched)
+        }
+    }
+
+    #[test]
+    fn old_history_keeps_its_entries_when_sizes_are_added() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let state = tmp.path().join("state");
+        let cache = Cache::open(&state, 0)?;
+        cache.db.lock().execute_batch(
+            "DROP TABLE sync_history;
+             CREATE TABLE sync_history(id INTEGER PRIMARY KEY,operation TEXT,path TEXT,source TEXT,at INTEGER DEFAULT (unixepoch()));
+             INSERT INTO sync_history(operation,path) VALUES('download','/old');"
+        )?;
+        drop(cache);
+        let cache = Cache::open(&state, 0)?;
+        assert!(cache.db.lock().prepare(
+            "SELECT 1 FROM sync_history WHERE path='/old' AND size IS NULL AND revision IS NULL"
+        )?.exists([])?);
+        Ok(())
+    }
+
+    #[test]
+    fn partial_history_promotes_only_the_matching_revision_and_refreshes_time() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let cache = Cache::open(&tmp.path().join("state"), 0)?;
+        let db = cache.db.lock();
+        let mut item = Item {
+            size: 500,
+            version: Some(Version {
+                id: "a".into(),
+                etag: "first".into(),
+            }),
+            folder: false,
+            shared: false,
+            modified: UNIX_EPOCH,
+        };
+        let mut partial = DownloadEvent::new("/file", &item, false, true);
+        partial.at -= 60;
+        partial.save(&db)?;
+        partial.save(&db)?;
+        let full = DownloadEvent::new("/file", &item, true, false);
+        item.version.as_mut().unwrap().etag = "second".into();
+        DownloadEvent::new("/file", &item, false, true).save(&db)?;
+        full.save(&db)?;
+        partial.save(&db)?;
+        full.save(&db)?;
+        let rows = db
+            .prepare("SELECT operation,size,at FROM sync_history ORDER BY operation")?
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0], ("download".into(), 500, full.at));
+        assert_eq!(rows[1].0, "partial");
+        Ok(())
+    }
 
     #[test]
     fn recreated_folder_keeps_timestamp_before_flush() -> Result<()> {

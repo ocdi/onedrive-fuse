@@ -1160,6 +1160,19 @@ fn shared_download_history_counts_delivered_bytes_per_handle() -> Result<()> {
         other.read_exact_at(&mut tail, 5)?;
         assert_eq!(&tail, b"'s bytes");
         assert!(downloads()?.is_empty());
+        let partials = || {
+            db.query_row(
+            "SELECT count(*) FROM sync_history WHERE operation='partial' AND path='/Projects/nested/notes' AND size=13",
+            [], |r| r.get::<_, i64>(0))
+        };
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while partials()? == 0 {
+            if Instant::now() >= deadline {
+                bail!("missing partial shared read");
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(partials()?, 1);
         first.read_exact_at(&mut tail, 5)?;
         let deadline = Instant::now() + Duration::from_secs(3);
         while downloads()?.is_empty() {
@@ -1172,6 +1185,7 @@ fn shared_download_history_counts_delivered_bytes_per_handle() -> Result<()> {
         drop((first, other));
         session.umount_and_join()?;
         assert_eq!(downloads()?, ["/Projects/nested/notes"]);
+        assert_eq!(partials()?, 0);
     }
     Ok(())
 }

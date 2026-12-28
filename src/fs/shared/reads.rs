@@ -1,7 +1,10 @@
 //! Keep the FUSE dispatch threads free for metadata and interrupts while
 //! thumbnailers wait for Graph. The queue contains requests, never file data.
 use super::{Drive, Entry, Shared, error};
-use crate::{cache::DownloadCoverage, fs::errno};
+use crate::{
+    cache::{DownloadCoverage, DownloadSender},
+    fs::errno,
+};
 use anyhow::{Result, bail};
 use fuser::{Errno, FileHandle, FileType, INodeNo, ReplyData, RequestId};
 use parking_lot::{Condvar, Mutex};
@@ -55,7 +58,7 @@ struct Download {
 
 #[derive(Default)]
 struct State {
-    history: Option<std::sync::mpsc::SyncSender<String>>,
+    history: Option<DownloadSender>,
     downloads: HashMap<FileHandle, Download>,
     pending: Vec<Job>,
     running: HashMap<FileHandle, Running>,
@@ -73,10 +76,10 @@ impl State {
             return;
         };
         download.coverage.delivered(read.offset, read.count);
-        if download.coverage.take_download(read.entry.item.size)
-            && let Some(history) = &self.history
-        {
-            let _ = history.try_send(download.path.clone());
+        if let Some(history) = &self.history {
+            download
+                .coverage
+                .report(&download.path, &read.entry.item, history);
         }
     }
 
@@ -129,7 +132,7 @@ pub(crate) struct Pool {
 }
 
 impl Pool {
-    pub(crate) fn set_history(&self, history: std::sync::mpsc::SyncSender<String>) {
+    pub(crate) fn set_history(&self, history: DownloadSender) {
         self.queue.state.lock().history = Some(history);
     }
 
@@ -455,11 +458,14 @@ mod tests {
         read.count = 4096;
         read.fh = FileHandle(2);
         state.delivered(&read);
-        assert!(completed.try_recv().is_err());
+        assert!(!completed.try_recv().unwrap().full);
+        assert!(!completed.try_recv().unwrap().full);
         read.fh = FileHandle(1);
         state.delivered(&read);
         state.delivered(&read);
-        assert_eq!(completed.try_recv().unwrap(), "/scope/Projects/video");
+        let event = completed.try_recv().unwrap();
+        assert!(event.full);
+        assert_eq!(event.path, "/scope/Projects/video");
         assert!(completed.try_recv().is_err());
     }
 

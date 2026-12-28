@@ -139,7 +139,7 @@ fn completion_history_survives_open_handles_and_reordered_reads() -> Result<()> 
 
 #[test]
 #[ignore = "requires FUSE"]
-fn completion_history_includes_full_reads_but_not_previews_or_cache_hits() -> Result<()> {
+fn completion_history_promotes_cached_previews_without_duplicate_downloads() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let root = tmp.path();
     let mount = root.join("mnt");
@@ -155,13 +155,23 @@ fn completion_history_includes_full_reads_but_not_previews_or_cache_hits() -> Re
         assert_eq!(fs::read(mount.join("notes"))?, contents);
         fs::write(mount.join("created"), b"saved")?;
     }
+    let db = rusqlite::Connection::open(root.join("state/index.sqlite"))?;
+    let preview = || {
+        db.query_row(
+            "SELECT operation,size FROM sync_history WHERE path='/preview'",
+            [],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+        )
+    };
+    assert_eq!(preview()?, ("partial".into(), contents.len() as i64));
     {
         let _session = start_with_ttl(root, true, "60")?;
         assert_eq!(fs::read(mount.join("notes"))?, contents);
+        assert_eq!(fs::read(mount.join("preview"))?, contents);
     }
-    let db = rusqlite::Connection::open(root.join("state/index.sqlite"))?;
+    assert_eq!(preview()?, ("download".into(), contents.len() as i64));
     let rows = db
-        .prepare("SELECT operation,path FROM sync_history WHERE at>0 ORDER BY operation")?
+        .prepare("SELECT operation,path FROM sync_history WHERE at>0 ORDER BY operation,path")?
         .query_map([], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
         })?
@@ -170,6 +180,7 @@ fn completion_history_includes_full_reads_but_not_previews_or_cache_hits() -> Re
         rows,
         [
             ("download".into(), "/notes".into()),
+            ("download".into(), "/preview".into()),
             ("upload".into(), "/created".into())
         ]
     );

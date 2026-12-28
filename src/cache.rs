@@ -16,6 +16,7 @@ use tempfile::{NamedTempFile, TempPath};
 mod capacity;
 mod history;
 pub(crate) use capacity::DownloadLimit;
+pub(crate) use history::{DownloadEvent, DownloadSender};
 mod inventory;
 mod space;
 mod verify;
@@ -40,6 +41,7 @@ pub struct Window {
 #[derive(Default)]
 pub(crate) struct DownloadCoverage {
     pub(crate) fetched: bool,
+    partial_sent: bool,
     read_through: u64,
     ahead: Vec<std::ops::Range<u64>>,
     recorded: bool,
@@ -80,12 +82,23 @@ impl DownloadCoverage {
         }
     }
 
-    pub(crate) fn take_download(&mut self, size: u64) -> bool {
-        if self.fetched && !self.recorded && self.read_through == size {
-            self.recorded = true;
-            return true;
+    pub(crate) fn report(&mut self, path: &str, item: &Item, history: &DownloadSender) {
+        if self.recorded || item.size == 0 {
+            return;
         }
-        false
+        let full = self.read_through == item.size;
+        if !full
+            && (!self.fetched
+                || self.partial_sent
+                || (self.read_through == 0 && self.ahead.is_empty()))
+        {
+            return;
+        }
+        let event = DownloadEvent::new(path, item, full, self.fetched);
+        if history.try_send(event).is_ok() {
+            self.recorded = full;
+            self.partial_sent = !full;
+        }
     }
 }
 
@@ -1374,8 +1387,8 @@ impl Cache {
         }
         db.commit()?;
         let (file, _) = tmp.keep()?;
-        if !editing {
-            Self::completed(&conn, "download", path, None);
+        if let Some(item) = remote.filter(|_| !editing) {
+            DownloadEvent::new(path, item, true, true).record(&conn);
         }
         if let Some(old) = old {
             let _ = fs::remove_file(self.blobs.join(old.blob));
@@ -1425,7 +1438,7 @@ impl Cache {
         Self::store_member(&tx, path, item)?;
         staged.keep()?;
         tx.commit()?;
-        Self::completed(&db, "download", path, None);
+        DownloadEvent::new(path, item, true, true).record(&db);
         drop(db);
         for blob in std::iter::once(old).chain(ranges.iter().map(String::as_str)) {
             if fs::remove_file(self.blobs.join(blob)).is_err() {
@@ -1788,7 +1801,7 @@ impl Cache {
         )?;
         Self::store_member(&tx, path, item)?;
         tx.commit()?;
-        Self::completed(&db, "upload", path, None);
+        Self::completed_size(&db, "upload", path, None, Some(item.size));
         event!("upload committed");
         Ok(())
     }

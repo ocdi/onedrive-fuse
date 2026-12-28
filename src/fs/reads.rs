@@ -1,6 +1,7 @@
 //! Ordinary files share one live window per inode. Keep complete files and
 //! window hits local even when every range worker is waiting for Graph.
 use super::{Cache, Contents, Drive, Index, Mount, WRITER, WriteBack, errno, error};
+use crate::cache::{DownloadEvent, DownloadSender};
 use anyhow::Result;
 use fuser::{Errno, FileHandle, INodeNo, ReplyData, RequestId};
 use parking_lot::{Condvar, Mutex, RwLock};
@@ -44,14 +45,14 @@ struct Queue {
 
 #[derive(Default)]
 pub(crate) struct Pool {
-    history: Option<std::sync::mpsc::SyncSender<String>>,
+    history: Option<DownloadSender>,
     next: AtomicU64,
     queue: Arc<Queue>,
     workers: Vec<JoinHandle<()>>,
 }
 
 struct Reader {
-    history: std::sync::mpsc::SyncSender<String>,
+    history: DownloadSender,
     namespace: Arc<RwLock<()>>,
     index: Arc<Mutex<Index>>,
     cache: Arc<Cache>,
@@ -85,10 +86,13 @@ fn cancelled_final_range_does_not_enter_history() -> Result<()> {
         uploads: None,
     };
     reader.read_at(node.ino, 0, &mut [0; 2], &|| Ok(()), || true)?;
+    assert!(!completed.try_recv()?.full);
     reader.read_at(node.ino, 2, &mut [0; 2], &|| Ok(()), || false)?;
     assert!(completed.try_recv().is_err());
     reader.read_at(node.ino, 2, &mut [0; 2], &|| Ok(()), || true)?;
-    assert_eq!(completed.try_recv()?, "/notes");
+    let event = completed.try_recv()?;
+    assert!(event.full);
+    assert_eq!(event.path, "/notes");
     mount.finish(&node, fh, true)
 }
 
@@ -96,14 +100,14 @@ impl Mount {
     pub(super) fn start_reads(&mut self) -> io::Result<()> {
         // The last bytes can be a local window hit. Never queue that read
         // behind network requests or wait for SQLite on the dispatch thread.
-        let (history, completed) = std::sync::mpsc::sync_channel::<String>(100);
+        let (history, completed) = std::sync::mpsc::sync_channel::<DownloadEvent>(100);
         let cache = self.cache.clone();
         self.reads.workers.push(
             thread::Builder::new()
                 .name("onedrive-history".into())
                 .spawn(move || {
-                    for path in completed {
-                        Cache::completed(&cache.db.lock(), "download", &path, None);
+                    for download in completed {
+                        download.record(&cache.db.lock());
                     }
                 })?,
         );
@@ -149,10 +153,9 @@ impl Mount {
                 let hit = window.read_cached(offset, size, item.size)?;
                 if hit.is_some()
                     && !n.unlinked
-                    && window.download.take_download(item.size)
                     && let Some(history) = &self.reads.history
                 {
-                    let _ = history.try_send(n.path.clone());
+                    window.download.report(&n.path, item, history);
                 }
                 Ok(hit)
             }
@@ -353,8 +356,8 @@ impl Reader {
                         && claim()
                     {
                         window.download.delivered(offset, count);
-                        if !n.unlinked && window.download.take_download(item.size) {
-                            let _ = self.history.try_send(n.path.clone());
+                        if !n.unlinked {
+                            window.download.report(&n.path, item, &self.history);
                         }
                     }
                     read
