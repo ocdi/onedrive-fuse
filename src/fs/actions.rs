@@ -366,7 +366,7 @@ impl Actions {
                 .context(ListingBusy)?;
             // Only the mount root needs its children returned for expansion.
             // Leave existing rows (including invalidated ones) to normal refresh.
-            let mut folder_id = None;
+            let mut member = None;
             if matches!(source, Fetch::Prefetch(..)) && dir != self.cache.root() {
                 if cached.is_some() {
                     return Ok(Listing::new());
@@ -392,20 +392,21 @@ impl Actions {
                     .context("Parent missing")?;
                 // Parent-first operations may already be waiting for this
                 // child lock; skip speculative work rather than blocking.
-                folder_id = parent.listing.try_lock().and_then(|listing| {
+                member = parent.listing.try_lock().and_then(|listing| {
                     let (Some(stamp), items) = listing.as_ref()? else {
                         return None;
                     };
                     if stamp.elapsed() >= self.prefetch_ttl
+                        || *node.rejected_parent.lock() == Some(*stamp)
                         || parent.verified_generation.load(Ordering::Acquire)
                             != parent.invalidations.load(Ordering::Relaxed)
                     {
                         return None;
                     }
                     let item = items.get(name).filter(|item| item.folder)?;
-                    Some(item.version.as_ref()?.id.clone())
+                    Some((item.version.as_ref()?.id.clone(), *stamp))
                 });
-                if folder_id.is_none() {
+                if member.is_none() {
                     return Ok(Listing::new());
                 }
             }
@@ -431,7 +432,7 @@ impl Actions {
                     previous.is_none() || dir == self.cache.root(),
                     "Listing changed"
                 );
-                Some((queue, queue.begin(&node, generation), folder_id))
+                Some((queue, queue.begin(&node, generation), member))
             } else {
                 None
             };
@@ -439,7 +440,8 @@ impl Actions {
             (node, stamp, generation, previous, flight)
         };
         let relative = self.cache.relative(dir)?;
-        let fetched = if let Some((queue, sender, folder_id)) = flight {
+        let fetched = if let Some((queue, sender, member)) = flight {
+            let folder_id = member.as_ref().map(|(id, _)| id.as_str());
             let cancelled = std::cell::Cell::new(false);
             let allow = || {
                 let allow = queue.allow_page(&node, generation);
@@ -450,9 +452,9 @@ impl Actions {
             // before handing the response to either publisher.
             let page = self
                 .drive
-                .prefetch_listing(relative, folder_id.as_deref(), &allow)
+                .prefetch_listing(relative, folder_id, &allow)
                 .and_then(|page| {
-                    if let Some(id) = folder_id.as_deref() {
+                    if let Some(id) = folder_id {
                         ensure!(allow(), "Prefetch deferred");
                         self.drive.verify_folder_id(relative, id)?;
                     }
@@ -462,13 +464,18 @@ impl Actions {
                 // Drop the sender on an obsolete ID. The joining reader
                 // resolves the current path, without accepting the old page.
                 let delay = err.downcast_ref::<crate::drive::RetryAfter>().map(|r| r.0);
-                let changed = folder_id.is_some()
+                if cancelled.get() {
+                    return Err(err);
+                }
+                if let Some((_, parent_stamp)) = member
+                    && delay.is_none()
                     && (err.is::<crate::drive::FolderChanged>()
                         || err
                             .downcast_ref::<std::io::Error>()
                             .and_then(|e| e.raw_os_error())
-                            == Some(libc::ENOENT));
-                if cancelled.get() || (changed && delay.is_none()) {
+                            == Some(libc::ENOENT))
+                {
+                    *node.rejected_parent.lock() = Some(parent_stamp);
                     return Err(err);
                 }
                 let local = err.is::<crate::drive::ListingBackoff>();
@@ -486,7 +493,7 @@ impl Actions {
             // Leave the complete result available until a reader or this
             // worker owns the listing lock and can publish it.
             sender
-                .send(page.map(|(items, links)| (items, links, folder_id)))
+                .send(page.map(|(items, links)| (items, links, member.map(|(id, _)| id))))
                 .map_err(|_| anyhow::anyhow!("Listing abandoned"))?;
             None
         } else if let Fetch::PinFolder(id) = source {

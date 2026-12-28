@@ -39,6 +39,8 @@ struct Job {
 #[derive(Default)]
 struct State {
     pending: VecDeque<Job>,
+    // The single active job can need a new generation while pending is full.
+    rerun: Option<Job>,
     active: Option<(fuser::INodeNo, u64, Priority)>,
     active_warm: bool,
     retry: HashMap<fuser::INodeNo, Instant>,
@@ -107,7 +109,7 @@ impl Queue {
         let state = self.state.lock();
         format!(
             "Directory listings: {} queued, {} active, foreground joins: {}\n",
-            state.pending.len(),
+            state.pending.len() + usize::from(state.rerun.is_some()),
             usize::from(state.active.is_some()),
             state.joins
         )
@@ -251,6 +253,7 @@ impl Queue {
             || state
                 .pending
                 .iter()
+                .chain(&state.rerun)
                 .any(|j| j.node.ino == node.ino && j.priority >= Priority::Delta)
     }
 
@@ -270,6 +273,7 @@ impl Queue {
         let pending = state
             .pending
             .iter()
+            .chain(&state.rerun)
             .find(|j| Arc::ptr_eq(&j.node, node))
             .map(|j| j.priority);
         if let Some(priority) = active.max(pending).filter(|p| *p >= Priority::Delta) {
@@ -305,6 +309,13 @@ impl Queue {
         }
         let warm = warm || state.active == Some((node.ino, generation, Priority::Warm));
         let queued = Instant::now();
+        if let Some(job) = state.rerun.as_mut().filter(|j| j.node.ino == node.ino) {
+            job.generation = generation;
+            job.node = node.clone();
+            job.priority = job.priority.max(priority);
+            job.warm |= warm;
+            return;
+        }
         state.retry.retain(|_, due| *due > queued);
         if state.active.is_some_and(|(ino, version, active)| {
             ino == node.ino
@@ -345,6 +356,12 @@ impl Queue {
             }
             pending.insert(i, job);
             self.ready.notify_one();
+        } else if priority >= Priority::Delta
+            && state.active.is_some_and(|(ino, version, p)| {
+                ino == node.ino && version != generation && p >= Priority::Delta
+            })
+        {
+            state.rerun = Some(job);
         }
     }
 
@@ -372,7 +389,24 @@ impl Queue {
                         continue;
                     }
                 }
-                let job = state.pending.pop_front().unwrap();
+                // Reuse the slot freed by dequeue, preserving FIFO among
+                // equals. A promoted rerun can itself be the next job.
+                let job = if state
+                    .rerun
+                    .as_ref()
+                    .is_some_and(|j| j.priority > front.priority)
+                {
+                    state.rerun.take().unwrap()
+                } else {
+                    let job = state.pending.pop_front().unwrap();
+                    if let Some(retry) = state.rerun.take() {
+                        let i = state
+                            .pending
+                            .partition_point(|j| j.priority >= retry.priority);
+                        state.pending.insert(i, retry);
+                    }
+                    job
+                };
                 state.superseded = false;
                 state.attempted = false;
                 state.cancelled = false;
@@ -627,6 +661,59 @@ mod tests {
         );
         assert!(mount.cache.snapshot("/child")?.is_none());
         assert!(child.listing.lock().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn stale_child_id_is_skipped_until_parent_is_verified_again() -> Result<()> {
+        for missing in [false, true] {
+            let tmp = tempfile::tempdir()?;
+            let remote = tmp.path().join("remote");
+            std::fs::create_dir_all(remote.join("child"))?;
+            let mount = Mount::new(
+                Box::new(Local(remote.clone())),
+                Cache::open(&tmp.path().join("cache"), 0)?,
+                false,
+                Duration::from_secs(60),
+            )?;
+            let root = mount.index.lock().nodes[0].clone();
+            let child = mount.index.lock().register("/child".into());
+            mount.with_listing(&root, true, |_| ())?;
+            std::fs::rename(remote.join("child"), remote.join("former"))?;
+            if !missing {
+                std::fs::create_dir(remote.join("child"))?;
+            }
+            let actions = Actions::new(&mount);
+            let queue = Queue::default();
+            let fetch = || {
+                let generation = child.invalidations.load(Ordering::Relaxed);
+                actions.fetch(
+                    "/child",
+                    Instant::now(),
+                    &queue.stop,
+                    Fetch::Prefetch(&child, generation, &queue),
+                )
+            };
+            let err = fetch().unwrap_err();
+            if missing {
+                assert_eq!(
+                    err.downcast_ref::<std::io::Error>().unwrap().raw_os_error(),
+                    Some(libc::ENOENT)
+                );
+            } else {
+                assert!(err.is::<crate::drive::FolderChanged>());
+            }
+            queue.flight.lock().take();
+            queue.state.lock().attempted = false;
+            fetch()?;
+            assert!(!queue.state.lock().attempted);
+            assert!(mount.cache.snapshot("/child")?.is_none());
+
+            std::fs::create_dir_all(remote.join("child"))?;
+            std::fs::write(remote.join("child/current"), b"new")?;
+            actions.fetch("/", Instant::now(), &queue.stop, Fetch::Desktop)?;
+            assert!(fetch()?.contains_key("current"));
+        }
         Ok(())
     }
 
@@ -941,6 +1028,34 @@ mod tests {
             assert!(Arc::ptr_eq(&job.node, &node));
             assert!(job.priority == priority);
             assert_eq!(job.generation, node.invalidations.load(Ordering::Relaxed));
+        }
+    }
+
+    #[test]
+    fn full_queue_preserves_active_refresh_across_member_changes() {
+        for priority in [Priority::Delta, Priority::Browse] {
+            let queue = Queue::default();
+            let mut index = Index::default();
+            let parent = index.register("/parent".into());
+            queue.enqueue(&parent, priority);
+            let _active = queue.next().unwrap();
+            for i in 0..CAPACITY {
+                queue.browsed(&index.register(format!("/{i}")));
+            }
+            queue.member_changed(&parent);
+            queue.state.lock().active = None;
+            assert!(queue.refresh_requested(&parent));
+            queue.member_changed(&parent);
+            assert_eq!(queue.state.lock().pending.len(), CAPACITY);
+            for i in 0..CAPACITY {
+                assert_eq!(queue.next().unwrap().node.path, format!("/{i}"));
+            }
+            assert_eq!(queue.state.lock().pending.len(), 1);
+            let retry = queue.next().unwrap();
+            assert!(Arc::ptr_eq(&retry.node, &parent));
+            assert!(retry.priority == priority);
+            assert_eq!(retry.generation, 2);
+            assert!(queue.state.lock().rerun.is_none());
         }
     }
 

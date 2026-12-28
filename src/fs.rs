@@ -169,6 +169,8 @@ struct Node {
     invalidations: AtomicU64,
     // A disk snapshot alone never authorizes speculative child requests.
     verified_generation: AtomicU64,
+    // Parent listing that supplied a stale ID for this child.
+    rejected_parent: Mutex<Option<Instant>>,
     requested: std::sync::atomic::AtomicBool,
 }
 
@@ -236,6 +238,7 @@ impl Index {
                     listing: Mutex::new(None),
                     invalidations: AtomicU64::new(0),
                     verified_generation: AtomicU64::new(u64::MAX),
+                    rejected_parent: Mutex::new(None),
                     requested: false.into(),
                 });
                 self.nodes.push(node.clone());
@@ -279,6 +282,7 @@ impl Index {
                 listing: Mutex::new(None),
                 invalidations: AtomicU64::new(0),
                 verified_generation: AtomicU64::new(u64::MAX),
+                rejected_parent: Mutex::new(None),
                 requested: false.into(),
             });
             self.nodes[old.ino.0 as usize - 1] = node.clone();
