@@ -1305,6 +1305,12 @@ impl Graph {
         {
             ensure!(before == &after, error(libc::ESTALE));
             if observed.etag != version.etag {
+                // Graph path resolution is case-insensitive. A case-only
+                // rename keeps the ID and content but changes the destination.
+                ensure!(
+                    row["name"].as_str() == Some(split(path).1),
+                    error(libc::ESTALE)
+                );
                 event!("upload recheck: eTag changed with unchanged file content");
             }
         } else if observed.etag != version.etag {

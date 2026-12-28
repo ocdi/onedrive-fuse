@@ -76,6 +76,7 @@ fn run_upload(
 #[test]
 fn final_upload_check_accepts_only_unchanged_content_on_the_same_file() -> Result<()> {
     let (server, graph, mut row) = upload_fixture()?;
+    row["name"] = json!("file");
     row["cTag"] = json!("\"c:abc,1\"");
     let version = item(&row)?.version.unwrap();
     let content = UploadContent::from_row(&row).unwrap();
@@ -86,6 +87,8 @@ fn final_upload_check_accepts_only_unchanged_content_on_the_same_file() -> Resul
         ("cTag", Value::Null, false),
         ("cTag", json!("*"), false),
         ("id", json!("other"), false),
+        ("name", json!("File"), false),
+        ("name", Value::Null, false),
         ("size", json!(4), false),
         ("folder", json!({}), false),
         ("remoteItem", json!({}), false),
@@ -121,6 +124,7 @@ fn final_upload_check_accepts_only_unchanged_content_on_the_same_file() -> Resul
 #[test]
 fn multipart_upload_keeps_initial_if_match_across_metadata_change() -> Result<()> {
     let (server, graph, mut row) = upload_fixture()?;
+    row["name"] = json!("file");
     row["cTag"] = json!("\"c:abc,1\"");
     let tmp = tempfile::tempdir()?;
     let cache = Cache::open(&tmp.path().join("state"), 0)?;
