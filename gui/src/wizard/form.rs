@@ -627,8 +627,18 @@ impl Form {
             ),
             None => String::new(),
         };
-        self.review.set_text(&format!("{heading}{text}"));
+        let previews = self.cloud_thumbnails.is_active();
+        self.review.set_text(&format!(
+            "{heading}{text}\nOneDrive thumbnails: {} (maximum pending: {})",
+            yes(previews),
+            self.thumbnail_limit.value_as_int()
+        ));
         let mut warning = String::new();
+        if previews {
+            warning.push_str(
+                "Desktop previews can remain cached after unmount or loss of shared access.\n",
+            );
+        }
         if o.pin {
             warning.push_str("All files under the selected folder will be downloaded. This may take a long time and use significant disk space.\n");
         }

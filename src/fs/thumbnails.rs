@@ -73,17 +73,33 @@ struct Preview {
 }
 
 impl Preview {
-    fn owns_link(&self) -> bool {
-        fs::read_link(&self.link).is_ok_and(|p| p == self.target)
+    fn owns_link(&self) -> io::Result<bool> {
+        match fs::read_link(&self.link) {
+            Ok(path) => Ok(path == self.target),
+            Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::EINVAL)) => Ok(false),
+            Err(e) => Err(e),
+        }
     }
 
     fn unlink(&self) -> bool {
-        !self.owns_link() || self.claim(None).is_ok() || !self.owns_link()
+        match self.owns_link() {
+            Ok(false) => true,
+            Ok(true) => self.claim(None).is_ok() || matches!(self.owns_link(), Ok(false)),
+            Err(_) => false,
+        }
     }
 
     // Inspect the entry actually displaced by rename, not just the name we
     // checked before it. Exchange keeps the published path continuously valid.
     fn claim(&self, png: Option<NamedTempFile>) -> Result<()> {
+        self.claim_with(png, || {})
+    }
+
+    fn claim_with(
+        &self,
+        png: Option<NamedTempFile>,
+        mut before_restore: impl FnMut(),
+    ) -> Result<()> {
         use rustix::fs::{CWD, RenameFlags, renameat_with};
         let exchange = |path: &Path| {
             renameat_with(CWD, path, CWD, &self.link, RenameFlags::EXCHANGE)
@@ -107,15 +123,23 @@ impl Preview {
         }
         // A desktop writer won the race. Don't drop its entry on rollback
         // failure. Prefer an even newer desktop replacement if one appeared.
-        if let Some(file) = file
-            && fs::symlink_metadata(&self.link).is_ok_and(|m| {
-                file.metadata()
-                    .is_ok_and(|ours| ours.ino() == m.ino() && ours.dev() == m.dev())
-            })
-        {
-            exchange(&path)?;
-            if fs::symlink_metadata(&path)?.ino() == file.metadata()?.ino() {
-                fs::remove_file(path)?;
+        if let Some(file) = file {
+            let mut expected = file.metadata()?.ino();
+            // If another writer wins between stat and exchange, the displaced
+            // entry is newer. Restore that one next. Bound work under churn.
+            for _ in 0..4 {
+                if fs::symlink_metadata(&self.link)?.ino() != expected {
+                    fs::remove_file(path)?;
+                    bail!("Thumbnail replaced again");
+                }
+                let restoring = fs::symlink_metadata(&path)?.ino();
+                before_restore();
+                exchange(&path)?;
+                if fs::symlink_metadata(&path)?.ino() == expected {
+                    fs::remove_file(path)?;
+                    break;
+                }
+                expected = restoring;
             }
         } else if let Err(e) = renameat_with(CWD, &path, CWD, &self.link, RenameFlags::NOREPLACE) {
             if e == rustix::io::Errno::EXIST {
@@ -132,12 +156,12 @@ impl Preview {
         file.write_all(bytes)?;
         // The desktop may have evicted the link or supplied its own preview
         // while the request was running. Never open the destination for write.
-        ensure!(self.owns_link(), "Thumbnail link changed");
+        ensure!(self.owns_link()?, "Thumbnail link changed");
         self.claim(Some(file))
     }
 
     fn fetch(&self, drive: &dyn Drive, cache: &Cache) -> Result<Vec<u8>> {
-        ensure!(self.owns_link(), "Thumbnail link expired");
+        ensure!(self.owns_link()?, "Thumbnail link expired");
         let clean = || {
             ensure!(!cache.local_only(&self.path)?, "Local-only file");
             cache.require_clean(&self.path)
@@ -202,9 +226,16 @@ impl Registry {
         {
             // Leave a way into a child when the parent took the entire
             // budget. One child open can then transfer focus to that folder.
-            let newest = self.slots.last_key_value()?.1;
-            if newest.preview.uri.rsplit_once('/')?.0 != parent || newest.opens != 0 {
+            let (&latest, newest) = self.slots.last_key_value()?;
+            let dir = newest.preview.uri.rsplit_once('/')?.0;
+            if newest.opens != 0 || dir == incoming {
                 return None;
+            }
+            if dir != parent {
+                return dir
+                    .strip_prefix(parent)
+                    .filter(|rest| rest.starts_with('/'))
+                    .map(|_| latest);
             }
         }
         Some(id)

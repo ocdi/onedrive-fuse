@@ -121,7 +121,7 @@ fn preserve_entries_replaced_by_the_desktop() -> Result<()> {
     for publish in [true, false] {
         fs::remove_file(&p.link)?;
         symlink(&p.target, &p.link)?;
-        assert!(p.owns_link());
+        assert!(p.owns_link()?);
         let mut native = NamedTempFile::new_in(tmp.path())?;
         native.write_all(b"native")?;
         native.persist(&p.link)?;
@@ -134,6 +134,17 @@ fn preserve_entries_replaced_by_the_desktop() -> Result<()> {
         assert_eq!(fs::read(&p.link)?, b"native");
         assert_eq!(fs::read_dir(tmp.path())?.count(), 1);
     }
+    let mut second = NamedTempFile::new_in(tmp.path())?;
+    second.write_all(b"newer")?;
+    let mut second = Some(second);
+    let result = p.claim_with(Some(NamedTempFile::new_in(tmp.path())?), || {
+        if let Some(next) = second.take() {
+            next.persist(&p.link).unwrap();
+        }
+    });
+    assert!(result.is_err());
+    assert_eq!(fs::read(&p.link)?, b"newer");
+    assert_eq!(fs::read_dir(tmp.path())?.count(), 1);
     Ok(())
 }
 
@@ -147,7 +158,8 @@ fn thumbnail_refresh_and_child_navigation_at_capacity() -> Result<()> {
     fs::create_dir(&mount)?;
     let local = Local(root.join("remote"));
     fs::create_dir_all(local.0.join("child"))?;
-    for name in ["a.jpg", "b.jpg", "child/c.jpg"] {
+    fs::create_dir(local.0.join("sibling"))?;
+    for name in ["a.jpg", "b.jpg", "sibling/d.jpg", "child/c.jpg"] {
         fs::write(local.0.join(name), b"original")?;
     }
     let drive = Arc::new(Photos(local, Arc::default()));
@@ -175,6 +187,7 @@ fn thumbnail_refresh_and_child_navigation_at_capacity() -> Result<()> {
     let updated = drive.list("/")?;
     assert_ne!(initial["b.jpg"].version, updated["b.jpg"].version);
     offer("/b.jpg", &updated["b.jpg"]);
+    offer("/sibling/d.jpg", &drive.list("/sibling")?["d.jpg"]);
     offer("/child/c.jpg", &drive.list("/child")?["c.jpg"]);
     for name in ["child/c.jpg", "b.jpg"] {
         let uri = file_uri(&mount.join(name));
