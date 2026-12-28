@@ -1195,7 +1195,7 @@ impl Graph {
                 if matches!(
                     e.downcast_ref::<io::Error>()
                         .and_then(io::Error::raw_os_error),
-                    Some(libc::ENOENT | libc::ENOTDIR)
+                    Some(libc::ENOENT | libc::ENOTDIR | libc::ESTALE)
                 ) =>
             {
                 Err(changed())

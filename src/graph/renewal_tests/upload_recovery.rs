@@ -470,13 +470,13 @@ fn queued_creation_survives_remote_parent_deletion_before_upload() -> Result<()>
 
 #[test]
 fn queued_creation_rejects_replaced_parent_after_reopen() -> Result<()> {
-    for collision in [false, true] {
-        replaced_parent_after_reopen(collision)?;
+    for (collision, folder) in [(false, "nested"), (true, "nested"), (true, "Nested")] {
+        replaced_parent_after_reopen(collision, folder)?;
     }
     Ok(())
 }
 
-fn replaced_parent_after_reopen(collision: bool) -> Result<()> {
+fn replaced_parent_after_reopen(collision: bool, folder: &str) -> Result<()> {
     let (server, graph, _) = upload_fixture()?;
     let addr = server.local_addr()?;
     let tmp = tempfile::tempdir()?;
@@ -547,7 +547,7 @@ fn replaced_parent_after_reopen(collision: bool) -> Result<()> {
         reply(
             receive(&server, "GET /v1.0/drives/test/root:/nested", Some("old"))?,
             200,
-            r#"{"id":"replacement","name":"nested","folder":{}}"#,
+            &json!({"id":"replacement","name":folder,"folder":{}}).to_string(),
         )?;
         assert!(worker.join().unwrap().is_err());
         let pending = cache.pending()?;
