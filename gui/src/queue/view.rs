@@ -344,6 +344,12 @@ impl StatusWindow {
     }
 
     fn show_profile(p: &Profile, cloud: &gtk::Image, heading: &gtk::Label, totals: &gtk::Label) {
+        if p.state.is_none() {
+            cloud.set_icon_name(Some("dialog-warning-symbolic"));
+            heading.set_text("Sync status unavailable");
+            totals.set_text("Retrying…");
+            return;
+        }
         let image = crate::icon::cloud(p.status(), 92);
         cloud.set_paintable(Some(&gtk::gdk::MemoryTexture::new(
             image.width,
@@ -563,6 +569,7 @@ mod tests {
         let mut unavailable = state.clone();
         unavailable.profiles[0].state = None;
         view.update(&unavailable);
+        assert_eq!(view.heading.text(), "Sync status unavailable");
         assert!(!contains(view.window.upcast_ref(), "/notes"));
         assert_eq!(
             view.profiles.borrow()[view.selector.selected() as usize]

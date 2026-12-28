@@ -302,7 +302,7 @@ fn read_with_pin(
         if table != "pending_dirs" && !report.review {
             report.review = db
                 .prepare(&format!(
-                    "SELECT 1 FROM {table} WHERE state='conflict' AND NOT ({changed})
+                    "SELECT 1 FROM {table} WHERE {filter} AND state='conflict' AND NOT ({changed})
                  AND substr(path,1,length(?1))=?1 LIMIT 1"
                 ))?
                 .exists([format!("{root}/")])?;

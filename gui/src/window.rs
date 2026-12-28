@@ -313,6 +313,14 @@ pub fn run(app: &gtk::Application, show: bool) {
         .map_err(|err| eprintln!("Tray unavailable: {err}"))
         .ok();
     window.set_hide_on_close(handle.is_some());
+    window.connect_close_request(|window| {
+        if !window.hides_on_close()
+            && let Some(app) = window.application()
+        {
+            app.quit();
+        }
+        glib::Propagation::Proceed
+    });
     if show || handle.is_none() {
         window.present();
     }
