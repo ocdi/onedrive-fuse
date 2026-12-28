@@ -71,11 +71,18 @@ reset this limit. Missing status leaves the icon unmarked.
 
 ## Preview reads in Dolphin
 
-The experimental [GNOME thumbnail provider](nautilus.md#experimental-onedrive-thumbnails)
-does not reliably prevent original downloads in Dolphin. In a private
-Xvfb and D-Bus session, Dolphin 26.08.1 with KIO 6.29 and KIO Extras
-26.08.1 looked in `thumbnails/normal` at default zoom. The provider
-offers `thumbnails/large`. At larger sizes Dolphin used those links.
+Enable **OneDrive thumbnails in Files and Dolphin** under **Storage
+settings…** and remount. The experimental [thumbnail provider](nautilus.md#experimental-onedrive-thumbnails)
+works independently of the Dolphin plugins. It offers `thumbnails/normal`
+for default zoom and `thumbnails/large` for larger icons. Changing zoom
+may fetch a second preview. Both sizes count toward the pending link limit.
+If the cache lacks a usable preview, Dolphin may read the original.
+
+### Measurements
+
+We tested Dolphin 26.08.1 with KIO 6.29 and KIO Extras 26.08.1 in a
+private Xvfb and D-Bus session. The table compares the earlier GNOME-only
+provider with experiments that offered one cache size at a time.
 
 For [#39](https://github.com/ocdi/onedrive-fuse/issues/39), we opened a
 fresh FUSE mount of three JPEGs and three PNGs (640 × 480, 968,616 bytes
@@ -89,8 +96,8 @@ OneDrive account or Dolphin overlay plugin was involved.
 | Icons view `PreviewSize` | Offered cache entries | Previews used | Original bytes |
 | --- | --- | ---: | ---: |
 | 80 | None | 0/6 | 968,616 |
-| Default or 80 | Current `large` | 0/6 | 968,616 |
-| 128 or 192 | Current `large` | 5/6 | 270,617 |
+| Default or 80 | Earlier `large` | 0/6 | 968,616 |
+| 128 or 192 | Earlier `large` | 5/6 | 270,617 |
 | 80 | Test `normal` | 5/6 | 270,617 |
 | Default | Test `normal`, literal semicolon | 6/6 | 0 |
 | 128 | Test `normal`, literal semicolon | 0/6 | 968,616 |
@@ -100,8 +107,14 @@ The remaining miss in the 5/6 runs was `other;.png`. Traced cache
 filenames matched the MD5 of a `file://` URI with a literal `;`, while
 GLib uses `%3B`. A JPEG with a space, `#` and `é` worked in both cases.
 The test variants changed only the disposable provider's cache directory
-or URI spelling. Other zoom levels, display scales, file types and live
-Graph latency were not measured.
+or URI spelling.
+
+With both sizes and URI spellings enabled together, Dolphin opened all
+six previews at default zoom and at 192 pixels, reading zero original
+bytes. A second fixture with 11 images, including brackets, literal
+`%3B` and apostrophes, also produced 11 previews and zero original bytes
+at default zoom and 128 pixels. Other display scales, file types and
+live Graph latency were not measured.
 
 ## Manage files
 

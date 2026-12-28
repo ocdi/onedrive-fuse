@@ -149,7 +149,7 @@ fn show(parent: &gtk::Window, title: &str, profile: ProfileFile) -> gtk::Window 
     };
     note("Pinned files and unsynced edits are protected and can exceed the cache limit.");
     let enabled =
-        gtk::CheckButton::with_label("Use OneDrive thumbnails in GNOME Files (experimental)");
+        gtk::CheckButton::with_label("OneDrive thumbnails in Files and Dolphin (experimental)");
     enabled.set_active(profile.saved.cloud_thumbnails);
     body.append(&enabled);
     let row = gtk::Box::new(Orientation::Horizontal, 12);

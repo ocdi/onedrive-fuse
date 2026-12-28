@@ -29,7 +29,7 @@ Keep the state private and outside other sync trees. It includes
 ## Profile settings
 
 Choose **Storage settings…** on a configured cloud profile in the desktop
-window or tray menu to change the local cache policy and GNOME thumbnail
+window or tray menu to change the local cache policy and desktop thumbnail
 settings without signing in again. You can save changes while mounted.
 They take effect on the next mount or service restart. Use **Configure
 profile…** for account, folder and offline download choices.

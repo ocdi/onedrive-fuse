@@ -81,7 +81,14 @@ fn desktop_uri_and_bounded_decode() -> Result<()> {
     let mut data = Cursor::new(Vec::new());
     image::RgbImage::new(2049, 1).write_to(&mut data, image::ImageFormat::Png)?;
     for invalid in [&b"bad"[..], data.get_ref()] {
-        assert!(encode(invalid, "file:///test", SystemTime::now(), 4).is_err());
+        assert!(encode(invalid, "file:///test", SystemTime::now(), 4, Size::Large).is_err());
+    }
+    let mut valid = Cursor::new(Vec::new());
+    image::RgbImage::new(640, 320).write_to(&mut valid, image::ImageFormat::Png)?;
+    for (size, width) in [(Size::Normal, 128), (Size::Large, 256)] {
+        let png = encode(valid.get_ref(), "file:///photo", SystemTime::now(), 4, size)?;
+        let image = image::load_from_memory(&png)?;
+        assert_eq!((image.width(), image.height()), (width, width / 2));
     }
     Ok(())
 }
@@ -196,6 +203,7 @@ fn thumbnail_recovery_after_interrupted_desktop_replacement() -> Result<()> {
 fn preserve_entries_replaced_by_the_desktop() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let p = Preview {
+        class: Size::Large,
         link: tmp.path().join("entry.png"),
         target: tmp.path().join("private"),
         path: "/photo.jpg".into(),
@@ -300,6 +308,51 @@ fn thumbnail_startup_failure_keeps_ordinary_listing_available() -> Result<()> {
     let mount = mount.with_cloud_thumbnails(Path::new("/"), true, 10u16.try_into()?);
     assert!(mount.thumbnails.is_none());
     assert_eq!(mount.drive.list("/")?["readme.txt"].size, 5);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires /dev/fuse and fusermount3"]
+fn dolphin_and_gnome_thumbnail_keys_share_one_budget() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    fs::set_permissions(root, fs::Permissions::from_mode(0o700))?;
+    let mount = root.join("Drive");
+    let base = root.join("cache");
+    let local = Local(root.join("remote"));
+    fs::create_dir(&mount)?;
+    fs::create_dir(&local.0)?;
+    let name = "a; b%3B.JPG";
+    let path = format!("/{name}");
+    fs::write(local.0.join(name), b"original")?;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let drive = Arc::new(Photos(local, calls.clone()));
+    let item = drive.list("/")?.remove(name).unwrap();
+    let cache = Arc::new(Cache::open(&root.join("state"), 0)?);
+    let provider = Provider::start_in(&mount, drive, cache, root, &base, 3)?;
+    provider.offer_at(&path, &path, &item, None, true);
+    let entry = |size: &str, suffix: &str| {
+        let uri = format!("{}/{suffix}", file_uri(&mount));
+        let file = format!("{:x}.png", Md5::digest(uri.as_bytes()));
+        (base.join("thumbnails").join(size).join(file), uri)
+    };
+    let (gnome, _) = entry("large", "a%3B%20b%253B.JPG");
+    let (normal, kde_uri) = entry("normal", "a;%20b%253B.JPG");
+    let (large, _) = entry("large", "a;%20b%253B.JPG");
+    assert!(gnome.is_symlink() && normal.is_symlink() && large.is_symlink());
+    assert_eq!(provider.registry.lock().slots.len(), 3);
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+    for link in [&normal, &large] {
+        let data = fs::read(link)?;
+        assert!(data.windows(kde_uri.len()).any(|w| w == kde_uri.as_bytes()));
+        assert!(!link.is_symlink());
+    }
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+    provider.offer_at(&path, &path, &item, None, true);
+    assert!(gnome.is_symlink());
+    drop(provider);
+    assert!(!gnome.is_symlink());
+    assert!(normal.is_file() && large.is_file());
     Ok(())
 }
 

@@ -110,7 +110,7 @@ enum Command {
         /// Enable shared shortcuts. Writable mounts request Files.ReadWrite.All and save shared edits synchronously.
         #[arg(long, conflicts_with_all = ["offline", "local"])]
         shared_folders: bool,
-        /// Experimental: use OneDrive previews for supported files in the desktop thumbnail cache.
+        /// Experimental: use OneDrive previews for supported files in GNOME Files and KDE Dolphin.
         #[arg(long, conflicts_with_all = ["offline", "local"])]
         cloud_thumbnails: bool,
         /// Maximum pending thumbnail links per mount when enabled (default 10000).
