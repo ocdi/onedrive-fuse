@@ -52,7 +52,13 @@ impl Drive for PausedDelete {
 
 #[test]
 fn office_lock_create_waits_for_delete_and_rechecks_ownership() -> Result<()> {
-    for (changed, reclaim) in [(false, false), (true, false), (false, true)] {
+    for (changed, reclaim, late) in [
+        (false, false, false),
+        (true, false, false),
+        (false, true, false),
+        (false, true, true),
+        (false, false, true),
+    ] {
         let tmp = tempfile::tempdir()?;
         let root = tmp.path().join("remote");
         fs::create_dir(&root)?;
@@ -84,6 +90,21 @@ fn office_lock_create_waits_for_delete_and_rechecks_ownership() -> Result<()> {
             fs::write(&remote, b"another editor")?;
         }
         let result = thread::scope(|scope| -> Result<_> {
+            if late {
+                // Start only after publication, bypassing CREATE's wait path.
+                resume.send(())?;
+                mount
+                    .uploads
+                    .as_ref()
+                    .unwrap()
+                    .wait_for_publication(&node.path);
+                assert!(!mount.cache.deleting(&node.path)?);
+                return Ok(mount.create_file(
+                    parent,
+                    OsStr::new(name),
+                    OpenFlags(libc::O_RDWR | libc::O_EXCL),
+                ));
+            }
             let (done, result) = mpsc::channel();
             let mount = &mount;
             scope.spawn(move || {

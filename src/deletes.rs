@@ -217,6 +217,14 @@ impl Cache {
             "Missing delete reservation"
         );
         Self::remove_member(&tx, path, &job.version)?;
+        // A competing editor may have reclaimed the name before DELETE
+        // returned. Never publish a fresh cached absence for an Office lock.
+        if !job.folder && crate::fs::office_lock(path) {
+            tx.execute(
+                "UPDATE directories SET checked=-2 WHERE path=?",
+                [split(path).0],
+            )?;
+        }
         if job.folder {
             tx.execute("UPDATE directories SET checked=-2 WHERE path=?1 OR (path>=?1||'/' AND path<?1||'0')", [path])?;
         }

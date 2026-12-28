@@ -519,7 +519,11 @@ impl Mount {
                 if result.is_ok() {
                     let parent = index.lock().register(dir.into());
                     parent.invalidations.fetch_add(1, Ordering::Relaxed);
-                    if let Some((_, listing)) = parent.listing.lock().as_mut() {
+                    if !delete.folder && office_lock(path) {
+                        // Match finish_delete's disk invalidation even when
+                        // CREATE arrives too late to wait for this worker.
+                        *parent.listing.lock() = None;
+                    } else if let Some((_, listing)) = parent.listing.lock().as_mut() {
                         crate::moves::remove_source(listing, name, &delete.version);
                     }
                     if cache.delete_ready(dir)? {
