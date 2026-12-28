@@ -2,7 +2,7 @@ use crate::cache::{Cache, Window};
 use crate::drive::Local;
 use crate::drive::{Drive, Item, Listing, Replacement, error, split, valid_name};
 use crate::local_only::{Overlay, Rules};
-use crate::writeback::WriteBack;
+use crate::writeback::{OfficeLock, WriteBack};
 use anyhow::{Context, Result, bail, ensure};
 use fuser::*;
 use parking_lot::{Condvar, Mutex, MutexGuard, RwLock};
@@ -1302,7 +1302,14 @@ impl Mount {
             && office_lock(&n.path)
             && let Some(uploads) = &self.uploads
         {
-            uploads.office_changed(&n.path, true);
+            uploads.office_changed(
+                &n.path,
+                if recreate {
+                    OfficeLock::Recreated
+                } else {
+                    OfficeLock::Created
+                },
+            );
         }
         Ok(if write { WRITER } else { self.reads.handle() })
     }
@@ -1520,7 +1527,7 @@ impl Mount {
                     if office_lock(&dst.path)
                         && let Some(uploads) = &self.uploads
                     {
-                        uploads.office_changed(&dst.path, false);
+                        uploads.office_changed(&dst.path, OfficeLock::Removed);
                     }
                     return Ok(());
                 };

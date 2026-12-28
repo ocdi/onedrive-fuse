@@ -410,10 +410,15 @@ fn calc_lock_recreation_syncs_then_releases_with_workers_running() -> Result<()>
         );
         std::thread::sleep(Duration::from_millis(30));
     }
-    // Save again and close before the next upload. Only the original
-    // replacement should have reached the remote.
-    fs::remove_file(&lock)?;
-    File::create_new(&lock)?.write_all(b"short lived")?;
+    // Calc saves repeatedly. The existing lock stays visible even after
+    // the normal upload delay, and closing cancels the whole batch.
+    for i in 0..10 {
+        fs::remove_file(&lock)?;
+        File::create_new(&lock)?.write_all(&[i])?;
+        assert_eq!(fs::read(&lock)?, [i]);
+    }
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(fs::read(&remote)?, b"replacement");
     fs::remove_file(&lock)?;
     let start = Instant::now();
     while remote.try_exists()? {

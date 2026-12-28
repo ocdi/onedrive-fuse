@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 const DELAY: Duration = Duration::from_secs(2);
 const WORKERS: usize = 3;
 mod saves;
+pub(crate) use saves::OfficeLock;
 
 #[derive(Default)]
 struct State {

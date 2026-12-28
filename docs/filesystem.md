@@ -45,6 +45,10 @@ for unsynced files and a working copy when editing an already queued file.
   to recreate it during a save. Without a clear editing signal, the normal
   two-second delay applies. Only versions uploaded to OneDrive can appear
   in its history.
+- The first LibreOffice lock and its final removal keep the normal two-second
+  delay. When Calc replaces a synced lock during a save, repeated updates
+  to that lock wait for 15 seconds of quiet, up to one minute. The existing
+  lock stays visible online while the replacement waits.
 - Run `onedrive-fuse sync-now` to skip save delays on a running online
   write-back mount. It returns immediately after scheduling. Check `status`
   for completion. LibreOffice lock files keep their separate timers.

@@ -9,10 +9,18 @@ use std::{
 const QUIET: Duration = Duration::from_secs(15);
 const LIMIT: Duration = Duration::from_secs(60);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OfficeLock {
+    Created,
+    Recreated,
+    Removed,
+}
+
 #[derive(Default)]
 struct Office {
     last_save: Option<Instant>,
     closing: Option<Instant>,
+    refresh_limit: Option<Instant>,
 }
 
 #[derive(Clone, Copy)]
@@ -32,6 +40,11 @@ impl Saves {
     // Keep a due save eligible while its worker waits for the inode. A
     // cancelled or retargeted creation explicitly discards this hint.
     pub(super) fn reserved(&mut self, path: &str, when: Instant) {
+        if let Some(doc) = document(path)
+            && let Some(office) = self.office.get_mut(&doc)
+        {
+            office.refresh_limit = None;
+        }
         if let Some(save) = self.pending.get_mut(path) {
             save.limit = when;
             save.due = when;
@@ -65,9 +78,9 @@ impl State {
         }
     }
 
-    fn office_changed(&mut self, path: &str, open: bool, now: Instant) {
+    fn office_changed(&mut self, path: &str, change: OfficeLock, now: Instant) {
         let Some(doc) = document(path) else { return };
-        if open {
+        if change != OfficeLock::Removed {
             // Bound stale hints from crashes or locks renamed out of view.
             if self.saves.office.len() >= 4096 {
                 self.saves
@@ -78,6 +91,13 @@ impl State {
                 }
             }
             let office = self.saves.office.entry(doc.clone()).or_default();
+            // Only batch replacements of a remote lock during a local save.
+            // A new lock must still warn other editors promptly.
+            if change == OfficeLock::Recreated && office.closing.is_some_and(|until| until > now) {
+                office.refresh_limit.get_or_insert(now + LIMIT);
+            } else {
+                office.refresh_limit = None;
+            }
             if let Some(until) = office.closing.take() {
                 if until <= now {
                     office.last_save = None;
@@ -103,6 +123,17 @@ impl State {
     }
 
     fn save_at(&mut self, path: &str, previous: Option<Instant>, now: Instant) {
+        if let Some(doc) = document(path) {
+            // Unlink schedules the normal short delete timer. Only a durable
+            // replacement can supersede it, without changing a 423 retry.
+            let refresh = self.saves.office.get(&doc).and_then(|o| o.refresh_limit);
+            let when = match refresh {
+                Some(limit) if !self.locks.contains_key(path) => limit.min(now + QUIET),
+                _ => now + DELAY,
+            };
+            self.schedule(path.into(), when);
+            return;
+        }
         // An existing lock timer already schedules the latest journal
         // revision. Neither extend nor shorten the server's delay.
         if self.locks.contains_key(path) {
@@ -178,22 +209,18 @@ impl WriteBack {
         self.queue.changed.notify_one();
     }
 
-    pub fn office_changed(&self, path: &str, open: bool) {
+    pub fn office_changed(&self, path: &str, change: OfficeLock) {
         if !self.workers.is_empty() {
             self.queue
                 .state
                 .lock()
-                .office_changed(path, open, Instant::now());
+                .office_changed(path, change, Instant::now());
             self.queue.changed.notify_one();
         }
     }
 
     pub fn save(&self, path: &str, previous: Option<Instant>, deferred: bool) {
         if self.workers.is_empty() {
-            return;
-        }
-        if document(path).is_some() {
-            self.schedule(path);
             return;
         }
         let mut state = self.queue.state.lock();
@@ -367,7 +394,7 @@ mod tests {
         state.save_at("/tmp", None, now);
         assert_eq!(state.deadlines["/tmp"], now + DELAY);
         for path in ["/dir", "/dir/.~lock.doc#"] {
-            state.office_changed("/dir/.~lock.doc#", true, now);
+            state.office_changed("/dir/.~lock.doc#", OfficeLock::Created, now);
             state.forget_office(path, now);
             assert!(state.saves.office.is_empty());
         }
@@ -398,28 +425,67 @@ mod tests {
     }
 
     #[test]
+    fn ten_lock_replacements_share_a_bounded_timer_and_close_stays_prompt() {
+        let mut state = State::default();
+        let lock = "/dir/.~lock.report.xlsx#";
+        let start = Instant::now();
+        state.office_changed(lock, OfficeLock::Created, start);
+        state.save_at(lock, None, start);
+        assert_eq!(state.deadlines[lock], start + DELAY);
+
+        let first = start + Duration::from_secs(5);
+        for i in 0..10 {
+            let at = first + Duration::from_secs(6 * i);
+            state.schedule(lock.into(), at + DELAY);
+            state.office_changed(lock, OfficeLock::Removed, at);
+            state.office_changed(lock, OfficeLock::Recreated, at);
+            state.save_at(lock, None, at);
+            assert_eq!(state.deadlines[lock], (at + QUIET).min(first + LIMIT));
+            assert_eq!(state.timers.len(), 1);
+            assert!(!state.saves.pending.contains_key(lock));
+        }
+
+        let close = first + Duration::from_secs(55);
+        state.schedule(lock.into(), close + DELAY);
+        state.office_changed(lock, OfficeLock::Removed, close);
+        assert_eq!(state.deadlines[lock], close + DELAY);
+        // A fresh creation during the grace period has no online lock.
+        state.office_changed(lock, OfficeLock::Created, close);
+        state.save_at(lock, None, close);
+        assert_eq!(state.deadlines[lock], close + DELAY);
+
+        let retry = close + Duration::from_secs(10);
+        state.locks.insert(lock.into(), Duration::from_secs(10));
+        state.schedule(lock.into(), retry);
+        state.office_changed(lock, OfficeLock::Removed, close);
+        state.office_changed(lock, OfficeLock::Recreated, close);
+        state.save_at(lock, None, close);
+        assert_eq!(state.deadlines[lock], retry);
+    }
+
+    #[test]
     fn office_lock_grace_distinguishes_atomic_save_and_close() {
         let mut state = State::default();
         let path = "/dir/report.xlsx";
         let lock = "/dir/.~lock.report.xlsx#";
         let now = Instant::now();
-        state.office_changed(lock, true, now);
+        state.office_changed(lock, OfficeLock::Created, now);
         state.save_at(path, None, now - DELAY);
         assert_eq!(state.take_due().as_deref(), Some(path));
         state.finish(path);
         state.save_at(path, None, now);
         assert_eq!(state.deadlines[path], now + QUIET);
-        state.office_changed(lock, false, now);
+        state.office_changed(lock, OfficeLock::Removed, now);
         assert_eq!(state.deadlines[path], now + DELAY);
         state.save_at(path, None, now + Duration::from_millis(500));
         assert_eq!(state.deadlines[path], now + DELAY);
-        state.office_changed(lock, true, now + Duration::from_secs(1));
+        state.office_changed(lock, OfficeLock::Recreated, now + Duration::from_secs(1));
         assert_eq!(
             state.deadlines[path],
             now + QUIET + Duration::from_millis(500)
         );
-        state.office_changed(lock, false, now);
-        state.office_changed(lock, true, now + DELAY);
+        state.office_changed(lock, OfficeLock::Removed, now);
+        state.office_changed(lock, OfficeLock::Created, now + DELAY);
         state.save_at(path, None, now + DELAY);
         assert!(state.deadlines[path] <= now + DELAY);
         state.save_at("/other/report.xlsx", None, now);
