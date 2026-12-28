@@ -329,7 +329,22 @@ fn dolphin_and_gnome_thumbnail_keys_share_one_budget() -> Result<()> {
     let drive = Arc::new(Photos(local, calls.clone()));
     let item = drive.list("/")?.remove(name).unwrap();
     let cache = Arc::new(Cache::open(&root.join("state"), 0)?);
+    let recovered = ["normal", "large"].map(|size| {
+        base.join("thumbnails")
+            .join(size)
+            .join("0123456789abcdef0123456789abcdef.png")
+    });
+    for link in &recovered {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(link.parent().unwrap())?;
+        fs::write(CacheExchange::new(link).saved, b"desktop")?;
+    }
     let provider = Provider::start_in(&mount, drive, cache, root, &base, 3)?;
+    for link in recovered {
+        assert_eq!(fs::read(link)?, b"desktop");
+    }
     provider.offer_at(&path, &path, &item, None, true);
     let entry = |size: &str, suffix: &str| {
         let uri = format!("{}/{suffix}", file_uri(&mount));
@@ -350,8 +365,17 @@ fn dolphin_and_gnome_thumbnail_keys_share_one_budget() -> Result<()> {
     assert_eq!(calls.load(Ordering::Relaxed), 2);
     provider.offer_at(&path, &path, &item, None, true);
     assert!(gnome.is_symlink());
+    // After a Dolphin large open, keep the Qt spelling at capacity.
+    for n in 0..3 {
+        let next = format!("/{n};.JPG");
+        provider.offer_at(&next, &next, &item, None, true);
+    }
+    assert!(entry("large", "2;.JPG").0.is_symlink());
+    assert!(!entry("large", "2%3B.JPG").0.is_symlink());
+    assert_eq!(provider.registry.lock().slots.len(), 3);
     drop(provider);
     assert!(!gnome.is_symlink());
+    assert!(!entry("large", "2;.JPG").0.is_symlink());
     assert!(normal.is_file() && large.is_file());
     Ok(())
 }

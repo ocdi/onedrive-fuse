@@ -243,7 +243,9 @@ It skips `large` when an `x-large` or `xx-large` entry already exists.
 **Maximum pending thumbnails** limits outstanding links across the
 mount, including both sizes and alternate URI spellings. The most
 recently opened size gets priority; initially this is `normal` on KDE
-and `large` elsewhere. Change the limit in **Storage settings…**, set `thumbnail_limit = 10000`
+and `large` elsewhere. For filenames with semicolons, the client also
+prioritizes the URI spelling used by the active file manager.
+Change the limit in **Storage settings…**, set `thumbnail_limit = 10000`
 in the profile, or use `mount --cloud-thumbnails --thumbnail-limit 10000`
 for one session (1–65,535). Older unopened links can be evicted to make
 room for a newly browsed folder. Files also inspects subfolders to count

@@ -360,6 +360,7 @@ struct Slot {
 #[derive(Default)]
 struct Registry {
     preferred: Size,
+    prefer_kde_uri: bool,
     sizes: [std::collections::BTreeSet<u64>; 2],
     uploads: std::sync::Weak<WriteBack>,
     next: u64,
@@ -487,7 +488,9 @@ impl Provider {
         if std::env::var("XDG_CURRENT_DESKTOP")
             .is_ok_and(|v| v.split(':').any(|s| s.eq_ignore_ascii_case("KDE")))
         {
-            provider.registry.lock().preferred = Size::Normal;
+            let mut registry = provider.registry.lock();
+            registry.preferred = Size::Normal;
+            registry.prefer_kde_uri = true;
         }
         Ok(provider)
     }
@@ -598,17 +601,29 @@ impl Provider {
         // Qt retains literal semicolons in fully encoded local URLs. An
         // escaped percent in a real filename is already encoded as %25.
         let kde = uri.contains("%3B").then(|| uri.replace("%3B", ";"));
-        let preferred = self.registry.lock().preferred;
+        let (preferred, prefer_kde_uri) = {
+            let registry = self.registry.lock();
+            (registry.preferred, registry.prefer_kde_uri)
+        };
         for class in [preferred, preferred.other()] {
-            let key = match class {
-                Size::Large => &uri,
-                Size::Normal => kde.as_ref().unwrap_or(&uri),
+            let qt = class == Size::Normal || prefer_kde_uri;
+            let key = if qt {
+                kde.as_ref().unwrap_or(&uri)
+            } else {
+                &uri
             };
             self.offer_size(path, key, item, shared.clone(), class, primary);
             if class == Size::Large
                 && let Some(kde) = &kde
             {
-                self.offer_size(path, kde, item, shared.clone(), class, false);
+                self.offer_size(
+                    path,
+                    if qt { &uri } else { kde },
+                    item,
+                    shared.clone(),
+                    class,
+                    false,
+                );
             }
         }
     }
@@ -838,6 +853,13 @@ impl Filesystem for Targets {
             slot.opens += 1;
             let entry = slot.preview.clone();
             map.preferred = entry.class;
+            // Large previews are shared. Only switch spelling when an
+            // open distinguishes the two clients.
+            if entry.class == Size::Normal || entry.uri.contains(';') {
+                map.prefer_kde_uri = true;
+            } else if entry.uri.contains("%3B") {
+                map.prefer_kde_uri = false;
+            }
             if let Some((dir, _)) = entry.uri.rsplit_once('/') {
                 map.last_open = Some((dir.to_owned(), Instant::now()));
             }
