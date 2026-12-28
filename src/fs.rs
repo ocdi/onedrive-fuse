@@ -24,6 +24,8 @@ mod reads;
 #[cfg(test)]
 mod reconnect_tests;
 pub(crate) mod shared;
+#[cfg(test)]
+mod upload_race_tests;
 
 const TTL: Duration = Duration::from_secs(1);
 const DIRECT: FopenFlags = FopenFlags::FOPEN_DIRECT_IO;
