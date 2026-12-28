@@ -341,7 +341,7 @@ fn dolphin_and_gnome_thumbnail_keys_share_one_budget() -> Result<()> {
             .create(link.parent().unwrap())?;
         fs::write(CacheExchange::new(link).saved, b"desktop")?;
     }
-    let provider = Provider::start_in(&mount, drive, cache, root, &base, 3)?;
+    let provider = Provider::start_in(&mount, drive.clone(), cache.clone(), root, &base, 3)?;
     for link in recovered {
         assert_eq!(fs::read(link)?, b"desktop");
     }
@@ -377,6 +377,12 @@ fn dolphin_and_gnome_thumbnail_keys_share_one_budget() -> Result<()> {
     assert!(!gnome.is_symlink());
     assert!(!entry("large", "2;.JPG").0.is_symlink());
     assert!(normal.is_file() && large.is_file());
+    fs::remove_file(&normal)?;
+    fs::remove_file(&large)?;
+    let provider = Provider::start_in(&mount, drive, cache, root, &base, 2)?;
+    provider.offer_at(&path, &path, &item, None, true);
+    assert!(gnome.is_symlink() && normal.is_symlink());
+    assert!(!large.is_symlink());
     Ok(())
 }
 
@@ -415,6 +421,15 @@ fn thumbnail_zoom_switch_at_capacity() -> Result<()> {
     };
     assert_eq!(provider.registry.lock().slots.len(), 2);
     assert!(large("a.jpg").is_symlink());
+    fs::remove_file(large("a.jpg"))?;
+    offer("c.jpg");
+    assert!(large("c.jpg").is_symlink());
+    fs::remove_file(large("c.jpg"))?;
+    fs::write(large("c.jpg"), b"replacement")?;
+    offer("a.jpg");
+    assert!(large("a.jpg").is_symlink());
+    assert_eq!(fs::read(large("c.jpg"))?, b"replacement");
+    fs::remove_file(large("c.jpg"))?;
     provider.offer_at(
         "/child/a.jpg",
         "/child/a.jpg",

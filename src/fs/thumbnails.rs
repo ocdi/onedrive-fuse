@@ -623,18 +623,16 @@ impl Provider {
                 &uri
             };
             self.offer_size(path, key, item, shared.clone(), class, primary);
-            if class == Size::Large
-                && let Some(kde) = &kde
-            {
-                self.offer_size(
-                    path,
-                    if qt { &uri } else { kde },
-                    item,
-                    shared.clone(),
-                    class,
-                    false,
-                );
-            }
+        }
+        if let Some(kde) = &kde {
+            self.offer_size(
+                path,
+                if prefer_kde_uri { &uri } else { kde },
+                item,
+                shared,
+                Size::Large,
+                false,
+            );
         }
     }
 
@@ -715,12 +713,9 @@ impl Provider {
                     return;
                 }
                 if let Some(&id) = sizes.iter().find(|id| registry.slots[id].opens == 0) {
-                    if registry.slots[&id]
-                        .preview
-                        .uri
-                        .rsplit_once('/')
-                        .map(|v| v.0)
-                        == parent
+                    let spare = &registry.slots[&id].preview;
+                    if spare.uri.rsplit_once('/').map(|v| v.0) == parent
+                        && matches!(spare.owns_link(), Ok(true))
                     {
                         return;
                     }
