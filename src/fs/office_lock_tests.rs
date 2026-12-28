@@ -104,6 +104,14 @@ fn office_lock_create_waits_for_delete_and_rechecks_ownership() -> Result<()> {
         })?;
         if changed || reclaim {
             assert_eq!(errno(result.unwrap_err()), Errno::EEXIST);
+            let current = mount.child(parent, OsStr::new(name))?;
+            assert!(mount.lookup_item(&current)?.is_some());
+            let retry = mount.create_file(
+                parent,
+                OsStr::new(name),
+                OpenFlags(libc::O_RDWR | libc::O_EXCL),
+            );
+            assert_eq!(errno(retry.unwrap_err()), Errno::EEXIST);
             assert_eq!(fs::read(&remote)?, b"another editor");
         } else {
             let (attr, writer) = result?;

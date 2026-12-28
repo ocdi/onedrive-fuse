@@ -74,6 +74,24 @@ fn run_upload(
 }
 
 #[test]
+fn foreground_lock_check_fails_closed_without_retrying_throttling() -> Result<()> {
+    let (server, graph, _) = upload_fixture()?;
+    let addr = server.local_addr()?;
+    std::thread::scope(|scope| -> Result<()> {
+        let worker = scope.spawn(|| {
+            LOOPBACK.set(Some(addr));
+            graph.lock_exists("/file")
+        });
+        let get = receive(&server, "GET /v1.0/drives/test/root:/file", Some("old"))?;
+        reply(get, 429, "{}")?;
+        assert!(worker.join().unwrap().is_err());
+        server.set_nonblocking(true)?;
+        assert_eq!(server.accept().unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        Ok(())
+    })
+}
+
+#[test]
 fn final_upload_check_accepts_only_unchanged_content_on_the_same_file() -> Result<()> {
     let (server, graph, mut row) = upload_fixture()?;
     row["name"] = json!("file");

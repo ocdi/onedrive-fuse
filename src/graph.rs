@@ -34,6 +34,7 @@ pub use target::{Library, Target};
 const GRAPH: &str = "https://graph.microsoft.com/v1.0";
 const CHUNK: usize = 10 * 320 * 1024;
 const CHECK_NEW_UPLOAD: &str = "check_new_upload";
+const CHECK_LOCK: &str = "check_lock";
 const MOVE_PARENT: &str = "move_parent";
 
 fn graph_url(url: &str) -> bool {
@@ -768,7 +769,7 @@ fn retry_delay(attempt: u32, after: Option<&str>) -> Option<Duration> {
 // Only a new file is expected to be absent. The same response when
 // replacing a file is evidence of a conflict and needs full diagnostics.
 fn expected_absence(operation: &str, status: StatusCode, body: &Value) -> bool {
-    operation == CHECK_NEW_UPLOAD
+    matches!(operation, CHECK_NEW_UPLOAD | CHECK_LOCK)
         && status == StatusCode::NOT_FOUND
         && body["error"]["code"] == "itemNotFound"
 }
@@ -879,7 +880,7 @@ fn send_checked(
             .and_then(|r| r.headers().get("retry-after")?.to_str().ok());
         // Discovery and reconnect already have interruptible backoff.
         if retry
-            && !matches!(operation, "socket_io" | "reconnect")
+            && !matches!(operation, "socket_io" | "reconnect" | CHECK_LOCK)
             && !(crate::writeback::queue_retry()
                 && matches!(
                     operation,
@@ -1268,7 +1269,7 @@ impl Graph {
         let mut request = self.request(Method::GET, url)?;
         if matches!(
             operation,
-            "check_upload" | "check_commit" | CHECK_NEW_UPLOAD
+            "check_upload" | "check_commit" | CHECK_NEW_UPLOAD | CHECK_LOCK
         ) {
             // Metadata must not inherit the large upload body timeout.
             request = request.timeout(Duration::from_secs(10));
@@ -1554,7 +1555,7 @@ fn before_upload_commit(err: anyhow::Error) -> anyhow::Error {
 
 impl Drive for Graph {
     fn lock_exists(&self, path: &str) -> Result<bool> {
-        match self.get(CHECK_NEW_UPLOAD, &endpoint(&self.root, path, "")) {
+        match self.get(CHECK_LOCK, &endpoint(&self.root, path, "")) {
             Ok(_) => Ok(true),
             Err(e)
                 if e.downcast_ref::<io::Error>()

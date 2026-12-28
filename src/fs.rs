@@ -1147,11 +1147,20 @@ impl Mount {
                     uploads.wait_for_publication(&n.path);
                     // A successful delete evicts the cached name. Another
                     // editor may already have claimed it on OneDrive.
-                    if !self.cache.deleting(&n.path)? {
-                        ensure!(
-                            !self.drive.lock_exists(self.cache.relative(&n.path)?)?,
-                            error(libc::EEXIST)
-                        );
+                    if self.cache.deleting(&n.path)? {
+                        return Err(e);
+                    }
+                    let occupied = self.drive.lock_exists(self.cache.relative(&n.path)?);
+                    if !matches!(occupied, Ok(false)) {
+                        // A second CREATE must not reuse the deletion's cached
+                        // absence, even if verification failed.
+                        let _guard = self.namespace.write();
+                        let dir = self.parent(&n);
+                        dir.invalidations.fetch_add(1, Ordering::Relaxed);
+                        *dir.listing.lock() = None;
+                        self.cache.invalidate(&n.path)?;
+                        occupied?;
+                        bail!(error(libc::EEXIST));
                     }
                     // Resolve the name again: a failed delete can restore a lock.
                 }
