@@ -303,7 +303,7 @@ impl Form {
         } as u32);
         preferences.append(&field("Background search indexing", &indexing));
         preferences.append(&note(
-            "Exclusions ask GNOME LocalSearch and KDE Baloo to skip files. To select folders, right-click a folder in Files or Dolphin and open OneDrive.",
+            "Exclusions ask GNOME LocalSearch and KDE Baloo to skip files. Baloo requires the optional Dolphin integration. To select folders, right-click a folder in Files or Dolphin and open OneDrive.",
         ));
         let no_trash = CheckButton::with_label("Skip Trash in GNOME Files");
         no_trash.set_active(defaults.no_trash);

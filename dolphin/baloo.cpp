@@ -57,6 +57,14 @@ static bool update(const QSet<QString> &wanted, Leases &owned)
     KConfig local(fileName, KConfig::SimpleConfig);
     if (group.hasKey(key) && !local.group("General").hasKey(key))
         return false;
+    // Empty and deleted overrides suppress system defaults. KConfig hides
+    // deletion markers, so check the source before treating the key as absent.
+    if (original.isEmpty() && QFile::exists(fileName)) {
+        QFile source(fileName);
+        if (!source.open(QIODevice::ReadOnly) || source.readAll().contains("exclude folders")
+            || source.error() != QFileDevice::NoError)
+            return false;
+    }
     auto entries = original;
     QSet<QString> included, excluded;
     for (const auto &path : group.readPathEntry("folders", QStringList{QDir::homePath()}))
@@ -118,6 +126,8 @@ static bool update(const QSet<QString> &wanted, Leases &owned)
         QFile input(staged);
         QSaveFile output(fileName);
         if (!input.open(QIODevice::ReadOnly) || !output.open(QIODevice::WriteOnly))
+            return false;
+        if (!QFile::exists(fileName) && !output.setPermissions(QFile::ReadOwner | QFile::WriteOwner))
             return false;
         const auto bytes = input.readAll();
         if (input.error() != QFileDevice::NoError || output.write(bytes) != bytes.size() || !output.commit())

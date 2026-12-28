@@ -67,6 +67,12 @@ with tempfile.TemporaryDirectory() as tmp:
                             check=True, env=env, timeout=4)
     assert result.stdout == b"-" and config.read_text() == custom
     config.unlink()
+    with subprocess.Popen([sys.argv[1]], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          env=env, umask=0o022) as helper:
+        helper.stdin.write(b'["/Drive"]\n')
+        helper.stdin.flush()
+        assert helper.stdout.read(1) == b"+"
+        assert config.stat().st_mode & 0o777 == 0o600
     result = subprocess.run([sys.argv[1]], input=b'["/Drive"]\n', stdout=subprocess.PIPE,
                             check=True, env=env, timeout=4)
     assert result.stdout == b"+" and not config.read_text().strip()
@@ -81,3 +87,9 @@ with tempfile.TemporaryDirectory() as tmp:
                                 check=True, env=env, timeout=4)
         assert result.stdout == (b"-" if inherited else b"+")
         assert config.read_text() == "[General]\nother=true\n"
+    for override in ("exclude folders=", "exclude folders[$d]"):
+        data = "[General]\n" + override + "\n"
+        config.write_text(data)
+        result = subprocess.run([sys.argv[1]], input=b'["/Drive"]\n', stdout=subprocess.PIPE,
+                                check=True, env=env, timeout=4)
+        assert result.stdout == b"-" and config.read_text() == data

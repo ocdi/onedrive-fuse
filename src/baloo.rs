@@ -61,7 +61,14 @@ impl Drop for Session {
 
 fn apply(session: &mut Option<Session>, paths: &BTreeSet<PathBuf>) -> bool {
     if session.is_none() && !paths.is_empty() {
-        *session = Session::start().ok();
+        match Session::start() {
+            Ok(helper) => *session = Some(helper),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return true,
+            Err(e) => {
+                eprintln!("Could not start the KDE search helper: {e}");
+                return false;
+            }
+        }
     }
     let Some(helper) = session else { return true };
     match helper.update(paths) {
