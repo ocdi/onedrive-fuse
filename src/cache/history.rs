@@ -81,6 +81,25 @@ mod tests {
     use crate::drive::Local;
 
     #[test]
+    fn reordered_reads_must_cover_every_byte_and_complete_only_once() {
+        let mut window = Window {
+            fetched: true,
+            ..Default::default()
+        };
+        for (start, len) in [(80, 20), (40, 20), (55, 30), (0, 30), (0, 30)] {
+            window.delivered(start, len);
+            assert!(!window.take_download(100));
+        }
+        window.delivered(30, 10);
+        assert!(window.take_download(100));
+        window.delivered(0, 100);
+        assert!(!window.take_download(100));
+        let mut cached = Window::default();
+        cached.delivered(0, 100);
+        assert!(!cached.take_download(100));
+    }
+
+    #[test]
     fn only_successful_uploads_enter_history_and_survive_restart() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let state = tmp.path().join("state");

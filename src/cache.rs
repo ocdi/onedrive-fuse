@@ -35,19 +35,47 @@ pub struct Window {
     current: Option<Extent>,
     fetched: bool,
     read_through: u64,
+    ahead: Vec<std::ops::Range<u64>>,
+    recorded: bool,
 }
 
 impl Window {
     // Track bytes actually delivered. Read-ahead alone can fetch the entire
     // file for a thumbnail, and a cache hit needs no transfer history.
     fn delivered(&mut self, offset: u64, count: usize) {
+        if self.recorded || count == 0 {
+            return;
+        }
+        let end = offset + count as u64;
         if offset <= self.read_through {
-            self.read_through = self.read_through.max(offset + count as u64);
+            self.read_through = self.read_through.max(end);
+            while self
+                .ahead
+                .first()
+                .is_some_and(|r| r.start <= self.read_through)
+            {
+                self.read_through = self.read_through.max(self.ahead.remove(0).end);
+            }
+        } else {
+            // Parallel readers can deliver the tail before the middle. Keep
+            // disjoint runs, bounding memory for sparse random-access reads.
+            let first = self.ahead.partition_point(|r| r.end < offset);
+            let last = self.ahead.partition_point(|r| r.start <= end);
+            if first < last {
+                let merged = offset.min(self.ahead[first].start)..end.max(self.ahead[last - 1].end);
+                self.ahead.splice(first..last, [merged]);
+            } else if self.ahead.len() < 128 {
+                self.ahead.insert(first, offset..end);
+            }
         }
     }
 
-    pub(crate) fn downloaded(&self, size: u64) -> bool {
-        self.fetched && self.read_through == size
+    pub(crate) fn take_download(&mut self, size: u64) -> bool {
+        if self.fetched && !self.recorded && self.read_through == size {
+            self.recorded = true;
+            return true;
+        }
+        false
     }
 
     pub(crate) fn read_cached(
@@ -59,6 +87,20 @@ impl Window {
         let len = size.saturating_sub(offset).min(len as u64);
         if len == 0 {
             return Ok(Some(Vec::new()));
+        }
+        // Route the closing read through the worker so the FUSE dispatch
+        // thread never has to wait for a history write.
+        if self.fetched
+            && !self.recorded
+            && offset <= self.read_through
+            && offset + len
+                >= self
+                    .ahead
+                    .last()
+                    .filter(|r| r.end == size)
+                    .map_or(size, |r| r.start)
+        {
+            return Ok(None);
         }
         let Some(e) = self
             .current
@@ -1330,6 +1372,9 @@ impl Cache {
         }
         db.commit()?;
         let (file, _) = tmp.keep()?;
+        if !editing {
+            Self::completed(&conn, "download", path, None);
+        }
         if let Some(old) = old {
             let _ = fs::remove_file(self.blobs.join(old.blob));
         }

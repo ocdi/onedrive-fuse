@@ -35,8 +35,9 @@ Seeking into a file shows a partial read without a percentage.
 Pending rows show when the current state began. Select **Completed** to skip
 past pending work and see the latest 100 confirmed operations per profile
 from the last 24 hours, newest first. History includes uploads, moves,
-folder syncs, deletions, pins and files read from start to finish through
-on-demand downloads. Downloads enter history when the last reader closes the file.
+folder syncs, deletions, pins and on-demand downloads. Downloads enter
+history when the full file has been read or installed in the cache, even
+if an application keeps it open.
 Times are local. Hover over a timestamp for the full date and time zone.
 The history survives restart and includes changes made while the window was
 closed. Operations from before the update may lack timestamps. Partial

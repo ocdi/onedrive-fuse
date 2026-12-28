@@ -252,18 +252,24 @@ impl Reader {
             let live = guard.as_mut().ok_or_else(|| error(libc::EBADF))?;
             let result = match &mut live.contents {
                 Contents::Complete(file) => return Ok(file.read_at(buf, offset)?),
-                Contents::Ranged(item, window) => self.cache.read_range_with(
-                    &n.path,
-                    item,
-                    window,
-                    offset,
-                    buf,
-                    |path, start, bytes| {
-                        self.drive
-                            .read_range_checked(path, item, start, bytes, wanted)?;
-                        wanted()
-                    },
-                ),
+                Contents::Ranged(item, window) => {
+                    let read = self.cache.read_range_with(
+                        &n.path,
+                        item,
+                        window,
+                        offset,
+                        buf,
+                        |path, start, bytes| {
+                            self.drive
+                                .read_range_checked(path, item, start, bytes, wanted)?;
+                            wanted()
+                        },
+                    );
+                    if read.is_ok() && !n.unlinked && window.take_download(item.size) {
+                        Cache::completed(&self.cache.db.lock(), "download", &n.path, None);
+                    }
+                    read
+                }
             };
             // The PATCH can land between a range GET and its verification.
             // Release live so the worker can publish the new eTag, then

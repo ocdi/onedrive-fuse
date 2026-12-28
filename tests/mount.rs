@@ -85,6 +85,48 @@ fn start_cached(root: &Path) -> Result<Session> {
 
 #[test]
 #[ignore = "requires FUSE"]
+fn completion_history_survives_open_handles_and_reordered_reads() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let mount = root.join("mnt");
+    let remote = root.join("remote");
+    fs::create_dir(&mount)?;
+    fs::create_dir(&remote)?;
+    for name in ["notes", "reordered", "writable"] {
+        fs::write(remote.join(name), vec![42; 128 * 1024])?;
+    }
+    let _session = start_with_ttl(root, true, "60")?;
+    let db = rusqlite::Connection::open(root.join("state/index.sqlite"))?;
+    let count = |path: &str| -> rusqlite::Result<i64> {
+        db.query_row(
+            "SELECT count(*) FROM sync_history WHERE operation='download' AND path=?",
+            [path],
+            |row| row.get(0),
+        )
+    };
+    let mut buf = vec![0; 64 * 1024];
+    let open = File::open(mount.join("notes"))?;
+    open.read_exact_at(&mut buf, 0)?;
+    assert_eq!(count("/notes")?, 0);
+    open.read_exact_at(&mut buf, 65536)?;
+    assert_eq!(count("/notes")?, 1, "reader still open");
+    open.read_exact_at(&mut buf, 0)?;
+    drop(open);
+    let reordered = File::open(mount.join("reordered"))?;
+    reordered.read_exact_at(&mut buf, 65536)?;
+    reordered.read_exact_at(&mut buf, 0)?;
+    assert_eq!(count("/reordered")?, 1);
+    let _editor = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(mount.join("writable"))?;
+    assert_eq!(count("/writable")?, 1);
+    assert_eq!(count("/notes")?, 1);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires FUSE"]
 fn completion_history_includes_full_reads_but_not_previews_or_cache_hits() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let root = tmp.path();
