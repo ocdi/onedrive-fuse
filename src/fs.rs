@@ -391,19 +391,20 @@ impl Mount {
         mount: &std::path::Path,
         enabled: bool,
         limit: std::num::NonZeroU16,
-    ) -> Result<Self> {
+    ) -> Self {
         if enabled {
-            self.thumbnails = Some(
-                thumbnails::Provider::start(
-                    mount,
-                    self.drive.clone(),
-                    self.cache.clone(),
-                    usize::from(limit.get()),
-                )
-                .context("Cannot start experimental cloud thumbnails")?,
-            );
+            self.thumbnails = thumbnails::Provider::start(
+                mount,
+                self.drive.clone(),
+                self.cache.clone(),
+                usize::from(limit.get()),
+            )
+            .inspect_err(|e| {
+                eprintln!("Warning: continuing without OneDrive thumbnails: {e:#}. Desktop previews may download originals.");
+            })
+            .ok();
         }
-        Ok(self)
+        self
     }
 
     pub fn with_no_trash(mut self, enabled: bool) -> Self {

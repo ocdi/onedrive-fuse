@@ -347,7 +347,7 @@ fn session(profile: Option<&str>, create: bool, override_state: Option<PathBuf>)
                 &mount,
                 settings.cloud_thumbnails && settings.local.is_none(),
                 settings.thumbnail_limit,
-            )?
+            )
             .with_delta_options(
                 Duration::from_secs(settings.delta_interval),
                 settings.polling_only,

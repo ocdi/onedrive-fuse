@@ -209,6 +209,12 @@ use `onedrive-fuse mount --cloud-thumbnails`. The option is off by default.
 It requires a private `XDG_RUNTIME_DIR` and permission to mount a second
 read-only FUSE filesystem there. No Nautilus extension is required.
 
+If preview setup fails, the main mount continues without OneDrive
+thumbnails and prints a warning to standard error (the journal for a
+login service). Files can then download originals for previews. Check
+the runtime and thumbnail cache permissions and FUSE availability,
+then remount to retry. The saved preference stays enabled.
+
 When listing a folder, the client requests thumbnail information alongside
 the children (`$expand=thumbnails`). This covers documents, videos, photos
 and any other file for which OneDrive advertises a usable preview. Only

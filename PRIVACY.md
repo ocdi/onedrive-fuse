@@ -1,6 +1,6 @@
 # OneDrive Fuse privacy policy
 
-Last updated: 27 December 2026
+Last updated: 28 December 2026
 
 This policy covers the `onedrive-fuse` Linux client, OneDrive Activity and
 the project's file manager integration.
@@ -78,6 +78,12 @@ Work and school accounts may also be subject to your organization's policies.
    local removal, delete only the affected profile's configuration and state
    after checking for other profiles and saving anything you need. Remove
    any separate log files and backups according to your own retention needs.
+5. For complete removal, also check the desktop thumbnail cache under
+   `$XDG_CACHE_HOME/thumbnails` (normally `~/.cache/thumbnails`). Use
+   your desktop's thumbnail cleanup controls or remove entries for the
+   former mount's file URIs. The cache also contains unrelated previews.
+   Logout, unmounting, and revoking shared access leave completed PNGs
+   and their embedded file metadata there.
 
 ## Project website
 

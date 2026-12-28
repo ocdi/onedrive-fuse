@@ -105,17 +105,20 @@ impl Preview {
             renameat_with(CWD, path, CWD, &self.link, RenameFlags::EXCHANGE)
                 .map_err(io::Error::from)
         };
+        // Move the current entry aside without allocating another inode.
+        let take_current = || -> Result<PathBuf> {
+            let nonce = getrandom::u64().map_err(|_| io::Error::other("Missing randomness"))?;
+            let path = self.link.with_file_name(format!(".preview-{nonce:016x}"));
+            renameat_with(CWD, &self.link, CWD, &path, RenameFlags::NOREPLACE)
+                .map_err(io::Error::from)?;
+            Ok(path)
+        };
         let (file, path) = if let Some(file) = png {
             exchange(file.path())?;
             let (file, path) = file.keep()?;
             (Some(file), path)
         } else {
-            // Cleanup must also work when no more inodes can be allocated.
-            let nonce = getrandom::u64().map_err(|_| io::Error::other("Missing randomness"))?;
-            let path = self.link.with_file_name(format!(".preview-{nonce:016x}"));
-            renameat_with(CWD, &self.link, CWD, &path, RenameFlags::NOREPLACE)
-                .map_err(io::Error::from)?;
-            (None, path)
+            (None, take_current()?)
         };
         if fs::read_link(&path).is_ok_and(|p| p == self.target) {
             fs::remove_file(path)?;
@@ -123,7 +126,7 @@ impl Preview {
         }
         // A desktop writer won the race. Don't drop its entry on rollback
         // failure. Prefer an even newer desktop replacement if one appeared.
-        if let Some(file) = file {
+        let restore = if let Some(file) = file {
             let mut expected = file.metadata()?.ino();
             // If another writer wins between stat and exchange, the displaced
             // entry is newer. Restore that one next. Bound work under churn.
@@ -137,13 +140,28 @@ impl Preview {
                 exchange(&path)?;
                 if fs::symlink_metadata(&path)?.ino() == expected {
                     fs::remove_file(path)?;
-                    break;
+                    bail!("Thumbnail link changed");
                 }
                 expected = restoring;
             }
-        } else if let Err(e) = renameat_with(CWD, &path, CWD, &self.link, RenameFlags::NOREPLACE) {
-            if e == rustix::io::Errno::EXIST {
+            // Continuous writers defeated every exchange. Claim the visible
+            // entry once and compare it *after* the rename. A later writer
+            // can fill the gap and wins unconditionally via NOREPLACE below.
+            before_restore();
+            let current = take_current()?;
+            if fs::symlink_metadata(&current)?.ino() == expected {
+                fs::remove_file(current)?;
+                path
+            } else {
                 fs::remove_file(path)?;
+                current
+            }
+        } else {
+            path
+        };
+        if let Err(e) = renameat_with(CWD, &restore, CWD, &self.link, RenameFlags::NOREPLACE) {
+            if e == rustix::io::Errno::EXIST {
+                fs::remove_file(restore)?;
             } else {
                 return Err(io::Error::from(e).into());
             }
@@ -363,9 +381,8 @@ impl Provider {
             .prefix(".onedrive-previews-")
             .tempdir_in(runtime)?;
         let registry = Arc::new(Mutex::new(Registry::default()));
-        drive.enable_thumbnail_listings(limit);
         let fs = Targets {
-            drive,
+            drive: drive.clone(),
             cache,
             registry: registry.clone(),
         };
@@ -380,6 +397,7 @@ impl Provider {
             MountOption::FSName("onedrive-previews".into()),
         ];
         let session = fuser::spawn_mount(fs, runtime.path(), &config)?;
+        drive.enable_thumbnail_listings(limit);
         Ok(Self {
             _session: session,
             runtime,

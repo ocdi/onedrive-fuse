@@ -763,7 +763,7 @@ fn main() -> Result<()> {
                     &mount,
                     thumbnails,
                     thumbnail_limit.unwrap_or(settings.thumbnail_limit),
-                )?;
+                );
             let fs = if offline {
                 eprintln!(
                     "Offline: using cached data only. Edits stay queued until an online sync."

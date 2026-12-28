@@ -134,17 +134,41 @@ fn preserve_entries_replaced_by_the_desktop() -> Result<()> {
         assert_eq!(fs::read(&p.link)?, b"native");
         assert_eq!(fs::read_dir(tmp.path())?.count(), 1);
     }
-    let mut second = NamedTempFile::new_in(tmp.path())?;
-    second.write_all(b"newer")?;
-    let mut second = Some(second);
-    let result = p.claim_with(Some(NamedTempFile::new_in(tmp.path())?), || {
-        if let Some(next) = second.take() {
-            next.persist(&p.link).unwrap();
-        }
-    });
-    assert!(result.is_err());
-    assert_eq!(fs::read(&p.link)?, b"newer");
-    assert_eq!(fs::read_dir(tmp.path())?.count(), 1);
+    for replacements in [1, 4, 5] {
+        let mut written = 0;
+        let result = p.claim_with(Some(NamedTempFile::new_in(tmp.path())?), || {
+            if written < replacements {
+                written += 1;
+                let mut next = NamedTempFile::new_in(tmp.path()).unwrap();
+                write!(next, "native-{written}").unwrap();
+                next.persist(&p.link).unwrap();
+            }
+        });
+        assert!(result.is_err());
+        assert_eq!(written, replacements);
+        assert_eq!(fs::read_to_string(&p.link)?, format!("native-{written}"));
+        assert_eq!(fs::read_dir(tmp.path())?.count(), 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn thumbnail_startup_failure_keeps_ordinary_listing_available() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let drive = Local(tmp.path().join("remote"));
+    fs::create_dir(&drive.0)?;
+    fs::write(drive.0.join("readme.txt"), b"hello")?;
+    let mount = Mount::new(
+        Box::new(drive),
+        Cache::open(&tmp.path().join("state"), 0)?,
+        false,
+        Duration::from_secs(60),
+    )?;
+    // Every absolute cache directory overlaps this synthetic mount root.
+    // Startup must reject it before creating a directory or attempting FUSE.
+    let mount = mount.with_cloud_thumbnails(Path::new("/"), true, 10u16.try_into()?);
+    assert!(mount.thumbnails.is_none());
+    assert_eq!(mount.drive.list("/")?["readme.txt"].size, 5);
     Ok(())
 }
 
