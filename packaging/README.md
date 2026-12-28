@@ -17,9 +17,9 @@ The [Nautilus extension](../docs/nautilus.md) is included under
 The optional [KDE Dolphin plugins](../docs/dolphin.md) are built separately.
 For a distribution package, run `make -C dolphin` and then
 `make -C dolphin install DESTDIR="$pkgdir"` on the target distribution.
-Keep both native plugins and their `onedrive-dolphin-*.svg` emblems together
+Keep both native plugins, `onedrive-fuse-baloo` and the `onedrive-dolphin-*.svg` emblems together
 in an architecture-specific `onedrive-fuse-dolphin` package. Depend on the
-matching client, Qt 6 Widgets and KDE Frameworks 6 KIO and CoreAddons runtime
+matching client, Qt 6 Widgets and DBus and KDE Frameworks 6 KIO, Config and CoreAddons runtime
 libraries. Recommend Dolphin and the tray executable for conflict review.
 The default packages and client build do not require KDE.
 

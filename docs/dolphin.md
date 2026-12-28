@@ -1,8 +1,8 @@
 # OneDrive in KDE Dolphin
 
 The optional Linux integration targets **Dolphin 26.08 (KDE Frameworks
-6.29, Qt 6.11)**. It consists of a KIO overlay plugin and a file action
-plugin. Install them alongside a matching `onedrive-fuse` mount. No
+6.29, Qt 6.11)**. It consists of a KIO overlay plugin, a file action
+plugin and the `onedrive-fuse-baloo` search helper. Install them alongside a matching `onedrive-fuse` mount. No
 additional sign-in or permissions are needed.
 
 ## Install from source
@@ -11,7 +11,7 @@ The standard packages do not include the plugins. From the repository
 root, on a Debian or Ubuntu system with KDE Frameworks 6:
 
 ```sh
-sudo apt install build-essential pkg-config qt6-base-dev qt6-base-dev-tools qmake6 libkf6kio-dev libkf6coreaddons-dev
+sudo apt install build-essential pkg-config python3 qt6-base-dev qt6-base-dev-tools qmake6 libkf6kio-dev libkf6coreaddons-dev libkf6config-dev
 make -C dolphin
 make -C dolphin check
 sudo make -C dolphin install
@@ -35,7 +35,7 @@ dolphin --new-window
 
 Close this instance to stop using the preview. For a system installation,
 run `sudo make -C dolphin uninstall` from the checkout and restart Dolphin.
-This removes only the two plugins and their Dolphin-specific icons.
+This removes the two plugins, their Dolphin-specific icons and the search helper.
 Packagers can [stage a separate package](../packaging/README.md).
 
 ## Check availability

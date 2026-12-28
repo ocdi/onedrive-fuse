@@ -170,8 +170,37 @@ fn saved_profile_mount_and_read_only_override() -> Result<()> {
     Ok(())
 }
 
+fn fake_search_helper(root: &Path) -> Result<()> {
+    let tool = root.join("onedrive-fuse-baloo");
+    fs::write(
+        &tool,
+        r#"#!/usr/bin/python3
+import json, pathlib, sys
+root = pathlib.Path.home()
+entries = {'mnt':'exclusion', 'mnt/docs':'parent', 'mnt/docs/sub':'child'}
+owned = set()
+for line in sys.stdin:
+    paths = json.loads(line)
+    for folder, entry in entries.items():
+        flag = root / entry
+        if str(root / folder) in paths:
+            if not flag.exists():
+                flag.touch()
+                owned.add(flag)
+        elif flag in owned:
+            flag.unlink()
+            owned.remove(flag)
+    print('+', end='', flush=True)
+for flag in owned:
+    flag.unlink()
+"#,
+    )?;
+    fs::set_permissions(&tool, fs::Permissions::from_mode(0o700))?;
+    Ok(())
+}
+
 #[test]
-#[ignore = "requires /dev/fuse and fusermount3"]
+#[ignore = "requires /dev/fuse, fusermount3 and python3"]
 fn search_exclusions_are_scoped_to_the_mount() -> Result<()> {
     let tmp = write_back_fixture()?;
     let root = tmp.path();
@@ -183,21 +212,7 @@ fn search_exclusions_are_scoped_to_the_mount() -> Result<()> {
     fs::create_dir_all(config.parent().unwrap())?;
     fs::write(&config, "local = '~/remote'\nprevent_indexing = true\n")?;
     fs::set_permissions(&config, fs::Permissions::from_mode(0o600))?;
-    // Keep KDE configuration entirely inside the fixture.
-    let tool = root.join("balooctl6");
-    fs::write(
-        &tool,
-        r#"#!/bin/sh
-set -eu
-test "$1" = config && test "$3" = excludeFolders && test "$4" = "$HOME/mnt" || exit 2
-case "$2" in
-  add) set -C; echo added > "$HOME/exclusion";;
-  remove) rm "$HOME/exclusion";;
-  *) exit 2;;
-esac
-"#,
-    )?;
-    fs::set_permissions(&tool, fs::Permissions::from_mode(0o700))?;
+    fake_search_helper(root)?;
     let exclusion = root.join("exclusion");
     let mount = |flags: &[&str]| {
         let mut cmd = client(root);
@@ -863,7 +878,7 @@ fn desktop(mount: &Path, purpose: &str, request: serde_json::Value) -> Result<se
 }
 
 #[test]
-#[ignore = "requires /dev/fuse and fusermount3"]
+#[ignore = "requires /dev/fuse, fusermount3 and python3"]
 fn selected_search_exclusions_survive_remount_without_pinning() -> Result<()> {
     use serde_json::json;
     let tmp = write_back_fixture()?;
@@ -873,24 +888,7 @@ fn selected_search_exclusions_survive_remount_without_pinning() -> Result<()> {
     fs::create_dir_all(remote.join("docs/sub"))?;
     fs::create_dir(remote.join("docs2"))?;
     fs::write(remote.join("docs/sub/file"), "not pinned")?;
-    let tool = root.join("balooctl6");
-    fs::write(
-        &tool,
-        r#"#!/bin/sh
-set -eu
-case "$4" in
-  "$HOME/mnt/docs") entry="$HOME/parent";;
-  "$HOME/mnt/docs/sub") entry="$HOME/child";;
-  *) exit 2;;
-esac
-case "$2" in
-  add) test -d "$4"; echo added > "$entry";;
-  remove) rm "$entry";;
-  *) exit 2;;
-esac
-"#,
-    )?;
-    fs::set_permissions(&tool, fs::Permissions::from_mode(0o700))?;
+    fake_search_helper(root)?;
     let mount = |flag| {
         let mut cmd = client(root);
         cmd.env("PATH", format!("{}:/usr/bin:/bin", root.display()))
@@ -958,6 +956,41 @@ esac
         wait("child", false)?;
     }
     assert!(!remote.join("docs/.trackerignore").exists());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires /dev/fuse, fusermount3 and python3"]
+fn search_shutdown_does_not_wait_per_folder_for_a_stuck_helper() -> Result<()> {
+    use serde_json::json;
+    let tmp = write_back_fixture()?;
+    let root = tmp.path();
+    let m = root.join("mnt");
+    let remote = root.join("remote");
+    let tool = root.join("onedrive-fuse-baloo");
+    fs::write(
+        &tool,
+        "#!/usr/bin/python3\nimport sys,time\nsys.stdin.readline()\ntime.sleep(30)\n",
+    )?;
+    fs::set_permissions(&tool, fs::Permissions::from_mode(0o700))?;
+    for i in 0..12 {
+        fs::create_dir(remote.join(format!("folder{i}")))?;
+    }
+    let mut cmd = client(root);
+    cmd.env("PATH", format!("{}:/usr/bin:/bin", root.display()))
+        .arg("mount")
+        .arg(&m)
+        .arg("--local")
+        .arg(&remote)
+        .arg("--index-selected");
+    let session = start_command(cmd, m.clone())?;
+    for i in 0..12 {
+        let request = json!(["excludeindex", [format!("/folder{i}")]]);
+        assert_eq!(desktop(&m, "actions", request)?["done"], 1);
+    }
+    let start = Instant::now();
+    drop(session);
+    assert!(start.elapsed() < Duration::from_secs(7));
     Ok(())
 }
 

@@ -1,0 +1,40 @@
+"""Use the real KConfig PathList reader and writer in a private environment."""
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    home = Path(tmp)
+    config = home / "baloofilerc"
+    original = ("[General]\nexclude folders[$e]=$HOME/Drive/private/,$HOME/unrelated/\n"
+                "folders[$e]=$HOME/,$HOME/Drive/explicit/\n")
+    config.write_text(original)
+    env = dict(HOME=tmp, XDG_CONFIG_HOME=tmp, XDG_CONFIG_DIRS=tmp,
+               DBUS_SESSION_BUS_ADDRESS="unix:path=" + tmp + "/none", LANG="C.UTF-8")
+    with subprocess.Popen([sys.argv[1]], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          env=env) as helper:
+        def apply(*folders):
+            payload = json.dumps([str(home / folder) for folder in folders])
+            helper.stdin.write((payload + "\n").encode())
+            helper.stdin.flush()
+            assert helper.stdout.read(1) == b"+"
+            data = config.read_text()
+            assert "$HOME/Drive/private/" in data and "$HOME/unrelated/" in data
+            return data.split("exclude folders[$e]=")[1].splitlines()[0].split(",")
+
+        # The folder need not exist during replay. A later creation is covered.
+        assert "$HOME/Drive/sub/" in apply("Drive/sub")
+        (home / "Drive/sub").mkdir(parents=True)
+        paths = apply("Drive", "Drive/sub", "Drive/explicit", "Drive/private")
+        assert "$HOME/Drive/" in paths and "$HOME/Drive/explicit/" not in paths
+        assert paths.count("$HOME/Drive/private/") == 1
+        paths = apply("Drive/sub")
+        assert "$HOME/Drive/" not in paths and "$HOME/Drive/sub/" in paths
+        # Preserve changes made by the user while mounted.
+        config.write_text(config.read_text().replace("unrelated/", "new/"))
+        helper.stdin.close()
+        assert helper.wait(timeout=4) == 0
+    assert config.read_text() == original.replace("unrelated/", "new/")

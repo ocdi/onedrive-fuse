@@ -116,9 +116,11 @@ folder created at the old path inherits that path's rule.
   LocalSearch ignores markers on explicitly configured search roots. Check
   `localsearch index` and remove any explicit inclusion of the mount or
   its subfolders in GNOME Search Locations if necessary.
-- **KDE:** When available, `balooctl6` or `balooctl` adds each excluded path to
-  Baloo's excluded folders. Existing exclusions and explicit inclusions stay
-  in place. Normal shutdown removes exclusions added by the mount. After
+- **KDE:** Install the [Dolphin integration](dolphin.md#install-from-source)
+  and ensure `onedrive-fuse-baloo` is on the mount process's `PATH`. The
+  helper uses KDE's configuration library to add paths to Baloo's excluded
+  folders without removing existing rules. Explicit inclusions take precedence.
+  Normal shutdown removes exclusions added by the mount. After
   a crash or forced termination, check **System Settings → File Search**
   for a leftover exclusion. You can also exclude the folder there manually.
 
