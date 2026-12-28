@@ -112,9 +112,16 @@ or URI spelling.
 With both sizes and URI spellings enabled together, Dolphin opened all
 six previews at default zoom and at 192 pixels, reading zero original
 bytes. A second fixture with 11 images, including brackets, literal
-`%3B` and apostrophes, also produced 11 previews and zero original bytes
-at default zoom and 128 pixels. Other display scales, file types and
-live Graph latency were not measured.
+`%3B` and apostrophes, produced 11 previews and zero original bytes
+at default zoom and at 80, 128 and 256 pixels.
+
+At 192 pixels the 11-image fixture produced all 11 previews in seven
+cold runs. In six runs Dolphin also read one complete 270,617-byte PNG.
+In the first trace a separate thread opened the original before the
+thumbnail cache lookup for that file. Moving the pointer to the corner
+of the virtual display did not prevent the read in three repeat runs.
+The reason for that extra read is unknown. Other display scales, file
+types and live Graph latency were not measured.
 
 ## Manage files
 
