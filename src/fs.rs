@@ -294,6 +294,8 @@ pub struct Mount {
     pub(crate) notifier: Arc<std::sync::OnceLock<Notifier>>,
     // Stop accepting decisions before the write-back workers drain.
     conflicts: Option<conflicts::Server>,
+    // Drop shared senders before the ordinary pool joins the history writer.
+    pub(crate) shared_reads: Option<shared::reads::Pool>,
     pub(crate) reads: reads::Pool,
     uploads: Option<Arc<WriteBack>>,
     drive: Arc<dyn Drive>,
@@ -306,7 +308,6 @@ pub struct Mount {
     trash_probe: Option<String>,
     shared: Option<Arc<shared::Shared>>,
     shared_refresh: Option<shared::browse::Refresh>,
-    pub(crate) shared_reads: Option<shared::reads::Pool>,
     write: bool,
     ttl: Duration,
     started: SystemTime,

@@ -38,6 +38,9 @@ from the last 24 hours, newest first. History includes uploads, moves,
 folder syncs, deletions, pins and on-demand downloads. Downloads enter
 history when the full file has been read or installed in the cache, even
 if an application keeps it open.
+Shared downloads use a verified shortcut path. When several shortcuts point
+to the same folder, the displayed name can differ from the one you opened.
+Each shared reader must read the entire file to count as a completion.
 History is best effort: a file read in more than 4,096 disjoint ranges
 or a burst of completions while the journal is busy can leave entries out.
 Times are local. Hover over a timestamp for the full date and time zone.

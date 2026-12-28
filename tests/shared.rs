@@ -1112,6 +1112,72 @@ fn remount_browses_expired_listings_while_graph_is_blocked() -> Result<()> {
 
 #[test]
 #[ignore = "requires /dev/fuse and fusermount3"]
+fn shared_download_history_counts_delivered_bytes_per_handle() -> Result<()> {
+    use std::{io::Read, os::unix::net::UnixStream};
+    for ttl in [Duration::from_secs(15), Duration::ZERO] {
+        let (tmp, access) = fixture()?;
+        let home = tmp.path();
+        let state = home.join("state");
+        let m = home.join("mnt");
+        let mount = mount(home, &access, ttl)?;
+        let _stats = activity::Server::start(&state, &mount)?;
+        let session = fuser::Session::new(mount, &m, &fuser::Config::default())?.spawn()?;
+        let db = rusqlite::Connection::open(state.join("index.sqlite"))?;
+        let downloads = || -> Result<Vec<String>> {
+            Ok(db
+                .prepare("SELECT path FROM sync_history WHERE operation='download' AND at>0")?
+                .query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?)
+        };
+        let path = m.join("Projects/nested/notes");
+        let first = File::open(&path)?;
+        let other = File::open(&path)?;
+        *access.block.lock() = true;
+        let reader = thread::spawn(move || -> Result<File> {
+            first.read_exact_at(&mut [0; 5], 0)?;
+            Ok(first)
+        });
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let live = loop {
+            let mut stream = UnixStream::connect(state.join("transfers.sock"))?;
+            stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+            let mut data = String::new();
+            stream.read_to_string(&mut data)?;
+            let rows: Vec<serde_json::Value> = serde_json::from_str(&data)?;
+            if !rows.is_empty() || Instant::now() >= deadline {
+                break rows;
+            }
+        };
+        *access.block.lock() = false;
+        access.resume.notify_all();
+        let first = reader.join().unwrap()?;
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0]["path"], "/Projects/nested/notes");
+        assert_eq!(live[0]["upload"], false);
+        // Read-ahead may have fetched the whole file. Two separate previews
+        // covering complementary halves must not count as a completed read.
+        let mut tail = [0; 8];
+        other.read_exact_at(&mut tail, 5)?;
+        assert_eq!(&tail, b"'s bytes");
+        assert!(downloads()?.is_empty());
+        first.read_exact_at(&mut tail, 5)?;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while downloads()?.is_empty() {
+            if Instant::now() >= deadline {
+                bail!("missing shared download with reader open");
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        first.read_exact_at(&mut [0; 13], 0)?;
+        drop((first, other));
+        session.umount_and_join()?;
+        assert_eq!(downloads()?, ["/Projects/nested/notes"]);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires /dev/fuse and fusermount3"]
 fn sequential_shared_reads_are_buffered_only_on_the_same_open_handle() -> Result<()> {
     let (tmp, access) = fixture()?;
     let home = tmp.path();
@@ -1158,6 +1224,11 @@ fn sequential_shared_reads_are_buffered_only_on_the_same_open_handle() -> Result
     );
     drop((first, second, third));
     session.umount_and_join()?;
+    let db = rusqlite::Connection::open(home.join("state/index.sqlite"))?;
+    assert!(
+        !db.prepare("SELECT 1 FROM sync_history WHERE operation='download'")?
+            .exists([])?
+    );
     Ok(())
 }
 

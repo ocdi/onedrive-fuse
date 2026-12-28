@@ -48,7 +48,9 @@ Work and school accounts may also be subject to your organization's policies.
   cached file contents, pending changes and recovery information across
   sessions. Sync status stores operation times and up to 100 recent completed
   operations per profile, including paths of files downloaded on demand
-  and both names for moves.
+  and both names for moves. For shared downloads this includes the shortcut
+  name and the path below it. These names can remain in recent history
+  after access is removed.
   While Sync status is open, the tray requests active file names and byte
   counts over a local socket restricted to your user. Live progress stays in memory.
   Entries older than 24 hours are hidden and removed the next time the

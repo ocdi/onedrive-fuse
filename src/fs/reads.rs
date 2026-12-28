@@ -108,6 +108,9 @@ impl Mount {
                 })?,
         );
         self.reads.history = Some(history.clone());
+        if let Some(shared) = &self.shared_reads {
+            shared.set_history(history.clone());
+        }
         let reader = Arc::new(Reader {
             history,
             namespace: self.namespace.clone(),
@@ -146,7 +149,7 @@ impl Mount {
                 let hit = window.read_cached(offset, size, item.size)?;
                 if hit.is_some()
                     && !n.unlinked
-                    && window.take_download(item.size)
+                    && window.download.take_download(item.size)
                     && let Some(history) = &self.reads.history
                 {
                     let _ = history.try_send(n.path.clone());
@@ -349,8 +352,8 @@ impl Reader {
                     if let Ok(count) = read
                         && claim()
                     {
-                        window.delivered(offset, count);
-                        if !n.unlinked && window.take_download(item.size) {
+                        window.download.delivered(offset, count);
+                        if !n.unlinked && window.download.take_download(item.size) {
                             let _ = self.history.try_send(n.path.clone());
                         }
                     }

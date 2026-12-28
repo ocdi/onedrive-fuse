@@ -33,13 +33,23 @@ const REVISION_PREFIX: &str = ".revision-";
 #[derive(Default)]
 pub struct Window {
     current: Option<Extent>,
-    fetched: bool,
+    pub(crate) download: DownloadCoverage,
+}
+
+/// Track delivered ranges independently of any retained file bytes.
+#[derive(Default)]
+pub(crate) struct DownloadCoverage {
+    pub(crate) fetched: bool,
     read_through: u64,
     ahead: Vec<std::ops::Range<u64>>,
     recorded: bool,
 }
 
-impl Window {
+impl DownloadCoverage {
+    pub(crate) fn partial(&self, offset: u64) -> bool {
+        offset > self.read_through
+    }
+
     // Track bytes actually delivered. Read-ahead alone can fetch the entire
     // file for a thumbnail, and a cache hit needs no transfer history.
     pub(crate) fn delivered(&mut self, offset: u64, count: usize) {
@@ -77,7 +87,9 @@ impl Window {
         }
         false
     }
+}
 
+impl Window {
     pub(crate) fn read_cached(
         &mut self,
         offset: u64,
@@ -97,7 +109,7 @@ impl Window {
         };
         let mut buf = vec![0; len as usize];
         e.read(&mut buf, offset - e.start)?;
-        self.delivered(offset, buf.len());
+        self.download.delivered(offset, buf.len());
         Ok(Some(buf))
     }
 
@@ -1606,7 +1618,7 @@ impl Cache {
             self.read_range_with(path, item, window, offset, dest, |source, start, bytes| {
                 drive.read_range(source, item, start, bytes)
             })?;
-        window.delivered(offset, count);
+        window.download.delivered(offset, count);
         Ok(count)
     }
 
@@ -1632,12 +1644,12 @@ impl Cache {
                 let planned = window.plan(pos, (count - done) as u64, item.size, self.limit);
                 let get = |source: &str, start, bytes: &mut [u8]| {
                     // A seek to the end is not a nearly finished download.
-                    let partial = offset > window.read_through;
+                    let partial = window.download.partial(offset);
                     let _transfer =
                         self.live
                             .start(self.relative(path)?, false, item.size, start, partial);
                     fetch(source, start, bytes)?;
-                    window.fetched = true;
+                    window.download.fetched = true;
                     Ok(())
                 };
                 window.current = Some(self.extent(get, path, item, pos, planned)?);

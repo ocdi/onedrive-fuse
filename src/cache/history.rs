@@ -196,8 +196,11 @@ mod tests {
     #[test]
     fn last_cached_bytes_need_no_range_worker() -> Result<()> {
         let mut window = Window {
-            fetched: true,
-            read_through: 2,
+            download: DownloadCoverage {
+                fetched: true,
+                read_through: 2,
+                ..Default::default()
+            },
             current: Some(Extent {
                 start: 0,
                 size: 4,
@@ -206,17 +209,16 @@ mod tests {
                     budget: None,
                 }),
             }),
-            ..Default::default()
         };
         assert_eq!(window.read_cached(2, 2, 4)?, Some(vec![3, 4]));
-        assert!(window.take_download(4));
+        assert!(window.download.take_download(4));
         Ok(())
     }
 
     #[test]
     fn fragmented_downloads_never_report_unread_gaps_as_complete() {
         for runs in [129, 4096, 4097] {
-            let mut window = Window {
+            let mut window = DownloadCoverage {
                 fetched: true,
                 ..Default::default()
             };
@@ -233,7 +235,7 @@ mod tests {
 
     #[test]
     fn reordered_reads_must_cover_every_byte_and_complete_only_once() {
-        let mut window = Window {
+        let mut window = DownloadCoverage {
             fetched: true,
             ..Default::default()
         };
@@ -245,7 +247,7 @@ mod tests {
         assert!(window.take_download(100));
         window.delivered(0, 100);
         assert!(!window.take_download(100));
-        let mut cached = Window::default();
+        let mut cached = DownloadCoverage::default();
         cached.delivered(0, 100);
         assert!(!cached.take_download(100));
     }
