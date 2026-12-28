@@ -24,9 +24,11 @@ fn caption(text: &str, class: &str) -> gtk::Label {
 }
 
 // Only build widgets for visible operations, even with a full journal.
-fn list(model: &gio::ListStore) -> gtk::ListView {
+type Resolve = Rc<dyn Fn(&gtk::Button, Option<FileSelection>)>;
+
+fn list(model: &gio::ListStore, resolve: Option<Resolve>) -> gtk::ListView {
     let factory = gtk::SignalListItemFactory::new();
-    factory.connect_bind(|_, object| {
+    factory.connect_bind(move |_, object| {
         let item = object.downcast_ref::<gtk::ListItem>().unwrap();
         let data = item.item().and_downcast::<glib::BoxedAnyObject>().unwrap();
         let row = data.borrow::<Row>();
@@ -96,6 +98,13 @@ fn list(model: &gio::ListStore) -> gtk::ListView {
             }
             body.append(&time);
         }
+        if let (Some(file), Some(resolve)) = (row.resolve.clone(), resolve.clone()) {
+            let button = gtk::Button::with_label("Resolve…");
+            button.set_valign(Align::Center);
+            button.set_tooltip_text(Some(&format!("Review {}", row.title)));
+            button.connect_clicked(move |button| resolve(button, Some(file.clone())));
+            body.append(&button);
+        }
         item.set_child(Some(&body));
     });
     let view = gtk::ListView::new(
@@ -122,6 +131,7 @@ fn rows(mut report: Report, completed_only: bool) -> Vec<Row> {
         && (completed_only || report.attention.is_empty())
     {
         report.history.push(Row {
+            resolve: None,
             retrieved: None,
             size: None,
             progress: None,
@@ -148,6 +158,7 @@ fn rows(mut report: Report, completed_only: bool) -> Vec<Row> {
     }
     if !completed_only && report.more {
         result.push(Row {
+            resolve: None,
             retrieved: None,
             size: None,
             progress: None,
@@ -243,8 +254,43 @@ impl StatusWindow {
         filters.append(&all);
         filters.append(&completed);
         body.append(&filters);
+        let profiles = Rc::new(RefCell::new(Vec::<Profile>::new()));
+        let items = profiles.clone();
+        let choice = selector.downgrade();
+        let tx = events.clone();
+        let resolve: Resolve = Rc::new(move |button, file| {
+            if let Some(choice) = choice.upgrade()
+                && let Some(parent) = button.root().and_downcast::<gtk::ApplicationWindow>()
+                && let Some(profile) = items.borrow().get(choice.selected() as usize)
+            {
+                crate::conflicts::open(&parent, profile, tx.clone(), file);
+            }
+        });
+        let conflicts = gtk::Box::new(Vertical, 0);
+        conflicts.set_visible(false);
+        let bar = padded(Horizontal, 8, 12);
+        bar.set_margin_top(0);
+        bar.set_margin_bottom(4);
+        let count = label("Conflicts", "heading");
+        count.set_hexpand(true);
+        bar.append(&count);
+        let review = gtk::Button::with_label("Review all…");
+        let review_all = resolve.clone();
+        review.connect_clicked(move |button| review_all(button, None));
+        bar.append(&review);
+        conflicts.append(&bar);
+        let pinned = gio::ListStore::new::<glib::BoxedAnyObject>();
+        let conflict_list = list(&pinned, Some(resolve));
+        let conflict_scroll = gtk::ScrolledWindow::builder()
+            .child(&conflict_list)
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .propagate_natural_height(true)
+            .max_content_height(150)
+            .build();
+        conflicts.append(&conflict_scroll);
+        body.append(&conflicts);
         let model = gio::ListStore::new::<glib::BoxedAnyObject>();
-        let activity_list = list(&model);
+        let activity_list = list(&model, None);
         let scroll = gtk::ScrolledWindow::builder()
             .child(&activity_list)
             .hscrollbar_policy(gtk::PolicyType::Never)
@@ -265,25 +311,7 @@ impl StatusWindow {
             let _ = tx.try_send(Event::Action(Action::Show));
         });
         footer.append(&activity);
-        let review = gtk::Button::with_label("Review conflicts…");
-        review.set_hexpand(true);
-        review.set_halign(Align::End);
-        review.set_visible(false);
-        review.add_css_class("suggested-action");
-        footer.append(&review);
         body.append(&footer);
-        let profiles = Rc::new(RefCell::new(Vec::<Profile>::new()));
-        let items = profiles.clone();
-        let choice = selector.downgrade();
-        let tx = events.clone();
-        review.connect_clicked(move |button| {
-            if let Some(choice) = choice.upgrade()
-                && let Some(parent) = button.root().and_downcast::<gtk::ApplicationWindow>()
-                && let Some(profile) = items.borrow().get(choice.selected() as usize)
-            {
-                crate::conflicts::open(&parent, profile, tx.clone());
-            }
-        });
         let view = Self {
             window,
             selector,
@@ -299,7 +327,8 @@ impl StatusWindow {
         let clear = model.clone();
         let message = empty.clone();
         let pages = stack.clone();
-        let action = review.clone();
+        let section = conflicts.clone();
+        let clear_conflicts = pinned.clone();
         let profiles = view.profiles.clone();
         let summary = (
             view.cloud.clone(),
@@ -320,7 +349,8 @@ impl StatusWindow {
             all.set_active(true);
             message.set_text("Reading operations…");
             pages.set_visible_child(&message);
-            action.set_visible(false);
+            section.set_visible(false);
+            clear_conflicts.remove_all();
             let _ = wake.try_send(());
             if let Some(p) = profiles.borrow().get(choice.selected() as usize) {
                 Self::show_profile(p, &summary.0, &summary.1, &summary.2);
@@ -336,11 +366,14 @@ impl StatusWindow {
                     .and_then(|p| p.state.clone())
             };
             let mut previous = Vec::new();
+            let mut previous_conflicts = Vec::new();
             while window.is_visible() {
                 let started = std::time::Instant::now();
                 let _ = changes.try_recv();
                 let Some(dir) = selected() else {
                     model.remove_all();
+                    pinned.remove_all();
+                    conflicts.set_visible(false);
                     empty.set_text("Sync details unavailable. Retrying…");
                     stack.set_visible_child(&empty);
                     let _ = glib::future_with_timeout(Duration::from_secs(1), changes.recv()).await;
@@ -361,7 +394,7 @@ impl StatusWindow {
                     previous.clear();
                 }
                 let next = match result {
-                    Some(report) => {
+                    Some(mut report) => {
                         completed.set_label(&format!(
                             "Completed ({})",
                             report
@@ -370,13 +403,27 @@ impl StatusWindow {
                                 .filter(|row| row.icon != PARTIAL)
                                 .count()
                         ));
-                        review.set_visible(report.review && !completed.is_active());
+                        let mut files = std::mem::take(&mut report.conflicts);
+                        for row in &mut files {
+                            row.icon = "dialog-warning-symbolic";
+                        }
+                        let available = files.iter().filter(|r| r.resolve.is_some()).count();
+                        review
+                            .set_visible(available > 1 || (report.review && report.more_conflicts));
+                        let suffix = if report.more_conflicts { "+" } else { "" };
+                        count.set_text(&format!("Conflicts ({}{suffix})", files.len()));
+                        conflicts.set_visible(!completed.is_active() && !files.is_empty());
+                        if pinned.n_items() == 0 {
+                            previous_conflicts.clear();
+                        }
+                        replace(&conflict_list, &pinned, &mut previous_conflicts, files);
                         rows(report, completed.is_active())
                     }
                     None => {
                         empty.set_text("Sync details unavailable. Retrying…");
                         completed.set_label("Completed");
-                        review.set_visible(false);
+                        conflicts.set_visible(false);
+                        pinned.remove_all();
                         Vec::new()
                     }
                 };
@@ -392,6 +439,7 @@ impl StatusWindow {
                 let _ = glib::future_with_timeout(delay, changes.recv()).await;
             }
             model.remove_all();
+            pinned.remove_all();
         });
         view
     }
@@ -497,6 +545,7 @@ mod tests {
     #[test]
     fn completed_filter_shows_history_even_with_a_full_queue() {
         let row = |title: &str| Row {
+            resolve: None,
             retrieved: None,
             size: None,
             progress: None,
@@ -527,6 +576,7 @@ mod tests {
     fn live_rows_replace_pending_uploads_and_sort_with_history() {
         let mut report = Report::default();
         let pending = Row {
+            resolve: None,
             retrieved: None,
             size: None,
             icon: "go-up-symbolic",
@@ -584,9 +634,136 @@ mod tests {
 
     #[gtk::test]
     #[ignore = "needs a GTK display"]
+    async fn resolve_row_reviews_only_the_selected_file() {
+        use crate::conflict_protocol::{Choice, Conflict, Reply, Request};
+        use std::{
+            io::{Read, Write},
+            os::unix::{fs::PermissionsExt, net::UnixListener},
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let db = Connection::open(tmp.path().join("index.sqlite")).unwrap();
+        db.execute_batch("CREATE TABLE mount_scope(path); INSERT INTO mount_scope VALUES('/scope');
+            CREATE TABLE files(path,state);
+            INSERT INTO files VALUES('/scope/a','conflict'),('/scope/b','conflict'),('/scope/c','queued');").unwrap();
+        let listener = UnixListener::bind(tmp.path().join("conflicts.sock")).unwrap();
+        let server = std::thread::spawn(move || {
+            for apply in [false, true] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut bytes = Vec::new();
+                stream.read_to_end(&mut bytes).unwrap();
+                let request = serde_json::from_slice::<Request>(&bytes).unwrap();
+                let reply = if apply {
+                    assert!(
+                        matches!(request, Request::Apply { tickets, choice: Choice::KeepBoth } if tickets == ["b"])
+                    );
+                    Reply::Applied {
+                        queued: 1,
+                        skipped: 0,
+                    }
+                } else {
+                    assert!(matches!(request, Request::ReviewSelection(paths) if paths == ["/b"]));
+                    // Selection can also return a move whose source matches.
+                    let files = ["other", "b"]
+                        .into_iter()
+                        .map(|id| Conflict {
+                            ticket: id.into(),
+                            path: format!("/{id}"),
+                            source: (id == "other").then(|| "/b".into()),
+                            size: 1,
+                            alternative: format!("/{id} (2)"),
+                            overwrite_size: None,
+                            can_overwrite_local: false,
+                        })
+                        .collect();
+                    Reply::Review { files, manual: 0 }
+                };
+                stream
+                    .write_all(&serde_json::to_vec(&reply).unwrap())
+                    .unwrap();
+            }
+        });
+        let app = gtk::Application::builder()
+            .application_id("io.github.ocdi.ResolveRowTest")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(gio::Cancellable::NONE).unwrap();
+        let view = StatusWindow::new(&app, &async_channel::unbounded().0);
+        let mut state = Snapshot::default();
+        state.profiles.push(Profile {
+            state: Some(tmp.path().to_owned()),
+            conflicts: 2,
+            ..Default::default()
+        });
+        view.present(&state, None);
+        fn find(widget: &gtk::Widget) -> Option<gtk::Button> {
+            if widget.tooltip_text().as_deref() == Some("Review /b") {
+                return widget.clone().downcast().ok();
+            }
+            let mut child = widget.first_child();
+            while let Some(w) = child {
+                if let Some(button) = find(&w) {
+                    return Some(button);
+                }
+                child = w.next_sibling();
+            }
+            None
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "missing Resolve button"
+            );
+            if let Some(button) =
+                find(view.window.upcast_ref()).filter(|b| b.is_mapped() && b.height() > 0)
+            {
+                assert!(contains(view.window.upcast_ref(), "Conflicts (2)"));
+                assert!(contains(view.window.upcast_ref(), "Review all"));
+                button.emit_clicked();
+                break;
+            }
+            glib::timeout_future(Duration::from_millis(20)).await;
+        }
+        loop {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "missing single-file review"
+            );
+            if let Some(dialog) = gtk::Window::list_toplevels()
+                .into_iter()
+                .filter_map(|w| w.downcast::<gtk::Dialog>().ok())
+                .find(|d| d.is_visible() && contains(d.upcast_ref(), "Conflict 1 of 1"))
+            {
+                assert!(contains(dialog.upcast_ref(), "/b (2)"));
+                dialog.response(gtk::ResponseType::Accept);
+                break;
+            }
+            glib::timeout_future(Duration::from_millis(20)).await;
+        }
+        while !server.is_finished() {
+            assert!(std::time::Instant::now() < deadline);
+            glib::timeout_future(Duration::from_millis(20)).await;
+        }
+        server.join().unwrap();
+        db.execute("UPDATE files SET state='queued' WHERE path='/scope/b'", [])
+            .unwrap();
+        while find(view.window.upcast_ref()).is_some() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "resolved row still shown"
+            );
+            glib::timeout_future(Duration::from_millis(20)).await;
+        }
+        assert!(contains(view.window.upcast_ref(), "Conflicts (1)"));
+        view.window.close();
+    }
+
+    #[gtk::test]
+    #[ignore = "needs a GTK display"]
     async fn history_follows_new_rows_only_at_the_top() {
         let model = gio::ListStore::new::<glib::BoxedAnyObject>();
-        let view = list(&model);
+        let view = list(&model, None);
         let scroll = gtk::ScrolledWindow::builder().child(&view).build();
         let window = gtk::Window::builder()
             .default_width(480)
@@ -600,6 +777,7 @@ mod tests {
                 .rev()
                 .take(100)
                 .map(|i| Row {
+                    resolve: None,
                     title: format!("/file-{i}"),
                     icon: COMPLETE,
                     detail: "Downloaded".into(),

@@ -195,8 +195,9 @@ and keeps `common` for the saved sign-in.
 - Profiles without a service have **Mount** and **Unmount** controls. Close
   files before unmounting. The tray never stops a mount when it exits.
 - When new conflicts appear, click the desktop notification or open
-  **Sync status** on the profile. Choose **Review conflicts** for edits
-  that can be compared. On a running online write-back mount,
+  **Sync status** on the profile. Conflicts stay above the scrolling
+  **All activity** list. Choose **Resolve…** beside a file or **Review all…**
+  to compare multiple files. On a running online write-back mount,
   choose **Keep both**, **Overwrite online** to upload your version, or
   **Overwrite local** to discard your local edit and download the OneDrive
   version. **Apply to all** covers the remaining

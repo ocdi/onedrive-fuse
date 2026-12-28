@@ -131,8 +131,9 @@ previous notice. Already recycled children must be restored separately.
 
 Use an **online write-back mount** with the current client. Close the files
 first. Click the notification or open **Sync status** for the affected
-profile in **OneDrive Activity**. Choose **Review conflicts** under the
-list. Review compares your incoming copy
+profile in **OneDrive Activity**. Choose **Resolve…** beside a file at the
+top of **All activity**, or **Review all…** for multiple conflicts.
+Review compares your incoming copy
 with the current OneDrive listing.
 
 If a new file's original folder disappeared or was replaced before upload,

@@ -2,6 +2,7 @@
 //! tray menus nor desktop notifications carry paths.
 use crate::{
     Action, Event, Sender,
+    conflicts::FileSelection,
     profiles::{Profile, Snapshot},
     window::{bytes, label, padded},
 };
@@ -49,6 +50,7 @@ pub fn notify(app: &gtk::Application, old: &Snapshot, new: &Snapshot) {
 
 #[derive(Clone, Debug, PartialEq)]
 struct Row {
+    resolve: Option<FileSelection>,
     retrieved: Option<u64>,
     size: Option<u64>,
     icon: &'static str,
@@ -60,6 +62,8 @@ struct Row {
 
 #[derive(Debug, Default, PartialEq)]
 struct Report {
+    conflicts: Vec<Row>,
+    more_conflicts: bool,
     attention: Vec<Row>,
     operations: Vec<Row>,
     history: Vec<Row>,
@@ -154,6 +158,7 @@ impl Report {
                 None => format!("{action} · {}", bytes(transfer.total)),
             };
             live.push(Row {
+                resolve: None,
                 retrieved: None,
                 size: None,
                 icon,
@@ -208,6 +213,7 @@ fn read_with_pin(
     };
     if let Some(space) = space {
         report.attention.push(Row {
+            resolve: None,
             retrieved: None,
             size: None,
             progress: None,
@@ -219,6 +225,7 @@ fn read_with_pin(
     }
     if let Some(p) = pin.filter(|p| p.row == 0) {
         report.operations.push(Row {
+            resolve: None,
             retrieved: None,
             size: None,
             progress: None,
@@ -272,6 +279,7 @@ fn read_with_pin(
                 &mut report.attention
             };
             group.push(Row {
+                resolve: None,
                 retrieved: None,
                 size: None,
                 progress: None,
@@ -313,7 +321,7 @@ fn read_with_pin(
         };
         // Interrupted edits and rescue-only conflicts can fill the visible
         // list. Keep the review action reachable for older conflicts too.
-        if table != "pending_dirs" && !report.review {
+        if matches!(table, "files" | "pending_moves") && !report.review {
             report.review = db
                 .prepare(&format!(
                     "SELECT 1 FROM {table} WHERE {filter} AND state='conflict' AND NOT ({changed})
@@ -324,7 +332,7 @@ fn read_with_pin(
         let mut stmt = db.prepare(&format!(
             "SELECT path,state,{fields},{changed},{} AS since FROM {table}
              WHERE {filter} AND substr(path,1,length(?1))=?1
-             ORDER BY (state IN ('conflict','interrupted')) DESC,since DESC,path LIMIT 501",
+             ORDER BY (state='conflict') DESC,(state='interrupted') DESC,since DESC,path LIMIT 501",
             timestamp(table)
         ))?;
         let mut rows = stmt.query([format!("{root}/")])?;
@@ -335,22 +343,24 @@ fn read_with_pin(
             let state: String = row.get(1)?;
             let action: String = row.get(2)?;
             let source = row.get::<_, Option<String>>(3)?.and_then(relative);
-            let title = match source {
-                Some(from) => format!("{} → {}", display(&from), display(&path)),
+            let title = match &source {
+                Some(from) => format!("{} → {}", display(from), display(&path)),
                 None => display(&path),
             };
-            let attention = matches!(state.as_str(), "conflict" | "interrupted");
+            let resolvable = state == "conflict"
+                && !row.get::<_, bool>(4)?
+                && (table == "files" || (table == "pending_moves" && source.is_some()));
             let detail = match state.as_str() {
                 "conflict" if row.get::<_, bool>(4)? => "The original OneDrive folder was missing or replaced. Your file is saved locally. Stop the mount and use onedrive-fuse rescue to save it elsewhere.".into(),
                 "conflict" if table == "pending_dirs" => "Folder conflict · Check the online folder and run onedrive-fuse status for recovery options.".into(),
-                "conflict" => {
-                    format!("{action} conflict · Review the local and online versions.")
-                }
+                "conflict" if resolvable => format!("{action} conflict"),
+                "conflict" => format!("{action} conflict · Run onedrive-fuse status for recovery options."),
                 "interrupted" => "Interrupted edit · The local file may be incomplete. Stop the mount and use onedrive-fuse rescue to inspect it.".into(),
                 "locked" => "Upload · File locked online".into(),
                 _ => format!("{action} · {state}"),
             };
             let item = Row {
+                resolve: resolvable.then_some(FileSelection { path, source }),
                 retrieved: None,
                 size: None,
                 progress: None,
@@ -359,7 +369,9 @@ fn read_with_pin(
                 detail,
                 at: row.get(5)?,
             };
-            if attention {
+            if state == "conflict" {
+                report.conflicts.push(item);
+            } else if state == "interrupted" {
                 report.attention.push(item);
             } else {
                 report.operations.push(item);
@@ -370,9 +382,16 @@ fn read_with_pin(
     report
         .operations
         .sort_by_key(|row| std::cmp::Reverse(row.at));
-    report.more = report.attention.len() + report.operations.len() > 500;
-    report.attention.truncate(500);
-    report.operations.truncate(500 - report.attention.len());
+    report
+        .conflicts
+        .sort_by_key(|row| (row.resolve.is_none(), std::cmp::Reverse(row.at)));
+    report.more = report.conflicts.len() + report.attention.len() + report.operations.len() > 500;
+    report.more_conflicts = report.conflicts.len() > 500;
+    report.conflicts.truncate(500);
+    report.attention.truncate(500 - report.conflicts.len());
+    report
+        .operations
+        .truncate(500 - report.conflicts.len() - report.attention.len());
     // Optional metadata must never hide the recovery journal.
     let history = || -> Result<Vec<Row>> {
         let mut entries = Vec::new();
@@ -420,6 +439,7 @@ fn read_with_pin(
                 None => display(&path),
             };
             entries.push(Row {
+                resolve: None,
                 retrieved: amount(5),
                 size: amount(4),
                 progress: None,
@@ -445,6 +465,7 @@ fn read_with_pin(
     for (path, reason, at) in crate::delete_status::notices(&db)? {
         if let Some(path) = relative(path) {
             report.cancelled.push(Row {
+                resolve: None,
                 retrieved: None,
                 size: None,
                 progress: None,
@@ -507,8 +528,8 @@ mod tests {
         )?;
         let report = read(tmp.path())?;
         assert!(report.review && report.history_unavailable);
-        assert_eq!(report.attention[0].title, "/draft");
-        assert_eq!(report.attention[0].at, None);
+        assert_eq!(report.conflicts[0].title, "/draft");
+        assert_eq!(report.conflicts[0].at, None);
         Ok(())
     }
 
@@ -525,10 +546,12 @@ mod tests {
             INSERT INTO upload_parent_conflicts VALUES('/scope/z/draft');")?;
         let report = read(tmp.path())?;
         assert!(report.more && report.review);
-        assert_eq!(report.attention.len(), 2);
+        assert_eq!(report.conflicts.len(), 2);
         assert_eq!(report.operations.len(), 498);
-        assert_eq!(report.attention[1].title, "/z/draft");
-        assert!(report.attention[1].detail.contains("missing or replaced"));
+        assert_eq!(report.conflicts[0].resolve.as_ref().unwrap().path, "/other");
+        assert_eq!(report.conflicts[1].title, "/z/draft");
+        assert!(report.conflicts[1].resolve.is_none());
+        assert!(report.conflicts[1].detail.contains("missing or replaced"));
         db.execute(
             "UPDATE files SET state='interrupted' WHERE state='queued'",
             [],
