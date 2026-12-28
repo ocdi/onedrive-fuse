@@ -30,6 +30,7 @@ pub(super) const CAPACITY: usize = 128;
 
 struct Job {
     warm: bool,
+    after_unlink: bool,
     priority: Priority,
     node: Arc<Node>,
     generation: u64,
@@ -38,12 +39,13 @@ struct Job {
 
 impl Job {
     fn update(&mut self, node: &Arc<Node>, generation: u64, priority: Priority, queued: Instant) {
+        let changed = generation != self.generation || !Arc::ptr_eq(node, &self.node);
+        if changed {
+            self.after_unlink = false;
+        }
         // A listing obtained before invalidation or promotion cannot
         // satisfy the newer request. Plain duplicates keep their cutoff.
-        if generation != self.generation
-            || priority > self.priority
-            || !Arc::ptr_eq(node, &self.node)
-        {
+        if changed || priority > self.priority {
             self.queued = queued;
         }
         self.generation = generation;
@@ -285,6 +287,14 @@ impl Queue {
     // Serialize the generation change with dequeue and worker completion.
     // A confirmed member update does not satisfy a requested full refresh.
     pub(super) fn member_changed(&self, node: &Arc<Node>) -> u64 {
+        self.change_member(node, false)
+    }
+
+    pub(super) fn after_unlink(&self, parent: &Arc<Node>) {
+        self.change_member(parent, true);
+    }
+
+    fn change_member(&self, node: &Arc<Node>, after_unlink: bool) -> u64 {
         let mut state = self.state.lock();
         let old = node.invalidations.fetch_add(1, Ordering::Relaxed);
         let active = state
@@ -299,6 +309,17 @@ impl Queue {
             .map(|j| j.priority);
         if let Some(priority) = active.max(pending).filter(|p| *p >= Priority::Delta) {
             self.insert(&mut state, node, priority, false);
+            // Unlink invalidates the disk snapshot too. Only the requested
+            // refresh for this generation may rebuild that unusable row.
+            let State { pending, rerun, .. } = &mut *state;
+            if after_unlink
+                && let Some(job) = pending
+                    .iter_mut()
+                    .chain(rerun)
+                    .find(|j| Arc::ptr_eq(&j.node, node))
+            {
+                job.after_unlink = true;
+            }
         }
         old
     }
@@ -357,6 +378,7 @@ impl Queue {
         } else {
             Job {
                 warm,
+                after_unlink: false,
                 priority,
                 node: node.clone(),
                 generation,
@@ -455,6 +477,8 @@ impl Refresh {
                     let speculative = job.priority < Priority::Delta;
                     let source = if speculative {
                         Fetch::Prefetch(&job.node, job.generation, &jobs)
+                    } else if job.after_unlink {
+                        Fetch::AfterUnlink(&job.node, job.generation)
                     } else {
                         Fetch::Background(&job.node, job.generation)
                     };
@@ -637,13 +661,63 @@ mod tests {
     }
 
     #[test]
-    fn replaced_folder_rejects_late_page_and_retries_current_path() -> Result<()> {
+    fn replaced_folder_rejects_late_page_and_retries_by_id() -> Result<()> {
+        use crate::drive::{Drive, Item, Replacement, Version};
+        use std::{fs::File, path::Path};
+
+        // A path lookup sees a transient occupant. By the time verification
+        // reads the parent, it names the intended replacement again.
+        struct Swapped(Local);
+        impl Drive for Swapped {
+            fn identity(&self) -> String {
+                self.0.identity()
+            }
+            fn list(&self, path: &str) -> Result<Listing> {
+                self.0
+                    .list(if path == "/child" { "/transient" } else { path })
+            }
+            fn list_folder_id(&self, path: &str, id: &str) -> Result<(Listing, Shortcuts)> {
+                // The former occupant is still accessible by ID, so the
+                // post-listing path check must reject it independently.
+                if id == "intermediate" {
+                    return Ok((self.0.list("/transient")?, Shortcuts::new()));
+                }
+                self.0.list_folder_id(path, id)
+            }
+            fn download(&self, _: &str, _: &Version, _: &mut File) -> Result<()> {
+                unreachable!()
+            }
+            fn read_range(&self, _: &str, _: &Item, _: u64, _: &mut [u8]) -> Result<()> {
+                unreachable!()
+            }
+            fn upload(&self, _: &str, _: Option<&Version>, _: &Path) -> Result<Item> {
+                unreachable!()
+            }
+            fn mkdir(&self, _: &str) -> Result<()> {
+                unreachable!()
+            }
+            fn rename(
+                &self,
+                _: &str,
+                _: &str,
+                _: &Version,
+                _: Option<Replacement<'_>>,
+            ) -> Result<Item> {
+                unreachable!()
+            }
+            fn remove_file(&self, _: &str, _: &Version) -> Result<()> {
+                unreachable!()
+            }
+        }
         let tmp = tempfile::tempdir()?;
         let remote = tmp.path().join("remote");
         std::fs::create_dir_all(remote.join("child"))?;
         std::fs::write(remote.join("child/old"), b"old")?;
+        let old = Local(remote.clone()).list("/child")?;
+        std::fs::create_dir(remote.join("transient"))?;
+        std::fs::write(remote.join("transient/unrelated"), b"other")?;
         let mut mount = Mount::new(
-            Box::new(Local(remote.clone())),
+            Box::new(Swapped(Local(remote.clone()))),
             Cache::open(&tmp.path().join("cache"), 0)?,
             false,
             Duration::from_secs(60),
@@ -654,7 +728,6 @@ mod tests {
         let items = mount.with_listing(&root, true, Clone::clone)?;
         let id = items["child"].version.as_ref().unwrap().id.clone();
         let sender = mount.refresh.as_ref().unwrap().queue.begin(&child, 0);
-        let old = mount.drive.list("/child")?;
         // Reproduce the interval between the parent SQL commit and
         // Index::forget. The child's in-memory generation is still current.
         std::fs::rename(remote.join("child"), remote.join("former"))?;
@@ -705,6 +778,7 @@ mod tests {
         let items = mount.with_listing(&child, true, Clone::clone)?;
         assert!(items.contains_key("current"));
         assert!(!items.contains_key("old"));
+        assert!(!items.contains_key("unrelated"));
         assert_eq!(mount.cache.browse_snapshot("/child")?.unwrap().items, items);
 
         Ok(())
@@ -1050,6 +1124,46 @@ mod tests {
         let server = anyhow::anyhow!("busy").context(RetryAfter(delay));
         state.backoff(&server, now, true);
         assert_eq!(state.paused, Some(now + delay));
+    }
+
+    #[test]
+    fn synchronous_unlink_rebuilds_invalidated_parent_for_requested_refresh() -> Result<()> {
+        for priority in [Priority::Delta, Priority::Browse] {
+            let tmp = tempfile::tempdir()?;
+            let remote = tmp.path().join("remote");
+            std::fs::create_dir(&remote)?;
+            std::fs::write(remote.join("removed"), b"old")?;
+            let mut mount = Mount::new(
+                Box::new(Local(remote.clone())),
+                Cache::open(&tmp.path().join("cache"), 0)?,
+                true,
+                Duration::from_secs(60),
+            )?;
+            mount.refresh = Some(Refresh::start(&mount)?);
+            let queue = &mount.refresh.as_ref().unwrap().queue;
+            let root = mount.index.lock().nodes[0].clone();
+            mount.with_listing(&root, true, |_| ())?;
+            queue.state.lock().paused = Some(Instant::now() + Duration::from_secs(60));
+            queue.enqueue(&root, priority);
+            mount.change_name(None, root.ino, std::ffi::OsStr::new("removed"))?;
+            assert!(mount.cache.browse_snapshot("/")?.is_none());
+            std::fs::write(remote.join("unrelated"), b"new")?;
+            queue.state.lock().paused = None;
+            queue.ready.notify_one();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while queue.refresh_requested(&root) {
+                assert!(Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(10));
+            }
+            let items = mount
+                .cache
+                .browse_snapshot("/")?
+                .expect("refresh skipped")
+                .items;
+            assert!(!items.contains_key("removed"));
+            assert!(items.contains_key("unrelated"));
+        }
+        Ok(())
     }
 
     #[test]

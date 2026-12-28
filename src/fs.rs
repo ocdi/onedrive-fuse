@@ -872,14 +872,6 @@ impl Mount {
                     r.queue.supersede(dir);
                     guard
                 });
-                let by_path = || -> Result<_> {
-                    if self.shared.is_some() {
-                        let (items, links) = self.drive.list_with_shortcuts(relative)?;
-                        Ok((items, Some(links)))
-                    } else {
-                        Ok((self.drive.list(relative)?, None))
-                    }
-                };
                 let fetch = || -> Result<_> {
                     if browse
                         && let Some(refresh) = &self.refresh
@@ -896,8 +888,12 @@ impl Mount {
                         .as_ref()
                         .filter(|_| browse)
                         .map(|r| r.queue.foreground());
-                    let (items, links) = by_path()?;
-                    Ok((items, links, None))
+                    if self.shared.is_some() {
+                        let (items, links) = self.drive.list_with_shortcuts(relative)?;
+                        Ok((items, Some(links), None))
+                    } else {
+                        Ok((self.drive.list(relative)?, None, None))
+                    }
                 };
                 let (mut items, mut links, folder_id) = if recheck.is_some() {
                     let previous = self.cache.snapshot(&dir.path)?;
@@ -936,14 +932,24 @@ impl Mount {
                         {
                             let id = self.replacement_folder_id(&dir.path)?;
                             let _foreground = self.refresh.as_ref().map(|r| r.queue.foreground());
-                            (items, links) = by_path()?;
-                            self.drive.verify_folder_id(relative, &id).map_err(|e| {
-                                if e.is::<crate::drive::FolderChanged>() {
-                                    err
-                                } else {
-                                    e
-                                }
-                            })?;
+                            // A path can change away and back during enumeration.
+                            // Bind the entries to the ID, then check the path too.
+                            let (listed, shortcuts) = self
+                                .drive
+                                .list_folder_id(relative, &id)
+                                .and_then(|page| {
+                                    self.drive.verify_folder_id(relative, &id)?;
+                                    Ok(page)
+                                })
+                                .map_err(|e| {
+                                    if e.is::<crate::drive::FolderChanged>() {
+                                        err
+                                    } else {
+                                        e
+                                    }
+                                })?;
+                            items = listed;
+                            links = self.shared.is_some().then_some(shortcuts);
                             ensure!(
                                 generation == dir.invalidations.load(Ordering::Relaxed),
                                 error(libc::ESTALE)
@@ -1896,7 +1902,11 @@ impl Mount {
             .drive
             .remove_file(self.cache.relative(&n.path)?, version);
         let parent = self.parent(n);
-        parent.invalidations.fetch_add(1, Ordering::Relaxed);
+        if let Some(refresh) = &self.refresh {
+            refresh.queue.after_unlink(&parent);
+        } else {
+            parent.invalidations.fetch_add(1, Ordering::Relaxed);
+        }
         *parent.listing.lock() = None;
         removed?;
         self.index.lock().relocate(&n.path, None);

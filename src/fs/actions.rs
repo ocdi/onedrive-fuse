@@ -30,6 +30,7 @@ pub(super) enum Fetch<'a> {
     Desktop,
     PinFolder(&'a str),
     Background(&'a Arc<super::Node>, u64),
+    AfterUnlink(&'a Arc<super::Node>, u64),
     Prefetch(&'a Arc<super::Node>, u64, &'a super::browse::Queue),
     Rmdir(&'a Arc<super::Node>, u64),
 }
@@ -352,6 +353,7 @@ impl Actions {
             let node = self.index.lock().register(dir.into());
             let generation = node.invalidations.load(Ordering::Relaxed);
             if let Fetch::Background(old, version)
+            | Fetch::AfterUnlink(old, version)
             | Fetch::Prefetch(old, version, _)
             | Fetch::Rmdir(old, version) = source
             {
@@ -421,9 +423,14 @@ impl Actions {
                 queue.supersede(&node);
             }
             let previous = self.cache.snapshot(dir)?;
-            if matches!(source, Fetch::Background(..)) {
+            if matches!(source, Fetch::Background(..) | Fetch::AfterUnlink(..)) {
+                // Synchronous unlink deliberately sets checked=-2. Rebuild
+                // that parent without making its old entries browsable.
                 ensure!(
-                    previous.as_ref().is_some_and(|(checked, _)| *checked >= -1),
+                    previous.as_ref().is_some_and(|(checked, _)| {
+                        *checked >= -1
+                            || (*checked == -2 && matches!(source, Fetch::AfterUnlink(..)))
+                    }),
                     "No reusable listing"
                 );
             }
