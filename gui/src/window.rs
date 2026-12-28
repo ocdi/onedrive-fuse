@@ -573,6 +573,7 @@ pub fn run(app: &gtk::Application, show: bool) {
                 Event::Action(
                     action @ (Action::Add
                     | Action::Preferences
+                    | Action::Storage(_)
                     | Action::Setup(_)
                     | Action::Mount(_)
                     | Action::Service(_, "install")),
@@ -580,6 +581,15 @@ pub fn run(app: &gtk::Application, show: bool) {
                     window.present();
                     if let Some(dialog) = setup.upgrade() {
                         dialog.present();
+                        continue;
+                    }
+                    if let Action::Storage(name) = action {
+                        match crate::storage::open(&window, name).await {
+                            Ok(dialog) => setup.set(Some(&dialog)),
+                            Err(e) => {
+                                let _ = events.try_send(Event::Error(format!("{e:#}")));
+                            }
+                        }
                         continue;
                     }
                     let new_profile = match &action {

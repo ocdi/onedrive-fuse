@@ -81,7 +81,14 @@ fn desktop_uri_and_bounded_decode() -> Result<()> {
     let mut data = Cursor::new(Vec::new());
     image::RgbImage::new(2049, 1).write_to(&mut data, image::ImageFormat::Png)?;
     for invalid in [&b"bad"[..], data.get_ref()] {
-        assert!(encode(invalid, "file:///test", SystemTime::now(), 4).is_err());
+        assert!(encode(invalid, "file:///test", SystemTime::now(), 4, Size::Large).is_err());
+    }
+    let mut valid = Cursor::new(Vec::new());
+    image::RgbImage::new(640, 320).write_to(&mut valid, image::ImageFormat::Png)?;
+    for (size, width) in [(Size::Normal, 128), (Size::Large, 256)] {
+        let png = encode(valid.get_ref(), "file:///photo", SystemTime::now(), 4, size)?;
+        let image = image::load_from_memory(&png)?;
+        assert_eq!((image.width(), image.height()), (width, width / 2));
     }
     Ok(())
 }
@@ -196,6 +203,7 @@ fn thumbnail_recovery_after_interrupted_desktop_replacement() -> Result<()> {
 fn preserve_entries_replaced_by_the_desktop() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let p = Preview {
+        class: Size::Large,
         link: tmp.path().join("entry.png"),
         target: tmp.path().join("private"),
         path: "/photo.jpg".into(),
@@ -305,6 +313,147 @@ fn thumbnail_startup_failure_keeps_ordinary_listing_available() -> Result<()> {
 
 #[test]
 #[ignore = "requires /dev/fuse and fusermount3"]
+fn dolphin_and_gnome_thumbnail_keys_share_one_budget() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    fs::set_permissions(root, fs::Permissions::from_mode(0o700))?;
+    let mount = root.join("Drive");
+    let base = root.join("cache");
+    let local = Local(root.join("remote"));
+    fs::create_dir(&mount)?;
+    fs::create_dir(&local.0)?;
+    let name = "a; b%3B.JPG";
+    let path = format!("/{name}");
+    fs::write(local.0.join(name), b"original")?;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let drive = Arc::new(Photos(local, calls.clone()));
+    let item = drive.list("/")?.remove(name).unwrap();
+    let cache = Arc::new(Cache::open(&root.join("state"), 0)?);
+    let recovered = ["normal", "large"].map(|size| {
+        base.join("thumbnails")
+            .join(size)
+            .join("0123456789abcdef0123456789abcdef.png")
+    });
+    for link in &recovered {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(link.parent().unwrap())?;
+        fs::write(CacheExchange::new(link).saved, b"desktop")?;
+    }
+    let provider = Provider::start_in(&mount, drive.clone(), cache.clone(), root, &base, 3)?;
+    for link in recovered {
+        assert_eq!(fs::read(link)?, b"desktop");
+    }
+    provider.offer_at(&path, &path, &item, None, true);
+    let entry = |size: &str, suffix: &str| {
+        let uri = format!("{}/{suffix}", file_uri(&mount));
+        let file = format!("{:x}.png", Md5::digest(uri.as_bytes()));
+        (base.join("thumbnails").join(size).join(file), uri)
+    };
+    let (gnome, _) = entry("large", "a%3B%20b%253B.JPG");
+    let (normal, kde_uri) = entry("normal", "a;%20b%253B.JPG");
+    let (large, _) = entry("large", "a;%20b%253B.JPG");
+    assert!(gnome.is_symlink() && normal.is_symlink() && large.is_symlink());
+    assert_eq!(provider.registry.lock().slots.len(), 3);
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+    for link in [&normal, &large] {
+        let data = fs::read(link)?;
+        assert!(data.windows(kde_uri.len()).any(|w| w == kde_uri.as_bytes()));
+        assert!(!link.is_symlink());
+    }
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+    provider.offer_at(&path, &path, &item, None, true);
+    assert!(gnome.is_symlink());
+    // After a Dolphin large open, keep the Qt spelling at capacity.
+    for n in 0..3 {
+        let next = format!("/{n};.JPG");
+        provider.offer_at(&next, &next, &item, None, true);
+    }
+    assert!(entry("large", "2;.JPG").0.is_symlink());
+    assert!(!entry("large", "2%3B.JPG").0.is_symlink());
+    assert_eq!(provider.registry.lock().slots.len(), 3);
+    drop(provider);
+    assert!(!gnome.is_symlink());
+    assert!(!entry("large", "2;.JPG").0.is_symlink());
+    assert!(normal.is_file() && large.is_file());
+    fs::remove_file(&normal)?;
+    fs::remove_file(&large)?;
+    let provider = Provider::start_in(&mount, drive, cache, root, &base, 2)?;
+    provider.offer_at(&path, &path, &item, None, true);
+    assert!(gnome.is_symlink() && normal.is_symlink());
+    assert!(!large.is_symlink());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires /dev/fuse and fusermount3"]
+fn thumbnail_zoom_switch_at_capacity() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    fs::set_permissions(root, fs::Permissions::from_mode(0o700))?;
+    let mount = root.join("Drive");
+    let base = root.join("cache");
+    let local = Local(root.join("remote"));
+    fs::create_dir(&mount)?;
+    fs::create_dir(&local.0)?;
+    fs::create_dir(local.0.join("child"))?;
+    for name in ["a.jpg", "b.jpg", "c.jpg", "child/a.jpg", "child/b.jpg"] {
+        fs::write(local.0.join(name), b"original")?;
+    }
+    let drive = Arc::new(Photos(local, Arc::default()));
+    let items = drive.list("/")?;
+    let children = drive.list("/child")?;
+    let cache = Arc::new(Cache::open(&root.join("state"), 0)?);
+    let provider = Provider::start_in(&mount, drive, cache, root, &base, 2)?;
+    provider.registry.lock().preferred = Size::Normal;
+    let offer = |name: &str| {
+        let path = format!("/{name}");
+        provider.offer_at(&path, &path, &items[name], None, true);
+    };
+    offer("a.jpg");
+    offer("b.jpg");
+    let large = |name: &str| {
+        base.join("thumbnails/large").join(format!(
+            "{:x}.png",
+            Md5::digest(file_uri(&mount.join(name)).as_bytes())
+        ))
+    };
+    assert_eq!(provider.registry.lock().slots.len(), 2);
+    assert!(large("a.jpg").is_symlink());
+    fs::remove_file(large("a.jpg"))?;
+    offer("c.jpg");
+    assert!(large("c.jpg").is_symlink());
+    fs::remove_file(large("c.jpg"))?;
+    fs::write(large("c.jpg"), b"replacement")?;
+    offer("a.jpg");
+    assert!(large("a.jpg").is_symlink());
+    assert_eq!(fs::read(large("c.jpg"))?, b"replacement");
+    fs::remove_file(large("c.jpg"))?;
+    provider.offer_at(
+        "/child/a.jpg",
+        "/child/a.jpg",
+        &children["a.jpg"],
+        None,
+        true,
+    );
+    assert!(large("child/a.jpg").is_symlink());
+    let cached = base
+        .join("thumbnails/normal")
+        .join(large("b.jpg").file_name().unwrap());
+    fs::write(&cached, b"desktop")?;
+    offer("b.jpg");
+    assert_eq!(fs::read(&cached)?, b"desktop");
+    assert!(fs::read(large("b.jpg"))?.starts_with(b"\x89PNG"));
+    assert!(provider.registry.lock().preferred == Size::Large);
+    offer("c.jpg");
+    assert!(large("c.jpg").is_symlink());
+    assert!(provider.registry.lock().slots.len() <= 2);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires /dev/fuse and fusermount3"]
 fn thumbnail_refresh_and_child_navigation_at_capacity() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let root = tmp.path();
@@ -340,7 +489,8 @@ fn thumbnail_refresh_and_child_navigation_at_capacity() -> Result<()> {
     );
     assert_eq!(fs::read_dir(&mount)?.count(), 0);
     let base = root.join("cache");
-    let provider = Provider::start_in(&mount, drive.clone(), cache, root, &base, 2)?;
+    // Two active links plus one slot to detect a zoom change.
+    let provider = Provider::start_in(&mount, drive.clone(), cache, root, &base, 3)?;
     let offer = |path: &str, item: &Item| provider.offer_at(path, path, item, None, true);
     let initial = drive.list("/")?;
     offer("/a.jpg", &initial["a.jpg"]);
@@ -436,10 +586,11 @@ fn shared_thumbnails_verify_shortcuts_before_publication() -> Result<()> {
     for i in 0..295 {
         assert_eq!(
             cache(&large.join(format!("{i:03}.mp4"))).is_symlink(),
-            i >= 295 - 256
+            i >= 295 - 255
         );
     }
-    assert_eq!(fs::read_dir(base.join("thumbnails/large"))?.count(), 256);
+    assert_eq!(fs::read_dir(base.join("thumbnails/large"))?.count(), 255);
+    assert_eq!(fs::read_dir(base.join("thumbnails/normal"))?.count(), 1);
     // Looking up a file again should reclaim a slot from the large folder.
     fs::metadata(folder.join("clip.mp4"))?;
     let clip = cache(&folder.join("clip.mp4"));

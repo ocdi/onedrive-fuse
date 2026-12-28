@@ -30,7 +30,29 @@ fn file_uri(path: &Path) -> String {
     uri
 }
 
-fn encode(bytes: &[u8], uri: &str, modified: SystemTime, size: u64) -> Result<Vec<u8>> {
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Size {
+    #[default]
+    Large,
+    Normal,
+}
+
+impl Size {
+    fn other(self) -> Self {
+        match self {
+            Self::Large => Self::Normal,
+            Self::Normal => Self::Large,
+        }
+    }
+}
+
+fn encode(
+    bytes: &[u8],
+    uri: &str,
+    modified: SystemTime,
+    size: u64,
+    class: Size,
+) -> Result<Vec<u8>> {
     let mut reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(2048);
@@ -38,8 +60,9 @@ fn encode(bytes: &[u8], uri: &str, modified: SystemTime, size: u64) -> Result<Ve
     limits.max_alloc = Some(16 * 1024 * 1024);
     reader.limits(limits);
     let image = reader.decode()?;
-    let image = if image.width().max(image.height()) > 256 {
-        image.thumbnail(256, 256)
+    let bound = if class == Size::Normal { 128 } else { 256 };
+    let image = if image.width().max(image.height()) > bound {
+        image.thumbnail(bound, bound)
     } else {
         image
     }
@@ -197,6 +220,7 @@ impl<'a> CacheExchange<'a> {
 }
 
 struct Preview {
+    class: Size,
     path: String,
     item: Item,
     shared: Option<Arc<shared::PreviewFolder>>,
@@ -310,7 +334,13 @@ impl Preview {
                     .context("Missing thumbnail version")?,
             )?
         };
-        let png = encode(&bytes, &self.uri, self.item.modified, self.item.size)?;
+        let png = encode(
+            &bytes,
+            &self.uri,
+            self.item.modified,
+            self.item.size,
+            self.class,
+        )?;
         if let Some(folder) = &self.shared {
             folder.check(&self.path)?;
         } else {
@@ -329,6 +359,9 @@ struct Slot {
 
 #[derive(Default)]
 struct Registry {
+    preferred: Size,
+    prefer_kde_uri: bool,
+    sizes: [std::collections::BTreeSet<u64>; 2],
     uploads: std::sync::Weak<WriteBack>,
     next: u64,
     slots: BTreeMap<u64, Slot>,
@@ -346,9 +379,25 @@ impl Registry {
         if let Some(id) = self.alternate.iter().find(|id| self.slots[id].opens == 0) {
             return Some(*id);
         }
-        let (&id, slot) = self.slots.iter().find(|(_, slot)| slot.opens == 0)?;
-        let parent = slot.preview.uri.rsplit_once('/')?.0;
+        // Keep one way to detect a zoom change in the current folder.
+        // Otherwise only the preferred size could ever receive an open.
         let incoming = uri.rsplit_once('/')?.0;
+        let other = &self.sizes[self.preferred.other() as usize];
+        let spare = other.iter().copied().find(|id| self.slots[id].opens == 0);
+        if let Some(id) = spare
+            && other.len() > 1
+        {
+            return Some(id);
+        }
+        let Some((&id, slot)) = self
+            .slots
+            .iter()
+            .find(|(_, slot)| slot.opens == 0 && slot.preview.class == self.preferred)
+        else {
+            // The first open at a new zoom can still be in flight.
+            return spare;
+        };
+        let parent = slot.preview.uri.rsplit_once('/')?.0;
         if incoming
             .strip_prefix(parent)
             .is_some_and(|rest| rest.starts_with('/'))
@@ -363,7 +412,8 @@ impl Registry {
         {
             // Leave a way into a child when the parent took the entire
             // budget. One child open can then transfer focus to that folder.
-            let (&latest, newest) = self.slots.last_key_value()?;
+            let &latest = self.sizes[self.preferred as usize].last()?;
+            let newest = &self.slots[&latest];
             let dir = newest.preview.uri.rsplit_once('/')?.0;
             if newest.opens != 0 || dir == incoming {
                 return None;
@@ -392,7 +442,9 @@ impl Registry {
             return false;
         }
         self.alternate.remove(&id);
-        self.slots.remove(&id);
+        if let Some(slot) = self.slots.remove(&id) {
+            self.sizes[slot.preview.class as usize].remove(&id);
+        }
         true
     }
 }
@@ -418,7 +470,7 @@ pub(super) struct Provider {
     // Stop the private filesystem before dropping the pinned cache directory.
     _session: BackgroundSession,
     runtime: TempDir,
-    directory: File,
+    directories: [File; 2],
     limit: usize,
     mount: PathBuf,
     registry: Arc<Mutex<Registry>>,
@@ -442,7 +494,15 @@ impl Provider {
             .filter(|p| p.is_absolute())
             .or_else(|| std::env::home_dir().map(|p| p.join(".cache")))
             .context("Missing desktop cache location")?;
-        Self::start_in(mount, drive, cache, &runtime, &base, limit)
+        let provider = Self::start_in(mount, drive, cache, &runtime, &base, limit)?;
+        if std::env::var("XDG_CURRENT_DESKTOP")
+            .is_ok_and(|v| v.split(':').any(|s| s.eq_ignore_ascii_case("KDE")))
+        {
+            let mut registry = provider.registry.lock();
+            registry.preferred = Size::Normal;
+            registry.prefer_kde_uri = true;
+        }
+        Ok(provider)
     }
 
     fn start_in(
@@ -453,7 +513,7 @@ impl Provider {
         base: &Path,
         limit: usize,
     ) -> Result<Self> {
-        let desktop = base.join("thumbnails/large");
+        let desktop = base.join("thumbnails");
         ensure!(
             runtime.is_absolute() && !desktop.starts_with(mount) && !runtime.starts_with(mount),
             "Overlapping thumbnail directories"
@@ -471,7 +531,22 @@ impl Provider {
             .recursive(true)
             .mode(0o700)
             .create(&desktop)?;
-        for dir in [runtime, &desktop] {
+        let sizes = desktop.canonicalize()?;
+        for size in ["normal", "large", "x-large", "xx-large"] {
+            ensure!(
+                !sizes.join(size).starts_with(mount),
+                "Overlapping thumbnail directories"
+            );
+        }
+        let large = desktop.join("large");
+        let normal = desktop.join("normal");
+        for dir in [&large, &normal] {
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(dir)?;
+        }
+        for dir in [runtime, &desktop, &large, &normal] {
             let meta = dir.metadata()?;
             ensure!(
                 meta.is_dir()
@@ -481,16 +556,17 @@ impl Provider {
                 "Expected an owned thumbnail directory outside the mount"
             );
         }
-        let sizes = desktop.canonicalize()?;
-        let sizes = sizes.parent().context("Missing thumbnail cache parent")?;
-        for size in ["x-large", "xx-large"] {
-            ensure!(
-                !sizes.join(size).starts_with(mount),
-                "Overlapping thumbnail directories"
-            );
+        use std::os::unix::fs::OpenOptionsExt;
+        let pin = |dir| {
+            File::options()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+                .open(dir)
+        };
+        let directories = [pin(large)?, pin(normal)?];
+        for directory in &directories {
+            CacheExchange::recover_directory(directory)?;
         }
-        let directory = File::open(desktop)?;
-        CacheExchange::recover_directory(&directory)?;
         let runtime = tempfile::Builder::new()
             .permissions(fs::Permissions::from_mode(0o700))
             .prefix(".onedrive-previews-")
@@ -516,7 +592,7 @@ impl Provider {
         Ok(Self {
             _session: session,
             runtime,
-            directory,
+            directories,
             limit,
             mount: mount.into(),
             registry,
@@ -532,9 +608,49 @@ impl Provider {
         primary: bool,
     ) {
         let uri = file_uri(&self.mount.join(relative.trim_start_matches('/')));
+        // Qt retains literal semicolons in fully encoded local URLs. An
+        // escaped percent in a real filename is already encoded as %25.
+        let kde = uri.contains("%3B").then(|| uri.replace("%3B", ";"));
+        let (preferred, prefer_kde_uri) = {
+            let registry = self.registry.lock();
+            (registry.preferred, registry.prefer_kde_uri)
+        };
+        for class in [preferred, preferred.other()] {
+            let qt = class == Size::Normal || prefer_kde_uri;
+            let key = if qt {
+                kde.as_ref().unwrap_or(&uri)
+            } else {
+                &uri
+            };
+            self.offer_size(path, key, item, shared.clone(), class, primary);
+        }
+        if let Some(kde) = &kde {
+            self.offer_size(
+                path,
+                if prefer_kde_uri { &uri } else { kde },
+                item,
+                shared,
+                Size::Large,
+                false,
+            );
+        }
+    }
+
+    fn offer_size(
+        &self,
+        path: &str,
+        uri: &str,
+        item: &Item,
+        shared: Option<Arc<shared::PreviewFolder>>,
+        class: Size,
+        primary: bool,
+    ) {
         let filename = format!("{:x}.png", Md5::digest(uri.as_bytes()));
         // Pin the directory even if a cache cleaner moves it during this mount.
-        let dir = PathBuf::from(format!("/proc/self/fd/{}", self.directory.as_raw_fd()));
+        let dir = PathBuf::from(format!(
+            "/proc/self/fd/{}",
+            self.directories[class as usize].as_raw_fd()
+        ));
         let link = dir.join(&filename);
         if let Ok(meta) = link.symlink_metadata() {
             // Refresh the target in place, without disturbing open handles
@@ -561,19 +677,20 @@ impl Provider {
         }
         // Never follow a size directory symlink back into the mount.
         use std::os::unix::fs::OpenOptionsExt;
-        if ["x-large", "xx-large"]
-            .into_iter()
-            .filter_map(|size| {
-                File::options()
-                    .read(true)
-                    .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-                    .open(dir.join("..").join(size))
-                    .ok()
-            })
-            .any(|folder| {
-                fs::symlink_metadata(format!("/proc/self/fd/{}/{filename}", folder.as_raw_fd()))
-                    .is_ok()
-            })
+        if class == Size::Large
+            && ["x-large", "xx-large"]
+                .into_iter()
+                .filter_map(|size| {
+                    File::options()
+                        .read(true)
+                        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+                        .open(dir.join("..").join(size))
+                        .ok()
+                })
+                .any(|folder| {
+                    fs::symlink_metadata(format!("/proc/self/fd/{}/{filename}", folder.as_raw_fd()))
+                        .is_ok()
+                })
         {
             return;
         }
@@ -587,8 +704,39 @@ impl Provider {
             if !primary {
                 return;
             }
-            let Some(old) = registry.victim(&uri) else {
-                return;
+            let old = if class != registry.preferred {
+                // Move the spare link independently of preferred-size
+                // navigation, even if the preferred PNG is already cached.
+                let sizes = &registry.sizes[class as usize];
+                let parent = uri.rsplit_once('/').map(|v| v.0);
+                if self.limit < 2 {
+                    return;
+                }
+                if let Some(&id) = sizes.iter().find(|id| registry.slots[id].opens == 0) {
+                    let spare = &registry.slots[&id].preview;
+                    if spare.uri.rsplit_once('/').map(|v| v.0) == parent
+                        && matches!(spare.owns_link(), Ok(true))
+                    {
+                        return;
+                    }
+                    id
+                } else if sizes.is_empty() {
+                    let Some((&id, _)) = registry
+                        .slots
+                        .iter()
+                        .find(|(_, slot)| slot.opens == 0 && slot.preview.path != path)
+                    else {
+                        return;
+                    };
+                    id
+                } else {
+                    return;
+                }
+            } else {
+                let Some(old) = registry.victim(uri) else {
+                    return;
+                };
+                old
             };
             if !registry.remove(old) {
                 return;
@@ -600,14 +748,16 @@ impl Provider {
         if CacheExchange::new(&link).offer(&target).is_err() {
             return;
         }
+        registry.sizes[class as usize].insert(id);
         if !primary {
             registry.alternate.insert(id);
         }
         let preview = Preview {
+            class,
             path: path.into(),
             item: item.clone(),
             shared,
-            uri,
+            uri: uri.to_owned(),
             link,
             target,
             data: OnceLock::new(),
@@ -741,6 +891,14 @@ impl Filesystem for Targets {
             };
             slot.opens += 1;
             let entry = slot.preview.clone();
+            map.preferred = entry.class;
+            // Large previews are shared. Only switch spelling when an
+            // open distinguishes the two clients.
+            if entry.class == Size::Normal || entry.uri.contains(';') {
+                map.prefer_kde_uri = true;
+            } else if entry.uri.contains("%3B") {
+                map.prefer_kde_uri = false;
+            }
             if let Some((dir, _)) = entry.uri.rsplit_once('/') {
                 map.last_open = Some((dir.to_owned(), Instant::now()));
             }

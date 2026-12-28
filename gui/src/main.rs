@@ -21,6 +21,7 @@ mod shared_edits;
 #[path = "../../src/sharing.rs"]
 mod sharing;
 mod stopping;
+mod storage;
 mod tray;
 mod window;
 mod wizard;
@@ -43,6 +44,7 @@ enum Action {
     ViewOnline(Option<String>),
     Add,
     Preferences,
+    Storage(Option<String>),
     Setup(Option<String>),
     Mount(Option<String>),
     Unmount(PathBuf),

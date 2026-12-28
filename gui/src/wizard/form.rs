@@ -291,7 +291,7 @@ impl Form {
         preferences.append(&pin);
         preferences.append(&note("Pinned files can exceed a fixed limit. Existing pins and unsynced edits are protected."));
         let cloud_thumbnails =
-            CheckButton::with_label("Use OneDrive thumbnails in GNOME Files (experimental)");
+            CheckButton::with_label("OneDrive thumbnails in Files and Dolphin (experimental)");
         preferences.append(&cloud_thumbnails);
         let thumbnail_limit = gtk::SpinButton::with_range(1., f64::from(u16::MAX), 1.);
         thumbnail_limit.set_value(f64::from(DEFAULT_THUMBNAIL_LIMIT.get()));
@@ -304,7 +304,7 @@ impl Form {
             .build();
         preferences.append(&limit_row);
         preferences.append(&note(
-            "Browsing can fetch previews for photos, documents, videos and other supported files. The desktop keeps them after unmounting. Files may still download originals.",
+            "Browsing can fetch previews for photos, documents, videos and other supported files. The desktop keeps them after unmounting. Files and Dolphin may still download originals.",
         ));
         let no_trash = CheckButton::with_label("Skip Trash in GNOME Files");
         no_trash.set_active(defaults.no_trash);
