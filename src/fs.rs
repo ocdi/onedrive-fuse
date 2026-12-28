@@ -1765,6 +1765,7 @@ impl Mount {
             .remove_file(self.cache.relative(&n.path)?, version);
         *self.parent(n).listing.lock() = None;
         removed?;
+        Cache::completed(&self.cache.db.lock(), "delete", &n.path, None);
         self.index.lock().relocate(&n.path, None);
         self.cache.discard(&n.path)?;
         event!("unlink committed");
@@ -2015,6 +2016,7 @@ impl Filesystem for Mount {
             *self.parent(&n).listing.lock() = None;
             *n.listing.lock() = None;
             removed?;
+            Cache::completed(&self.cache.db.lock(), "delete_folder", &n.path, None);
             self.index.lock().relocate(&n.path, None);
             event!("empty directory removed");
             Ok(())
@@ -2418,6 +2420,7 @@ impl Filesystem for Mount {
                 self.cache.require_parent(&n.path)?;
                 self.cache.invalidate(&n.path)?;
                 self.drive.mkdir(self.cache.relative(&n.path)?)?;
+                Cache::completed(&self.cache.db.lock(), "folder", &n.path, None);
                 *self.parent(&n).listing.lock() = None;
             }
             drop(live);

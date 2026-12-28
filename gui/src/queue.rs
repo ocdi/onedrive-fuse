@@ -51,13 +51,15 @@ struct Row {
     icon: &'static str,
     title: String,
     detail: String,
+    at: Option<i64>,
 }
 
 #[derive(Debug, Default, PartialEq)]
 struct Report {
     attention: Vec<Row>,
     operations: Vec<Row>,
-    history: Vec<Row>,
+    completed: Vec<Row>,
+    cancelled: Vec<Row>,
     review: bool,
     more: bool,
 }
@@ -83,6 +85,7 @@ fn read(dir: &Path) -> Result<Report> {
                 Row {
                     icon: "view-refresh-symbolic",
                     title: "Transferring now".into(),
+                    at: None,
                     detail: format!(
                         "Active uploads: {uploads}   ·   Active downloads: {downloads}"
                     ),
@@ -119,10 +122,21 @@ fn read_with_pin(
             .map(String::from)
     };
     let mut report = Report::default();
+    let timed = db.table_exists(None, "sync_times")?;
+    let timestamp = |table: &str| {
+        if timed {
+            format!(
+                "(SELECT at FROM sync_times t WHERE t.journal='{table}' AND t.path={table}.path)"
+            )
+        } else {
+            "NULL".into()
+        }
+    };
     if let Some(space) = space {
         report.attention.push(Row {
             icon: "drive-harddisk-symbolic",
             title: "Local disk space".into(),
+            at: None,
             detail: space.message().into(),
         });
     }
@@ -130,6 +144,7 @@ fn read_with_pin(
         report.operations.push(Row {
             icon: "folder-download-symbolic",
             title: "Offline download".into(),
+            at: None,
             detail: p.caption.clone(),
         });
     }
@@ -140,7 +155,7 @@ fn read_with_pin(
             "NULL"
         };
         let mut stmt = db.prepare(&format!(
-            "SELECT rowid,path,{reason} FROM pins WHERE complete IN (0,2) ORDER BY rowid"
+            "SELECT rowid,path,{reason},{} AS since FROM pins WHERE complete IN (0,2) ORDER BY since DESC,rowid",timestamp("pins")
         ))?;
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
@@ -180,6 +195,7 @@ fn read_with_pin(
                 icon: "folder-download-symbolic",
                 title: display(&path),
                 detail: caption.into(),
+                at: row.get(3)?,
             });
             if report.attention.len() + report.operations.len() > 500 {
                 break;
@@ -214,9 +230,10 @@ fn read_with_pin(
         };
         // Scope and prioritize before limiting so a large queue cannot hide a conflict.
         let mut stmt = db.prepare(&format!(
-            "SELECT path,state,{fields},{changed} FROM {table}
+            "SELECT path,state,{fields},{changed},{} AS since FROM {table}
              WHERE {filter} AND substr(path,1,length(?1))=?1
-             ORDER BY (state IN ('conflict','interrupted')) DESC,path LIMIT 501"
+             ORDER BY (state IN ('conflict','interrupted')) DESC,since DESC,path LIMIT 501",
+            timestamp(table)
         ))?;
         let mut rows = stmt.query([format!("{root}/")])?;
         while let Some(row) = rows.next()? {
@@ -246,6 +263,7 @@ fn read_with_pin(
                 icon,
                 title,
                 detail,
+                at: row.get(5)?,
             };
             if attention {
                 report.attention.push(item);
@@ -255,15 +273,56 @@ fn read_with_pin(
         }
     }
     report.attention.extend(downloads);
+    report
+        .operations
+        .sort_by_key(|row| std::cmp::Reverse(row.at));
     report.more = report.attention.len() + report.operations.len() > 500;
     report.attention.truncate(500);
     report.operations.truncate(500 - report.attention.len());
-    for (path, reason) in crate::delete_status::notices(&db)? {
+    if db.table_exists(None, "sync_history")? {
+        let mut stmt = db.prepare(
+            "SELECT operation,path,source,at FROM sync_history
+             WHERE at >= unixepoch()-86400 ORDER BY at DESC,id DESC LIMIT 100",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let operation: String = row.get(0)?;
+            let path: String = row.get(1)?;
+            let path = if operation == "pin" && path == root {
+                "/".into()
+            } else if let Some(path) = relative(path) {
+                path
+            } else {
+                continue;
+            };
+            let detail = match operation.as_str() {
+                "upload" => "Uploaded",
+                "move" => "Moved or renamed",
+                "folder" => "Folder synced",
+                "delete" => "File deleted",
+                "delete_folder" => "Folder deleted",
+                "pin" => "Available offline",
+                _ => continue,
+            };
+            let title = match row.get::<_, Option<String>>(2)?.and_then(relative) {
+                Some(from) => format!("{} → {}", display(&from), display(&path)),
+                None => display(&path),
+            };
+            report.completed.push(Row {
+                icon: "object-select-symbolic",
+                title,
+                detail: detail.into(),
+                at: row.get(3)?,
+            });
+        }
+    }
+    for (path, reason, at) in crate::delete_status::notices(&db)? {
         if let Some(path) = relative(path) {
-            report.history.push(Row {
+            report.cancelled.push(Row {
                 icon: "edit-undo-symbolic",
                 title: display(&path),
                 detail: reason.into(),
+                at: Some(at),
             });
         }
     }
@@ -276,6 +335,35 @@ pub use view::StatusWindow;
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn recent_activity_is_scoped_timestamped_and_newest_first() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let db = Connection::open(tmp.path().join("index.sqlite"))?;
+        db.execute_batch(
+            "CREATE TABLE mount_scope(path); INSERT INTO mount_scope VALUES('/scope');
+            CREATE TABLE files(path,state); INSERT INTO files VALUES('/scope/note','queued');
+            CREATE TABLE sync_times(journal,path,at);
+            INSERT INTO sync_times VALUES('files','/scope/note',123);
+            CREATE TABLE sync_history(id INTEGER PRIMARY KEY,operation,path,source,at);
+            INSERT INTO sync_history(operation,path,source,at) VALUES
+              ('upload','/scope/note',NULL,unixepoch()),
+              ('move','/scope/new','/scope/note',unixepoch()),
+              ('move','/scope/incoming','/scope2/private',unixepoch()),
+              ('delete','/scope2/private',NULL,unixepoch()),
+              ('pin','/scope',NULL,unixepoch()-20),
+              ('folder','/scope/expired',NULL,unixepoch()-86401);",
+        )?;
+        let report = read(tmp.path())?;
+        assert_eq!(report.operations[0].at, Some(123));
+        assert_eq!(report.completed.len(), 4);
+        assert_eq!(report.completed[0].title, "/incoming");
+        assert_eq!(report.completed[1].title, "/note → /new");
+        assert_eq!(report.completed[2].detail, "Uploaded");
+        assert_eq!(report.completed[3].title, "/");
+        assert!(report.completed.iter().all(|r| r.at.is_some()));
+        Ok(())
+    }
+
     #[test]
     fn conflicts_precede_the_queue_limit_and_stay_in_scope() -> Result<()> {
         let tmp = tempfile::tempdir()?;
@@ -340,7 +428,8 @@ mod tests {
             CREATE TABLE pending_deletes(path,state,folder); INSERT INTO pending_deletes VALUES('/scope/folder','queued',1);
             CREATE TABLE delete_notices(path,reason,at); INSERT INTO delete_notices VALUES('/scope/kept','unsupported',unixepoch());")?;
         let report = read(tmp.path())?;
-        assert_eq!(report.history.len(), 1);
+        assert_eq!(report.cancelled.len(), 1);
+        assert!(report.cancelled[0].at.is_some());
         assert_eq!(report.operations.len(), 3);
         let text = format!("{report:?}");
         for expected in [

@@ -1,0 +1,142 @@
+//! Display metadata only. Recovery and retries never consult these tables.
+use super::*;
+
+pub(super) fn init(db: &Connection) -> Result<()> {
+    let db = db.unchecked_transaction()?;
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS sync_history (
+            id INTEGER PRIMARY KEY, operation TEXT NOT NULL, path TEXT NOT NULL,
+            source TEXT, at INTEGER NOT NULL DEFAULT (unixepoch())
+         );
+         DELETE FROM sync_history WHERE at < unixepoch()-86400;
+         CREATE TRIGGER IF NOT EXISTS trim_sync_history AFTER INSERT ON sync_history
+         BEGIN
+            DELETE FROM sync_history WHERE at < unixepoch()-86400 OR id <=
+                (SELECT id FROM sync_history ORDER BY id DESC LIMIT 1 OFFSET 100);
+         END;
+         CREATE TABLE IF NOT EXISTS sync_times (
+            journal TEXT NOT NULL, path TEXT NOT NULL, at INTEGER NOT NULL,
+            PRIMARY KEY(journal,path)
+         ) WITHOUT ROWID;",
+    )?;
+    // Keep old journal layouts readable by older clients. Timestamp the
+    // current state, never a cache hit, and leave pre-upgrade times unknown.
+    for (table, columns, changed, pending) in [
+        (
+            "files",
+            "state,path,blob",
+            "old.state!=new.state OR old.blob!=new.blob",
+            "new.state!='clean'",
+        ),
+        ("pending_moves", "state,path", "old.state!=new.state", "1"),
+        ("pending_dirs", "state,path", "old.state!=new.state", "1"),
+        ("pending_deletes", "state,path", "old.state!=new.state", "1"),
+        (
+            "pins",
+            "complete,path",
+            "old.complete!=new.complete",
+            "new.complete!=1",
+        ),
+    ] {
+        let was_pending = pending.replace("new.", "old.");
+        db.execute_batch(&format!(
+            "CREATE TRIGGER IF NOT EXISTS time_{table}_insert AFTER INSERT ON {table}
+             WHEN {pending} BEGIN
+                INSERT OR REPLACE INTO sync_times VALUES('{table}',new.path,unixepoch());
+             END;
+             CREATE TRIGGER IF NOT EXISTS time_{table}_change AFTER UPDATE OF {columns} ON {table}
+             WHEN ({pending} OR {was_pending}) AND (old.path!=new.path OR {changed}) BEGIN
+                DELETE FROM sync_times WHERE journal='{table}' AND path=old.path;
+                INSERT OR REPLACE INTO sync_times SELECT '{table}',new.path,unixepoch() WHERE {pending};
+             END;
+             CREATE TRIGGER IF NOT EXISTS time_{table}_delete AFTER DELETE ON {table}
+             WHEN {was_pending} BEGIN
+                DELETE FROM sync_times WHERE journal='{table}' AND path=old.path;
+             END;"
+        ))?;
+    }
+    db.commit()?;
+    Ok(())
+}
+
+impl Cache {
+    /// Record only confirmed operations. A history failure must never roll
+    /// back the journal or cause a successful remote change to be replayed.
+    pub(crate) fn completed(db: &Connection, operation: &str, path: &str, source: Option<&str>) {
+        if db
+            .execute(
+                "INSERT INTO sync_history(operation,path,source) VALUES(?,?,?)",
+                params![operation, path, source],
+            )
+            .is_err()
+        {
+            event!("sync history unavailable");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::drive::Local;
+
+    #[test]
+    fn only_successful_uploads_enter_history_and_survive_restart() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let state = tmp.path().join("state");
+        let drive = Local(tmp.path().join("remote"));
+        fs::create_dir(&drive.0)?;
+        let cache = Cache::open(&state, 0)?;
+        cache.bind(&drive)?;
+        for path in ["/cancel", "/conflict", "/success"] {
+            let file = cache.acquire(&drive, path, None, true, true)?;
+            file.write_all_at(b"saved", 0)?;
+            cache.enqueue(path, &file, None)?;
+            cache.release(path)?;
+        }
+        assert!(cache.cancel_creation("/cancel")?);
+        fs::write(drive.0.join("conflict"), b"other")?;
+        assert!(cache.upload(&drive, "/conflict").is_err());
+        cache.upload(&drive, "/success")?;
+        drop(cache);
+        let cache = Cache::open(&state, 0)?;
+        let db = cache.db.lock();
+        let pending: Vec<String> = db
+            .prepare("SELECT path FROM sync_times WHERE at>0")?
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        assert_eq!(pending, ["/conflict"]);
+        let completed: Vec<String> = db
+            .prepare("SELECT path FROM sync_history WHERE operation='upload' AND at>0")?
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        assert_eq!(completed, ["/success"]);
+        Ok(())
+    }
+
+    #[test]
+    fn history_expires_and_caps_repeated_operations_even_in_one_second() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let cache = Cache::open(&tmp.path().join("state"), 0)?;
+        let db = cache.db.lock();
+        for n in 0..104 {
+            Cache::completed(&db, "move", &format!("/{n}"), Some("/old"));
+        }
+        let count = || {
+            db.query_row("SELECT count(*) FROM sync_history", [], |row| {
+                row.get::<_, i64>(0)
+            })
+        };
+        assert_eq!(count()?, 100);
+        let oldest: String = db.query_row(
+            "SELECT path FROM sync_history ORDER BY id LIMIT 1",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(oldest, "/4");
+        db.execute("UPDATE sync_history SET at=unixepoch()-86401", [])?;
+        Cache::completed(&db, "pin", "/new", None);
+        assert_eq!(count()?, 1);
+        Ok(())
+    }
+}

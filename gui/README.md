@@ -29,8 +29,15 @@ opens automatically and closing it quits the app.
 Choose **Sync status…** on a profile in Activity to see conflicts, offline
 downloads, uploads, folder creations, moves and deletes. The list updates
 every second and shows up to 500 items, with **Needs attention** first.
-Cancelled deletions appear separately with
-recovery advice for up to a day. File names stay out of tray menus and
+Pending rows show when the current state began. **Recently completed** shows
+the latest 100 confirmed operations per profile from the last 24 hours, newest
+first, including uploads, moves, folder syncs, deletions and offline pins.
+Times are local. Hover over a timestamp for the full date and time zone.
+The history survives restart and includes changes made while the window was
+closed. Operations from before the update may lack timestamps. Individual
+preview reads and remote changes from other devices are excluded.
+Cancelled deletions appear separately with recovery advice for up to a day.
+File names stay out of tray menus and
 desktop notifications. Use `onedrive-fuse status --watch` for the full queue.
 
 Plasma and Ubuntu's AppIndicators support StatusNotifierItem. On stock

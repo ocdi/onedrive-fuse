@@ -42,6 +42,8 @@ fn list(model: &gio::ListStore) -> gtk::ListView {
             icon.set_pixel_size(20);
             if row.icon == "dialog-warning-symbolic" {
                 icon.add_css_class("warning");
+            } else if row.icon == "object-select-symbolic" {
+                icon.add_css_class("success");
             }
             body.append(&icon);
             let column = gtk::Box::new(Vertical, 4);
@@ -50,6 +52,18 @@ fn list(model: &gio::ListStore) -> gtk::ListView {
             column.append(&title);
             column.append(&caption(&row.detail, "dim-label"));
             body.append(&column);
+            if let Some(at) = row.at
+                && let Ok(local) = glib::DateTime::from_unix_local(at)
+                && let Ok(stamp) = local.format("%b %e\n%H:%M:%S")
+            {
+                let time = label(&stamp, "caption");
+                time.add_css_class("dim-label");
+                time.set_justify(gtk::Justification::Right);
+                if let Ok(full) = local.format("%c %Z") {
+                    time.set_tooltip_text(Some(&full));
+                }
+                body.append(&time);
+            }
         }
         item.set_child(Some(&body));
     });
@@ -66,7 +80,8 @@ fn rows(report: Report) -> Vec<Row> {
     for (section, group) in [
         ("Needs attention", report.attention),
         ("Sync operations", report.operations),
-        ("Cancelled deletions · Last 24 hours", report.history),
+        ("Recently completed · Last 24 hours", report.completed),
+        ("Cancelled deletions · Last 24 hours", report.cancelled),
     ] {
         if group.is_empty() {
             continue;
@@ -75,6 +90,7 @@ fn rows(report: Report) -> Vec<Row> {
             icon: "",
             title: section.into(),
             detail: group.len().to_string(),
+            at: None,
         });
         for mut row in group {
             if section == "Needs attention" {
@@ -87,6 +103,7 @@ fn rows(report: Report) -> Vec<Row> {
         result.push(Row {
             icon: "dialog-information-symbolic",
             title: "Showing 500 items".into(),
+            at: None,
             detail: "Run onedrive-fuse status for the full list.".into(),
         });
     }
@@ -418,6 +435,22 @@ mod tests {
             }
             assert!(!contains(view.window.upcast_ref(), absent));
         }
+        let db = Connection::open(tmp.path().join("home/index.sqlite")).unwrap();
+        db.execute_batch(
+            "BEGIN;
+             DELETE FROM files;
+             CREATE TABLE sync_history(id INTEGER PRIMARY KEY,operation,path,source,at);
+             INSERT INTO sync_history VALUES(1,'upload','/notes',NULL,unixepoch());
+             COMMIT;",
+        )
+        .unwrap();
+        let start = std::time::Instant::now();
+        while !contains(view.window.upcast_ref(), "Uploaded") {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            glib::timeout_future(Duration::from_millis(20)).await;
+        }
+        assert!(contains(view.window.upcast_ref(), "Recently completed"));
+        assert!(!contains(view.window.upcast_ref(), "Upload · queued"));
         view.window.close();
     }
 }

@@ -14,6 +14,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tempfile::{NamedTempFile, TempPath};
 
 mod capacity;
+mod history;
 pub(crate) use capacity::DownloadLimit;
 mod inventory;
 mod space;
@@ -312,6 +313,7 @@ impl Cache {
             UPDATE files SET state='interrupted' WHERE state='editing';
         ",
         )?;
+        history::init(&db)?;
         // Upgrade the old path-only eviction view atomically. Never release
         // a copy from the original tree on the strength of a new root alone:
         // the cached file ID must also belong to a current child listing.
@@ -587,7 +589,7 @@ impl Cache {
         }
         let delete_notices = crate::delete_status::notices(&tx)?
             .into_iter()
-            .filter_map(|(path, reason)| {
+            .filter_map(|(path, reason, _)| {
                 Some((scope::relative(&selected, &path).ok()?.to_owned(), reason))
             })
             .collect();
@@ -1064,6 +1066,7 @@ impl Cache {
             tx.execute("UPDATE members SET parent=?2||substr(parent,length(?1)+1) WHERE parent=?1 OR instr(parent,?1||'/')=1",params![from,to])?;
         }
         tx.commit()?;
+        Self::completed(&db, "move", to, Some(from));
         if folder && !self.use_listing_ids {
             let mut ids = self.fresh_folders.lock();
             let (src, name) = split(from);
@@ -1700,6 +1703,7 @@ impl Cache {
         )?;
         Self::store_member(&tx, path, item)?;
         tx.commit()?;
+        Self::completed(&db, "upload", path, None);
         event!("upload committed");
         Ok(())
     }

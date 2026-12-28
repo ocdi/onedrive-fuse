@@ -46,7 +46,11 @@ Work and school accounts may also be subject to your organization's policies.
   may be able to read them.
 - **Local files:** The client keeps directory listings, file names, identifiers,
   cached file contents, pending changes and recovery information across
-  sessions. **The client does not encrypt the cache or write journal.**
+  sessions. Sync status stores operation times and up to 100 recent completed
+  operations per profile, including file paths and both names for moves.
+  Entries older than 24 hours are hidden and removed the next time the
+  client opens the cache or records a completion.
+  **The client does not encrypt the cache or write journal.**
   Keep the [profile and state directories](docs/profiles.md#find-your-profile)
   private. Consider disk encryption on shared or portable computers.
 - **Other applications** with access to the mount can read files and trigger

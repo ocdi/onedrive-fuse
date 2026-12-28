@@ -231,6 +231,7 @@ impl Cache {
             )? == 1,
             "Pin removed"
         );
+        Self::completed(&self.db.lock(), "pin", &absolute, None);
         Ok(count)
     }
 

@@ -221,6 +221,16 @@ impl Cache {
             tx.execute("UPDATE directories SET checked=-2 WHERE path=?1 OR (path>=?1||'/' AND path<?1||'0')", [path])?;
         }
         tx.commit()?;
+        Self::completed(
+            &db,
+            if job.folder {
+                "delete_folder"
+            } else {
+                "delete"
+            },
+            path,
+            None,
+        );
         drop(db);
         if !job.folder && self.discard(path).is_err() {
             event!("removed file cache cleanup deferred");
