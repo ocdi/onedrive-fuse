@@ -264,11 +264,27 @@ moves or disappears, the local tree remains at the path shown by `cache stats`.
 
 ## Directory refresh
 
-The client saves complete listings of visited directories in SQLite.
+The client saves complete directory listings in SQLite.
 With the default settings, browsing and counting entries in a previously
 listed folder use this local copy immediately, even after a remount.
-The count can be briefly out of date. Each subfolder needs its **own**
-listing: opening its parent alone doesn't populate all the subfolders.
+The count can be briefly out of date.
+
+With delta tracking enabled, one background worker warms the mount root
+and its immediate folders, spacing idle listings about a second apart.
+Listing a directory gives its children priority over idle work. Rapid scans
+such as file-manager item counts replace earlier lookahead requests. The
+queue holds up to 128 folders. Child requests require a parent verified
+during this mount within the configured `ttl` (capped at 30 seconds).
+Large folders can therefore have children that still need a first request.
+Graph lists children by folder ID and checks the path before caching the
+result. Prefetching only reads metadata, skips shared shortcut targets,
+and never recursively expands a prefetched child.
+
+Speculative requests yield between pages when write-back reconnects.
+If Graph provides a `Retry-After` deadline, the background listing queue
+honors it across folders. Without a server deadline, a temporary prefetch
+failure delays further speculation while requested refreshes can proceed.
+
 An uncached folder or a folder known to have been replaced waits for
 Microsoft. Opening file contents and changing files use stricter checks.
 

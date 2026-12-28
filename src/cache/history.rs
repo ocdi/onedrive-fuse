@@ -260,6 +260,7 @@ mod tests {
                 size,
                 version: None,
                 folder: false,
+                has_thumbnail: None,
                 shared: false,
                 modified: UNIX_EPOCH,
             };
@@ -274,6 +275,7 @@ mod tests {
         let item = Item {
             size: 100,
             version: None,
+            has_thumbnail: None,
             shared: false,
             folder: false,
             modified: UNIX_EPOCH,
@@ -306,6 +308,7 @@ mod tests {
         let item = Item {
             size: 100,
             version: None,
+            has_thumbnail: None,
             shared: false,
             folder: false,
             modified: UNIX_EPOCH,
@@ -360,6 +363,7 @@ mod tests {
                 etag: "first".into(),
             }),
             folder: false,
+            has_thumbnail: None,
             shared: false,
             modified: UNIX_EPOCH,
         };

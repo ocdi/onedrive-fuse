@@ -66,6 +66,25 @@ pub(crate) fn bytes(size: u64) -> String {
     format!("{value:.1} TiB")
 }
 
+pub(crate) fn transfer_totals(p: &Profile) -> String {
+    let Some(a) = &p.live else {
+        return format!("{} unsynced", p.unsynced);
+    };
+    let mut text = format!(
+        "↑ {} sent   ↓ {} received   ·   {} unsynced",
+        bytes(a.sent),
+        bytes(a.received),
+        p.unsynced
+    );
+    if a.thumbnail_bytes > 0 {
+        text.push_str(&format!(
+            "\nThumbnails: {} received",
+            bytes(a.thumbnail_bytes)
+        ));
+    }
+    text
+}
+
 fn profile_row(p: &Profile, state: &Snapshot, events: &Sender, delta: &Label) -> gtk::Frame {
     let card = gtk::Frame::new(None);
     let body = padded(Orientation::Vertical, 6, 14);

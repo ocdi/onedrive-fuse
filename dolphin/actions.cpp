@@ -90,7 +90,8 @@ void report(const QString &action, const QByteArray &data)
     else if (action == "unpin")
         text = QString("Removed %1 pin(s). Parent pins still apply.").arg(done);
     else {
-        text = QString("Pinned %1 item(s) for offline use.").arg(done);
+        text = action == "refresh" ? QString("Refreshed offline copies for %1 folder(s).").arg(done)
+                                   : QString("Pinned %1 item(s) for offline use.").arg(done);
         if (reply.value("running").toInt())
             text += "\nA download is already in progress.";
         if (reply.value("busy").toInt())
@@ -119,7 +120,9 @@ QJsonArray targetsFor(const Selection &selection, const Status &current, const Q
 void activate(const Selection &selection, const QString &action, const QJsonArray &paths,
               const QJsonArray &targets)
 {
-    const QJsonArray request{action, paths, targets};
+    // Revalidate the specific menu choice below, even when it uses the pin command.
+    const QString command = (action == "refresh" || action == "separate") ? QStringLiteral("pin") : action;
+    const QJsonArray request{command, paths, targets};
     if (QJsonDocument(request).toJson(QJsonDocument::Compact).size() > 32768)
         return inform("Select fewer items and try again.");
     // Menus can outlive the original mount, pin, or journal state.
@@ -169,6 +172,8 @@ void populate(QMenu *menu, const Selection &selection, const Status &current)
     add("review", "Resolve conflicts…");
     add("pin", "Always keep on this device");
     add("unpin", "Unpin");
+    add("refresh", "Refresh offline copy");
+    add("separate", "Pin separately");
     add("free", "Free up space");
     add("view", "View online");
 }

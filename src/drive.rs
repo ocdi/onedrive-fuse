@@ -15,6 +15,25 @@ pub fn error(code: i32) -> anyhow::Error {
 #[derive(Debug)]
 pub(crate) struct RetryAfter(pub Duration);
 
+/// Locally chosen listing backoff when Graph did not supply a deadline.
+#[derive(Debug)]
+pub(crate) struct ListingBackoff(pub Duration);
+
+impl std::fmt::Display for ListingBackoff {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Temporary listing backoff")
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct FolderChanged;
+
+impl std::fmt::Display for FolderChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Selection changed")
+    }
+}
+
 /// The original destination folder has disappeared or changed identity.
 #[derive(Debug)]
 pub(crate) struct UploadParentChanged;
@@ -70,6 +89,10 @@ pub struct Version {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Item {
     pub version: Option<Version>,
+    /// None means the snapshot has no preview information. A checked file
+    /// without a usable preview must remain distinct from a legacy entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_thumbnail: Option<bool>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub shared: bool,
     pub folder: bool,
@@ -99,6 +122,7 @@ impl Item {
         let m = file.metadata()?;
         Ok(Self {
             version: None,
+            has_thumbnail: None,
             shared: false,
             folder: false,
             size: m.len(),
@@ -282,7 +306,7 @@ pub trait Drive: Send + Sync {
             self.list(parent)?.get(name).is_some_and(
                 |item| item.folder && item.version.as_ref().is_some_and(|v| v.id == id)
             ),
-            "Selection changed"
+            FolderChanged
         );
         Ok(())
     }
@@ -303,6 +327,23 @@ pub trait Drive: Send + Sync {
     fn list_with_shortcuts(&self, path: &str) -> Result<(Listing, Shortcuts)> {
         Ok((self.list(path)?, Shortcuts::new()))
     }
+    fn verify_thumbnail_shortcut(&self, path: &str, link: &Shortcut) -> Result<()> {
+        self.verify_shortcut(path, link)
+    }
+
+    /// Speculative listings may yield before any page. Never publish a prefix.
+    fn prefetch_listing(
+        &self,
+        path: &str,
+        folder_id: Option<&str>,
+        allow: &dyn Fn() -> bool,
+    ) -> Result<(Listing, Shortcuts)> {
+        anyhow::ensure!(allow(), "Prefetch deferred");
+        match folder_id {
+            Some(id) => self.list_folder_id(path, id),
+            None => self.list_with_shortcuts(path),
+        }
+    }
     fn verify_shortcut(&self, _path: &str, _link: &Shortcut) -> Result<()> {
         bail!(error(libc::EOPNOTSUPP))
     }
@@ -311,6 +352,9 @@ pub trait Drive: Send + Sync {
         Ok(None)
     }
     fn shared_children(&self, _link: &Shortcut, _path: &str, _folder_id: &str) -> Result<Listing> {
+        bail!(error(libc::EOPNOTSUPP))
+    }
+    fn shared_thumbnail(&self, _link: &Shortcut, _path: &str, _item: &Item) -> Result<Vec<u8>> {
         bail!(error(libc::EOPNOTSUPP))
     }
     /// Verify the owner folder at this path and return a short-lived drive
@@ -338,6 +382,13 @@ pub trait Drive: Send + Sync {
         bail!(error(libc::EOPNOTSUPP))
     }
     fn download(&self, path: &str, version: &Version, dest: &mut File) -> Result<()>;
+
+    fn enable_thumbnail_listings(&self, _limit: usize) {}
+
+    /// Return a service-provided preview. Never fall back to reading the original.
+    fn thumbnail(&self, _path: &str, _version: &Version) -> Result<Vec<u8>> {
+        Err(error(libc::ENOTSUP))
+    }
     /// Fill exactly `dest.len()` bytes from the specified version, or fail.
     fn read_range(&self, path: &str, item: &Item, offset: u64, dest: &mut [u8]) -> Result<()>;
     /// A remote implementation can stop between metadata, transfer and verification.
@@ -471,6 +522,7 @@ impl Local {
         ensure!(m.is_file() || m.is_dir(), "Unsupported file type");
         Ok(Item {
             shared: false,
+            has_thumbnail: None,
             version: Some(Version {
                 id: format!("{}:{}", m.dev(), m.ino()),
                 etag: format!("{}:{}:{}", m.ctime(), m.ctime_nsec(), m.len()),
@@ -523,7 +575,7 @@ impl Drive for Local {
         let meta = folder.metadata()?;
         ensure!(
             meta.is_dir() && format!("{}:{}", meta.dev(), meta.ino()) == id,
-            "Selection changed"
+            FolderChanged
         );
         let root = PathBuf::from(format!("/proc/self/fd/{}", folder.as_raw_fd()));
         Ok((Self::entries(&root)?, Shortcuts::new()))

@@ -464,15 +464,7 @@ impl StatusWindow {
             (image.width * 4) as usize,
         )));
         heading.set_text(&p.description());
-        totals.set_text(&match &p.live {
-            Some(a) => format!(
-                "↑ {} sent   ↓ {} received   ·   {} unsynced",
-                bytes(a.sent),
-                bytes(a.received),
-                p.unsynced
-            ),
-            None => format!("{} unsynced", p.unsynced),
-        });
+        totals.set_text(&crate::window::transfer_totals(p));
     }
 
     pub fn update(&self, state: &Snapshot) {
