@@ -51,7 +51,8 @@ Work and school accounts may also be subject to your organization's policies.
   and both names for moves. For shared downloads this includes the shortcut
   name and the path below it. These names can remain in recent history
   after access is removed. Partial reads, including previews, can appear
-  in history. File sizes and a fingerprint of the file ID and version
+  in history along with byte counts for reads and transfers. File sizes
+  and a fingerprint of the file ID and version
   let the client match a partial download with its completion.
   While Sync status is open, the tray requests active file names and byte
   counts over a local socket restricted to your user. Live progress stays in memory.

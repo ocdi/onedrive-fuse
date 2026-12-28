@@ -1185,6 +1185,14 @@ fn shared_download_history_counts_delivered_bytes_per_handle() -> Result<()> {
         drop((first, other));
         session.umount_and_join()?;
         assert_eq!(downloads()?, ["/Projects/nested/notes"]);
+        assert_eq!(
+            db.query_row(
+                "SELECT read_bytes,retrieved FROM sync_history WHERE operation='download'",
+                [],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+            )?,
+            (13, 13)
+        );
         assert_eq!(partials()?, 0);
     }
     Ok(())

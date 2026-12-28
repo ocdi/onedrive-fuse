@@ -220,7 +220,11 @@ impl Pool {
         let mut state = self.queue.state.lock();
         if let Some(fh) = closed {
             state.windows.retain(|w| w.fh != fh);
-            state.downloads.remove(&fh);
+            if let Some(mut download) = state.downloads.remove(&fh)
+                && let Some(history) = &state.history
+            {
+                download.coverage.finish(history);
+            }
         }
         let mut replies: Vec<_> = state
             .pending
@@ -318,7 +322,7 @@ impl Queue {
                             coverage: DownloadCoverage::default(),
                         });
                         download.path = path;
-                        download.coverage.fetched = true;
+                        download.coverage.retrieved(span);
                         state.delivered(&read);
                     }
                     if !ttl.is_zero() && span <= MAX_SPAN {
@@ -442,7 +446,7 @@ mod tests {
         state.history = Some(sender);
         for handle in [1, 2] {
             let mut coverage = DownloadCoverage::default();
-            coverage.fetched = true;
+            coverage.retrieved(FIRST);
             state.downloads.insert(
                 FileHandle(handle),
                 Download {

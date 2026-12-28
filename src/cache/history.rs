@@ -38,12 +38,23 @@ pub(super) fn init(db: &Connection) -> Result<()> {
             journal TEXT NOT NULL, path TEXT NOT NULL, at INTEGER NOT NULL,
             PRIMARY KEY(journal,path)
          ) WITHOUT ROWID;
+         CREATE TABLE IF NOT EXISTS sync_delete_sizes (
+            path TEXT PRIMARY KEY, id TEXT NOT NULL, etag TEXT NOT NULL, size INTEGER NOT NULL
+         ) WITHOUT ROWID;
+         DELETE FROM sync_delete_sizes WHERE NOT EXISTS
+           (SELECT 1 FROM pending_deletes d WHERE d.path=sync_delete_sizes.path
+            AND d.id=sync_delete_sizes.id AND d.etag=sync_delete_sizes.etag);
          CREATE TEMP TABLE time_changes (
             journal TEXT NOT NULL, path TEXT NOT NULL, at INTEGER,
             PRIMARY KEY(journal,path)
          ) WITHOUT ROWID;",
     )?;
-    for (column, kind) in [("size", "INTEGER"), ("revision", "BLOB")] {
+    for (column, kind) in [
+        ("size", "INTEGER"),
+        ("revision", "BLOB"),
+        ("retrieved", "INTEGER"),
+        ("read_bytes", "INTEGER"),
+    ] {
         if !db.column_exists(None, "sync_history", column)? {
             db.execute_batch(&format!(
                 "ALTER TABLE sync_history ADD COLUMN {column} {kind}"
@@ -95,17 +106,19 @@ pub(super) fn init(db: &Connection) -> Result<()> {
 
 pub(crate) type DownloadSender = std::sync::mpsc::SyncSender<DownloadEvent>;
 
+#[derive(Clone)]
 pub(crate) struct DownloadEvent {
     pub(crate) path: String,
     pub(crate) full: bool,
-    fetched: bool,
+    pub(super) retrieved: u64,
+    pub(super) read: u64,
     size: u64,
     revision: Option<[u8; 32]>,
-    at: i64,
+    pub(super) at: i64,
 }
 
 impl DownloadEvent {
-    pub(super) fn new(path: &str, item: &Item, full: bool, fetched: bool) -> Self {
+    pub(super) fn new(path: &str, item: &Item, read: u64, retrieved: u64) -> Self {
         use sha2::{Digest, Sha256};
         // Match a later read without keeping the raw remote identifiers.
         let revision = item.version.as_ref().map(|v| {
@@ -118,8 +131,9 @@ impl DownloadEvent {
         });
         Self {
             path: path.into(),
-            full,
-            fetched,
+            full: read == item.size,
+            read,
+            retrieved,
             size: item.size,
             revision,
             at: now() / 1_000_000_000,
@@ -146,7 +160,7 @@ impl DownloadEvent {
                 )?
                 .exists(params![self.path, self.revision, size, operation])?)
         };
-        if (!self.full && exists("download")?) || (!self.fetched && !exists("partial")?) {
+        if (!self.full && exists("download")?) || (self.retrieved == 0 && !exists("partial")?) {
             return Ok(());
         }
         // Reinsert atomically so promotion also refreshes the retention order.
@@ -156,13 +170,15 @@ impl DownloadEvent {
             key,
         )?;
         tx.execute(
-            "INSERT INTO sync_history(operation,path,size,revision,at) VALUES(?,?,?,?,?)",
+            "INSERT INTO sync_history(operation,path,size,revision,at,retrieved,read_bytes) VALUES(?,?,?,?,?,?,?)",
             params![
                 if self.full { "download" } else { "partial" },
                 self.path,
                 size,
                 self.revision,
-                self.at
+                self.at,
+                i64::try_from(self.retrieved)?,
+                i64::try_from(self.read)?
             ],
         )?;
         tx.commit()?;
@@ -187,6 +203,8 @@ impl Cache {
             tx.execute_batch(
                 "DELETE FROM sync_times WHERE (journal,path) IN
                 (SELECT journal,path FROM temp.time_changes WHERE at IS NULL);
+             DELETE FROM sync_delete_sizes WHERE path IN
+                (SELECT path FROM temp.time_changes WHERE journal='pending_deletes' AND at IS NULL);
              INSERT OR REPLACE INTO sync_times SELECT * FROM temp.time_changes WHERE at IS NOT NULL;
              DELETE FROM temp.time_changes;",
             )?;
@@ -206,7 +224,7 @@ impl Cache {
         Self::completed_size(db, operation, path, source, None)
     }
 
-    pub(super) fn completed_size(
+    pub(crate) fn completed_size(
         db: &Connection,
         operation: &str,
         path: &str,
@@ -246,8 +264,38 @@ mod tests {
                 modified: UNIX_EPOCH,
             };
             self.report("/test", &item, &tx);
-            rx.try_recv().is_ok_and(|event| event.full && event.fetched)
+            rx.try_recv()
+                .is_ok_and(|event| event.full && event.retrieved > 0)
         }
+    }
+
+    #[test]
+    fn close_reports_distinct_reads_and_retries_a_blocked_completion() -> Result<()> {
+        let item = Item {
+            size: 100,
+            version: None,
+            shared: false,
+            folder: false,
+            modified: UNIX_EPOCH,
+        };
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let mut coverage = DownloadCoverage::default();
+        coverage.retrieved(100);
+        coverage.delivered(10, 20);
+        coverage.report("/file", &item, &tx);
+        coverage.delivered(20, 30);
+        coverage.retrieved(30);
+        assert_eq!(rx.try_recv()?.read, 20);
+        coverage.finish(&tx);
+        let partial = rx.try_recv()?;
+        assert_eq!((partial.read, partial.retrieved), (40, 130));
+        coverage.report("/file", &item, &tx);
+        coverage.delivered(0, 100);
+        coverage.report("/file", &item, &tx);
+        assert!(!rx.try_recv()?.full);
+        coverage.finish(&tx);
+        assert!(rx.try_recv()?.full);
+        Ok(())
     }
 
     #[test]
@@ -283,13 +331,13 @@ mod tests {
             shared: false,
             modified: UNIX_EPOCH,
         };
-        let mut partial = DownloadEvent::new("/file", &item, false, true);
+        let mut partial = DownloadEvent::new("/file", &item, 50, 100);
         partial.at -= 60;
         partial.save(&db)?;
         partial.save(&db)?;
-        let full = DownloadEvent::new("/file", &item, true, false);
+        let full = DownloadEvent::new("/file", &item, item.size, 0);
         item.version.as_mut().unwrap().etag = "second".into();
-        DownloadEvent::new("/file", &item, false, true).save(&db)?;
+        DownloadEvent::new("/file", &item, 50, 100).save(&db)?;
         full.save(&db)?;
         partial.save(&db)?;
         full.save(&db)?;
@@ -370,7 +418,7 @@ mod tests {
     fn last_cached_bytes_need_no_range_worker() -> Result<()> {
         let mut window = Window {
             download: DownloadCoverage {
-                fetched: true,
+                retrieved: 4,
                 read_through: 2,
                 ..Default::default()
             },
@@ -392,7 +440,7 @@ mod tests {
     fn fragmented_downloads_never_report_unread_gaps_as_complete() {
         for runs in [129, 4096, 4097] {
             let mut window = DownloadCoverage {
-                fetched: true,
+                retrieved: 1,
                 ..Default::default()
             };
             for i in 0..runs {
@@ -409,7 +457,7 @@ mod tests {
     #[test]
     fn reordered_reads_must_cover_every_byte_and_complete_only_once() {
         let mut window = DownloadCoverage {
-            fetched: true,
+            retrieved: 1,
             ..Default::default()
         };
         for (start, len) in [(80, 20), (40, 20), (55, 30), (0, 30), (0, 30)] {

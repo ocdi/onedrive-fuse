@@ -40,14 +40,41 @@ pub struct Window {
 /// Track delivered ranges independently of any retained file bytes.
 #[derive(Default)]
 pub(crate) struct DownloadCoverage {
-    pub(crate) fetched: bool,
-    partial_sent: bool,
+    retrieved: u64,
+    last_event: Option<DownloadEvent>,
     read_through: u64,
     ahead: Vec<std::ops::Range<u64>>,
     recorded: bool,
 }
 
 impl DownloadCoverage {
+    // Count successful response payloads, including read-ahead and any
+    // repeated ranges. Cache hits don't contribute network bytes.
+    pub(crate) fn retrieved(&mut self, bytes: usize) {
+        self.retrieved = self.retrieved.saturating_add(bytes as u64);
+    }
+
+    fn read_bytes(&self) -> u64 {
+        self.read_through
+            + self
+                .ahead
+                .iter()
+                .map(|range| range.end - range.start)
+                .sum::<u64>()
+    }
+
+    pub(crate) fn finish(&mut self, history: &DownloadSender) {
+        if let Some(mut event) = self.last_event.take() {
+            let read = self.read_bytes();
+            if event.full || event.read != read || event.retrieved != self.retrieved {
+                event.read = read;
+                event.retrieved = self.retrieved;
+                event.at = now() / 1_000_000_000;
+                let _ = history.try_send(event);
+            }
+        }
+    }
+
     pub(crate) fn partial(&self, offset: u64) -> bool {
         offset > self.read_through
     }
@@ -88,16 +115,36 @@ impl DownloadCoverage {
         }
         let full = self.read_through == item.size;
         if !full
-            && (!self.fetched
-                || self.partial_sent
+            && (self.retrieved == 0
+                || self
+                    .last_event
+                    .as_ref()
+                    .is_some_and(|last| last.at == now() / 1_000_000_000)
                 || (self.read_through == 0 && self.ahead.is_empty()))
         {
             return;
         }
-        let event = DownloadEvent::new(path, item, full, self.fetched);
-        if history.try_send(event).is_ok() {
-            self.recorded = full;
-            self.partial_sent = !full;
+        let read = self.read_bytes();
+        if !full
+            && self
+                .last_event
+                .as_ref()
+                .is_some_and(|last| last.read == read && last.retrieved == self.retrieved)
+        {
+            return;
+        }
+        let event = DownloadEvent::new(path, item, read, self.retrieved);
+        let partial = (!full).then(|| event.clone());
+        match history.try_send(event) {
+            Ok(()) => {
+                self.recorded = full;
+                self.last_event = partial;
+            }
+            // Retry on close without letting a stale partial replace the completion.
+            Err(std::sync::mpsc::TrySendError::Full(event)) if full => {
+                self.last_event = Some(event);
+            }
+            Err(_) => {}
         }
     }
 }
@@ -1114,8 +1161,9 @@ impl Cache {
         to: &str,
         old: &Version,
         new: &Version,
-        folder: bool,
+        moved: &Item,
     ) -> Result<()> {
+        let folder = moved.folder;
         self.discard(to)?;
         let mut db = self.db.lock();
         let tx = db.transaction()?;
@@ -1140,7 +1188,7 @@ impl Cache {
             tx.execute("UPDATE members SET parent=?2||substr(parent,length(?1)+1) WHERE parent=?1 OR instr(parent,?1||'/')=1",params![from,to])?;
         }
         tx.commit()?;
-        Self::completed(&db, "move", to, Some(from));
+        Self::completed_size(&db, "move", to, Some(from), (!folder).then_some(moved.size));
         if folder && !self.use_listing_ids {
             let mut ids = self.fresh_folders.lock();
             let (src, name) = split(from);
@@ -1388,7 +1436,7 @@ impl Cache {
         db.commit()?;
         let (file, _) = tmp.keep()?;
         if let Some(item) = remote.filter(|_| !editing) {
-            DownloadEvent::new(path, item, true, true).record(&conn);
+            DownloadEvent::new(path, item, item.size, item.size).record(&conn);
         }
         if let Some(old) = old {
             let _ = fs::remove_file(self.blobs.join(old.blob));
@@ -1438,7 +1486,7 @@ impl Cache {
         Self::store_member(&tx, path, item)?;
         staged.keep()?;
         tx.commit()?;
-        DownloadEvent::new(path, item, true, true).record(&db);
+        DownloadEvent::new(path, item, item.size, item.size).record(&db);
         drop(db);
         for blob in std::iter::once(old).chain(ranges.iter().map(String::as_str)) {
             if fs::remove_file(self.blobs.join(blob)).is_err() {
@@ -1662,7 +1710,7 @@ impl Cache {
                         self.live
                             .start(self.relative(path)?, false, item.size, start, partial);
                     fetch(source, start, bytes)?;
-                    window.download.fetched = true;
+                    window.download.retrieved(bytes.len());
                     Ok(())
                 };
                 window.current = Some(self.extent(get, path, item, pos, planned)?);

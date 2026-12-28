@@ -151,7 +151,7 @@ fn completion_history_promotes_cached_previews_without_duplicate_downloads() -> 
     fs::write(remote.join("preview"), &contents)?;
     {
         let _session = start_with_ttl(root, true, "60")?;
-        File::open(mount.join("preview"))?.read_exact_at(&mut [0; 16], 0)?;
+        File::open(mount.join("preview"))?.read_exact_at(&mut [0; 512], 0)?;
         assert_eq!(fs::read(mount.join("notes"))?, contents);
         fs::write(mount.join("created"), b"saved")?;
     }
@@ -164,6 +164,14 @@ fn completion_history_promotes_cached_previews_without_duplicate_downloads() -> 
         )
     };
     assert_eq!(preview()?, ("partial".into(), contents.len() as i64));
+    assert_eq!(
+        db.query_row(
+            "SELECT read_bytes,retrieved FROM sync_history WHERE path='/preview'",
+            [],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+        )?,
+        (512, contents.len() as i64)
+    );
     {
         let _session = start_with_ttl(root, true, "60")?;
         assert_eq!(fs::read(mount.join("notes"))?, contents);

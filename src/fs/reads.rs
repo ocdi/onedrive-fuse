@@ -197,6 +197,12 @@ impl Mount {
 }
 
 impl Pool {
+    pub(super) fn finish_download(&self, window: &mut crate::cache::Window) {
+        if let Some(history) = &self.history {
+            window.download.finish(history);
+        }
+    }
+
     pub(super) fn handle(&self) -> FileHandle {
         FileHandle(WRITER.0 + 1 + self.next.fetch_add(1, Ordering::Relaxed))
     }

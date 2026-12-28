@@ -35,8 +35,12 @@ Seeking into a file shows a partial read without a percentage.
 Pending rows show when the current state began. **All activity** shows
 partial downloads with a half-filled circle, including previews. Reading
 the full version or installing it in the cache replaces its partial row
-with a checkmark and the completion time. The size beside the timestamp is
-the total file size. **Completed** hides partial and pending work.
+with the green Nautilus checkmark and the completion time. **Partial read**
+counts distinct bytes delivered by the mount. **Fetched** counts successful
+remote reads in that session, including read-ahead and repeated ranges.
+It can exceed the total or be zero when a cached read completes a preview.
+The size next to the time is the file size or pinned snapshot total; a dash
+means the size is unavailable. **Completed** hides partial and pending work.
 History keeps the latest 100 entries per profile from the last 24 hours,
 including uploads, moves, folder syncs, deletions, pins and downloads.
 Shared downloads use a verified shortcut path. When several shortcuts point

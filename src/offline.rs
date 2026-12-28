@@ -231,7 +231,10 @@ impl Cache {
             )? == 1,
             "Pin removed"
         );
-        Self::completed(&self.db.lock(), "pin", &absolute, None);
+        let total = files
+            .iter()
+            .try_fold(0u64, |n, (_, item)| n.checked_add(item.size));
+        Self::completed_size(&self.db.lock(), "pin", &absolute, None, total);
         Ok(count)
     }
 

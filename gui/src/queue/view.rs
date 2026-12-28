@@ -33,10 +33,12 @@ fn list(model: &gio::ListStore) -> gtk::ListView {
         let body = padded(Horizontal, 10, 12);
         body.set_margin_top(6);
         body.set_margin_bottom(6);
-        let icon = if row.icon == PARTIAL {
-            let svg = glib::Bytes::from_static(include_bytes!(
-                "../../../nautilus/icons/onedrive-fuse-partial.svg"
-            ));
+        let icon = if matches!(row.icon, PARTIAL | COMPLETE) {
+            let svg = glib::Bytes::from_static(if row.icon == PARTIAL {
+                include_bytes!("../../../nautilus/icons/onedrive-fuse-partial.svg")
+            } else {
+                include_bytes!("../../../nautilus/icons/onedrive-fuse-downloaded.svg")
+            });
             gtk::Image::from_gicon(&gio::BytesIcon::new(&svg))
         } else {
             gtk::Image::from_icon_name(row.icon)
@@ -44,14 +46,12 @@ fn list(model: &gio::ListStore) -> gtk::ListView {
         icon.set_pixel_size(17);
         if row.icon == "dialog-warning-symbolic" {
             icon.add_css_class("warning");
-        } else if row.icon == "object-select-symbolic" {
-            icon.add_css_class("success");
         }
         body.append(&icon);
         let column = gtk::Box::new(Vertical, 1);
         let title = caption(&row.title, "body");
         title.set_selectable(true);
-        if matches!(row.icon, PARTIAL | "object-select-symbolic") {
+        if matches!(row.icon, PARTIAL | COMPLETE) {
             title.set_wrap(false);
             title.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
             title.set_tooltip_text(Some(&row.title));
@@ -69,10 +69,19 @@ fn list(model: &gio::ListStore) -> gtk::ListView {
             column.append(&bar);
         }
         body.append(&column);
-        if let Some(size) = row.size {
-            let value = label(&bytes(size), "caption");
+        if row.size.is_some() || matches!(row.icon, PARTIAL | COMPLETE) {
+            let (text, tip) = match (row.retrieved, row.size) {
+                (Some(got), Some(size)) if got != size || row.icon == PARTIAL => (
+                    format!("{} fetched\n{} total", bytes(got), bytes(size)),
+                    format!("Retrieved: {got} bytes, including read-ahead and repeated ranges\nFile size: {size} bytes"),
+                ),
+                (_, Some(size)) => (bytes(size), format!("Total size: {size} bytes")),
+                _ => ("—".into(), "Size unavailable".into()),
+            };
+            let value = label(&text, "caption");
+            value.set_justify(gtk::Justification::Right);
             value.add_css_class("dim-label");
-            value.set_tooltip_text(Some(&format!("File size: {size} bytes")));
+            value.set_tooltip_text(Some(&tip));
             body.append(&value);
         }
         if let Some(at) = row.at
@@ -113,6 +122,7 @@ fn rows(mut report: Report, completed_only: bool) -> Vec<Row> {
         && (completed_only || report.attention.is_empty())
     {
         report.history.push(Row {
+            retrieved: None,
             size: None,
             progress: None,
             icon: "document-open-recent-symbolic",
@@ -138,6 +148,7 @@ fn rows(mut report: Report, completed_only: bool) -> Vec<Row> {
     }
     if !completed_only && report.more {
         result.push(Row {
+            retrieved: None,
             size: None,
             progress: None,
             icon: "dialog-information-symbolic",
@@ -475,6 +486,7 @@ mod tests {
     #[test]
     fn completed_filter_shows_history_even_with_a_full_queue() {
         let row = |title: &str| Row {
+            retrieved: None,
             size: None,
             progress: None,
             icon: "go-up-symbolic",
@@ -504,6 +516,7 @@ mod tests {
     fn live_rows_replace_pending_uploads_and_sort_with_history() {
         let mut report = Report::default();
         let pending = Row {
+            retrieved: None,
             size: None,
             icon: "go-up-symbolic",
             title: "/a".into(),
@@ -652,9 +665,9 @@ mod tests {
         db.execute_batch(
             "BEGIN;
              DELETE FROM files;
-             CREATE TABLE sync_history(id INTEGER PRIMARY KEY,operation,path,source,at,size);
-             INSERT INTO sync_history VALUES(1,'upload','/notes',NULL,unixepoch(),512);
-             INSERT INTO sync_history VALUES(2,'partial','/movie',NULL,unixepoch(),8388608);
+             CREATE TABLE sync_history(id INTEGER PRIMARY KEY,operation,path,source,at,size,retrieved,read_bytes);
+             INSERT INTO sync_history VALUES(1,'upload','/notes',NULL,unixepoch(),512,NULL,NULL);
+             INSERT INTO sync_history VALUES(2,'partial','/movie',NULL,unixepoch(),8388608,16384,512);
              COMMIT;",
         )
         .unwrap();
@@ -664,10 +677,13 @@ mod tests {
             glib::timeout_future(Duration::from_millis(20)).await;
         }
         assert!(contains(view.window.upcast_ref(), "Completed (1)"));
-        assert!(contains(view.window.upcast_ref(), "Partially downloaded"));
-        assert!(contains(view.window.upcast_ref(), "8.0 MiB"));
+        assert!(contains(view.window.upcast_ref(), "Partial read · 512 B"));
+        assert!(contains(
+            view.window.upcast_ref(),
+            "16.0 KiB fetched\n8.0 MiB total"
+        ));
         db.execute(
-            "UPDATE sync_history SET operation='download',at=unixepoch() WHERE id=2",
+            "UPDATE sync_history SET operation='download',at=unixepoch(),retrieved=size,read_bytes=size WHERE id=2",
             [],
         )
         .unwrap();
@@ -676,7 +692,8 @@ mod tests {
             assert!(start.elapsed() < Duration::from_secs(5));
             glib::timeout_future(Duration::from_millis(20)).await;
         }
-        assert!(!contains(view.window.upcast_ref(), "Partially downloaded"));
+        assert!(!contains(view.window.upcast_ref(), "Partial read · 512 B"));
+        assert!(contains(view.window.upcast_ref(), "8.0 MiB"));
         assert!(contains(view.window.upcast_ref(), "Downloaded"));
         assert_eq!(progress(view.window.upcast_ref()), None);
         assert!(!contains(view.window.upcast_ref(), "Upload · queued"));

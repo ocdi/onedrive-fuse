@@ -49,6 +49,7 @@ pub fn notify(app: &gtk::Application, old: &Snapshot, new: &Snapshot) {
 
 #[derive(Clone, Debug, PartialEq)]
 struct Row {
+    retrieved: Option<u64>,
     size: Option<u64>,
     icon: &'static str,
     title: String,
@@ -153,6 +154,7 @@ impl Report {
                 None => format!("{action} · {}", bytes(transfer.total)),
             };
             live.push(Row {
+                retrieved: None,
                 size: None,
                 icon,
                 title,
@@ -206,6 +208,7 @@ fn read_with_pin(
     };
     if let Some(space) = space {
         report.attention.push(Row {
+            retrieved: None,
             size: None,
             progress: None,
             icon: "drive-harddisk-symbolic",
@@ -216,6 +219,7 @@ fn read_with_pin(
     }
     if let Some(p) = pin.filter(|p| p.row == 0) {
         report.operations.push(Row {
+            retrieved: None,
             size: None,
             progress: None,
             icon: "folder-download-symbolic",
@@ -268,6 +272,7 @@ fn read_with_pin(
                 &mut report.attention
             };
             group.push(Row {
+                retrieved: None,
                 size: None,
                 progress: None,
                 icon: "folder-download-symbolic",
@@ -346,6 +351,7 @@ fn read_with_pin(
                 _ => format!("{action} · {state}"),
             };
             let item = Row {
+                retrieved: None,
                 size: None,
                 progress: None,
                 icon,
@@ -375,8 +381,15 @@ fn read_with_pin(
         } else {
             "NULL"
         };
+        let counts = if db.column_exists(None, "sync_history", "retrieved")?
+            && db.column_exists(None, "sync_history", "read_bytes")?
+        {
+            "retrieved,read_bytes"
+        } else {
+            "NULL,NULL"
+        };
         let mut stmt = db.prepare(&format!(
-            "SELECT operation,path,source,at,{size} FROM sync_history
+            "SELECT operation,path,source,at,{size},{counts} FROM sync_history
              WHERE at >= unixepoch()-86400 ORDER BY at DESC,id DESC LIMIT 100",
         ))?;
         let mut rows = stmt.query([])?;
@@ -390,6 +403,7 @@ fn read_with_pin(
             } else {
                 continue;
             };
+            let amount = |i: usize| row.get::<_, i64>(i).ok().and_then(|n| n.try_into().ok());
             let detail = match operation.as_str() {
                 "upload" => "Uploaded",
                 "download" => "Downloaded",
@@ -406,15 +420,19 @@ fn read_with_pin(
                 None => display(&path),
             };
             entries.push(Row {
-                size: row.get::<_, i64>(4).ok().and_then(|n| n.try_into().ok()),
+                retrieved: amount(5),
+                size: amount(4),
                 progress: None,
                 icon: if operation == "partial" {
                     PARTIAL
                 } else {
-                    "object-select-symbolic"
+                    COMPLETE
                 },
                 title,
-                detail: detail.into(),
+                detail: match (operation.as_str(), amount(6)) {
+                    ("partial", Some(read)) => format!("Partial read · {}", bytes(read)),
+                    _ => detail.into(),
+                },
                 at: row.get(3)?,
             });
         }
@@ -427,6 +445,7 @@ fn read_with_pin(
     for (path, reason, at) in crate::delete_status::notices(&db)? {
         if let Some(path) = relative(path) {
             report.cancelled.push(Row {
+                retrieved: None,
                 size: None,
                 progress: None,
                 icon: "edit-undo-symbolic",
@@ -440,6 +459,7 @@ fn read_with_pin(
 }
 
 const PARTIAL: &str = "onedrive-fuse-partial";
+const COMPLETE: &str = "onedrive-fuse-downloaded";
 mod view;
 pub use view::StatusWindow;
 
