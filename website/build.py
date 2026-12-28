@@ -1,5 +1,7 @@
 """Build from trusted repository Markdown and local assets."""
+from html import escape
 from pathlib import Path
+import re
 from shutil import copy, copytree, rmtree
 from string import Template
 
@@ -9,6 +11,7 @@ site = Path(__file__).resolve().parent
 root = site.parent
 out = site / "public"
 repo = "https://github.com/ocdi/onedrive-fuse"
+origin = "https://onedrive-fuse.ocdi.au"
 if out.exists():
     rmtree(out)
 copytree(site / "static", out)
@@ -18,14 +21,38 @@ for state in ("cloud", "pinned", "downloaded"):
 layout = Template((site / "layout.html").read_text())
 
 
+descriptions = {
+    "index": "Mount OneDrive or SharePoint on Linux, open files on demand and pin folders for offline access. Open source and read-only by default.",
+    "download": "Install OneDrive Fuse on Ubuntu, Debian, Fedora or Arch Linux. Verify your x86_64 or aarch64 package and start read-only.",
+    "docs": "Connect a Microsoft account and manage offline files in GNOME Files or KDE Dolphin.",
+    "support": "Get help with OneDrive Fuse and report problems safely.",
+    "privacy": "Learn what OneDrive Fuse stores locally and sends to Microsoft.",
+    "terms": "Read the terms for using OneDrive Fuse.",
+    "404": "Find OneDrive Fuse downloads and documentation.",
+    "files-on-demand": "Pin a folder, check download progress and test offline access before you travel.",
+    "sharepoint-linux": "Find your SharePoint site URL and mount a document library with a work or school account.",
+    "compare": "Compare OneDrive Fuse, abraunegg/onedrive, Insync and rclone for local sync, on-demand access and cloud transfers.",
+}
+urls = []
+
+
 def page(slug, title, content):
-    html = layout.substitute(title=title, repo=repo, content=content, slug=slug)
+    if slug == "404":
+        canonical = '<meta name="robots" content="noindex">'
+    else:
+        url = origin + ("/" if slug == "index" else f"/{slug}")
+        urls.append(url)
+        canonical = f'<link rel="canonical" href="{url}">\n  <meta property="og:url" content="{url}">'
+    html = layout.substitute(
+        title=escape(title), description=escape(descriptions[slug]), canonical=canonical,
+        origin=origin, repo=repo, content=content, slug=slug,
+    )
     (out / f"{slug}.html").write_text(html)
 
 
-page("index", "OneDrive Fuse — OneDrive for Linux", (site / "home.html").read_text())
+page("index", "OneDrive and SharePoint for Linux · OneDrive Fuse", (site / "home.html").read_text())
 for slug, title in {
-    "download": "Download",
+    "download": "Download for Linux",
     "docs": "Documentation",
     "support": "Support",
     "privacy": "Privacy policy",
@@ -36,3 +63,29 @@ for slug, title in {
     body = markdown.markdown(source.read_text())
     body = body.replace('href="docs/', f'href="{repo}/blob/main/docs/')
     page(slug, f"{title} · OneDrive Fuse", f"<article>{body}</article>")
+
+# Share walkthroughs with the repository and keep other guides on GitHub.
+guides = ("files-on-demand", "sharepoint-linux", "compare")
+(out / "images").mkdir()
+for state in ("online", "pinned"):
+    copy(root / f"docs/images/dolphin-{state}.png", out / "images")
+
+
+def guide_link(match):
+    name = match[1]
+    path = f"/{name}" if name in guides else f"{repo}/blob/main/docs/{name}.md"
+    return f'href="{path}'
+
+
+for slug in guides:
+    source = (root / f"docs/{slug}.md").read_text()
+    title = source.splitlines()[0].removeprefix("# ")
+    body = markdown.markdown(source).replace('src="images/', 'src="/images/')
+    body = re.sub(r'href="([\w-]+)\.md(?=["#])', guide_link, body)
+    page(slug, f"{title} · OneDrive Fuse", f"<article>{body}</article>")
+
+entries = "".join(f"  <url><loc>{url}</loc></url>\n" for url in urls)
+(out / "sitemap.xml").write_text(
+    f'<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n{entries}</urlset>\n'
+)
+(out / "robots.txt").write_text(f"User-agent: *\nAllow: /\nSitemap: {origin}/sitemap.xml\n")

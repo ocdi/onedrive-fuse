@@ -1,5 +1,11 @@
 # Documentation
 
+## Getting started
+
+- [Compare OneDrive clients for Linux](/compare)
+- [Try files on demand and test offline access](/files-on-demand)
+- [Mount a SharePoint Online document library](/sharepoint-linux)
+
 ## Connect a drive
 
 1. [Install OneDrive Fuse](/download).
@@ -11,6 +17,7 @@ See the [desktop walkthrough](https://github.com/ocdi/onedrive-fuse/blob/main/gu
 ## Work with files
 
 - [Enable status icons and right-click actions in GNOME Files](docs/nautilus.md)
+- [Build and enable the optional KDE Dolphin plugins](docs/dolphin.md)
 - [Pin files, work offline and manage disk space](docs/cache.md)
 - [Choose how writes, moves and deletes work](docs/filesystem.md)
 - [Share files and manage access](docs/sharing.md)
