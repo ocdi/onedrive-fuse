@@ -42,7 +42,7 @@ pub struct Window {
 impl Window {
     // Track bytes actually delivered. Read-ahead alone can fetch the entire
     // file for a thumbnail, and a cache hit needs no transfer history.
-    fn delivered(&mut self, offset: u64, count: usize) {
+    pub(crate) fn delivered(&mut self, offset: u64, count: usize) {
         if self.recorded || count == 0 {
             return;
         }
@@ -242,6 +242,7 @@ impl Drop for Cache {
         if self.lifecycle.lock().is_err() {
             event!("cache shutdown lock failed");
         }
+        let _ = self.flush_times();
     }
 }
 
@@ -294,6 +295,7 @@ impl Cache {
         // Let those lookups read the last committed state during a save.
         db.pragma_update(None, "journal_mode", "WAL")?;
         db.pragma_update(None, "synchronous", "FULL")?;
+        history::detach(&db)?;
         crate::metadata::init(&db)?;
         scope::init(&db)?;
         crate::folders::init(&db)?;
@@ -357,7 +359,9 @@ impl Cache {
             UPDATE files SET state='interrupted' WHERE state='editing';
         ",
         )?;
-        history::init(&db)?;
+        if history::init(&db).is_err() {
+            event!("sync history unavailable");
+        }
         // Upgrade the old path-only eviction view atomically. Never release
         // a copy from the original tree on the strength of a new root alone:
         // the cached file ID must also belong to a current child listing.
@@ -1409,6 +1413,7 @@ impl Cache {
         Self::store_member(&tx, path, item)?;
         staged.keep()?;
         tx.commit()?;
+        Self::completed(&db, "download", path, None);
         drop(db);
         for blob in std::iter::once(old).chain(ranges.iter().map(String::as_str)) {
             if fs::remove_file(self.blobs.join(blob)).is_err() {
@@ -1597,9 +1602,12 @@ impl Cache {
         offset: u64,
         dest: &mut [u8],
     ) -> Result<usize> {
-        self.read_range_with(path, item, window, offset, dest, |source, start, bytes| {
-            drive.read_range(source, item, start, bytes)
-        })
+        let count =
+            self.read_range_with(path, item, window, offset, dest, |source, start, bytes| {
+                drive.read_range(source, item, start, bytes)
+            })?;
+        window.delivered(offset, count);
+        Ok(count)
     }
 
     pub(crate) fn read_range_with(
@@ -1642,7 +1650,6 @@ impl Cache {
             }
             done += len;
         }
-        window.delivered(offset, count);
         Ok(count)
     }
 
@@ -2149,7 +2156,16 @@ mod tests {
             .db
             .lock()
             .execute_batch("DROP TRIGGER reject_snapshot")?;
+        let downloads = || {
+            cache.db.lock().query_row(
+                "SELECT count(*) FROM sync_history WHERE operation='download'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+        };
+        assert_eq!(downloads()?, 0);
         cache.replace_conflict("/a", old, item, stage()?)?;
+        assert_eq!(downloads()?, 1);
         assert!(cache.pending()?.is_empty());
         assert!(!cache.blobs.join(old).exists());
         assert_eq!(cache.blobs.read_dir()?.count(), 1);

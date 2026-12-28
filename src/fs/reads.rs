@@ -58,6 +58,46 @@ struct Reader {
     uploads: Option<Arc<WriteBack>>,
 }
 
+#[test]
+fn cancelled_final_range_does_not_enter_history() -> Result<()> {
+    use crate::drive::Local;
+    use std::{ffi::OsStr, fs, time::Duration};
+    let tmp = tempfile::tempdir()?;
+    let remote = tmp.path().join("remote");
+    fs::create_dir(&remote)?;
+    fs::write(remote.join("notes"), b"abcd")?;
+    let mount = Mount::new(
+        Box::new(Local(remote)),
+        Cache::open(&tmp.path().join("state"), 0)?,
+        false,
+        Duration::from_secs(60),
+    )?;
+    let node = mount.child(INodeNo(1), OsStr::new("notes"))?;
+    let fh = mount.begin(&node, fuser::OpenFlags(libc::O_RDONLY), false)?;
+    let reader = Reader {
+        namespace: mount.namespace.clone(),
+        index: mount.index.clone(),
+        cache: mount.cache.clone(),
+        drive: mount.drive.clone(),
+        uploads: None,
+    };
+    let count = || {
+        mount
+            .cache
+            .db
+            .lock()
+            .query_row("SELECT count(*) FROM sync_history", [], |row| {
+                row.get::<_, i64>(0)
+            })
+    };
+    reader.read_at(node.ino, 0, &mut [0; 2], &|| Ok(()), || true)?;
+    reader.read_at(node.ino, 2, &mut [0; 2], &|| Ok(()), || false)?;
+    assert_eq!(count()?, 0);
+    reader.read_at(node.ino, 2, &mut [0; 2], &|| Ok(()), || true)?;
+    assert_eq!(count()?, 1);
+    mount.finish(&node, fh, true)
+}
+
 impl Mount {
     pub(super) fn start_reads(&mut self) -> io::Result<()> {
         // The last bytes can be a local window hit. Never queue that read
@@ -241,15 +281,32 @@ impl Queue {
             state.running.insert(ino, request);
             drop(state);
             let mut buf = vec![0; size];
-            let result = reader.read_at(ino, offset, &mut buf, &|| {
-                if self.state.lock().running[&ino].reply.is_none() {
-                    return Err(error(libc::EINTR));
-                }
-                Ok(())
-            });
+            let mut claimed = None;
+            let result = reader.read_at(
+                ino,
+                offset,
+                &mut buf,
+                &|| {
+                    if self.state.lock().running[&ino].reply.is_none() {
+                        return Err(error(libc::EINTR));
+                    }
+                    Ok(())
+                },
+                || {
+                    claimed = self
+                        .state
+                        .lock()
+                        .running
+                        .get_mut(&ino)
+                        .unwrap()
+                        .reply
+                        .take();
+                    claimed.is_some()
+                },
+            );
             let request = self.state.lock().running.remove(&ino).unwrap();
             self.ready.notify_one();
-            if let Some(reply) = request.reply {
+            if let Some(reply) = claimed.or(request.reply) {
                 match result {
                     Ok(count) => reply.data(&buf[..count]),
                     Err(e) => reply.error(errno(e)),
@@ -266,6 +323,7 @@ impl Reader {
         offset: u64,
         buf: &mut [u8],
         wanted: &dyn Fn() -> Result<()>,
+        mut claim: impl FnMut() -> bool,
     ) -> Result<usize> {
         let mut retry = self.uploads.as_ref();
         loop {
@@ -291,8 +349,15 @@ impl Reader {
                             wanted()
                         },
                     );
-                    if read.is_ok() && !n.unlinked && window.take_download(item.size) {
-                        Cache::completed(&self.cache.db.lock(), "download", &n.path, None);
+                    // Cancellation may have consumed the reply during range
+                    // persistence. Only count bytes once we own the reply.
+                    if let Ok(count) = read
+                        && claim()
+                    {
+                        window.delivered(offset, count);
+                        if !n.unlinked && window.take_download(item.size) {
+                            Cache::completed(&self.cache.db.lock(), "download", &n.path, None);
+                        }
                     }
                     read
                 }

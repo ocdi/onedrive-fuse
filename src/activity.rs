@@ -147,10 +147,16 @@ impl Server {
         let cleanup = thread::Builder::new()
             .name("onedrive-space".into())
             .spawn(move || {
+                let mut last_pressure = Instant::now();
                 while matches!(
-                    maintenance.recv_timeout(Duration::from_secs(5)),
+                    maintenance.recv_timeout(Duration::from_secs(1)),
                     Err(mpsc::RecvTimeoutError::Timeout)
                 ) {
+                    let _ = storage.flush_times();
+                    if last_pressure.elapsed() < Duration::from_secs(5) {
+                        continue;
+                    }
+                    last_pressure = Instant::now();
                     if storage.relieve_pressure().is_err() {
                         event!("local cache pressure check failed");
                     }

@@ -1,7 +1,27 @@
 //! Display metadata only. Recovery and retries never consult these tables.
 use super::*;
 
+// Remove persistent timestamp triggers from earlier development builds
+// before recovery touches any journal rows.
+pub(super) fn detach(db: &Connection) -> Result<()> {
+    let tx = db.unchecked_transaction()?;
+    for table in [
+        "files",
+        "pending_moves",
+        "pending_dirs",
+        "pending_deletes",
+        "pins",
+    ] {
+        for action in ["insert", "change", "delete"] {
+            tx.execute_batch(&format!("DROP TRIGGER IF EXISTS time_{table}_{action}"))?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 pub(super) fn init(db: &Connection) -> Result<()> {
+    db.pragma_update(None, "temp_store", "MEMORY")?;
     let db = db.unchecked_transaction()?;
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS sync_history (
@@ -16,6 +36,10 @@ pub(super) fn init(db: &Connection) -> Result<()> {
          END;
          CREATE TABLE IF NOT EXISTS sync_times (
             journal TEXT NOT NULL, path TEXT NOT NULL, at INTEGER NOT NULL,
+            PRIMARY KEY(journal,path)
+         ) WITHOUT ROWID;
+         CREATE TEMP TABLE time_changes (
+            journal TEXT NOT NULL, path TEXT NOT NULL, at INTEGER,
             PRIMARY KEY(journal,path)
          ) WITHOUT ROWID;",
     )?;
@@ -40,18 +64,20 @@ pub(super) fn init(db: &Connection) -> Result<()> {
     ] {
         let was_pending = pending.replace("new.", "old.");
         db.execute_batch(&format!(
-            "CREATE TRIGGER IF NOT EXISTS time_{table}_insert AFTER INSERT ON {table}
+            "DELETE FROM sync_times WHERE journal='{table}' AND NOT EXISTS
+                (SELECT 1 FROM {table} AS new WHERE new.path=sync_times.path AND {pending});
+             CREATE TEMP TRIGGER time_{table}_insert AFTER INSERT ON main.{table}
              WHEN {pending} BEGIN
-                INSERT OR REPLACE INTO sync_times VALUES('{table}',new.path,unixepoch());
+                INSERT OR REPLACE INTO time_changes VALUES('{table}',new.path,unixepoch());
              END;
-             CREATE TRIGGER IF NOT EXISTS time_{table}_change AFTER UPDATE OF {columns} ON {table}
+             CREATE TEMP TRIGGER time_{table}_change AFTER UPDATE OF {columns} ON main.{table}
              WHEN ({pending} OR {was_pending}) AND (old.path!=new.path OR {changed}) BEGIN
-                DELETE FROM sync_times WHERE journal='{table}' AND path=old.path;
-                INSERT OR REPLACE INTO sync_times SELECT '{table}',new.path,unixepoch() WHERE {pending};
+                INSERT OR REPLACE INTO time_changes VALUES('{table}',old.path,NULL);
+                INSERT OR REPLACE INTO time_changes SELECT '{table}',new.path,unixepoch() WHERE {pending};
              END;
-             CREATE TRIGGER IF NOT EXISTS time_{table}_delete AFTER DELETE ON {table}
+             CREATE TEMP TRIGGER time_{table}_delete AFTER DELETE ON main.{table}
              WHEN {was_pending} BEGIN
-                DELETE FROM sync_times WHERE journal='{table}' AND path=old.path;
+                INSERT OR REPLACE INTO time_changes VALUES('{table}',old.path,NULL);
              END;"
         ))?;
     }
@@ -60,6 +86,29 @@ pub(super) fn init(db: &Connection) -> Result<()> {
 }
 
 impl Cache {
+    // Stage changes transactionally in memory so rolled-back edits leave no
+    // timestamps. Persist them separately from recovery and remote commits.
+    pub(crate) fn flush_times(&self) -> Result<()> {
+        let Some(db) = self.db.try_lock() else {
+            return Ok(());
+        };
+        if !db
+            .prepare_cached("SELECT 1 FROM temp.time_changes LIMIT 1")?
+            .exists([])?
+        {
+            return Ok(());
+        }
+        let tx = db.unchecked_transaction()?;
+        tx.execute_batch(
+            "DELETE FROM sync_times WHERE (journal,path) IN
+                (SELECT journal,path FROM temp.time_changes WHERE at IS NULL);
+             INSERT OR REPLACE INTO sync_times SELECT * FROM temp.time_changes WHERE at IS NOT NULL;
+             DELETE FROM temp.time_changes;",
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Record only confirmed operations. A history failure must never roll
     /// back the journal or cause a successful remote change to be replayed.
     pub(crate) fn completed(db: &Connection, operation: &str, path: &str, source: Option<&str>) {
@@ -79,6 +128,36 @@ impl Cache {
 mod tests {
     use super::*;
     use crate::drive::Local;
+
+    #[test]
+    fn history_write_failures_do_not_block_startup_or_upload_publication() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let state = tmp.path().join("state");
+        let drive = Local(tmp.path().join("remote"));
+        fs::create_dir(&drive.0)?;
+        let cache = Cache::open(&state, 0)?;
+        cache.bind(&drive)?;
+        let file = cache.acquire(&drive, "/save", None, true, true)?;
+        file.write_all_at(b"saved", 0)?;
+        cache.enqueue("/save", &file, None)?;
+        cache.release("/save")?;
+        cache.flush_times()?;
+        cache.db.lock().execute_batch(
+            "CREATE TRIGGER fail_times BEFORE DELETE ON sync_times BEGIN SELECT RAISE(ABORT,'busy'); END;
+             CREATE TRIGGER fail_record BEFORE INSERT ON sync_history BEGIN SELECT RAISE(ABORT,'busy'); END;"
+        )?;
+        cache.upload(&drive, "/save")?;
+        assert!(cache.pending()?.is_empty());
+        assert!(cache.flush_times().is_err());
+        cache
+            .db
+            .lock()
+            .execute_batch("DROP TABLE sync_history; CREATE TABLE sync_history(bad_schema);")?;
+        drop(cache);
+        let cache = Cache::open(&state, 0)?;
+        assert!(cache.pending()?.is_empty());
+        Ok(())
+    }
 
     #[test]
     fn last_cached_bytes_need_no_range_worker() -> Result<()> {
