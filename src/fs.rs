@@ -25,6 +25,8 @@ mod reads;
 mod reconnect_tests;
 pub(crate) mod shared;
 mod thumbnails;
+#[cfg(test)]
+mod upload_race_tests;
 
 const TTL: Duration = Duration::from_secs(1);
 const DIRECT: FopenFlags = FopenFlags::FOPEN_DIRECT_IO;
@@ -305,6 +307,8 @@ pub struct Mount {
     pub(crate) notifier: Arc<std::sync::OnceLock<Notifier>>,
     // Stop accepting decisions before the write-back workers drain.
     conflicts: Option<conflicts::Server>,
+    // Drop shared senders before the ordinary pool joins the history writer.
+    pub(crate) shared_reads: Option<shared::reads::Pool>,
     pub(crate) reads: reads::Pool,
     uploads: Option<Arc<WriteBack>>,
     drive: Arc<dyn Drive>,
@@ -317,7 +321,6 @@ pub struct Mount {
     trash_probe: Option<String>,
     shared: Option<Arc<shared::Shared>>,
     shared_refresh: Option<shared::browse::Refresh>,
-    pub(crate) shared_reads: Option<shared::reads::Pool>,
     write: bool,
     ttl: Duration,
     started: SystemTime,
@@ -1474,6 +1477,11 @@ impl Mount {
             }
             if live.refs == 0 {
                 let native = live.native;
+                if !n.unlinked
+                    && let Contents::Ranged(_, window) = &mut live.contents
+                {
+                    self.reads.finish_download(window);
+                }
                 *guard = None;
                 if !n.unlinked && !native {
                     self.cache.release(&n.path)?;
@@ -1826,7 +1834,7 @@ impl Mount {
         }
         let moved = moved?;
         let new = moved.version.as_ref().context("Missing moved version")?;
-        let updated = self.cache.moved(from, to, old, new, moved.folder);
+        let updated = self.cache.moved(from, to, old, new, &moved);
         if let Some(live) = src.live.lock().as_mut() {
             if updated.is_err() {
                 live.failed = true;
@@ -1866,7 +1874,12 @@ impl Mount {
 
     fn queue_delete(&self, uploads: &WriteBack, n: &Node, item: &Item) -> Result<()> {
         let version = item.version.as_ref().context("Missing delete version")?;
-        self.cache.queue_delete(&n.path, item.folder, version)?;
+        self.cache.queue_delete_with_size(
+            &n.path,
+            item.folder,
+            version,
+            (!item.folder).then_some(item.size),
+        )?;
         self.index.lock().relocate(&n.path, None);
         // Only schedule leaves. Otherwise the upload scheduler would give
         // a directory priority over its children, as it does for mkdir.
@@ -1953,6 +1966,13 @@ impl Mount {
         }
         *parent.listing.lock() = None;
         removed?;
+        Cache::completed_size(
+            &self.cache.db.lock(),
+            "delete",
+            &n.path,
+            None,
+            Some(item.size),
+        );
         self.index.lock().relocate(&n.path, None);
         self.cache.discard(&n.path)?;
         event!("unlink committed");
@@ -2203,6 +2223,7 @@ impl Filesystem for Mount {
             *self.parent(&n).listing.lock() = None;
             *n.listing.lock() = None;
             removed?;
+            Cache::completed(&self.cache.db.lock(), "delete_folder", &n.path, None);
             self.index.lock().relocate(&n.path, None);
             event!("empty directory removed");
             Ok(())
@@ -2619,6 +2640,7 @@ impl Filesystem for Mount {
                 self.cache.require_parent(&n.path)?;
                 self.cache.invalidate(&n.path)?;
                 self.drive.mkdir(self.cache.relative(&n.path)?)?;
+                Cache::completed(&self.cache.db.lock(), "folder", &n.path, None);
                 *self.parent(&n).listing.lock() = None;
             }
             drop(live);

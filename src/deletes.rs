@@ -127,13 +127,23 @@ impl Cache {
     }
 
     pub(crate) fn queue_delete(&self, path: &str, folder: bool, version: &Version) -> Result<()> {
-        self.reserve_delete(path, folder, version, "queued")
+        self.queue_delete_with_size(path, folder, version, None)
+    }
+
+    pub(crate) fn queue_delete_with_size(
+        &self,
+        path: &str,
+        folder: bool,
+        version: &Version,
+        size: Option<u64>,
+    ) -> Result<()> {
+        self.reserve_delete(path, folder, version, "queued", size)
     }
 
     // Reserve directly in the in-flight state: an explicit whole-tree action
     // is never eligible for a write-back timer or replay on the next mount.
     pub(crate) fn reserve_tree(&self, path: &str, version: &Version) -> Result<()> {
-        self.reserve_delete(path, true, version, "recycling")
+        self.reserve_delete(path, true, version, "recycling", None)
     }
 
     fn reserve_delete(
@@ -142,6 +152,7 @@ impl Cache {
         folder: bool,
         version: &Version,
         state: &str,
+        size: Option<u64>,
     ) -> Result<()> {
         ensure!(
             self.relative(path)? != "/" && !version.id.is_empty(),
@@ -158,6 +169,13 @@ impl Cache {
         )?;
         tx.execute("DELETE FROM delete_notices WHERE path=?", [path])?;
         tx.commit()?;
+        // Keep display metadata outside the durable deletion transaction.
+        if let Some(size) = size.and_then(|n| i64::try_from(n).ok()) {
+            let _ = db.execute(
+                "INSERT OR REPLACE INTO sync_delete_sizes VALUES(?,?,?,?)",
+                params![path, version.id, version.etag, size],
+            );
+        }
         event!("write-back delete queued folder={folder}");
         Ok(())
     }
@@ -221,6 +239,28 @@ impl Cache {
             tx.execute("UPDATE directories SET checked=-2 WHERE path=?1 OR (path>=?1||'/' AND path<?1||'0')", [path])?;
         }
         tx.commit()?;
+        let size = if job.folder {
+            None
+        } else {
+            db.query_row(
+                "SELECT size FROM sync_delete_sizes WHERE path=? AND id=? AND etag=?",
+                params![path, job.version.id, job.version.etag],
+                |r| r.get::<_, i64>(0),
+            )
+            .ok()
+            .and_then(|size| u64::try_from(size).ok())
+        };
+        Self::completed_size(
+            &db,
+            if job.folder {
+                "delete_folder"
+            } else {
+                "delete"
+            },
+            path,
+            None,
+            size,
+        );
         drop(db);
         if !job.folder && self.discard(path).is_err() {
             event!("removed file cache cleanup deferred");
@@ -273,7 +313,12 @@ mod tests {
                 cache.store_directory(dir, &items)?;
                 for (name, item) in &items {
                     let path = format!("{}/{name}", dir.trim_end_matches('/'));
-                    cache.queue_delete(&path, item.folder, item.version.as_ref().unwrap())?;
+                    cache.queue_delete_with_size(
+                        &path,
+                        item.folder,
+                        item.version.as_ref().unwrap(),
+                        (!item.folder).then_some(item.size),
+                    )?;
                 }
                 cache.overlay(dir, &mut items)?;
                 assert!(items.is_empty());
@@ -291,6 +336,17 @@ mod tests {
         assert_eq!(fs::read(drive.0.join("A/nested/file"))?, b"keep");
         assert!(!drive.0.join("AB").exists());
         assert!(cache.pending_deletes()?.is_empty());
+        cache.flush_times()?;
+        let db = cache.db.lock();
+        assert_eq!(
+            db.query_row(
+                "SELECT size FROM sync_history WHERE operation='delete' AND path='/AB/file'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )?,
+            6
+        );
+        assert!(!db.prepare("SELECT 1 FROM sync_delete_sizes")?.exists([])?);
         Ok(())
     }
 

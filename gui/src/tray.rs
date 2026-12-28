@@ -50,11 +50,11 @@ pub fn profile_actions(
         )];
     }
     let mut items = Vec::new();
-    if p.conflicts > 0 {
+    if p.state.is_some() {
         items.push((
-            "Review conflicts…",
-            "dialog-warning",
-            Action::Conflicts(p.name.clone()),
+            "Sync status…",
+            "view-refresh",
+            Action::ProfileStatus(p.name.clone()),
         ));
     }
     if let Some(path) = p.folder(snapshot) {
@@ -155,7 +155,9 @@ fn profile_menu(p: &Profile, snapshot: &Snapshot) -> Item {
 }
 
 impl Tray for Indicator {
-    const MENU_ON_ACTIVATE: bool = true;
+    fn activate(&mut self, _: i32, _: i32) {
+        let _ = self.events.try_send(Event::Action(Action::SyncStatus));
+    }
 
     fn id(&self) -> String {
         "onedrive-fuse-tray".into()
@@ -195,7 +197,8 @@ impl Tray for Indicator {
     fn menu(&self) -> Vec<Item> {
         let mut items = vec![
             info(&format!("OneDrive  ·  {}", self.snapshot.summary())),
-            button("View activity…", "utilities-system-monitor", Action::Show),
+            button("Sync status…", "view-refresh", Action::SyncStatus),
+            button("Manage profiles…", "preferences-system-users", Action::Show),
         ];
         match self.snapshot.folders.as_slice() {
             [] => (),
@@ -266,6 +269,11 @@ mod tests {
             snapshot: Snapshot::default(),
             events,
         };
+        tray.activate(0, 0);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Event::Action(Action::SyncStatus))
+        ));
         for item in tray.menu() {
             if let MenuItem::Standard(item) = item
                 && item.enabled
@@ -273,6 +281,10 @@ mod tests {
                 (item.activate)(&mut tray);
             }
         }
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Event::Action(Action::SyncStatus))
+        ));
         assert!(matches!(rx.try_recv(), Ok(Event::Action(Action::Show))));
         assert!(matches!(rx.try_recv(), Ok(Event::Action(Action::Add))));
         assert!(matches!(

@@ -34,6 +34,16 @@ impl std::fmt::Display for FolderChanged {
     }
 }
 
+/// The original destination folder has disappeared or changed identity.
+#[derive(Debug)]
+pub(crate) struct UploadParentChanged;
+
+impl std::fmt::Display for UploadParentChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Original upload folder missing or replaced")
+    }
+}
+
 /// The backend knows that this attempt could not have committed file
 /// content. Never infer this from a transport error at the journal layer.
 #[derive(Debug)]

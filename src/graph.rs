@@ -1198,17 +1198,18 @@ impl Graph {
     }
 
     fn verify_upload_parent(&self, parent: &str, id: &str) -> Result<()> {
+        let changed = || error(libc::ESTALE).context(crate::drive::UploadParentChanged);
         match self.move_parent(parent, None) {
             Ok(actual) if actual == id => Ok(()),
-            Ok(_) => Err(error(libc::ESTALE)),
+            Ok(_) => Err(changed()),
             Err(e)
                 if matches!(
                     e.downcast_ref::<io::Error>()
                         .and_then(io::Error::raw_os_error),
-                    Some(libc::ENOENT | libc::ENOTDIR)
+                    Some(libc::ENOENT | libc::ENOTDIR | libc::ESTALE)
                 ) =>
             {
-                Err(error(libc::ESTALE))
+                Err(changed())
             }
             Err(e) => Err(e),
         }
@@ -2065,6 +2066,14 @@ impl Drive for Graph {
         };
         let current = match self.get(operation, &endpoint(&self.root, path, "")) {
             Ok(row) => {
+                // A same-named item in a replacement folder cannot be
+                // resolved by ordinary conflict review.
+                if version.is_none()
+                    && let Some(id) = parent_id
+                {
+                    self.verify_upload_parent(split(path).0, id)
+                        .map_err(before_upload_commit)?;
+                }
                 if self.shared_writes {
                     shared::check_member(&row, &self.drive_id, split(path).1)?;
                 }
@@ -2533,14 +2542,16 @@ impl Graph {
             size,
         )?;
         let mut response = response;
-        response
-            .read_exact(dest)
-            .context("Incomplete OneDrive range")?;
+        for chunk in dest.chunks_mut(64 * 1024) {
+            response
+                .read_exact(chunk)
+                .context("Incomplete OneDrive range")?;
+            progress.advance(chunk.len() as u64);
+        }
         ensure!(response.read(&mut [0])? == 0, "Oversized OneDrive range");
         if offset == 0 && dest.len() as u64 == size {
             integrity::check_full_range(dest, row)?;
         }
-        progress.advance(dest.len() as u64);
         Ok(())
     }
 }

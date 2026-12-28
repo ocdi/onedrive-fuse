@@ -310,7 +310,7 @@ impl Wizard {
             Saving if self.quick_mount => "Checking the mount folder…",
             Saving => "Verifying the folder and saving the profile…",
             Done if self.quick_mount => "The folder is mounted and ready to use.",
-            Done => "Your profile has been saved. View its status in Activity.",
+            Done => "Your profile has been saved. Open Sync status to follow transfers.",
             _ => "",
         });
     }

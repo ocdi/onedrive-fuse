@@ -76,7 +76,7 @@ pub fn notify(app: &gtk::Application, old: &Snapshot, new: &Snapshot) {
             issue.advice(profile)
         )));
         notification.set_default_action("app.show-activity");
-        notification.add_button("View activity", "app.show-activity");
+        notification.add_button("Manage profiles", "app.show-activity");
         app.send_notification(Some(&id), &notification);
     });
 }

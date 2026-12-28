@@ -407,7 +407,76 @@ fn temporary_authorization_failure_defers_only_unsent_puts() -> Result<()> {
 }
 
 #[test]
+fn queued_creation_survives_remote_parent_deletion_before_upload() -> Result<()> {
+    let (server, graph, _) = upload_fixture()?;
+    let addr = server.local_addr()?;
+    let tmp = tempfile::tempdir()?;
+    let state = tmp.path().join("state");
+    let cache = Cache::open(&state, 0)?;
+    cache.bind(&graph)?;
+    cache
+        .db
+        .lock()
+        .execute("INSERT INTO members VALUES('/','nested','original',1)", [])?;
+    let path = "/nested/file";
+    let mut file = cache.acquire(&graph, path, None, true, true)?;
+    file.write_all(b"local draft")?;
+    cache.enqueue(path, &file, None)?;
+    drop(file);
+    cache.release(path)?;
+
+    // A refresh has already removed the folder from the visible tree.
+    cache.store_directory("/", &Listing::new())?;
+    std::thread::scope(|scope| -> Result<()> {
+        let worker = scope.spawn(|| {
+            LOOPBACK.set(Some(addr));
+            crate::writeback::with_queue_retry(|| cache.upload(&graph, path))
+        });
+        for target in ["nested/file", "nested"] {
+            let request = format!("GET /v1.0/drives/test/root:/{target}");
+            reply(receive(&server, &request, Some("old"))?, 404, "{}")?;
+        }
+        assert!(worker.join().unwrap().is_err());
+        server.set_nonblocking(true)?;
+        assert_eq!(
+            server.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        Ok(())
+    })?;
+    drop(cache);
+
+    let cache = Cache::open(&state, 0)?;
+    cache.bind(&graph)?;
+    let pending = cache.pending()?;
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].path, path);
+    assert_eq!(pending[0].state, "conflict");
+    let flagged = || {
+        cache.db.lock().query_row(
+            "SELECT EXISTS(SELECT 1 FROM upload_parent_conflicts WHERE path=?)",
+            [path],
+            |row| row.get::<_, bool>(0),
+        )
+    };
+    assert!(flagged()?);
+    let rescued = tmp.path().join("rescued");
+    cache.rescue(path, &rescued)?;
+    assert!(!flagged()?);
+    assert_eq!(std::fs::read(rescued)?, b"local draft");
+    assert!(cache.pending()?.is_empty());
+    Ok(())
+}
+
+#[test]
 fn queued_creation_rejects_replaced_parent_after_reopen() -> Result<()> {
+    for (collision, folder) in [(false, "nested"), (true, "nested"), (true, "Nested")] {
+        replaced_parent_after_reopen(collision, folder)?;
+    }
+    Ok(())
+}
+
+fn replaced_parent_after_reopen(collision: bool, folder: &str) -> Result<()> {
     let (server, graph, _) = upload_fixture()?;
     let addr = server.local_addr()?;
     let tmp = tempfile::tempdir()?;
@@ -468,17 +537,28 @@ fn queued_creation_rejects_replaced_parent_after_reopen() -> Result<()> {
                 "GET /v1.0/drives/test/root:/nested/file",
                 Some("old"),
             )?,
-            404,
-            "{}",
+            if collision { 200 } else { 404 },
+            if collision {
+                r#"{"id":"other","name":"file","file":{},"eTag":"v1","size":4}"#
+            } else {
+                "{}"
+            },
         )?;
         reply(
             receive(&server, "GET /v1.0/drives/test/root:/nested", Some("old"))?,
             200,
-            r#"{"id":"replacement","name":"nested","folder":{}}"#,
+            &json!({"id":"replacement","name":folder,"folder":{}}).to_string(),
         )?;
         assert!(worker.join().unwrap().is_err());
         let pending = cache.pending()?;
         assert_eq!(pending[0].state, "conflict");
+        assert!(
+            cache
+                .db
+                .lock()
+                .prepare("SELECT 1 FROM upload_parent_conflicts WHERE path=?")?
+                .exists([path])?
+        );
         assert_eq!(
             std::fs::read(cache.blobs.join(&pending[0].blob))?,
             b"private"
