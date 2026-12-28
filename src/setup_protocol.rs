@@ -93,7 +93,10 @@ pub enum Reply {
     Libraries {
         names: Vec<String>,
     },
-    Connected,
+    Connected {
+        #[serde(default)]
+        supports_indexing: bool,
+    },
     Folders {
         names: Vec<String>,
     },

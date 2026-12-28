@@ -86,6 +86,7 @@ fn cancelled_or_duplicate_setup_leaves_the_original_profile_alone() -> Result<()
     assert_eq!(events[0]["event"], "profile");
     assert_eq!(events[0]["local"], true);
     assert_eq!(events[1]["event"], "connected");
+    assert_eq!(events[1]["supports_indexing"], true);
     assert_eq!(events[2]["event"], "error");
     assert_eq!(fs::read(config)?, before);
     assert!(!tmp.path().join(".local").exists());

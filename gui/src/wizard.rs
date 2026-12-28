@@ -69,6 +69,7 @@ struct Wizard {
     create: bool,
     install: bool,
     quick_mount: bool,
+    supports_indexing: bool,
     short_review: bool,
     open_folder: Option<Action>,
     managed: bool,
@@ -244,6 +245,7 @@ impl Wizard {
             create,
             install,
             quick_mount,
+            supports_indexing: false,
             short_review: false,
             open_folder: None,
             managed: false,
@@ -360,6 +362,10 @@ impl Wizard {
     }
 
     fn save(&mut self) -> Result<()> {
+        ensure!(
+            self.supports_indexing,
+            "Update onedrive-fuse to match the tray before saving search indexing settings."
+        );
         let options = self.form.options()?;
         self.send(Request::Finish(options))?;
         self.show(Step::Saving);
@@ -429,6 +435,9 @@ impl Wizard {
     }
 
     fn message(&mut self, event: Reply) -> Result<()> {
+        if let Reply::Connected { supports_indexing } = &event {
+            self.supports_indexing = *supports_indexing;
+        }
         match event {
             Reply::Profile {
                 account,
@@ -471,15 +480,15 @@ impl Wizard {
                 self.library.set_selected(0);
                 self.show(Step::Library);
             }
-            Reply::Connected if self.quick_mount => {
+            Reply::Connected { .. } if self.quick_mount => {
                 self.send(Request::Mount)?;
                 self.show(Step::Saving);
             }
-            Reply::Connected if self.local => {
+            Reply::Connected { .. } if self.local => {
                 self.form.review(None)?;
                 self.show(Step::Review);
             }
-            Reply::Connected => {
+            Reply::Connected { .. } => {
                 self.short_review = self.create
                     && self.form.kind.selected() != 2
                     && !self.form.customize.is_active()
@@ -722,13 +731,27 @@ mod tests {
         assert!(wizard.error.text().contains("Retry"));
         assert_eq!(wizard.form.mountpoint.text(), "~/Selected");
         wizard.show(Step::SigningIn);
-        wizard.message(Reply::Connected).unwrap();
+        wizard
+            .message(serde_json::from_str(r#"{"event":"connected"}"#).unwrap())
+            .unwrap();
         assert!(wizard.step == Step::Review);
+        assert!(
+            wizard
+                .save()
+                .unwrap_err()
+                .to_string()
+                .contains("Update onedrive-fuse")
+        );
         wizard.back();
         assert!(wizard.step == Step::Account);
         wizard.form.customize.set_active(true);
         wizard.show(Step::SigningIn);
-        wizard.message(Reply::Connected).unwrap();
+        wizard
+            .message(Reply::Connected {
+                supports_indexing: true,
+            })
+            .unwrap();
+        assert!(wizard.supports_indexing);
         assert!(wizard.step == Step::Folders);
         wizard.back();
         assert_eq!(wizard.form.mountpoint.text(), "~/Selected");

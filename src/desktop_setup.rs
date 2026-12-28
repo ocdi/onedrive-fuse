@@ -230,7 +230,9 @@ fn session(profile: Option<&str>, create: bool, override_state: Option<PathBuf>)
         "Use a new profile for a different SharePoint library"
     );
     let mut graph = sign_in(&mut settings, &state, account)?;
-    reply(Reply::Connected)?;
+    reply(Reply::Connected {
+        supports_indexing: true,
+    })?;
     let unchanged = || -> Result<()> {
         ensure!(
             path.try_exists()? == exists
