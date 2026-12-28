@@ -76,6 +76,10 @@ selections can hit a 32 KiB message limit; select the parent folder instead.
 | Recycle folder… | Confirm moving a single folder **and all its online contents** to the OneDrive Recycle Bin, including unseen and newly added files. |
 | Resolve conflicts… | **Keep both**, **Overwrite online** with your version, or **Overwrite local** to discard your edit and use the OneDrive version. **Apply to all** covers only the remaining files in that review. Requires an online write-back mount and the matching GTK executable. |
 
+If OneDrive status changes while the menu is open, Nautilus may ask you to
+select the folders again before refreshing or pinning separately. This check
+also catches a folder replaced at the same path.
+
 **View Recycle Bin** is also available by right-clicking empty space inside
 a mounted folder. It opens the [Personal bin](https://onedrive.live.com/recycle)
 or the site bin for recognized work and SharePoint library URLs. The bin

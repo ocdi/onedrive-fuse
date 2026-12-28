@@ -90,7 +90,8 @@ void report(const QString &action, const QByteArray &data)
     else if (action == "unpin")
         text = QString("Removed %1 pin(s). Parent pins still apply.").arg(done);
     else {
-        text = QString("Pinned %1 item(s) for offline use.").arg(done);
+        text = action == "refresh" ? QString("Refreshed offline copies for %1 folder(s).").arg(done)
+                                   : QString("Pinned %1 item(s) for offline use.").arg(done);
         if (reply.value("running").toInt())
             text += "\nA download is already in progress.";
         if (reply.value("busy").toInt())
@@ -137,7 +138,7 @@ void activate(const Selection &selection, const QString &action, const QJsonArra
         if (action == "review")
             return review(selection.mount.device, paths);
         exchange(qApp, selection.mount, true, request,
-                 [command](const auto &reply) { report(command, reply); });
+                 [action](const auto &reply) { report(action, reply); });
     }, selection.paths);
 }
 

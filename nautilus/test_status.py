@@ -270,13 +270,24 @@ class StatusTests(unittest.TestCase):
         self.assertIn("Unpin", menu("direct"))
         self.assertNotIn("Always keep on this device", menu("child"))
         self.assertNotIn("Unpin", menu("child"))
-        with patch.object(status, "activate") as act:
-            items = menu("direct", "child", "partial")
+        items = menu("direct", "child", "partial")
+        with patch.object(status, "read_mounts", side_effect=lambda done: done({"/Work": ("1", "0:1")})), \
+                patch.object(status, "read_status", side_effect=lambda m, p, old, done: done(old)), \
+                patch.object(status, "exchange") as send, patch.object(status, "notify") as note:
             for label, name in [("Refresh offline copy", "direct"), ("Pin separately", "child"),
                                 ("Always keep on this device", "partial")]:
                 items[label].activate()
-                self.assertEqual(act.call_args.args[1:], (
-                    "pin", ("1", "0:1"), [("/Work/docs/" + name, "/docs/" + name)]))
+                self.assertEqual(send.call_args.args[:3], (
+                    "actions", ("1", "0:1"), ["pin", ["/docs/" + name]]))
+                send.call_args.args[3](b'{"done":1,"bytes":1,"skipped":0}')
+                self.assertIn("Refreshed" if name == "direct" else "Pinned", note.call_args.args[1])
+        with patch.object(status, "exchange") as send, patch.object(status, "notify") as note:
+            for label in ["Refresh offline copy", "Pin separately"]:
+                items[label].activate()
+                self.assertEqual(send.call_args.args[:3], ("status", ("1", "0:1"), ["/docs", 1, True]))
+                send.call_args.args[3](b'[2,{"direct":"pinned","child":"pinned"},{"pins":[]}]')
+                self.assertIn("Select the folders again", note.call_args.args[1])
+            self.assertEqual(send.call_count, 2)
         hints["offline"] = True
         self.assertEqual(list(menu("direct", "child")), ["Unpin"])
 

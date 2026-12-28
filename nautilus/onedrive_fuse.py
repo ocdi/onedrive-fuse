@@ -351,8 +351,9 @@ def recycle_folder(mount, entry, key):
     exchange("actions", mount, ["preparerecycle", [relative]], prepared, 5000)
 
 
-def activate(_item, action, mount, selection):
+def activate(_item, action, mount, selection, snapshots=None):
     key = f"onedrive-fuse-{GLib.get_monotonic_time()}"
+    command = "pin" if action in ("refresh", "separate") else action
 
     def checked(mounts):
         if any(locate(mounts, path) != (mount, relative) for path, relative in selection):
@@ -376,6 +377,8 @@ def activate(_item, action, mount, selection):
 
         def progress(*_):
             notify(key, {"pin": "Downloading for offline use…",
+                         "refresh": "Refreshing offline copies…",
+                         "separate": "Downloading for offline use…",
                          "free": "Checking saved versions on OneDrive…",
                          "unpin": "Removing pins…", "view": "Looking up the online link…"}[action])
             return GLib.SOURCE_REMOVE
@@ -402,13 +405,16 @@ def activate(_item, action, mount, selection):
                     if skipped:
                         message += (f" Kept {skipped} open, pinned, unsynced or unverified item(s)."
                                     " Check sync and connectivity before retrying.")
-                elif action == "pin":
+                elif command == "pin":
                     running, busy = reply.get("running", 0), reply.get("busy", 0)
                     if not all(type(n) is int and 0 <= n <= 256 for n in (running, busy)):
                         raise ValueError()
                     parts = []
                     if done:
-                        parts.append(f"Pinned {done} selected item(s) for offline use.")
+                        if action == "refresh":
+                            parts.append(f"Refreshed offline copies for {done} folder(s).")
+                        else:
+                            parts.append(f"Pinned {done} selected item(s) for offline use.")
                     if running:
                         parts.append("Already downloading for offline use. See Activity → Sync queue.")
                     if busy:
@@ -427,9 +433,25 @@ def activate(_item, action, mount, selection):
                 message = "Could not confirm the result. Check the mount and OneDrive status."
             notify(key, message)
 
-        exchange("actions", mount, [action, paths], finished, 24 * 60 * 60 * 1000)
+        exchange("actions", mount, [command, paths], finished, 24 * 60 * 60 * 1000)
 
-    read_mounts(checked)
+    if action not in ("refresh", "separate"):
+        read_mounts(checked)
+        return
+
+    # Nautilus has path-only pins. A changed revision can mean a replacement
+    # at the same path, even if its badge and pin hints still look identical.
+    # The revision covers the whole mount, including multi-directory selections.
+    previous = snapshots[os.path.dirname(selection[0][0])]
+
+    def received(current):
+        if current is not previous or any(
+                snapshots[os.path.dirname(path)][1] != previous[1] for path, _ in selection):
+            notify(key, "OneDrive status changed or unavailable. Select the folders again.")
+            return
+        read_mounts(checked)
+
+    read_status(mount, previous[3]["directory"], previous, received)
 
 
 def add_recycle_bin(menu, current, directory):
@@ -560,6 +582,7 @@ class OneDriveStatus(GObject.GObject, Nautilus.InfoProvider, Nautilus.ColumnProv
         selection, pinned, conflicts = [], [], []
         to_pin, to_free = [], []
         refresh, separate = [], []
+        snapshots = {}
         for file in files:
             if file.get_uri_scheme() != "file":
                 return []
@@ -591,6 +614,7 @@ class OneDriveStatus(GObject.GObject, Nautilus.InfoProvider, Nautilus.ColumnProv
                 if state != "pinned":
                     to_pin.append(entry)
                 elif file.is_directory():
+                    snapshots[directory] = current
                     if explicit:
                         refresh.append(entry)
                     elif hints.get("inherited"):
@@ -606,9 +630,12 @@ class OneDriveStatus(GObject.GObject, Nautilus.InfoProvider, Nautilus.ColumnProv
 
         menu = Nautilus.Menu.new()
 
-        def add(action, label, tip, entries, item_id=None):
-            item = Nautilus.MenuItem.new("OneDriveFuse::" + (item_id or action), label, tip, None)
-            item.connect("activate", activate, action, mount, entries)
+        def add(action, label, tip, entries):
+            item = Nautilus.MenuItem.new("OneDriveFuse::" + action, label, tip, None)
+            if action in ("refresh", "separate"):
+                item.connect("activate", activate, action, mount, entries, snapshots)
+            else:
+                item.connect("activate", activate, action, mount, entries)
             menu.append_item(item)
 
         online = not hints.get("offline", True)
@@ -619,11 +646,9 @@ class OneDriveStatus(GObject.GObject, Nautilus.InfoProvider, Nautilus.ColumnProv
         if pinned:
             add("unpin", "Unpin", "Remove explicit pins from the selection", pinned)
         if online and refresh:
-            add("pin", "Refresh offline copy", "Check pinned folders for new or changed files",
-                refresh, "refresh")
+            add("refresh", "Refresh offline copy", "Check pinned folders for new or changed files", refresh)
         if online and separate:
-            add("pin", "Pin separately", "Keep these folders offline even if you unpin the parent",
-                separate, "separate")
+            add("separate", "Pin separately", "Keep these folders offline even if you unpin the parent", separate)
         if online and to_free:
             add("free", "Free up space", "Remove only verified, unpinned local copies", to_free)
         if online and len(selection) == 1:
