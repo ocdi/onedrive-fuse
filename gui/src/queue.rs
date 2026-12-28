@@ -295,7 +295,16 @@ fn read_with_pin(
         } else {
             "0"
         };
-        // Scope and prioritize before limiting so a large queue cannot hide a conflict.
+        // Interrupted edits and rescue-only conflicts can fill the visible
+        // list. Keep the review action reachable for older conflicts too.
+        if table != "pending_dirs" && !report.review {
+            report.review = db
+                .prepare(&format!(
+                    "SELECT 1 FROM {table} WHERE state='conflict' AND NOT ({changed})
+                 AND substr(path,1,length(?1))=?1 LIMIT 1"
+                ))?
+                .exists([format!("{root}/")])?;
+        }
         let mut stmt = db.prepare(&format!(
             "SELECT path,state,{fields},{changed},{} AS since FROM {table}
              WHERE {filter} AND substr(path,1,length(?1))=?1
@@ -319,7 +328,6 @@ fn read_with_pin(
                 "conflict" if row.get::<_, bool>(4)? => "The original OneDrive folder was missing or replaced. Your file is saved locally. Stop the mount and use onedrive-fuse rescue to save it elsewhere.".into(),
                 "conflict" if table == "pending_dirs" => "Folder conflict · Check the online folder and run onedrive-fuse status for recovery options.".into(),
                 "conflict" => {
-                    report.review = true;
                     format!("{action} conflict · Review the local and online versions.")
                 }
                 "interrupted" => "Interrupted edit · The local file may be incomplete. Stop the mount and use onedrive-fuse rescue to inspect it.".into(),
@@ -453,6 +461,11 @@ mod tests {
         assert_eq!(report.operations.len(), 498);
         assert_eq!(report.attention[1].title, "/z/draft");
         assert!(report.attention[1].detail.contains("missing or replaced"));
+        db.execute(
+            "UPDATE files SET state='interrupted' WHERE state='queued'",
+            [],
+        )?;
+        assert!(read(tmp.path())?.review);
         db.execute("DELETE FROM files WHERE path='/scope/other'", [])?;
         assert!(!read(tmp.path())?.review);
         assert_eq!(display("/line\nbreak"), "/line\\nbreak");

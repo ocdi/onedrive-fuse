@@ -566,6 +566,7 @@ struct Counts {
 
 #[derive(Clone, Default)]
 struct Journal {
+    available: bool,
     unsynced: i64,
     incomplete_pins: i64,
     cancelled: i64,
@@ -650,6 +651,7 @@ impl Paths {
             None
         };
         let summary = Journal {
+            available: true,
             unsynced: totals.0,
             incomplete_pins: if tx.table_exists(None, "pins")?
                 && tx.table_exists(None, "mount_scope")?
@@ -781,7 +783,7 @@ impl Paths {
             if cfg.local.is_none() && journal.web_url.is_some() {
                 p.web_url = journal.web_url;
             }
-            p.state = Some(state);
+            p.state = journal.available.then_some(state);
         }
         Ok(())
     }

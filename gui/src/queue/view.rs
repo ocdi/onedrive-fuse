@@ -289,7 +289,13 @@ impl StatusWindow {
             while window.is_visible() {
                 let started = std::time::Instant::now();
                 let _ = changes.try_recv();
-                let Some(dir) = selected() else { break };
+                let Some(dir) = selected() else {
+                    model.remove_all();
+                    empty.set_text("Sync details unavailable. Retrying…");
+                    stack.set_visible_child(&empty);
+                    let _ = glib::future_with_timeout(Duration::from_secs(1), changes.recv()).await;
+                    continue;
+                };
                 let path = dir.clone();
                 let result = gio::spawn_blocking(move || read(&path))
                     .await
@@ -359,12 +365,24 @@ impl StatusWindow {
     }
 
     pub fn update(&self, state: &Snapshot) {
-        let next: Vec<_> = state
+        let mut next: Vec<_> = state
             .profiles
             .iter()
             .filter(|p| p.state.is_some())
             .cloned()
             .collect();
+        // A failed monitor pass must never switch to another account.
+        if let Some(old) = self
+            .profiles
+            .borrow()
+            .get(self.selector.selected() as usize)
+            && !next.iter().any(|p| p.name == old.name)
+        {
+            next.push(Profile {
+                name: old.name.clone(),
+                ..Default::default()
+            });
+        }
         if next.is_empty() {
             self.window.close();
             return;
@@ -542,6 +560,17 @@ mod tests {
             }
             assert!(!contains(view.window.upcast_ref(), absent));
         }
+        let mut unavailable = state.clone();
+        unavailable.profiles[0].state = None;
+        view.update(&unavailable);
+        assert!(!contains(view.window.upcast_ref(), "/notes"));
+        assert_eq!(
+            view.profiles.borrow()[view.selector.selected() as usize]
+                .name
+                .as_deref(),
+            Some("home")
+        );
+        view.update(&state);
         let listener =
             std::os::unix::net::UnixListener::bind(tmp.path().join("home/transfers.sock")).unwrap();
         let sender = std::thread::spawn(move || {
