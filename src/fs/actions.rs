@@ -459,14 +459,25 @@ impl Actions {
                     Ok(page)
                 });
             if let Err(err) = page {
-                // Only cancellation should make a joining reader retry.
-                // Preserve Retry-After for the background scheduler too.
-                if cancelled.get() {
+                // Drop the sender on an obsolete ID. The joining reader
+                // resolves the current path, without accepting the old page.
+                let delay = err.downcast_ref::<crate::drive::RetryAfter>().map(|r| r.0);
+                let changed = folder_id.is_some()
+                    && (err.is::<crate::drive::FolderChanged>()
+                        || err
+                            .downcast_ref::<std::io::Error>()
+                            .and_then(|e| e.raw_os_error())
+                            == Some(libc::ENOENT));
+                if cancelled.get() || (changed && delay.is_none()) {
                     return Err(err);
                 }
-                let delay = err.downcast_ref::<crate::drive::RetryAfter>().map(|r| r.0);
+                let local = err.is::<crate::drive::ListingBackoff>();
                 let _ = sender.send(Err(err));
                 if let Some(delay) = delay {
+                    if local {
+                        return Err(anyhow::anyhow!("Prefetch deferred")
+                            .context(crate::drive::ListingBackoff(delay)));
+                    }
                     return Err(anyhow::anyhow!("Prefetch throttled")
                         .context(crate::drive::RetryAfter(delay)));
                 }
@@ -519,7 +530,7 @@ impl Actions {
             {
                 return Ok(items.clone());
             }
-            let (items, links, id) = queue.join(&node).context("Listing unavailable")??;
+            let (items, links, id) = queue.collect(&node).context("Listing unavailable")??;
             (items, self.shared.is_some().then_some(links), id)
         } else {
             fetched.context("Listing unavailable")?

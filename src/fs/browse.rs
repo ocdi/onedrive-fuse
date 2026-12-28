@@ -43,12 +43,36 @@ struct State {
     active_warm: bool,
     retry: HashMap<fuser::INodeNo, Instant>,
     paused: Option<Instant>,
+    speculative_pause: Option<Instant>,
     speculative_after: Option<Instant>,
     foreground: usize,
     superseded: bool,
     attempted: bool,
     cancelled: bool,
     uploads: Option<Weak<super::WriteBack>>,
+    joins: u64,
+}
+
+impl State {
+    fn reconnecting(&self) -> bool {
+        self.uploads
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .is_some_and(|u| u.reconnecting())
+    }
+
+    fn backoff(&mut self, err: &anyhow::Error, now: Instant, speculative: bool) {
+        if let Some(delay) = err.downcast_ref::<crate::drive::ListingBackoff>() {
+            if speculative {
+                self.speculative_pause = now.checked_add(delay.0);
+            } else {
+                self.paused = now.checked_add(delay.0);
+            }
+        } else if let Some(delay) = err.downcast_ref::<RetryAfter>() {
+            // Graph provides no narrower resource scope for these deadlines.
+            self.paused = now.checked_add(delay.0);
+        }
+    }
 }
 
 // The original folder ID must follow the result even when a foreground
@@ -79,6 +103,16 @@ impl Drop for Foreground<'_> {
 }
 
 impl Queue {
+    pub(super) fn report(&self) -> String {
+        let state = self.state.lock();
+        format!(
+            "Directory listings: {} queued, {} active, foreground joins: {}\n",
+            state.pending.len(),
+            usize::from(state.active.is_some()),
+            state.joins
+        )
+    }
+
     pub(super) fn warm(&self, mount: &Mount) {
         self.state.lock().uploads = mount.uploads.as_ref().map(Arc::downgrade);
         let root = mount.index.lock().nodes[0].clone();
@@ -133,6 +167,7 @@ impl Queue {
             .is_none_or(|j| j.priority < Priority::Delta)
             && state.foreground == 0
             && !state.superseded
+            && !state.reconnecting()
     }
 
     // Register under the listing lock. Hand off before reacquiring any
@@ -162,9 +197,20 @@ impl Queue {
     }
 
     pub(super) fn join(&self, node: &Arc<Node>) -> Option<Result<Page>> {
+        self.receive(node, true)
+    }
+
+    pub(super) fn collect(&self, node: &Arc<Node>) -> Option<Result<Page>> {
+        self.receive(node, false)
+    }
+
+    fn receive(&self, node: &Arc<Node>, foreground: bool) -> Option<Result<Page>> {
         let flight = self.flight.lock().take_if(|f| {
             Arc::ptr_eq(&f.node, node) && f.generation == node.invalidations.load(Ordering::Relaxed)
         })?;
+        if foreground {
+            self.state.lock().joins += 1;
+        }
         let result = flight.receiver.recv().ok();
         if node.invalidations.load(Ordering::Relaxed) != flight.generation {
             return Some(Err(crate::drive::error(libc::ESTALE)));
@@ -179,10 +225,17 @@ impl Queue {
         if let Some(flight) = flight {
             flight.node.invalidations.fetch_add(1, Ordering::Relaxed);
             let mut state = self.state.lock();
-            if !state.superseded
+            let warm = state.active_warm && !state.superseded;
+            if let Some(job) = state
+                .pending
+                .iter_mut()
+                .find(|job| Arc::ptr_eq(&job.node, &flight.node) && job.priority >= Priority::Delta)
+            {
+                job.generation = flight.node.invalidations.load(Ordering::Relaxed);
+                job.warm |= warm;
+            } else if !state.superseded
                 && let Some((_, _, priority)) = state.active
             {
-                let warm = state.active_warm;
                 self.insert(&mut state, &flight.node, priority, warm);
             }
         }
@@ -203,6 +256,26 @@ impl Queue {
 
     pub(super) fn schedule(&self, node: &Arc<Node>) {
         self.enqueue(node, Priority::Delta);
+    }
+
+    // Serialize the generation change with dequeue and worker completion.
+    // A confirmed member update does not satisfy a requested full refresh.
+    pub(super) fn member_changed(&self, node: &Arc<Node>) -> u64 {
+        let mut state = self.state.lock();
+        let old = node.invalidations.fetch_add(1, Ordering::Relaxed);
+        let active = state
+            .active
+            .filter(|(ino, _, _)| *ino == node.ino)
+            .map(|(_, _, p)| p);
+        let pending = state
+            .pending
+            .iter()
+            .find(|j| Arc::ptr_eq(&j.node, node))
+            .map(|j| j.priority);
+        if let Some(priority) = active.max(pending).filter(|p| *p >= Priority::Delta) {
+            self.insert(&mut state, node, priority, false);
+        }
+        old
     }
 
     pub(super) fn browsed(&self, node: &Arc<Node>) {
@@ -288,18 +361,13 @@ impl Queue {
                         self.ready.wait(&mut state);
                         continue;
                     }
-                    if let Some(due) = state.speculative_after
+                    if let Some(due) = state.speculative_after.max(state.speculative_pause)
                         && due > Instant::now()
                     {
                         self.ready.wait_until(&mut state, due);
                         continue;
                     }
-                    if state
-                        .uploads
-                        .as_ref()
-                        .and_then(Weak::upgrade)
-                        .is_some_and(|u| u.reconnecting())
-                    {
+                    if state.reconnecting() {
                         self.ready.wait_for(&mut state, Duration::from_secs(1));
                         continue;
                     }
@@ -356,6 +424,8 @@ impl Refresh {
                         }
                     }
                     let mut state = jobs.state.lock();
+                    let still_speculative =
+                        state.active.is_some_and(|(_, _, p)| p < Priority::Delta);
                     state.active = None;
                     // Give the first foreground lookup time to request an
                     // expired root refresh before starting cold siblings.
@@ -382,9 +452,7 @@ impl Refresh {
                             jobs.insert(&mut state, &job.node, Priority::Warm, true);
                         }
                         let now = Instant::now();
-                        if let Some(delay) = err.downcast_ref::<RetryAfter>() {
-                            state.paused = now.checked_add(delay.0);
-                        }
+                        state.backoff(&err, now, still_speculative);
                         if !speculative
                             && job.node.invalidations.load(Ordering::Relaxed) == job.generation
                         {
@@ -813,6 +881,86 @@ mod tests {
                 .iter()
                 .all(|j| j.node.ino != root.ino)
         );
+    }
+
+    #[test]
+    fn reconnect_stops_only_speculative_pages() {
+        let uploads = Arc::new(super::super::WriteBack::default());
+        let queue = Queue::default();
+        queue.state.lock().uploads = Some(Arc::downgrade(&uploads));
+        let root = Index::default().register("/".into());
+        queue.enqueue(&root, Priority::Warm);
+        let job = queue.next().unwrap();
+        let _sender = queue.begin(&root, job.generation);
+        assert!(queue.allow_page(&root, job.generation));
+        uploads.reconnect("/file", Duration::from_secs(60));
+        assert!(!queue.allow_page(&root, job.generation));
+        queue.browsed(&root);
+        assert!(queue.allow_page(&root, job.generation));
+    }
+
+    #[test]
+    fn local_prefetch_backoff_only_delays_speculation() {
+        let queue = Queue::default();
+        let mut index = Index::default();
+        let now = Instant::now();
+        let delay = Duration::from_secs(30);
+        let local = anyhow::anyhow!("unavailable").context(crate::drive::ListingBackoff(delay));
+        queue.state.lock().backoff(&local, now, true);
+        queue.ahead(vec![index.register("/cold".into())], false);
+        let requested = index.register("/requested".into());
+        queue.browsed(&requested);
+        assert!(queue.state.lock().paused.is_none());
+        assert_eq!(queue.next().unwrap().node.ino, requested.ino);
+        let mut state = queue.state.lock();
+        assert_eq!(state.speculative_pause, Some(now + delay));
+        let server = anyhow::anyhow!("busy").context(RetryAfter(delay));
+        state.backoff(&server, now, true);
+        assert_eq!(state.paused, Some(now + delay));
+    }
+
+    #[test]
+    fn member_changes_preserve_active_and_pending_refresh_priorities() {
+        let mut index = Index::default();
+        let queue = Queue::default();
+        let src = index.register("/src".into());
+        let dst = index.register("/dst".into());
+        let cold = index.register("/cold".into());
+        queue.browsed(&src);
+        queue.schedule(&dst);
+        let _active = queue.next().unwrap();
+        queue.member_changed(&src);
+        queue.member_changed(&dst);
+        queue.member_changed(&cold);
+        let state = queue.state.lock();
+        assert_eq!(state.pending.len(), 2);
+        for (job, node, priority) in [
+            (&state.pending[0], src, Priority::Browse),
+            (&state.pending[1], dst, Priority::Delta),
+        ] {
+            assert!(Arc::ptr_eq(&job.node, &node));
+            assert!(job.priority == priority);
+            assert_eq!(job.generation, node.invalidations.load(Ordering::Relaxed));
+        }
+    }
+
+    #[test]
+    fn superseded_warmup_does_not_discard_pending_delta_refresh() {
+        let mut index = Index::default();
+        let root = index.register("/".into());
+        let queue = Queue::default();
+        queue.enqueue(&root, Priority::Warm);
+        let job = queue.next().unwrap();
+        let _sender = queue.begin(&root, job.generation);
+        queue.ahead(vec![index.register("/other/nested".into())], false);
+        root.invalidations.fetch_add(1, Ordering::Relaxed);
+        queue.schedule(&root);
+        queue.reset_flight();
+        let state = queue.state.lock();
+        assert!(state.superseded);
+        let job = &state.pending[0];
+        assert!(job.priority == Priority::Delta);
+        assert_eq!(job.generation, root.invalidations.load(Ordering::Relaxed));
     }
 
     #[test]

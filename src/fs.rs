@@ -318,6 +318,11 @@ pub struct Mount {
 }
 
 impl Mount {
+    pub(crate) fn listing_reporter(&self) -> impl Fn() -> Option<String> + use<> {
+        let queue = self.refresh.as_ref().map(|r| r.queue.clone());
+        move || queue.as_ref().map(|q| q.report())
+    }
+
     pub(crate) fn reconnect_reporter(&self) -> impl Fn() -> bool + use<> {
         let report = self.uploads.as_ref().map(|u| u.reporter());
         move || report.as_ref().is_some_and(|f| f())
@@ -479,6 +484,10 @@ impl Mount {
         let (namespace, index) = (self.namespace.clone(), self.index.clone());
         let notifier = self.notifier.clone();
         let browse = self.refresh.as_ref().map(|r| r.queue.clone());
+        let member_changed = move |parent: &Arc<Node>| match &browse {
+            Some(queue) => queue.member_changed(parent),
+            None => parent.invalidations.fetch_add(1, Ordering::Relaxed),
+        };
         let check = drive.clone();
         let probe = move || check.probe_connection();
         self.uploads = Some(Arc::new(WriteBack::start(probe, move |job| {
@@ -552,7 +561,7 @@ impl Mount {
                     let mut cached = parent.listing.lock();
                     let mut contents = node.listing.lock();
                     cache.publish_folder(path, &item, &children)?;
-                    parent.invalidations.fetch_add(1, Ordering::Relaxed);
+                    member_changed(&parent);
                     if let Some((_, listing)) = cached.as_mut() {
                         listing.insert(name.into(), item);
                     }
@@ -587,9 +596,9 @@ impl Mount {
                 cache
                     .commit_move(path, &moved, confirmed)
                     .inspect_err(|err| cache.move_failed(path, err))?;
-                src.invalidations.fetch_add(1, Ordering::Relaxed);
+                member_changed(&src);
                 if !Arc::ptr_eq(&src, &dst) {
-                    dst.invalidations.fetch_add(1, Ordering::Relaxed);
+                    member_changed(&dst);
                 }
                 if let Some((_, listing)) = src.listing.lock().as_mut() {
                     crate::moves::remove_source(listing, src_name, &old);
@@ -640,7 +649,7 @@ impl Mount {
                 let mut cached = parent.listing.lock();
                 cache.commit_upload(path, &item)?;
                 // A cold prefetch has no snapshot to patch or compare.
-                let old = parent.invalidations.fetch_add(1, Ordering::Relaxed);
+                let old = member_changed(&parent);
                 if let Some((_, listing)) = cached.as_mut() {
                     // The confirmed file patch leaves folder identities and
                     // the original verification time unchanged.
@@ -653,13 +662,6 @@ impl Mount {
                             .store(old.wrapping_add(1), Ordering::Release);
                     }
                     listing.insert(name.into(), item);
-                }
-                // A refresh that was already queued still needs to reconcile
-                // unrelated entries against the new parent generation.
-                if let Some(queue) = &browse
-                    && queue.refresh_requested(&parent)
-                {
-                    queue.schedule(&parent);
                 }
                 Ok(())
             };

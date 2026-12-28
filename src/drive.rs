@@ -15,6 +15,25 @@ pub fn error(code: i32) -> anyhow::Error {
 #[derive(Debug)]
 pub(crate) struct RetryAfter(pub Duration);
 
+/// Locally chosen listing backoff when Graph did not supply a deadline.
+#[derive(Debug)]
+pub(crate) struct ListingBackoff(pub Duration);
+
+impl std::fmt::Display for ListingBackoff {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Temporary listing backoff")
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct FolderChanged;
+
+impl std::fmt::Display for FolderChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Selection changed")
+    }
+}
+
 /// The backend knows that this attempt could not have committed file
 /// content. Never infer this from a transport error at the journal layer.
 #[derive(Debug)]
@@ -272,7 +291,7 @@ pub trait Drive: Send + Sync {
             self.list(parent)?.get(name).is_some_and(
                 |item| item.folder && item.version.as_ref().is_some_and(|v| v.id == id)
             ),
-            "Selection changed"
+            FolderChanged
         );
         Ok(())
     }
@@ -526,7 +545,7 @@ impl Drive for Local {
         let meta = folder.metadata()?;
         ensure!(
             meta.is_dir() && format!("{}:{}", meta.dev(), meta.ino()) == id,
-            "Selection changed"
+            FolderChanged
         );
         let root = PathBuf::from(format!("/proc/self/fd/{}", folder.as_raw_fd()));
         Ok((Self::entries(&root)?, Shortcuts::new()))

@@ -280,6 +280,11 @@ Graph lists children by folder ID and checks the path before caching the
 result. Prefetching only reads metadata, skips shared shortcut targets,
 and never recursively expands a prefetched child.
 
+Speculative requests yield between pages when write-back reconnects.
+If Graph provides a `Retry-After` deadline, the background listing queue
+honors it across folders. Without a server deadline, a temporary prefetch
+failure delays further speculation while requested refreshes can proceed.
+
 An uncached folder or a folder known to have been replaced waits for
 Microsoft. Opening file contents and changing files use stricter checks.
 
