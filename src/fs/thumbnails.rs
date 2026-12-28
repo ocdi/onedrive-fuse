@@ -72,6 +72,7 @@ struct CacheExchange<'a> {
     saved: PathBuf,
     pin: PathBuf,
     current: PathBuf,
+    expected: PathBuf,
 }
 
 impl<'a> CacheExchange<'a> {
@@ -83,6 +84,7 @@ impl<'a> CacheExchange<'a> {
             saved: side("saved"),
             pin: side("pin"),
             current: side("current"),
+            expected: side("expected"),
         }
     }
 
@@ -102,11 +104,14 @@ impl<'a> CacheExchange<'a> {
         }
     }
 
-    fn recover(&self, startup: bool) -> io::Result<()> {
+    fn recover(&self) -> io::Result<()> {
         let pin = Self::metadata(&self.pin)?;
         let ours = |m: &fs::Metadata| pin.as_ref().is_some_and(|p| p.ino() == m.ino());
         if let Some(saved) = Self::metadata(&self.saved)? {
-            if ours(&saved) || (startup && saved.is_symlink()) {
+            let placeholder = saved.is_symlink()
+                && fs::read_link(&self.expected)
+                    .is_ok_and(|target| fs::read_link(&self.saved).is_ok_and(|p| p == target));
+            if ours(&saved) || placeholder {
                 // Before exchange, or after displacing a placeholder.
                 fs::remove_file(&self.saved)?;
             } else {
@@ -142,6 +147,7 @@ impl<'a> CacheExchange<'a> {
             let Some(file) = name.to_str().and_then(|s| {
                 s.strip_prefix(".onedrive-saved-")
                     .or_else(|| s.strip_prefix(".onedrive-pin-"))
+                    .or_else(|| s.strip_prefix(".onedrive-expected-"))
             }) else {
                 continue;
             };
@@ -150,8 +156,18 @@ impl<'a> CacheExchange<'a> {
                 .is_some_and(|hash| hash.len() == 32 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
             {
                 let lock = File::open(&dir)?;
-                lock.lock()?;
-                CacheExchange::new(&dir.join(file)).recover(true)?;
+                match lock.try_lock() {
+                    Ok(()) => {
+                        let link = dir.join(file);
+                        let change = CacheExchange::new(&link);
+                        change.recover()?;
+                        if Self::metadata(&change.expected)?.is_some() {
+                            fs::remove_file(change.expected)?;
+                        }
+                    }
+                    Err(fs::TryLockError::WouldBlock) => continue,
+                    Err(fs::TryLockError::Error(e)) => return Err(e),
+                }
             }
         }
         Ok(())
@@ -197,8 +213,26 @@ impl Preview {
         mut before_restore: impl FnMut(),
     ) -> Result<()> {
         let lock = File::open(self.link.parent().unwrap())?;
-        lock.lock()?;
+        // Active operations use different cache names. Only crash recovery
+        // needs exclusive access; never wait for a suspended mount.
+        lock.try_lock_shared()?;
         let change = CacheExchange::new(&self.link);
+        // The marker doubles as a per-name reservation. A missing marker
+        // during recovery is never evidence that we own a symlink.
+        symlink(&self.target, &change.expected)?;
+        let result = self.exchange(&change, png, &mut before_restore);
+        if CacheExchange::metadata(&change.saved)?.is_none() {
+            let _ = fs::remove_file(&change.expected);
+        }
+        result
+    }
+
+    fn exchange(
+        &self,
+        change: &CacheExchange<'_>,
+        png: Option<NamedTempFile>,
+        before_restore: &mut impl FnMut(),
+    ) -> Result<()> {
         if let Some(file) = png {
             file.persist_noclobber(&change.pin)?;
             if let Err(e) = fs::hard_link(&change.pin, &change.saved) {
@@ -208,7 +242,7 @@ impl Preview {
             if let Err(e) =
                 renameat_with(CWD, &change.saved, CWD, &self.link, RenameFlags::EXCHANGE)
             {
-                change.recover(false)?;
+                change.recover()?;
                 return Err(io::Error::from(e).into());
             }
         } else {
@@ -223,7 +257,7 @@ impl Preview {
             return Ok(());
         }
         before_restore();
-        change.recover(false)?;
+        change.recover()?;
         bail!("Thumbnail link changed")
     }
 

@@ -87,6 +87,41 @@ fn desktop_uri_and_bounded_decode() -> Result<()> {
 }
 
 #[test]
+fn thumbnail_recovery_respects_other_symlinks_and_active_mounts() -> Result<()> {
+    for publish in [false, true] {
+        for foreign in [false, true] {
+            let tmp = tempfile::tempdir()?;
+            let dir = File::open(tmp.path())?;
+            let link = tmp.path().join("0123456789abcdef0123456789abcdef.png");
+            let tx = CacheExchange::new(&link);
+            symlink("provider", &tx.expected)?;
+            symlink(if foreign { "desktop" } else { "provider" }, &tx.saved)?;
+            if publish {
+                fs::write(&tx.pin, b"preview")?;
+                fs::hard_link(&tx.pin, &link)?;
+            }
+            dir.try_lock_shared()?;
+            CacheExchange::recover_directory(&dir)?;
+            assert!(tx.saved.is_symlink());
+            dir.unlock()?;
+            CacheExchange::recover_directory(&dir)?;
+            if foreign {
+                assert_eq!(fs::read_link(&link)?, Path::new("desktop"));
+            } else if publish {
+                assert_eq!(fs::read(&link)?, b"preview");
+            } else {
+                assert!(link.symlink_metadata().is_err());
+            }
+            assert_eq!(
+                fs::read_dir(tmp.path())?.count(),
+                usize::from(publish || foreign)
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn thumbnail_recovery_after_interrupted_desktop_replacement() -> Result<()> {
     for stage in [
         "cleanup",
@@ -155,6 +190,14 @@ fn preserve_entries_replaced_by_the_desktop() -> Result<()> {
         },
         data: OnceLock::new(),
     };
+    let lock = File::open(tmp.path())?;
+    lock.try_lock()?;
+    symlink(&p.target, &p.link)?;
+    assert!(!p.unlink());
+    assert!(p.publish(b"data").is_err());
+    assert!(p.owns_link()?);
+    lock.unlock()?;
+    assert!(p.unlink());
     symlink("other", &p.link)?;
     assert!(p.publish(b"data").is_err());
     p.unlink();
