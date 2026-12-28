@@ -128,9 +128,12 @@ fn thumbnail_links_respect_large_listings_and_version_changes() {
 impl Graph {
     pub(super) fn thumbnail_row(&self, address: &str) -> Result<Value> {
         let request = self.request(Method::GET, address)?.timeout(TIMEOUT);
-        Ok(serde_json::from_reader(
-            self.send("thumbnail", request)?.take(LIMIT),
-        )?)
+        let row = serde_json::from_reader(self.send("thumbnail", request)?.take(LIMIT));
+        // Blocking response timeouts during body reads surface as I/O errors.
+        if row.as_ref().is_err_and(serde_json::Error::is_io) {
+            return row.context(crate::drive::RetryAfter(TIMEOUT));
+        }
+        Ok(row?)
     }
 
     pub(super) fn fetch_shared_thumbnail(
@@ -171,7 +174,7 @@ impl Graph {
         let mut data = Vec::new();
         let result = response.take(LIMIT + 1).read_to_end(&mut data);
         activity::THUMBNAIL_BYTES.fetch_add(data.len() as u64, Relaxed);
-        result?;
+        result.context(crate::drive::RetryAfter(TIMEOUT))?;
         ensure!(data.len() as u64 <= LIMIT, "Oversized preview");
         Ok(data)
     }

@@ -349,6 +349,14 @@ impl Provider {
                 "Expected an owned thumbnail directory outside the mount"
             );
         }
+        let sizes = desktop.canonicalize()?;
+        let sizes = sizes.parent().context("Missing thumbnail cache parent")?;
+        for size in ["x-large", "xx-large"] {
+            ensure!(
+                !sizes.join(size).starts_with(mount),
+                "Overlapping thumbnail directories"
+            );
+        }
         let directory = File::open(desktop)?;
         let runtime = tempfile::Builder::new()
             .permissions(fs::Permissions::from_mode(0o700))

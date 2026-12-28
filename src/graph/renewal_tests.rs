@@ -310,6 +310,31 @@ fn listed_thumbnail_is_reused_but_never_serialized() -> Result<()> {
 }
 
 #[test]
+fn thumbnail_body_stall_requests_cooldown() -> Result<()> {
+    let (server, graph, row) = upload_fixture()?;
+    let addr = server.local_addr()?;
+    let version = item(&row)?.version.unwrap();
+    std::thread::scope(|s| -> Result<()> {
+        let worker = s.spawn(move || {
+            LOOPBACK.set(Some(addr));
+            graph.thumbnail("/sample.jpg", &version)
+        });
+        let mut stream = receive(
+            &server,
+            "GET /v1.0/drives/test/root:/sample.jpg",
+            Some("old"),
+        )?;
+        write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: 200\r\n\r\n{{")?;
+        let err = worker.join().unwrap().unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<crate::drive::RetryAfter>().unwrap().0,
+            Duration::from_secs(5)
+        );
+        Ok(())
+    })
+}
+
+#[test]
 fn thumbnail_returns_server_backoff_without_retrying() -> Result<()> {
     for shortcut in [true, false] {
         let (server, graph, row) = upload_fixture()?;
