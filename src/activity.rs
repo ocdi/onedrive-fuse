@@ -34,6 +34,7 @@ pub(crate) static HITS: AtomicU64 = AtomicU64::new(0);
 pub(crate) static MISSES: AtomicU64 = AtomicU64::new(0);
 pub(crate) static UPLOAD: Transfers = Transfers::new();
 pub(crate) static DOWNLOAD: Transfers = Transfers::new();
+pub(crate) static THUMBNAIL_BYTES: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn network(online: bool) {
     NETWORK.store(if online { 1 } else { 2 }, Relaxed);
@@ -98,6 +99,10 @@ fn snapshot(delta: Option<&crate::delta::Wake>) -> String {
         DOWNLOAD.summary(),
         100.0 * hits as f64 / total.max(1) as f64
     );
+    let previews = THUMBNAIL_BYTES.load(Relaxed);
+    if previews != 0 {
+        report.push_str(&format!("Thumbnail bytes: {previews}\n"));
+    }
     if let Some(line) = delta.and_then(crate::delta::Wake::report) {
         report.push_str(&line);
     }

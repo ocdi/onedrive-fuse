@@ -110,6 +110,12 @@ enum Command {
         /// Enable shared shortcuts. Writable mounts request Files.ReadWrite.All and save shared edits synchronously.
         #[arg(long, conflicts_with_all = ["offline", "local"])]
         shared_folders: bool,
+        /// Experimental: use OneDrive previews for supported files in the desktop thumbnail cache.
+        #[arg(long, conflicts_with_all = ["offline", "local"])]
+        cloud_thumbnails: bool,
+        /// Maximum pending thumbnail links per mount when enabled (default 10000).
+        #[arg(long, conflicts_with_all = ["offline", "local"])]
+        thumbnail_limit: Option<std::num::NonZeroU16>,
         /// Use only this profile's cached data. Offline edits require --write --write-back.
         #[arg(long,conflicts_with_all=["local","folder","remember","drive_id"])]
         offline: bool,
@@ -694,6 +700,8 @@ fn main() -> Result<()> {
             no_trash,
             trash,
             shared_folders,
+            cloud_thumbnails,
+            thumbnail_limit,
             offline,
         } => {
             ensure!(
@@ -704,6 +712,10 @@ fn main() -> Result<()> {
                 || (!offline && !write && !read_only && settings.mode == Mode::WriteBack);
             let write = write || (!offline && !read_only && settings.mode != Mode::ReadOnly);
             settings.shared_folders = (shared_folders || settings.shared_folders) && !offline;
+            let thumbnails = (cloud_thumbnails || settings.cloud_thumbnails)
+                && !offline
+                && source.local.is_none()
+                && settings.local.is_none();
             ensure!(
                 !settings.shared_folders || settings.local.is_none(),
                 "Shared folders require an online Microsoft mount"
@@ -746,7 +758,12 @@ fn main() -> Result<()> {
             let fs = fs
                 .with_rules(rules)
                 .with_no_trash(no_trash || (settings.no_trash && !trash))
-                .with_shared_folders(settings.shared_folders)?;
+                .with_shared_folders(settings.shared_folders)?
+                .with_cloud_thumbnails(
+                    &mount,
+                    thumbnails,
+                    thumbnail_limit.unwrap_or(settings.thumbnail_limit),
+                )?;
             let fs = if offline {
                 eprintln!(
                     "Offline: using cached data only. Edits stay queued until an online sync."

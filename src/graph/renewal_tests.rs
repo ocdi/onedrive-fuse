@@ -172,12 +172,200 @@ fn upload_fixture() -> Result<(TcpListener, Graph, Value)> {
         base,
         sessions: None,
         memory_sessions: Default::default(),
+        thumbnail_links: Default::default(),
         move_parents: Default::default(),
         quota: Mutex::new((Instant::now(), None)),
     };
     let row = json!({"id":"abc","eTag":"original","size":3,"file":{},
             "lastModifiedDateTime":"2026-01-01T00:00:00Z"});
     Ok((server, graph, row))
+}
+
+#[test]
+fn shared_thumbnail_checks_owner_path_before_and_after_download() -> Result<()> {
+    for changed in [0, 1, 2] {
+        let (server, graph, mut row) = upload_fixture()?;
+        let addr = server.local_addr()?;
+        row["name"] = json!("clip.mp4");
+        row["parentReference"] = json!({"driveId":"other"});
+        row["thumbnails"] = json!([{"medium":{"url":"https://cdn.example.org/preview"}}]);
+        std::thread::scope(|s| -> Result<()> {
+            let worker = s.spawn(move || -> Result<()> {
+                LOOPBACK.set(Some(addr));
+                graph.enable_thumbnail_listings(256);
+                let link = crate::drive::Shortcut {
+                    id: "alias".into(),
+                    drive: "other".into(),
+                    folder: "rootid".into(),
+                    destination: String::new(),
+                    owner: None,
+                };
+                let listing = graph.shared_children(&link, "/", "rootid")?;
+                let item = &listing["clip.mp4"];
+                assert_eq!(item.has_thumbnail, Some(true));
+                assert!(!serde_json::to_string(&listing)?.contains("cdn.example"));
+                let result = graph.shared_thumbnail(&link, "/clip.mp4", item);
+                if changed == 0 {
+                    assert_eq!(result?, b"preview");
+                } else {
+                    assert!(result.is_err());
+                }
+                Ok(())
+            });
+            let path = "GET /v1.0/drives/other/items/rootid:/clip.mp4";
+            reply(
+                receive(
+                    &server,
+                    "GET /v1.0/drives/other/items/rootid/children",
+                    Some("old"),
+                )?,
+                200,
+                &json!({"value":[row]}).to_string(),
+            )?;
+            if changed == 1 {
+                row["parentReference"]["driveId"] = json!("wrong");
+            }
+            reply(receive(&server, path, Some("old"))?, 200, &row.to_string())?;
+            if changed != 1 {
+                reply(receive(&server, "GET /preview", None)?, 200, "preview")?;
+                if changed == 2 {
+                    row["eTag"] = json!("replaced");
+                }
+                reply(receive(&server, path, Some("old"))?, 200, &row.to_string())?;
+            }
+            worker.join().unwrap()
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn listed_thumbnail_is_reused_but_never_serialized() -> Result<()> {
+    for (by_id, expired) in [(false, false), (false, true), (true, false)] {
+        let (server, graph, mut row) = upload_fixture()?;
+        let addr = server.local_addr()?;
+        row["name"] = json!("report.pdf");
+        row["parentReference"] = json!({"driveId":"test"});
+        row["thumbnails"] = json!([
+            {"small":{"url":"https://cdn.example.org/small"}},
+            {"medium":{"url":"https://cdn.example.org/listed?sig=private"}}
+        ]);
+        let mut unsupported = row.clone();
+        unsupported["id"] = json!("other");
+        unsupported["name"] = json!("unsupported.jpg");
+        unsupported["thumbnails"] = json!([{"source":{"url":"https://cdn.example.org/source"}}]);
+        std::thread::scope(|s| -> Result<()> {
+            let worker = s.spawn(move || -> Result<()> {
+                LOOPBACK.set(Some(addr));
+                graph.enable_thumbnail_listings(256);
+                let listing = if by_id {
+                    graph.list_folder_id("/tree", "selected")?.0
+                } else {
+                    graph.list("/")?
+                };
+                assert_eq!(listing["report.pdf"].has_thumbnail, Some(true));
+                assert_eq!(listing["unsupported.jpg"].has_thumbnail, Some(false));
+                let snapshot = serde_json::to_string(&listing)?;
+                assert!(!snapshot.contains("cdn.example"));
+                assert_eq!(listing, serde_json::from_str::<Listing>(&snapshot)?);
+                let version = listing["report.pdf"].version.as_ref().unwrap();
+                let file = if by_id {
+                    "/tree/report.pdf"
+                } else {
+                    "/report.pdf"
+                };
+                assert_eq!(graph.thumbnail(file, version)?, b"preview");
+                Ok(())
+            });
+            let (children, path) = if by_id {
+                (
+                    "GET /v1.0/drives/test/items/selected/children",
+                    "GET /v1.0/drives/test/root:/tree/report.pdf",
+                )
+            } else {
+                (
+                    "GET /v1.0/drives/test/root/children",
+                    "GET /v1.0/drives/test/root:/report.pdf",
+                )
+            };
+            reply(
+                receive(&server, children, Some("old"))?,
+                200,
+                &json!({"value":[row, unsupported]}).to_string(),
+            )?;
+            let listed = receive(&server, "GET /listed", None)?;
+            if expired {
+                reply(listed, 403, "")?;
+                row["thumbnails"] = json!([{"small":{"url":"https://cdn.example.org/new"}}]);
+                reply(receive(&server, path, Some("old"))?, 200, &row.to_string())?;
+                reply(receive(&server, "GET /new", None)?, 200, "preview")?;
+            } else {
+                reply(listed, 200, "preview")?;
+            }
+            reply(receive(&server, path, Some("old"))?, 200, &row.to_string())?;
+            worker.join().unwrap()
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn thumbnail_returns_server_backoff_without_retrying() -> Result<()> {
+    let (server, graph, row) = upload_fixture()?;
+    let addr = server.local_addr()?;
+    let version = item(&row)?.version.unwrap();
+    std::thread::scope(|s| -> Result<()> {
+        let worker = s.spawn(move || {
+            LOOPBACK.set(Some(addr));
+            graph.thumbnail("/sample.jpg", &version)
+        });
+        let mut stream = receive(
+            &server,
+            "GET /v1.0/drives/test/root:/sample.jpg",
+            Some("old"),
+        )?;
+        write!(
+            stream,
+            "HTTP/1.1 429 Slow down\r\nRetry-After: 45\r\nContent-Length: 0\r\n\r\n"
+        )?;
+        let err = worker.join().unwrap().unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<crate::drive::RetryAfter>().unwrap().0,
+            Duration::from_secs(45)
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn thumbnail_checks_versions_and_does_not_send_bearer_to_cdn() -> Result<()> {
+    for changed in [false, true] {
+        let (server, graph, mut row) = upload_fixture()?;
+        let addr = server.local_addr()?;
+        let version = item(&row)?.version.unwrap();
+        row["thumbnails"] = json!([{"medium":{"url":"https://cdn.example.org/medium"}}]);
+        std::thread::scope(|s| -> Result<()> {
+            let worker = s.spawn(move || {
+                LOOPBACK.set(Some(addr));
+                graph.thumbnail("/sample.jpg", &version)
+            });
+            let path = "GET /v1.0/drives/test/root:/sample.jpg";
+            reply(receive(&server, path, Some("old"))?, 200, &row.to_string())?;
+            reply(receive(&server, "GET /medium", None)?, 200, "preview")?;
+            if changed {
+                row["eTag"] = json!("edited");
+            }
+            reply(receive(&server, path, Some("old"))?, 200, &row.to_string())?;
+            let result = worker.join().unwrap();
+            if changed {
+                assert!(result.is_err());
+            } else {
+                assert_eq!(result?, b"preview");
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
 }
 
 #[test]

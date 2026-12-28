@@ -62,6 +62,12 @@ again; it rewrites the file after confirmation.
   on online mounts. OneDrive requests delegated `Files.Read.All` for reading
   or `Files.ReadWrite.All` for editing. Shared saves always wait for Microsoft.
   The default is `false`.
+- `cloud_thumbnails = true` enables experimental [OneDrive thumbnails](nautilus.md#experimental-onedrive-thumbnails)
+  for online mounts. The default is `false`. Upgrade the service before
+  adding this key, or try `mount --cloud-thumbnails` for one session.
+- `thumbnail_limit = 10000` sets the maximum pending links per mount
+  (1–65,535). `--thumbnail-limit` overrides this
+  for one mount. Neither setting enables cloud thumbnails on its own.
 - `cache_free_percent` sets the local free-space target (1–99). Remove it
   to use `cache_mib` as a fixed limit instead. Existing fixed limits are
   preserved. Upgrade the client and service before adding the new key.

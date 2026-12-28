@@ -60,6 +60,10 @@ pub struct Version {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Item {
     pub version: Option<Version>,
+    /// None means the snapshot has no preview information. A checked file
+    /// without a usable preview must remain distinct from a legacy entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_thumbnail: Option<bool>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub shared: bool,
     pub folder: bool,
@@ -89,6 +93,7 @@ impl Item {
         let m = file.metadata()?;
         Ok(Self {
             version: None,
+            has_thumbnail: None,
             shared: false,
             folder: false,
             size: m.len(),
@@ -303,6 +308,9 @@ pub trait Drive: Send + Sync {
     fn shared_children(&self, _link: &Shortcut, _path: &str, _folder_id: &str) -> Result<Listing> {
         bail!(error(libc::EOPNOTSUPP))
     }
+    fn shared_thumbnail(&self, _link: &Shortcut, _path: &str, _item: &Item) -> Result<Vec<u8>> {
+        bail!(error(libc::EOPNOTSUPP))
+    }
     /// Verify the owner folder at this path and return a short-lived drive
     /// rooted at that exact folder ID. Never rebind the main drive cache.
     fn shared_parent(
@@ -328,6 +336,13 @@ pub trait Drive: Send + Sync {
         bail!(error(libc::EOPNOTSUPP))
     }
     fn download(&self, path: &str, version: &Version, dest: &mut File) -> Result<()>;
+
+    fn enable_thumbnail_listings(&self, _limit: usize) {}
+
+    /// Return a service-provided preview. Never fall back to reading the original.
+    fn thumbnail(&self, _path: &str, _version: &Version) -> Result<Vec<u8>> {
+        Err(error(libc::ENOTSUP))
+    }
     /// Fill exactly `dest.len()` bytes from the specified version, or fail.
     fn read_range(&self, path: &str, item: &Item, offset: u64, dest: &mut [u8]) -> Result<()>;
     /// A remote implementation can stop between metadata, transfer and verification.
@@ -461,6 +476,7 @@ impl Local {
         ensure!(m.is_file() || m.is_dir(), "Unsupported file type");
         Ok(Item {
             shared: false,
+            has_thumbnail: None,
             version: Some(Version {
                 id: format!("{}:{}", m.dev(), m.ino()),
                 etag: format!("{}:{}:{}", m.ctime(), m.ctime_nsec(), m.len()),

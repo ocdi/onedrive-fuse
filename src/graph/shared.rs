@@ -225,14 +225,15 @@ pub(super) fn listing_preference(root: &str, path: &str, drive: &str) -> Option<
     .then_some("Include-Feature=AddToOneDrive")
 }
 
-pub(super) fn children(
+#[cfg(test)]
+fn children(
     root: &str,
     path: &str,
     drive: &str,
     aliases: bool,
     get: impl FnMut(&str) -> Result<Value>,
 ) -> Result<(Listing, Shortcuts)> {
-    inspect_children(root, path, drive, aliases, get, |_, _| {})
+    inspect_children(root, path, drive, aliases, false, get, |_, _| {})
 }
 
 pub(super) fn inspect_children(
@@ -240,6 +241,7 @@ pub(super) fn inspect_children(
     path: &str,
     drive: &str,
     aliases: bool,
+    thumbnails: bool,
     mut get: impl FnMut(&str) -> Result<Value>,
     mut observe: impl FnMut(&str, &Value),
 ) -> Result<(Listing, Shortcuts)> {
@@ -250,14 +252,20 @@ pub(super) fn inspect_children(
     );
     // Graph normally returns 200 children. Ask for more on the first
     // request only; subsequent pages must use the exact continuation URL.
-    let mut url = format!("{default_page}&$top=999");
+    let mut url = if thumbnails {
+        // Keep the default page size when including potentially large signed URLs.
+        format!("{default_page},thumbnails&$expand=thumbnails")
+    } else {
+        format!("{default_page}&$top=999")
+    };
     let mut seen = HashSet::new();
     let mut entries = Listing::new();
     let mut links = Shortcuts::new();
     loop {
         ensure!(seen.insert(url.clone()), "Repeated folder listing page");
         let page = match get(&url) {
-            // Some backends reject large page sizes with HTTP 400.
+            // Some backends reject expansion or large page sizes with HTTP
+            // 400. Retry only the initial query, never a continuation.
             Err(e)
                 if seen.len() == 1
                     && e.downcast_ref::<std::io::Error>()
@@ -287,7 +295,13 @@ pub(super) fn inspect_children(
                 if !in_drive(row, drive) {
                     bail!(error(libc::ESTALE));
                 }
-                entries.insert(name.into(), item(row)?);
+                let mut entry = item(row)?;
+                if thumbnails && !entry.folder {
+                    // Some drives omit the relationship for files without
+                    // previews, or reject expansion for the entire listing.
+                    entry.has_thumbnail.get_or_insert(false);
+                }
+                entries.insert(name.into(), entry);
             }
         }
         match &page["@odata.nextLink"] {
@@ -501,6 +515,41 @@ mod tests {
     }
 
     #[test]
+    fn thumbnail_expansion_preserves_continuations_and_can_fall_back() -> Result<()> {
+        let next = format!("{GRAPH}/drives/mine/items/p/children?token=next");
+        for rejected in [false, true] {
+            let mut requests = Vec::new();
+            inspect_children(
+                "root",
+                "/media",
+                "mine",
+                true,
+                true,
+                |url| {
+                    requests.push(url.to_owned());
+                    if rejected && requests.len() == 1 {
+                        bail!(error(libc::EINVAL));
+                    }
+                    Ok(if url == next {
+                        json!({"value":[]})
+                    } else {
+                        json!({"value":[], "@odata.nextLink": next})
+                    })
+                },
+                |_, _| {},
+            )?;
+            assert!(requests[0].contains("/children?"));
+            assert!(requests[0].ends_with("&$expand=thumbnails"));
+            if rejected {
+                assert!(!requests[1].contains("thumbnails"));
+            }
+            assert_eq!(requests.len(), 2 + usize::from(rejected));
+            assert_eq!(requests.last(), Some(&next));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn large_page_falls_back_only_on_an_invalid_initial_query() -> Result<()> {
         let mut requests = Vec::new();
         children("root", "/", "mine", true, |url| {
@@ -511,6 +560,7 @@ mod tests {
             Ok(json!({"value":[]}))
         })?;
         assert_eq!(requests.len(), 2);
+        assert!(!requests[0].contains("thumbnails"));
         assert_eq!(requests[0], format!("{}&$top=999", requests[1]));
         let mut calls = 0;
         assert!(

@@ -28,6 +28,7 @@ mod renewal_tests;
 mod shared;
 mod sharing;
 mod target;
+mod thumbnails;
 mod transfer;
 pub use target::{Library, Target};
 
@@ -547,6 +548,7 @@ pub struct Graph {
     sessions: Option<Sessions>,
     // Signed capabilities for mounts without credential persistence.
     memory_sessions: Mutex<std::collections::HashMap<String, (String, Instant)>>,
+    thumbnail_links: std::sync::OnceLock<thumbnails::Links>,
     move_parents: move_parents::MoveParents,
     quota: Mutex<(Instant, Option<(u64, u64)>)>,
 }
@@ -593,6 +595,9 @@ fn item(row: &Value) -> Result<Item> {
         .as_str()
         .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok());
     Ok(Item {
+        has_thumbnail: row
+            .get("thumbnails")
+            .map(|_| thumbnails::url(row).is_some()),
         shared: row["shared"].is_object(),
         version: Some(Version {
             id: text(row, "id")?.into(),
@@ -855,7 +860,7 @@ fn send_checked(
             .and_then(|r| r.headers().get("retry-after")?.to_str().ok());
         // Discovery and reconnect already have interruptible backoff.
         if retry
-            && !matches!(operation, "socket_io" | "reconnect")
+            && !matches!(operation, "socket_io" | "reconnect" | "thumbnail")
             && !(crate::writeback::queue_retry()
                 && matches!(
                     operation,
@@ -939,6 +944,7 @@ fn send_checked(
                 | "delta_root"
                 | "socket_io"
                 | "list_children"
+                | "thumbnail"
                 | "download_metadata"
                 | "download"
                 | "verify_download"
@@ -1097,6 +1103,7 @@ impl Graph {
             root: String::new(),
             sessions,
             memory_sessions: Default::default(),
+            thumbnail_links: Default::default(),
             move_parents: move_parents::MoveParents::default(),
             quota: Mutex::new((Instant::now(), None)),
         };
@@ -1444,15 +1451,18 @@ impl Graph {
         &self,
         path: &str,
         folder_id: Option<&str>,
-        observe: impl FnMut(&str, &Value),
+        mut observe: impl FnMut(&str, &Value),
     ) -> Result<(Listing, crate::drive::Shortcuts)> {
         let preference = shared::listing_preference(&self.root, path, &self.drive_id);
         let root = folder_id.map(|id| self.by_id(id));
+        let links = self.thumbnail_links.get();
+        let mut previews = thumbnails::Batch::default();
         let entries = shared::inspect_children(
             root.as_deref().unwrap_or(&self.root),
             if folder_id.is_some() { "/" } else { path },
             &self.drive_id,
             true,
+            links.is_some(),
             |url| {
                 let mut request = self.request(Method::GET, url)?;
                 if let Some(value) = preference {
@@ -1463,8 +1473,16 @@ impl Graph {
                     .json()
                     .map_err(reqwest::Error::without_url)?)
             },
-            observe,
+            |name, row| {
+                if let Some(links) = links {
+                    previews.observe(name, row, links.limit);
+                }
+                observe(name, row);
+            },
         )?;
+        if let Some(links) = links {
+            links.remember(previews, &entries.0);
+        }
         // A listing by ID can reveal the same descendant moves as a path
         // listing. Invalidate even if subsequent path verification fails.
         self.move_parents.listed(path);
@@ -1754,6 +1772,15 @@ impl Drive for Graph {
         Ok(item)
     }
 
+    fn enable_thumbnail_listings(&self, limit: usize) {
+        self.thumbnail_links
+            .get_or_init(|| thumbnails::Links::new(limit));
+    }
+
+    fn thumbnail(&self, path: &str, version: &Version) -> Result<Vec<u8>> {
+        self.fetch_thumbnail(path, version)
+    }
+
     fn list_with_shortcuts(&self, path: &str) -> Result<(Listing, crate::drive::Shortcuts)> {
         self.list_observed(path, None, |_, _| {})
     }
@@ -1813,9 +1840,15 @@ impl Drive for Graph {
     ) -> Result<Listing> {
         let root = shared::address(&link.drive, &link.folder)?;
         let folder = shared::address(&link.drive, folder_id)?;
-        let listing = shared::children(&folder, "/", &link.drive, false, |url| {
-            self.get("shared_children", url)
-        })?
+        let listing = shared::inspect_children(
+            &folder,
+            "/",
+            &link.drive,
+            false,
+            self.thumbnail_links.get().is_some(),
+            |url| self.get("shared_children", url),
+            |_, _| {},
+        )?
         .0;
         // A stale open directory must never follow a replacement at its path
         // or expose children of a folder moved out of the shared subtree.
@@ -1829,6 +1862,15 @@ impl Drive for Graph {
             )?;
         }
         Ok(listing)
+    }
+
+    fn shared_thumbnail(
+        &self,
+        link: &crate::drive::Shortcut,
+        path: &str,
+        item: &Item,
+    ) -> Result<Vec<u8>> {
+        self.fetch_shared_thumbnail(link, path, item)
     }
 
     fn shared_parent(
@@ -1876,6 +1918,7 @@ impl Drive for Graph {
             root,
             sessions: None,
             memory_sessions: Default::default(),
+            thumbnail_links: Default::default(),
             move_parents: Default::default(),
             quota: Mutex::new((Instant::now(), None)),
         }))

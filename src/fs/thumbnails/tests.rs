@@ -1,0 +1,452 @@
+use super::*;
+use crate::drive::{Shortcut, Shortcuts, Version};
+use std::sync::atomic::AtomicUsize;
+
+struct Photos(Local, Arc<AtomicUsize>);
+
+impl Drive for Photos {
+    fn identity(&self) -> String {
+        self.0.identity()
+    }
+    fn list(&self, path: &str) -> Result<Listing> {
+        let mut items = self.0.list(path)?;
+        for (name, item) in &mut items {
+            item.has_thumbnail = Some(name != "skip.jpg");
+        }
+        Ok(items)
+    }
+    fn list_with_shortcuts(&self, path: &str) -> Result<(Listing, Shortcuts)> {
+        assert_eq!(path, "/");
+        let link = Shortcut {
+            id: "alias".into(),
+            drive: "other".into(),
+            folder: "folder".into(),
+            destination: String::new(),
+            owner: None,
+        };
+        Ok((Listing::new(), Shortcuts::from([("Videos".into(), link)])))
+    }
+    fn verify_shortcut(&self, alias: &str, link: &Shortcut) -> Result<()> {
+        assert_eq!(alias, "/Videos");
+        assert_eq!(link.drive, "other");
+        ensure!(!self.0.0.join("revoked").exists(), "Shortcut revoked");
+        Ok(())
+    }
+    fn shared_children(&self, _: &Shortcut, path: &str, _: &str) -> Result<Listing> {
+        self.list(path)
+    }
+    fn shared_thumbnail(&self, link: &Shortcut, path: &str, item: &Item) -> Result<Vec<u8>> {
+        assert_eq!(link.folder, "folder");
+        assert!(path.starts_with("/nested/"));
+        let data = self.thumbnail(path, item.version.as_ref().unwrap())?;
+        if path.ends_with("revoke.mp4") {
+            fs::write(self.0.0.join("revoked"), b"")?;
+        }
+        Ok(data)
+    }
+    fn thumbnail(&self, path: &str, version: &Version) -> Result<Vec<u8>> {
+        self.0.checked_file(path, version)?;
+        self.1.fetch_add(1, Ordering::Relaxed);
+        let mut data = Cursor::new(Vec::new());
+        image::RgbImage::from_pixel(24, 24, image::Rgb([255, 0, 255]))
+            .write_to(&mut data, image::ImageFormat::Jpeg)?;
+        Ok(data.into_inner())
+    }
+    fn download(&self, _: &str, _: &Version, _: &mut File) -> Result<()> {
+        unreachable!()
+    }
+    fn read_range(&self, _: &str, _: &Item, _: u64, _: &mut [u8]) -> Result<()> {
+        unreachable!()
+    }
+    fn upload(&self, _: &str, _: Option<&Version>, _: &Path) -> Result<Item> {
+        unreachable!()
+    }
+    fn mkdir(&self, _: &str) -> Result<()> {
+        unreachable!()
+    }
+    fn rename(&self, _: &str, _: &str, _: &Version, _: Option<Replacement<'_>>) -> Result<Item> {
+        unreachable!()
+    }
+    fn remove_file(&self, _: &str, _: &Version) -> Result<()> {
+        unreachable!()
+    }
+}
+
+#[test]
+fn desktop_uri_and_bounded_decode() -> Result<()> {
+    assert_eq!(
+        file_uri(Path::new("/Drive/é #%;.jpg")),
+        "file:///Drive/%C3%A9%20%23%25%3B.jpg"
+    );
+    let mut data = Cursor::new(Vec::new());
+    image::RgbImage::new(2049, 1).write_to(&mut data, image::ImageFormat::Png)?;
+    for invalid in [&b"bad"[..], data.get_ref()] {
+        assert!(encode(invalid, "file:///test", SystemTime::now(), 4).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn preserve_entries_replaced_by_the_desktop() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let p = Preview {
+        link: tmp.path().join("entry.png"),
+        target: tmp.path().join("private"),
+        path: "/photo.jpg".into(),
+        uri: "file:///photo.jpg".into(),
+        shared: None,
+        item: Item {
+            shared: false,
+            folder: false,
+            has_thumbnail: Some(true),
+            size: 1,
+            version: Some(Version {
+                id: "id".into(),
+                etag: "tag".into(),
+            }),
+            modified: SystemTime::now(),
+        },
+        data: OnceLock::new(),
+    };
+    symlink("other", &p.link)?;
+    assert!(p.publish(b"data").is_err());
+    p.unlink();
+    assert_eq!(fs::read_link(&p.link)?, Path::new("other"));
+    fs::remove_file(&p.link)?;
+    fs::write(&p.link, b"native")?;
+    assert!(p.publish(b"data").is_err());
+    p.unlink();
+    assert_eq!(fs::read(&p.link)?, b"native");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires /dev/fuse and fusermount3"]
+fn shared_thumbnails_verify_shortcuts_before_publication() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    fs::set_permissions(root, fs::Permissions::from_mode(0o700))?;
+    let mount = root.join("Drive");
+    let local = Local(root.join("remote"));
+    fs::create_dir(&mount)?;
+    fs::create_dir_all(local.0.join("nested"))?;
+    fs::create_dir_all(local.0.join("large"))?;
+    for i in 0..295 {
+        fs::write(local.0.join(format!("large/{i:03}.mp4")), b"original")?;
+    }
+    for file in ["clip.mp4", "revoke.mp4", "after.mp4"] {
+        fs::write(local.0.join("nested").join(file), b"original")?;
+    }
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut main = Mount::new(
+        Box::new(Photos(local, calls.clone())),
+        Cache::open(&root.join("state"), 0)?,
+        false,
+        Duration::from_secs(60),
+    )?
+    .with_shared_folders(true)?;
+    let base = root.join("cache");
+    main.thumbnails = Some(Provider::start_in(
+        &mount,
+        main.drive.clone(),
+        main.cache.clone(),
+        root,
+        &base,
+        256,
+    )?);
+    let session = fuser::spawn_mount(main, &mount, &Config::default())?;
+    fs::read_dir(&mount)?.collect::<io::Result<Vec<_>>>()?;
+    let folder = mount.join("Videos/nested");
+    fs::read_dir(&folder)?.collect::<io::Result<Vec<_>>>()?;
+    let cache = |path: &Path| {
+        base.join("thumbnails/large")
+            .join(format!("{:x}.png", Md5::digest(file_uri(path).as_bytes())))
+    };
+    let resolved = cache(&folder.canonicalize()?.join("clip.mp4"));
+    fs::metadata(folder.join("clip.mp4"))?;
+    assert!(resolved.is_symlink());
+    let large = mount.join("Videos/large");
+    fs::read_dir(&large)?.collect::<io::Result<Vec<_>>>()?;
+    assert!(
+        resolved.is_symlink(),
+        "counting another folder evicted a preview"
+    );
+    assert_eq!(fs::read_dir(base.join("thumbnails/large"))?.count(), 2);
+    for i in 0..295 {
+        fs::metadata(large.join(format!("{i:03}.mp4")))?;
+    }
+    for i in 0..295 {
+        assert_eq!(
+            cache(&large.join(format!("{i:03}.mp4"))).is_symlink(),
+            i >= 295 - 256
+        );
+    }
+    assert_eq!(fs::read_dir(base.join("thumbnails/large"))?.count(), 256);
+    // Looking up a file again should reclaim a slot from the large folder.
+    fs::metadata(folder.join("clip.mp4"))?;
+    let clip = cache(&folder.join("clip.mp4"));
+    assert!(clip.is_symlink());
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+    assert_eq!(image::load_from_memory(&fs::read(&clip)?)?.width(), 24);
+    assert!(!clip.is_symlink());
+    for file in ["revoke.mp4", "after.mp4"] {
+        fs::metadata(folder.join(file))?;
+        let path = cache(&folder.join(file));
+        assert!(path.is_symlink());
+        assert!(fs::read(&path).is_err());
+        assert!(!path.is_file());
+    }
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+    session.umount_and_join()?;
+    assert!(!resolved.is_symlink());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a private Xvfb and D-Bus session with Nautilus"]
+fn nautilus_folder_counts_leave_parent_thumbnails_available() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    fs::set_permissions(root, fs::Permissions::from_mode(0o700))?;
+    let mount = root.join("Drive");
+    let local = Local(root.join("remote"));
+    fs::create_dir(&mount)?;
+    fs::create_dir_all(local.0.join("child"))?;
+    for i in 0..900 {
+        fs::write(local.0.join(format!("{i:03}.JPG")), b"original")?;
+    }
+    for i in 0..1800 {
+        fs::write(local.0.join(format!("child/{i:04}.JPG")), b"original")?;
+    }
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut main = Mount::new(
+        Box::new(Photos(local, calls.clone())),
+        Cache::open(&root.join("state"), 0)?,
+        false,
+        Duration::from_secs(60),
+    )?;
+    let base = root.join("cache");
+    main.thumbnails = Some(Provider::start_in(
+        &mount,
+        main.drive.clone(),
+        main.cache.clone(),
+        root,
+        &base,
+        1000,
+    )?);
+    let session = fuser::spawn_mount(main, &mount, &Config::default())?;
+    let config = root.join("bus.conf");
+    fs::write(
+        &config,
+        format!(
+            r#"<busconfig><type>session</type><listen>unix:tmpdir={}</listen><policy context="default"><allow send_destination="*" eavesdrop="true"/><allow receive_sender="*" eavesdrop="true"/><allow own="*"/></policy></busconfig>"#,
+            root.display()
+        ),
+    )?;
+    let status = std::process::Command::new("xvfb-run")
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .env("HOME", root)
+        .env("TMPDIR", root)
+        .env("XDG_CACHE_HOME", &base)
+        .env("XDG_RUNTIME_DIR", root)
+        .env("GIO_USE_VFS", "local")
+        .env("GDK_BACKEND", "x11")
+        .env("GSETTINGS_BACKEND", "keyfile")
+        .env("GSK_RENDERER", "cairo")
+        .env("GTK_A11Y", "none")
+        .args(["-a", "dbus-run-session", "--config-file"])
+        .arg(config)
+        .args(["--", "timeout", "6", "nautilus", "--new-window"])
+        .arg(&mount)
+        .status()?;
+    assert_eq!(status.code(), Some(124));
+    let entries = fs::read_dir(base.join("thumbnails/large"))?.collect::<io::Result<Vec<_>>>()?;
+    let pending = entries.iter().filter(|e| e.path().is_symlink()).count();
+    eprintln!(
+        "preview calls {}, pending {pending}, total {}",
+        calls.load(Ordering::Relaxed),
+        entries.len()
+    );
+    let covered = (0..900)
+        .filter(|i| {
+            let uri = file_uri(&mount.join(format!("{i:03}.JPG")));
+            base.join("thumbnails/large")
+                .join(format!("{:x}.png", Md5::digest(uri.as_bytes())))
+                .symlink_metadata()
+                .is_ok()
+        })
+        .count();
+    assert!(calls.load(Ordering::Relaxed) > 0);
+    assert_eq!(covered, 900);
+    session.umount_and_join()?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires /dev/fuse and fusermount3"]
+fn cached_photos_offer_thumbnails_before_the_listing_refreshes() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    fs::set_permissions(root, fs::Permissions::from_mode(0o700))?;
+    let mount = root.join("Drive");
+    let local = Local(root.join("remote"));
+    fs::create_dir(&mount)?;
+    fs::create_dir(&local.0)?;
+    let photos = ["one.JPG", "two.jpg", "three.JpEg"];
+    for file in photos.into_iter().chain(["skip.jpg", "other.txt"]) {
+        fs::write(local.0.join(file), b"original")?;
+    }
+    let calls = Arc::new(AtomicUsize::new(0));
+    let drive = Photos(local, calls.clone());
+    let mut saved = serde_json::to_value(drive.list("/")?)?;
+    for name in photos.into_iter().chain(["other.txt"]) {
+        saved[name].as_object_mut().unwrap().remove("has_thumbnail");
+    }
+    saved["skip.jpg"]["has_thumbnail"] = serde_json::json!(false);
+    let mut main = Mount::new(
+        Box::new(drive),
+        Cache::open(&root.join("state"), 0)?,
+        false,
+        Duration::from_secs(60),
+    )?;
+    main.cache
+        .store_directory("/", &serde_json::from_value(saved)?)?;
+    let base = root.join("cache");
+    main.thumbnails = Some(Provider::start_in(
+        &mount,
+        main.drive.clone(),
+        main.cache.clone(),
+        root,
+        &base,
+        10_000,
+    )?);
+    let session = fuser::spawn_mount(main, &mount, &Config::default())?;
+    fs::read_dir(&mount)?.collect::<io::Result<Vec<_>>>()?;
+    let cache = |file: &str| {
+        base.join("thumbnails/large").join(format!(
+            "{:x}.png",
+            Md5::digest(file_uri(&mount.join(file)).as_bytes())
+        ))
+    };
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+    fs::metadata(mount.join("skip.jpg"))?;
+    fs::metadata(mount.join("other.txt"))?;
+    assert!(!cache("skip.jpg").is_symlink());
+    assert!(!cache("other.txt").is_symlink());
+    for name in photos {
+        fs::metadata(mount.join(name))?;
+        let link = cache(name);
+        assert!(link.is_symlink(), "missing preview for {name}");
+        assert_eq!(image::load_from_memory(&fs::read(&link)?)?.width(), 24);
+    }
+    assert_eq!(calls.load(Ordering::Relaxed), 3);
+    session.umount_and_join()?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires /dev/fuse, fusermount3 and gio"]
+fn desktop_opens_once_and_unmount_removes_only_pending_links() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    fs::set_permissions(root, fs::Permissions::from_mode(0o700))?;
+    let mount = root.join("Drive");
+    let local = Local(root.join("remote"));
+    fs::create_dir(&mount)?;
+    fs::create_dir(&local.0)?;
+    fs::create_dir(local.0.join("child"))?;
+    for i in 0..20 {
+        fs::write(local.0.join(format!("child/{i}.jpg")), b"original")?;
+    }
+    let name = "a #é;.pdf";
+    for file in [
+        name,
+        "unused",
+        "other.mp4",
+        "kept.docx",
+        "skip.jpg",
+        "bigger.jpg",
+    ] {
+        fs::write(local.0.join(file), b"original")?;
+    }
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut main = Mount::new(
+        Box::new(Photos(local, calls.clone())),
+        Cache::open(&root.join("state"), 0)?,
+        false,
+        Duration::from_secs(60),
+    )?;
+    let base = root.join("cache");
+    let provider = Provider::start_in(
+        &mount,
+        main.drive.clone(),
+        main.cache.clone(),
+        root,
+        &base,
+        4,
+    )?;
+    let runtime = provider.runtime.path().to_owned();
+    main.thumbnails = Some(provider);
+    let cache = |file: &str| {
+        base.join("thumbnails/large").join(format!(
+            "{:x}.png",
+            Md5::digest(file_uri(&mount.join(file)).as_bytes())
+        ))
+    };
+    fs::write(cache("kept.docx"), b"keep")?;
+    let xl = base.join("thumbnails/x-large");
+    fs::create_dir(&xl)?;
+    let existing = xl.join(cache("bigger.jpg").file_name().unwrap());
+    fs::write(&existing, b"existing")?;
+    let session = fuser::spawn_mount(main, &mount, &Config::default())?;
+    fs::read_dir(&mount)?.collect::<io::Result<Vec<_>>>()?;
+    let dest = cache(name);
+    assert!(!dest.is_symlink());
+    for file in [
+        name,
+        "unused",
+        "other.mp4",
+        "kept.docx",
+        "skip.jpg",
+        "bigger.jpg",
+    ] {
+        fs::metadata(mount.join(file))?;
+    }
+    fs::read_dir(mount.join("child"))?.collect::<io::Result<Vec<_>>>()?;
+    assert!(!cache("child/0.jpg").is_symlink());
+    assert!(dest.is_symlink() && cache("unused").is_symlink());
+    assert!(!cache("skip.jpg").exists());
+    assert!(!cache("bigger.jpg").is_symlink());
+    assert_eq!(fs::read(&existing)?, b"existing");
+    fs::metadata(&dest)?;
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+    fs::remove_file(cache("other.mp4"))?;
+    symlink("replacement", cache("other.mp4"))?;
+    let output = std::process::Command::new("gio")
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", root)
+        .env("XDG_CACHE_HOME", &base)
+        .env("GIO_USE_VFS", "local")
+        .args(["info", "-a", "thumbnail::is-valid"])
+        .arg(mount.join(name))
+        .output()?;
+    assert!(output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("thumbnail::is-valid: TRUE"),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    assert!(!dest.is_symlink());
+    let bytes = fs::read(&dest)?;
+    assert_eq!(image::load_from_memory(&bytes)?.width(), 24);
+    session.umount_and_join()?;
+    assert!(!runtime.exists());
+    assert!(!cache("unused").is_symlink());
+    assert_eq!(fs::read_link(cache("other.mp4"))?, Path::new("replacement"));
+    assert_eq!(fs::read(cache("kept.docx"))?, b"keep");
+    assert_eq!(fs::read(dest)?, bytes);
+    Ok(())
+}

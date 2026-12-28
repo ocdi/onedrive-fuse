@@ -26,6 +26,19 @@ Downloads: 0 active, 0 bytes remaining, 2048 bytes transferred
 Cache hits: 3/4 (75.0%)\n";
 
 #[test]
+fn thumbnail_traffic_is_separate_from_original_downloads() {
+    let mut p = Profile {
+        live: Some(Activity::parse(REPORT).unwrap()),
+        ..Default::default()
+    };
+    assert!(!crate::window::transfer_totals(&p).contains("Thumbnails"));
+    p.live = Some(Activity::parse(&format!("{REPORT}Thumbnail bytes: 4096\n")).unwrap());
+    let totals = crate::window::transfer_totals(&p);
+    assert!(totals.contains("↓ 2.0 KiB received"));
+    assert!(totals.contains("Thumbnails: 4.0 KiB received"));
+}
+
+#[test]
 fn starting_survives_scans_until_the_profile_and_mount_are_ready() {
     let now = Instant::now();
     let mount = PathBuf::from("/mnt/work");

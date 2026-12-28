@@ -1,0 +1,519 @@
+//! Experimental freedesktop thumbnail bridge. A separate, private FUSE
+//! namespace keeps cache lookups out of the sync tree and its worker pool.
+use super::*;
+use md5::{Digest, Md5};
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{Cursor, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt, symlink};
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use tempfile::{NamedTempFile, TempDir};
+
+#[cfg(test)]
+mod tests;
+
+// Match g_filename_to_uri(), including its escaping of semicolons.
+fn file_uri(path: &Path) -> String {
+    use std::fmt::Write;
+    let mut uri = String::from("file://");
+    for &b in path.as_os_str().as_bytes() {
+        if b.is_ascii_alphanumeric() || b"/-._~!$&'()*+,=:@".contains(&b) {
+            uri.push(b as char);
+        } else {
+            write!(uri, "%{b:02X}").unwrap();
+        }
+    }
+    uri
+}
+
+fn encode(bytes: &[u8], uri: &str, modified: SystemTime, size: u64) -> Result<Vec<u8>> {
+    let mut reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(2048);
+    limits.max_image_height = Some(2048);
+    limits.max_alloc = Some(16 * 1024 * 1024);
+    reader.limits(limits);
+    let image = reader.decode()?;
+    let image = if image.width().max(image.height()) > 256 {
+        image.thumbnail(256, 256)
+    } else {
+        image
+    }
+    .into_rgba8();
+    let mut out = Vec::new();
+    let mut encoder = png::Encoder::new(&mut out, image.width(), image.height());
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder.add_text_chunk("Thumb::URI".into(), uri.into())?;
+    encoder.add_text_chunk(
+        "Thumb::MTime".into(),
+        modified
+            .duration_since(SystemTime::UNIX_EPOCH)?
+            .as_secs()
+            .to_string(),
+    )?;
+    encoder.add_text_chunk("Thumb::Size".into(), size.to_string())?;
+    let mut writer = encoder.write_header()?;
+    writer.write_image_data(&image)?;
+    writer.finish()?;
+    Ok(out)
+}
+
+struct Preview {
+    path: String,
+    item: Item,
+    shared: Option<Arc<shared::PreviewFolder>>,
+    uri: String,
+    link: PathBuf,
+    target: PathBuf,
+    data: OnceLock<Option<Vec<u8>>>,
+}
+
+impl Preview {
+    fn owns_link(&self) -> bool {
+        fs::read_link(&self.link).is_ok_and(|p| p == self.target)
+    }
+
+    fn unlink(&self) {
+        if self.owns_link() {
+            let _ = fs::remove_file(&self.link);
+        }
+    }
+
+    fn publish(&self, bytes: &[u8]) -> Result<()> {
+        let mut file = NamedTempFile::new_in(self.link.parent().unwrap())?;
+        file.write_all(bytes)?;
+        // The desktop may have evicted the link or supplied its own preview
+        // while the request was running. Never open the destination for write.
+        ensure!(self.owns_link(), "Thumbnail link changed");
+        file.persist(&self.link)?;
+        Ok(())
+    }
+
+    fn fetch(&self, drive: &dyn Drive, cache: &Cache) -> Result<Vec<u8>> {
+        ensure!(self.owns_link(), "Thumbnail link expired");
+        let clean = || {
+            ensure!(!cache.local_only(&self.path)?, "Local-only file");
+            cache.require_clean(&self.path)
+        };
+        let bytes = if let Some(folder) = &self.shared {
+            folder.fetch(drive, &self.path, &self.item)?
+        } else {
+            clean()?;
+            drive.thumbnail(
+                cache.relative(&self.path)?,
+                self.item
+                    .version
+                    .as_ref()
+                    .context("Missing thumbnail version")?,
+            )?
+        };
+        let png = encode(&bytes, &self.uri, self.item.modified, self.item.size)?;
+        if let Some(folder) = &self.shared {
+            folder.check(&self.path)?;
+        } else {
+            clean()?;
+        }
+        self.publish(&png)?;
+        Ok(png)
+    }
+}
+
+struct Slot {
+    preview: Arc<Preview>,
+    opens: usize,
+    created: Instant,
+}
+
+#[derive(Default)]
+struct Registry {
+    next: u64,
+    slots: BTreeMap<u64, Slot>,
+    alternate: std::collections::BTreeSet<u64>,
+    last_open: Option<(String, Instant)>,
+    retry_at: Duration,
+}
+
+impl Registry {
+    // Nautilus stats children while counting subfolders. A scan can be
+    // larger than the entire link budget. Don't let it displace the
+    // parent before the kernel's attribute TTL expires or while its
+    // previews are in use. An actual preview open moves focus immediately.
+    fn victim(&self, uri: &str) -> Option<u64> {
+        if let Some(id) = self.alternate.iter().find(|id| self.slots[id].opens == 0) {
+            return Some(*id);
+        }
+        let (&id, slot) = self.slots.iter().find(|(_, slot)| slot.opens == 0)?;
+        let parent = slot.preview.uri.rsplit_once('/')?.0;
+        let incoming = uri.rsplit_once('/')?.0;
+        if incoming
+            .strip_prefix(parent)
+            .is_some_and(|rest| rest.starts_with('/'))
+            && (slot.created.elapsed() < TTL
+                || self.last_open.as_ref().is_some_and(|(dir, when)| {
+                    dir == parent && when.elapsed() < Duration::from_secs(30)
+                }))
+        {
+            return None;
+        }
+        Some(id)
+    }
+
+    fn throttled(&self) -> bool {
+        self.retry_at > crate::boottime()
+    }
+
+    fn remove(&mut self, id: u64) {
+        self.alternate.remove(&id);
+        if let Some(slot) = self.slots.remove(&id) {
+            slot.preview.unlink();
+        }
+    }
+}
+
+pub(super) fn eligible(path: &str, item: &Item) -> bool {
+    let name = split(path).1;
+    !item.folder
+        && item.version.is_some()
+        && !name.starts_with('.')
+        && valid_name(name)
+        && item.has_thumbnail.unwrap_or_else(|| {
+            // Disk listings from before thumbnail support lack this field.
+            name.rsplit_once('.').is_some_and(|(_, ext)| {
+                matches!(
+                    ext.to_ascii_lowercase().as_str(),
+                    "jpg" | "jpeg" | "png" | "heic" | "heif" | "webp"
+                )
+            })
+        })
+}
+
+pub(super) struct Provider {
+    // Stop the private filesystem before dropping the pinned cache directory.
+    _session: BackgroundSession,
+    runtime: TempDir,
+    directory: File,
+    limit: usize,
+    mount: PathBuf,
+    registry: Arc<Mutex<Registry>>,
+}
+
+impl Provider {
+    pub(super) fn start(
+        mount: &Path,
+        drive: Arc<dyn Drive>,
+        cache: Arc<Cache>,
+        limit: usize,
+    ) -> Result<Self> {
+        let runtime =
+            PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").context("Missing XDG_RUNTIME_DIR")?);
+        let base = std::env::var_os("XDG_CACHE_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .or_else(|| std::env::home_dir().map(|p| p.join(".cache")))
+            .context("Missing desktop cache location")?;
+        Self::start_in(mount, drive, cache, &runtime, &base, limit)
+    }
+
+    fn start_in(
+        mount: &Path,
+        drive: Arc<dyn Drive>,
+        cache: Arc<Cache>,
+        runtime: &Path,
+        base: &Path,
+        limit: usize,
+    ) -> Result<Self> {
+        let desktop = base.join("thumbnails/large");
+        ensure!(
+            runtime.is_absolute() && !desktop.starts_with(mount) && !runtime.starts_with(mount),
+            "Overlapping thumbnail directories"
+        );
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&desktop)?;
+        for dir in [runtime, &desktop] {
+            let meta = dir.metadata()?;
+            ensure!(
+                meta.is_dir()
+                    && meta.uid() == unsafe { libc::getuid() }
+                    && meta.mode() & 0o022 == 0
+                    && !dir.canonicalize()?.starts_with(mount),
+                "Expected an owned thumbnail directory outside the mount"
+            );
+        }
+        let directory = File::open(desktop)?;
+        let runtime = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .prefix(".onedrive-previews-")
+            .tempdir_in(runtime)?;
+        let registry = Arc::new(Mutex::new(Registry::default()));
+        drive.enable_thumbnail_listings(limit);
+        let fs = Targets {
+            drive,
+            cache,
+            registry: registry.clone(),
+        };
+        let mut config = Config::default();
+        config.n_threads = Some(3);
+        config.mount_options = vec![
+            MountOption::RO,
+            MountOption::DefaultPermissions,
+            MountOption::NoDev,
+            MountOption::NoExec,
+            MountOption::NoSuid,
+            MountOption::FSName("onedrive-previews".into()),
+        ];
+        let session = fuser::spawn_mount(fs, runtime.path(), &config)?;
+        Ok(Self {
+            _session: session,
+            runtime,
+            directory,
+            limit,
+            mount: mount.into(),
+            registry,
+        })
+    }
+
+    pub(super) fn offer_at(
+        &self,
+        path: &str,
+        relative: &str,
+        item: &Item,
+        shared: Option<Arc<shared::PreviewFolder>>,
+        primary: bool,
+    ) {
+        let uri = file_uri(&self.mount.join(relative.trim_start_matches('/')));
+        let filename = format!("{:x}.png", Md5::digest(uri.as_bytes()));
+        // Pin the directory even if a cache cleaner moves it during this mount.
+        let dir = PathBuf::from(format!("/proc/self/fd/{}", self.directory.as_raw_fd()));
+        let link = dir.join(&filename);
+        if link.symlink_metadata().is_ok() {
+            return;
+        }
+        // Never follow a size directory symlink back into the mount.
+        use std::os::unix::fs::OpenOptionsExt;
+        if ["x-large", "xx-large"]
+            .into_iter()
+            .filter_map(|size| {
+                File::options()
+                    .read(true)
+                    .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+                    .open(dir.join("..").join(size))
+                    .ok()
+            })
+            .any(|folder| {
+                fs::symlink_metadata(format!("/proc/self/fd/{}/{filename}", folder.as_raw_fd()))
+                    .is_ok()
+            })
+        {
+            return;
+        }
+        let mut registry = self.registry.lock();
+        if registry.throttled() {
+            return;
+        }
+        if registry.slots.len() >= self.limit {
+            // Alternate spellings must never evict the shortcut links
+            // just prepared for this directory.
+            if !primary {
+                return;
+            }
+            let Some(old) = registry.victim(&uri) else {
+                return;
+            };
+            registry.remove(old);
+        }
+        registry.next += 1;
+        let id = registry.next + 1;
+        let target = self.runtime.path().join(id.to_string());
+        if symlink(&target, &link).is_err() {
+            return;
+        }
+        if !primary {
+            registry.alternate.insert(id);
+        }
+        let preview = Preview {
+            path: path.into(),
+            item: item.clone(),
+            shared,
+            uri,
+            link,
+            target,
+            data: OnceLock::new(),
+        };
+        registry.slots.insert(
+            id,
+            Slot {
+                preview: Arc::new(preview),
+                opens: 0,
+                created: Instant::now(),
+            },
+        );
+    }
+}
+
+impl Drop for Provider {
+    fn drop(&mut self) {
+        for slot in self.registry.lock().slots.values() {
+            slot.preview.unlink();
+        }
+    }
+}
+
+struct Targets {
+    drive: Arc<dyn Drive>,
+    cache: Arc<Cache>,
+    registry: Arc<Mutex<Registry>>,
+}
+
+impl Targets {
+    fn fetch(&self, entry: &Preview) -> Option<Vec<u8>> {
+        if self.registry.lock().throttled() {
+            return None;
+        }
+        match entry.fetch(&*self.drive, &self.cache) {
+            Ok(data) => Some(data),
+            Err(err) => {
+                if let Some(after) = err.downcast_ref::<crate::drive::RetryAfter>() {
+                    let mut map = self.registry.lock();
+                    map.retry_at = map.retry_at.max(crate::boottime().saturating_add(after.0));
+                }
+                None
+            }
+        }
+    }
+
+    fn attr(&self, ino: INodeNo) -> Option<FileAttr> {
+        let root = ino.0 == 1;
+        // Housekeeping stats cache entries. Fetch only on open, then report
+        // the exact encoded length to GLib's fstat before its private mmap.
+        let size = if root {
+            0
+        } else {
+            let map = self.registry.lock();
+            let entry = &map.slots.get(&ino.0)?.preview;
+            entry
+                .data
+                .get()
+                .and_then(Option::as_ref)
+                .map_or(0, |data| data.len() as u64)
+        };
+        let now = SystemTime::now();
+        Some(FileAttr {
+            ino,
+            size,
+            blocks: size.div_ceil(512),
+            atime: now,
+            mtime: now,
+            ctime: now,
+            crtime: now,
+            kind: if root {
+                FileType::Directory
+            } else {
+                FileType::RegularFile
+            },
+            perm: if root { 0o500 } else { 0o400 },
+            nlink: 1,
+            uid: unsafe { libc::getuid() },
+            gid: unsafe { libc::getgid() },
+            rdev: 0,
+            blksize: 4096,
+            flags: 0,
+        })
+    }
+
+    fn close(&self, ino: INodeNo) {
+        let mut map = self.registry.lock();
+        if let Some(slot) = map.slots.get_mut(&ino.0) {
+            slot.opens -= 1;
+            if slot.opens == 0 {
+                map.remove(ino.0);
+            }
+        }
+    }
+}
+
+impl Filesystem for Targets {
+    fn lookup(&self, _: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
+        let id = name.to_str().and_then(|s| s.parse::<u64>().ok());
+        if parent.0 == 1
+            && let Some(id) = id
+            && id > 1
+            && let Some(attr) = self.attr(INodeNo(id))
+        {
+            reply.entry(&Duration::ZERO, &attr, Generation(0));
+        } else {
+            reply.error(Errno::ENOENT);
+        }
+    }
+
+    fn getattr(&self, _: &Request, ino: INodeNo, _: Option<FileHandle>, reply: ReplyAttr) {
+        match self.attr(ino) {
+            Some(attr) => reply.attr(&Duration::ZERO, &attr),
+            None => reply.error(Errno::ENOENT),
+        }
+    }
+
+    fn open(&self, _: &Request, ino: INodeNo, _: OpenFlags, _: bool, reply: ReplyOpen) {
+        let entry = {
+            let mut map = self.registry.lock();
+            let Some(slot) = map.slots.get_mut(&ino.0) else {
+                return reply.error(Errno::ENOENT);
+            };
+            slot.opens += 1;
+            let entry = slot.preview.clone();
+            if let Some((dir, _)) = entry.uri.rsplit_once('/') {
+                map.last_open = Some((dir.to_owned(), Instant::now()));
+            }
+            entry
+        };
+        if entry.data.get_or_init(|| self.fetch(&entry)).is_some() {
+            reply.opened(FileHandle(ino.0), FopenFlags::empty());
+        } else {
+            self.close(ino);
+            reply.error(Errno::ENOENT);
+        }
+    }
+
+    fn read(
+        &self,
+        _: &Request,
+        ino: INodeNo,
+        _: FileHandle,
+        offset: u64,
+        size: u32,
+        _: OpenFlags,
+        _: Option<LockOwner>,
+        reply: ReplyData,
+    ) {
+        let map = self.registry.lock();
+        let Some(data) = map
+            .slots
+            .get(&ino.0)
+            .and_then(|s| s.preview.data.get())
+            .and_then(Option::as_ref)
+        else {
+            return reply.error(Errno::EIO);
+        };
+        let start = offset.min(data.len() as u64) as usize;
+        reply.data(&data[start..(start + size as usize).min(data.len())]);
+    }
+
+    fn release(
+        &self,
+        _: &Request,
+        ino: INodeNo,
+        _: FileHandle,
+        _: OpenFlags,
+        _: Option<LockOwner>,
+        _: bool,
+        reply: ReplyEmpty,
+    ) {
+        self.close(ino);
+        reply.ok();
+    }
+}

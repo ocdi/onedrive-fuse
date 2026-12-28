@@ -52,6 +52,11 @@ Work and school accounts may also be subject to your organization's policies.
 - **Other applications** with access to the mount can read files and trigger
   downloads. File managers, editors and search tools may keep their own
   thumbnails, backups or indexes.
+- **Optional [OneDrive thumbnails](docs/nautilus.md#experimental-onedrive-thumbnails)**
+  store previews, local file URIs, sizes and modification times in the
+  desktop thumbnail cache. These can remain after unmounting, signing out
+  or clearing the OneDrive cache. This includes previews from shared
+  folders, even after the owner revokes access.
 - **Diagnostics:** Terminal output and system logs can contain private paths
   or sign-in details. Review the [diagnostics guide](docs/diagnostics.md)
   before sharing any output.

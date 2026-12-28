@@ -76,6 +76,7 @@ GNOME Keyring:
 ```sh
 cargo test --locked --test mount -- --ignored
 cargo test --locked --test scope -- --ignored
+cargo test --locked --lib fs::thumbnails -- --include-ignored  # also needs gio
 cargo test --locked --lib secret_service_profiles -- --ignored
 ```
 

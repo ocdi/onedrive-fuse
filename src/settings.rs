@@ -11,6 +11,10 @@ use tempfile::NamedTempFile;
 
 pub use crate::setup_protocol::Mode;
 
+fn default_thumbnail_limit(limit: &std::num::NonZeroU16) -> bool {
+    *limit == crate::setup_protocol::DEFAULT_THUMBNAIL_LIMIT
+}
+
 #[derive(Clone, PartialEq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
@@ -33,6 +37,10 @@ pub struct Settings {
     pub no_trash: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub shared_folders: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub cloud_thumbnails: bool,
+    #[serde(skip_serializing_if = "default_thumbnail_limit")]
+    pub thumbnail_limit: std::num::NonZeroU16,
     pub local_only: Vec<String>,
     pub ignore_file: Option<PathBuf>,
     pub verbose: bool,
@@ -58,6 +66,8 @@ impl Default for Settings {
             polling_only: false,
             no_trash: false,
             shared_folders: false,
+            cloud_thumbnails: false,
+            thumbnail_limit: crate::setup_protocol::DEFAULT_THUMBNAIL_LIMIT,
             local_only: Vec::new(),
             ignore_file: None,
             verbose: false,

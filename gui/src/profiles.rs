@@ -307,6 +307,7 @@ impl DiskSpace {
 
 #[derive(Clone, Default, PartialEq)]
 pub struct Activity {
+    pub thumbnail_bytes: u64,
     pub space: Option<DiskSpace>,
     auth: Option<Issue>,
     uploads: u64,
@@ -407,6 +408,10 @@ impl Activity {
         let (uploads, sent) = transfers(lines.next(), "Uploads: ")?;
         let (downloads, received) = transfers(lines.next(), "Downloads: ")?;
         Ok(Self {
+            thumbnail_bytes: lines
+                .clone()
+                .find_map(|line| line.strip_prefix("Thumbnail bytes: ")?.parse().ok())
+                .unwrap_or_default(),
             uploads,
             downloads,
             sent,
