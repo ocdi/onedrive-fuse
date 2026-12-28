@@ -559,6 +559,7 @@ class OneDriveStatus(GObject.GObject, Nautilus.InfoProvider, Nautilus.ColumnProv
         mount = None
         selection, pinned, conflicts = [], [], []
         to_pin, to_free = [], []
+        refresh, separate = [], []
         for file in files:
             if file.get_uri_scheme() != "file":
                 return []
@@ -585,9 +586,16 @@ class OneDriveStatus(GObject.GObject, Nautilus.InfoProvider, Nautilus.ColumnProv
             protected = state in ("conflict", "pending", "locked", "editing", "interrupted", "downloading")
             blocked = name in hints.get("blocked_pins", [])
             checked = name in hints.get("retry_pins", [])
-            if not (protected or blocked or checked) and (state != "pinned" or file.is_directory()):
-                to_pin.append(entry)
-            if name in hints.get("pins", []):
+            explicit = name in hints.get("pins", [])
+            if not (protected or blocked or checked):
+                if state != "pinned":
+                    to_pin.append(entry)
+                elif file.is_directory():
+                    if explicit:
+                        refresh.append(entry)
+                    elif hints.get("inherited"):
+                        separate.append(entry)
+            if explicit:
                 pinned.append(entry)
             elif (not hints.get("protected_by_pin", hints.get("inherited"))
                   and (not blocked or name in hints.get("replacements", []))
@@ -598,8 +606,8 @@ class OneDriveStatus(GObject.GObject, Nautilus.InfoProvider, Nautilus.ColumnProv
 
         menu = Nautilus.Menu.new()
 
-        def add(action, label, tip, entries):
-            item = Nautilus.MenuItem.new("OneDriveFuse::" + action, label, tip, None)
+        def add(action, label, tip, entries, item_id=None):
+            item = Nautilus.MenuItem.new("OneDriveFuse::" + (item_id or action), label, tip, None)
             item.connect("activate", activate, action, mount, entries)
             menu.append_item(item)
 
@@ -610,6 +618,12 @@ class OneDriveStatus(GObject.GObject, Nautilus.InfoProvider, Nautilus.ColumnProv
             add("pin", "Always keep on this device", "Download and protect a snapshot", to_pin)
         if pinned:
             add("unpin", "Unpin", "Remove explicit pins from the selection", pinned)
+        if online and refresh:
+            add("pin", "Refresh offline copy", "Check pinned folders for new or changed files",
+                refresh, "refresh")
+        if online and separate:
+            add("pin", "Pin separately", "Keep these folders offline even if you unpin the parent",
+                separate, "separate")
         if online and to_free:
             add("free", "Free up space", "Remove only verified, unpinned local copies", to_free)
         if online and len(selection) == 1:

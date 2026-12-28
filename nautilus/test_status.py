@@ -252,6 +252,34 @@ class StatusTests(unittest.TestCase):
         self.assertEqual(list(menu("pin")), ["Unpin"])
         self.assertFalse(menu("file"))
 
+    def test_pinned_folder_menu_distinguishes_parent_and_direct_pins(self):
+        provider = status.OneDriveStatus()
+        hints = dict(directory="/docs", local=False, offline=False, inherited=True,
+                     pins=["direct", "partial"])
+        badges = {"direct": "pinned", "child": "pinned", "partial": "partial"}
+        provider.cache["/Work/docs"] = (("1", "0:1"), 1, badges, hints)
+
+        def menu(*names):
+            folders = [File("/Work/docs/" + name) for name in names]
+            for folder in folders:
+                folder.is_directory = lambda: True
+            roots = provider.get_file_items(folders)
+            return {i.props.label: i for root in roots for i in root.props.menu.get_items()}
+
+        self.assertNotIn("Always keep on this device", menu("direct"))
+        self.assertIn("Unpin", menu("direct"))
+        self.assertNotIn("Always keep on this device", menu("child"))
+        self.assertNotIn("Unpin", menu("child"))
+        with patch.object(status, "activate") as act:
+            items = menu("direct", "child", "partial")
+            for label, name in [("Refresh offline copy", "direct"), ("Pin separately", "child"),
+                                ("Always keep on this device", "partial")]:
+                items[label].activate()
+                self.assertEqual(act.call_args.args[1:], (
+                    "pin", ("1", "0:1"), [("/Work/docs/" + name, "/docs/" + name)]))
+        hints["offline"] = True
+        self.assertEqual(list(menu("direct", "child")), ["Unpin"])
+
     def test_action_rechecks_mount_and_only_passes_relative_names(self):
         mount = ("1", "0:1")
         table = {"/Work": ("2", "0:1")}

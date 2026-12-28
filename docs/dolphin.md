@@ -91,6 +91,8 @@ when `--ttl 0` disables cached listings.
   Older clients skip these pending requests
   and may display them as complete. Finish or cancel pending downloads
   before downgrading.
+- **Refresh offline copy** checks a directly pinned folder for new or changed files.
+- **Pin separately** keeps a folder offline even if you later unpin its parent.
 - **Unpin** removes explicit pins. A parent pin still applies. This is
   the only management action available on an offline mount.
 - **Free up space** asks the mount to verify saved versions before removing

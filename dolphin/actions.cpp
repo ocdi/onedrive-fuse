@@ -119,7 +119,9 @@ QJsonArray targetsFor(const Selection &selection, const Status &current, const Q
 void activate(const Selection &selection, const QString &action, const QJsonArray &paths,
               const QJsonArray &targets)
 {
-    const QJsonArray request{action, paths, targets};
+    // Revalidate the specific menu choice below, even when it uses the pin command.
+    const QString command = (action == "refresh" || action == "separate") ? QStringLiteral("pin") : action;
+    const QJsonArray request{command, paths, targets};
     if (QJsonDocument(request).toJson(QJsonDocument::Compact).size() > 32768)
         return inform("Select fewer items and try again.");
     // Menus can outlive the original mount, pin, or journal state.
@@ -135,7 +137,7 @@ void activate(const Selection &selection, const QString &action, const QJsonArra
         if (action == "review")
             return review(selection.mount.device, paths);
         exchange(qApp, selection.mount, true, request,
-                 [action](const auto &reply) { report(action, reply); });
+                 [command](const auto &reply) { report(command, reply); });
     }, selection.paths);
 }
 
@@ -169,6 +171,8 @@ void populate(QMenu *menu, const Selection &selection, const Status &current)
     add("review", "Resolve conflicts…");
     add("pin", "Always keep on this device");
     add("unpin", "Unpin");
+    add("refresh", "Refresh offline copy");
+    add("separate", "Pin separately");
     add("free", "Free up space");
     add("view", "View online");
 }
