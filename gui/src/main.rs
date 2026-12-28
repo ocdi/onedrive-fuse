@@ -32,7 +32,8 @@ use std::path::PathBuf;
 enum Action {
     Show,
     Refresh,
-    Conflicts(Option<String>),
+    SyncStatus,
+    ProfileStatus(Option<String>),
     Open(PathBuf),
     OpenAfterSetup {
         path: PathBuf,

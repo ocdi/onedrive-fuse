@@ -61,7 +61,7 @@ leave that private copy behind.
 | Content verified | The cached copy matches the listed ID, version, size and supported checksums. |
 | Metadata only | ID, version and size match. No supported checksum was listed, so same-size corruption could go undetected. This includes the local test backend. |
 | Online only / Ranges only | No full cached copy was checked. Preview ranges are never certified as complete. Pin the file if you need it offline. |
-| Missing pinned copy / Incomplete pin | Check the sync queue and retry **Always keep on this device**. |
+| Missing pinned copy / Incomplete pin | Check **Sync status** and retry **Always keep on this device**. |
 | Pending edits / Conflicts / Journal | Check `status` and the [journal guide](#read-the-journal). Unsynced edits are never treated as clean copies. |
 | Version changed / Not listed online | Check OneDrive for a rename, replacement, deletion or change in access. Absence from a listing does not prove deletion. |
 | Copy unavailable / Size/checksum mismatch | Keep the cache and protect any edits. Check local storage and compare a separate copy from OneDrive before replacing anything. |
@@ -130,9 +130,17 @@ previous notice. Already recycled children must be restored separately.
 ## Review file conflicts
 
 Use an **online write-back mount** with the current client. Close the files
-first. In **OneDrive Activity**, click the notification or choose **Review
-conflicts** on the affected profile. Review compares your incoming copy
+first. Click the notification or open **Sync status** for the affected
+profile in **OneDrive Activity**. Choose **Review conflicts** under the
+list. Review compares your incoming copy
 with the current OneDrive listing.
+
+If a new file's original folder disappeared or was replaced before upload,
+**Needs attention** shows the saved file's path even if the folder is gone
+from the mount. The client keeps the local edit and won't upload it to a
+different folder with the same name. Stop the mount and [rescue the file](#rescue-a-file)
+to a new location outside the mount. Older conflicts may lack the folder
+diagnosis; check `onedrive-fuse status` for the saved path.
 
 In [Nautilus](nautilus.md#right-click-menu), right-click a file or folder
 marked **Conflict** and choose **OneDrive → Resolve conflicts…**. This

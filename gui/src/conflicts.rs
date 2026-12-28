@@ -16,7 +16,7 @@ pub fn register(app: &gtk::Application, events: &Sender) {
     action.connect_activate(move |_, target| {
         if let Some(name) = target.and_then(|t| t.str()) {
             let profile = (!name.is_empty()).then(|| name.to_owned());
-            let _ = events.try_send(Event::Action(Action::Conflicts(profile)));
+            let _ = events.try_send(Event::Action(Action::ProfileStatus(profile)));
         }
     });
     app.add_action(&action);
@@ -518,7 +518,7 @@ mod tests {
         register(&app, &tx);
         app.activate_action("review-conflicts", Some(&"work".to_variant()));
         assert!(
-            matches!(rx.try_recv(), Ok(Event::Action(Action::Conflicts(Some(s)))) if s == "work")
+            matches!(rx.try_recv(), Ok(Event::Action(Action::ProfileStatus(Some(s)))) if s == "work")
         );
 
         let tmp = tempfile::tempdir().unwrap();

@@ -16,14 +16,20 @@ cargo build --locked
 cargo run --locked --manifest-path gui/Cargo.toml
 ```
 
-Click the cloud to open the menu. Choose **View activity** to see the window,
+Click the cloud to open **Sync status**. Right-click for the menu. Some
+panels always show a menu; choose **Sync status…** there. With multiple
+profiles, switch accounts in the window header. If no profile has a local
+sync journal yet, the cloud opens Activity instead.
+
+Choose **View activity** for profile controls,
 or pass `-- --show` to `cargo run`. Running the app again opens the existing
 window. With a tray, closing the window hides it. Without a tray, the window
 opens automatically and closing it quits the app.
 
-Choose **Sync queue…** on a profile in Activity to see uploads, folder
-creations, moves and deletes. The window updates every second and shows
-up to 500 pending operations. Cancelled deletions appear separately with
+Choose **Sync status…** on a profile in Activity to see conflicts, offline
+downloads, uploads, folder creations, moves and deletes. The list updates
+every second and shows up to 500 items, with **Needs attention** first.
+Cancelled deletions appear separately with
 recovery advice for up to a day. File names stay out of tray menus and
 desktop notifications. Use `onedrive-fuse status --watch` for the full queue.
 
@@ -161,8 +167,9 @@ and keeps `common` for the saved sign-in.
   the list.
 - Profiles without a service have **Mount** and **Unmount** controls. Close
   files before unmounting. The tray never stops a mount when it exits.
-- When new conflicts appear, click the desktop notification or choose
-  **Review conflicts** on the profile. On a running online write-back mount,
+- When new conflicts appear, click the desktop notification or open
+  **Sync status** on the profile. Choose **Review conflicts** for edits
+  that can be compared. On a running online write-back mount,
   choose **Keep both**, **Overwrite online** to upload your version, or
   **Overwrite local** to discard your local edit and download the OneDrive
   version. **Apply to all** covers the remaining

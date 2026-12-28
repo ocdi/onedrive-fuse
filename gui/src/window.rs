@@ -51,7 +51,7 @@ pub(crate) fn label(text: &str, class: &str) -> Label {
     label
 }
 
-fn bytes(size: u64) -> String {
+pub(crate) fn bytes(size: u64) -> String {
     let mut value = size as f64;
     for unit in ["B", "KiB", "MiB", "GiB"] {
         if value < 1024. {
@@ -118,7 +118,7 @@ fn profile_row(p: &Profile, state: &Snapshot, events: &Sender, delta: &Label) ->
     if p.incomplete_pins > 0 && p.live.as_ref().is_none_or(|a| a.pin.is_none()) {
         let warning = label(
             &format!(
-                "Incomplete offline downloads: {} · Check the sync queue.",
+                "Incomplete offline downloads: {} · Check Sync status.",
                 p.incomplete_pins
             ),
             "warning",
@@ -128,14 +128,14 @@ fn profile_row(p: &Profile, state: &Snapshot, events: &Sender, delta: &Label) ->
     }
     if p.cancelled > 0 {
         let warning = label(
-            "Recent deletion cancelled. Check the sync queue for details.",
+            "Recent deletion cancelled. Check Sync status for details.",
             "warning",
         );
         warning.set_wrap(true);
         body.append(&warning);
     }
     let actions = tray::profile_actions(p, state);
-    if !actions.is_empty() || p.state.is_some() {
+    if !actions.is_empty() {
         let controls = gtk::FlowBox::builder()
             .selection_mode(gtk::SelectionMode::None)
             .min_children_per_line(1)
@@ -146,16 +146,6 @@ fn profile_row(p: &Profile, state: &Snapshot, events: &Sender, delta: &Label) ->
         for (title, _, action) in actions {
             let button = Button::with_label(title);
             on_click(&button, events, action);
-            controls.insert(&button, -1);
-        }
-        if let Some(dir) = p.state.clone() {
-            let button = Button::with_label("Sync queue…");
-            let profile = p.label().to_owned();
-            button.connect_clicked(move |button| {
-                if let Some(parent) = button.root().and_downcast::<gtk::Window>() {
-                    crate::queue::open(&parent, &profile, &dir);
-                }
-            });
             controls.insert(&button, -1);
         }
         body.append(&controls);
@@ -382,7 +372,7 @@ pub fn run(app: &gtk::Application, show: bool) {
             view.render(state, &events);
         };
         let mut stopping = std::collections::HashMap::<Option<String>, gtk::Dialog>::new();
-        let review = glib::WeakRef::<gtk::Dialog>::new();
+        let mut status = None::<crate::queue::StatusWindow>;
         let mut initialized = false;
         let setup = glib::WeakRef::<gtk::Window>::new();
         loop {
@@ -432,6 +422,9 @@ pub fn run(app: &gtk::Application, show: bool) {
                     crate::auth::notify(&app, &current, &state);
                     crate::queue::notify(&app, &current, &state);
                     current = state;
+                    if let Some(view) = status.as_ref().filter(|s| s.visible()) {
+                        view.update(&current);
+                    }
                     render(&mut view, &current);
                 }
                 Event::WindowShown => {
@@ -552,17 +545,22 @@ pub fn run(app: &gtk::Application, show: bool) {
                         }
                     });
                 }
-                Event::Action(Action::Conflicts(name)) => {
-                    window.present();
-                    if let Some(dialog) = review.upgrade() {
-                        dialog.present();
-                    } else if let Some(profile) = current.profiles.iter().find(|p| p.name == name) {
-                        review.set(Some(&crate::conflicts::open(
-                            &window,
-                            profile,
-                            events.clone(),
-                        )));
+                Event::Action(action @ (Action::SyncStatus | Action::ProfileStatus(_))) => {
+                    let target = match action {
+                        Action::ProfileStatus(name) => Some(name),
+                        _ => None,
+                    };
+                    if !current.profiles.iter().any(|p| {
+                        p.state.is_some() && target.as_ref().is_none_or(|name| name == &p.name)
+                    }) {
+                        window.present();
+                        continue;
                     }
+                    if !status.as_ref().is_some_and(|s| s.visible()) {
+                        status = Some(crate::queue::StatusWindow::new(&app, &events));
+                    }
+                    status.as_ref().unwrap().present(&current, target);
+                    let _ = wake.try_send(());
                 }
                 Event::Action(Action::Service(name, "uninstall")) => {
                     window.present();
@@ -638,7 +636,6 @@ pub fn run(app: &gtk::Application, show: bool) {
                     if current.starting()
                         || !stopping.is_empty()
                         || setup.upgrade().is_some()
-                        || review.upgrade().is_some()
                         || gtk::Window::list_toplevels()
                             .iter()
                             .any(|w| w.is_visible() && w != window.upcast_ref::<gtk::Window>()) =>

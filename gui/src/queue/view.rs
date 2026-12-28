@@ -1,0 +1,423 @@
+use super::*;
+use gtk::{
+    Align,
+    Orientation::{Horizontal, Vertical},
+};
+use std::{cell::RefCell, rc::Rc};
+
+pub struct StatusWindow {
+    window: gtk::ApplicationWindow,
+    selector: gtk::DropDown,
+    profiles: Rc<RefCell<Vec<Profile>>>,
+    heading: gtk::Label,
+    totals: gtk::Label,
+    cloud: gtk::Image,
+}
+
+fn caption(text: &str, class: &str) -> gtk::Label {
+    let widget = label(text, class);
+    widget.set_wrap(true);
+    widget.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+    widget.set_hexpand(true);
+    widget
+}
+
+// Only build widgets for visible operations, even with a full journal.
+fn list(model: &gio::ListStore) -> gtk::ListView {
+    let factory = gtk::SignalListItemFactory::new();
+    factory.connect_bind(|_, object| {
+        let item = object.downcast_ref::<gtk::ListItem>().unwrap();
+        let data = item.item().and_downcast::<glib::BoxedAnyObject>().unwrap();
+        let row = data.borrow::<Row>();
+        let body = padded(Horizontal, 12, 12);
+        if row.icon.is_empty() {
+            body.set_margin_top(18);
+            body.append(&label(&row.title, "heading"));
+            let count = label(&row.detail, "dim-label");
+            count.set_hexpand(true);
+            count.set_xalign(1.);
+            body.append(&count);
+        } else {
+            let icon = gtk::Image::from_icon_name(row.icon);
+            icon.set_pixel_size(20);
+            if row.icon == "dialog-warning-symbolic" {
+                icon.add_css_class("warning");
+            }
+            body.append(&icon);
+            let column = gtk::Box::new(Vertical, 4);
+            let title = caption(&row.title, "body");
+            title.set_selectable(true);
+            column.append(&title);
+            column.append(&caption(&row.detail, "dim-label"));
+            body.append(&column);
+        }
+        item.set_child(Some(&body));
+    });
+    let view = gtk::ListView::new(
+        Some(gtk::NoSelection::new(Some(model.clone()))),
+        Some(factory),
+    );
+    view.set_show_separators(true);
+    view
+}
+
+fn rows(report: Report) -> Vec<Row> {
+    let mut result = Vec::new();
+    for (section, group) in [
+        ("Needs attention", report.attention),
+        ("Sync operations", report.operations),
+        ("Cancelled deletions · Last 24 hours", report.history),
+    ] {
+        if group.is_empty() {
+            continue;
+        }
+        result.push(Row {
+            icon: "",
+            title: section.into(),
+            detail: group.len().to_string(),
+        });
+        for mut row in group {
+            if section == "Needs attention" {
+                row.icon = "dialog-warning-symbolic";
+            }
+            result.push(row);
+        }
+    }
+    if report.more {
+        result.push(Row {
+            icon: "dialog-information-symbolic",
+            title: "Showing 500 items".into(),
+            detail: "Run onedrive-fuse status for the full list.".into(),
+        });
+    }
+    result
+}
+
+fn replace(model: &gio::ListStore, previous: &mut Vec<Row>, next: Vec<Row>) {
+    let same = previous
+        .iter()
+        .zip(&next)
+        .take_while(|(a, b)| a == b)
+        .count();
+    let tail = previous[same..]
+        .iter()
+        .rev()
+        .zip(next[same..].iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    if same + tail == previous.len() && previous.len() == next.len() {
+        return;
+    }
+    let additions: Vec<_> = next[same..next.len() - tail]
+        .iter()
+        .cloned()
+        .map(glib::BoxedAnyObject::new)
+        .collect();
+    model.splice(
+        same as u32,
+        (previous.len() - same - tail) as u32,
+        &additions,
+    );
+    *previous = next;
+}
+
+impl StatusWindow {
+    pub fn new(app: &gtk::Application, events: &Sender) -> Self {
+        let window = gtk::ApplicationWindow::builder()
+            .application(app)
+            .title("OneDrive · Sync status")
+            .default_width(480)
+            .default_height(520)
+            .build();
+        let header = gtk::HeaderBar::new();
+        window.set_titlebar(Some(&header));
+        let selector = gtk::DropDown::from_strings(&[]);
+        selector.set_tooltip_text(Some("Switch profile"));
+        header.set_title_widget(Some(&label("Sync status", "heading")));
+        header.pack_start(&selector);
+        let body = gtk::Box::new(Vertical, 0);
+        window.set_child(Some(&body));
+        let top = padded(Horizontal, 16, 18);
+        let cloud = gtk::Image::new();
+        cloud.set_pixel_size(46);
+        top.append(&cloud);
+        let summary = gtk::Box::new(Vertical, 4);
+        let heading = caption("Checking sync status…", "title-2");
+        let totals = caption("", "dim-label");
+        summary.append(&heading);
+        summary.append(&totals);
+        top.append(&summary);
+        body.append(&top);
+        let model = gio::ListStore::new::<glib::BoxedAnyObject>();
+        let scroll = gtk::ScrolledWindow::builder()
+            .child(&list(&model))
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .build();
+        let empty = label("Reading operations…", "dim-label");
+        empty.set_xalign(0.5);
+        let stack = gtk::Stack::new();
+        stack.set_vexpand(true);
+        stack.add_child(&empty);
+        stack.add_child(&scroll);
+        body.append(&gtk::Separator::new(Horizontal));
+        body.append(&stack);
+        body.append(&gtk::Separator::new(Horizontal));
+        let footer = padded(Horizontal, 8, 14);
+        let activity = gtk::Button::with_label("View activity");
+        let tx = events.clone();
+        activity.connect_clicked(move |_| {
+            let _ = tx.try_send(Event::Action(Action::Show));
+        });
+        footer.append(&activity);
+        let review = gtk::Button::with_label("Review conflicts…");
+        review.set_hexpand(true);
+        review.set_halign(Align::End);
+        review.set_visible(false);
+        review.add_css_class("suggested-action");
+        footer.append(&review);
+        body.append(&footer);
+        let profiles = Rc::new(RefCell::new(Vec::<Profile>::new()));
+        let items = profiles.clone();
+        let choice = selector.downgrade();
+        let tx = events.clone();
+        review.connect_clicked(move |button| {
+            if let Some(choice) = choice.upgrade()
+                && let Some(parent) = button.root().and_downcast::<gtk::ApplicationWindow>()
+                && let Some(profile) = items.borrow().get(choice.selected() as usize)
+            {
+                crate::conflicts::open(&parent, profile, tx.clone());
+            }
+        });
+        let view = Self {
+            window,
+            selector,
+            profiles,
+            heading,
+            totals,
+            cloud,
+        };
+        let items = view.profiles.clone();
+        let choice = view.selector.clone();
+        let window = view.window.clone();
+        let clear = model.clone();
+        let message = empty.clone();
+        let pages = stack.clone();
+        let action = review.clone();
+        let profiles = view.profiles.clone();
+        let summary = (
+            view.cloud.clone(),
+            view.heading.clone(),
+            view.totals.clone(),
+        );
+        let (wake, changes) = async_channel::bounded(1);
+        view.selector.connect_selected_notify(move |choice| {
+            clear.remove_all();
+            message.set_text("Reading operations…");
+            pages.set_visible_child(&message);
+            action.set_visible(false);
+            let _ = wake.try_send(());
+            if let Some(p) = profiles.borrow().get(choice.selected() as usize) {
+                Self::show_profile(p, &summary.0, &summary.1, &summary.2);
+            }
+        });
+        // Keep a single in-flight read. Discard its result if the user
+        // switched accounts or closed the window while SQLite was busy.
+        glib::spawn_future_local(async move {
+            let selected = || {
+                items
+                    .borrow()
+                    .get(choice.selected() as usize)
+                    .and_then(|p| p.state.clone())
+            };
+            let mut previous = Vec::new();
+            while window.is_visible() {
+                let _ = changes.try_recv();
+                let Some(dir) = selected() else { break };
+                let path = dir.clone();
+                let result = gio::spawn_blocking(move || read(&path))
+                    .await
+                    .ok()
+                    .and_then(Result::ok);
+                if !window.is_visible() {
+                    break;
+                }
+                if selected().as_ref() != Some(&dir) {
+                    continue;
+                }
+                if model.n_items() == 0 {
+                    previous.clear();
+                }
+                let report = match result {
+                    Some(report) => {
+                        empty.set_text("No pending operations");
+                        report
+                    }
+                    None => {
+                        empty.set_text("Sync details unavailable. Retrying…");
+                        Report::default()
+                    }
+                };
+                review.set_visible(report.review);
+                replace(&model, &mut previous, rows(report));
+                if model.n_items() == 0 {
+                    stack.set_visible_child(&empty);
+                } else {
+                    stack.set_visible_child(&scroll);
+                }
+                let _ = glib::future_with_timeout(Duration::from_secs(1), changes.recv()).await;
+            }
+            model.remove_all();
+        });
+        view
+    }
+
+    pub fn visible(&self) -> bool {
+        self.window.is_visible()
+    }
+
+    fn show_profile(p: &Profile, cloud: &gtk::Image, heading: &gtk::Label, totals: &gtk::Label) {
+        let image = crate::icon::cloud(p.status(), 92);
+        cloud.set_paintable(Some(&gtk::gdk::MemoryTexture::new(
+            image.width,
+            image.height,
+            gtk::gdk::MemoryFormat::A8r8g8b8,
+            &glib::Bytes::from_owned(image.data),
+            (image.width * 4) as usize,
+        )));
+        heading.set_text(&p.description());
+        totals.set_text(&match &p.live {
+            Some(a) => format!(
+                "↑ {} sent   ↓ {} received   ·   {} unsynced",
+                bytes(a.sent),
+                bytes(a.received),
+                p.unsynced
+            ),
+            None => format!("{} unsynced", p.unsynced),
+        });
+    }
+
+    pub fn update(&self, state: &Snapshot) {
+        let next: Vec<_> = state
+            .profiles
+            .iter()
+            .filter(|p| p.state.is_some())
+            .cloned()
+            .collect();
+        if next.is_empty() {
+            self.window.close();
+            return;
+        }
+        let old = self.profiles.replace(next);
+        let profiles = self.profiles.borrow();
+        if !old
+            .iter()
+            .map(|p| (&p.name, &p.state))
+            .eq(profiles.iter().map(|p| (&p.name, &p.state)))
+        {
+            let selected = old
+                .get(self.selector.selected() as usize)
+                .and_then(|old| profiles.iter().position(|p| p.name == old.name))
+                .or_else(|| {
+                    profiles
+                        .iter()
+                        .enumerate()
+                        .max_by_key(|(_, p)| p.status())
+                        .map(|(i, _)| i)
+                })
+                .unwrap_or(0);
+            let names: Vec<_> = profiles.iter().map(Profile::label).collect();
+            self.selector.set_selected(gtk::INVALID_LIST_POSITION);
+            self.selector.set_model(Some(&gtk::StringList::new(&names)));
+            self.selector.set_selected(selected as u32);
+        }
+        if let Some(p) = profiles.get(self.selector.selected() as usize) {
+            Self::show_profile(p, &self.cloud, &self.heading, &self.totals);
+        }
+    }
+
+    pub fn present(&self, state: &Snapshot, target: Option<Option<String>>) {
+        self.update(state);
+        if let Some(name) = target
+            && let Some(index) = self.profiles.borrow().iter().position(|p| p.name == name)
+        {
+            self.selector.set_selected(index as u32);
+        }
+        self.window.present();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn contains(widget: &gtk::Widget, text: &str) -> bool {
+        if widget
+            .downcast_ref::<gtk::Label>()
+            .is_some_and(|label| label.text().contains(text))
+        {
+            return true;
+        }
+        let mut child = widget.first_child();
+        while let Some(w) = child {
+            if contains(&w, text) {
+                return true;
+            }
+            child = w.next_sibling();
+        }
+        false
+    }
+
+    #[gtk::test]
+    #[ignore = "needs a GTK display"]
+    async fn sync_status_switches_profiles_and_clears_old_names() {
+        let app = gtk::Application::builder()
+            .application_id("io.github.ocdi.SyncStatusTest")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(None::<&gio::Cancellable>).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let mut state = Snapshot::default();
+        for (name, conflicts) in [("home", 0), ("work", 1)] {
+            let dir = tmp.path().join(name);
+            std::fs::create_dir(&dir).unwrap();
+            let db = Connection::open(dir.join("index.sqlite")).unwrap();
+            db.execute_batch("CREATE TABLE files(path,state);").unwrap();
+            if conflicts > 0 {
+                db.execute_batch(
+                    "INSERT INTO files VALUES('/project/draft','conflict');
+                    CREATE TABLE upload_parent_conflicts(path PRIMARY KEY);
+                    INSERT INTO upload_parent_conflicts VALUES('/project/draft');",
+                )
+                .unwrap();
+            } else {
+                db.execute_batch("INSERT INTO files VALUES('/notes','queued');")
+                    .unwrap();
+            }
+            state.profiles.push(Profile {
+                name: Some(name.into()),
+                state: Some(dir),
+                conflicts,
+                ..Default::default()
+            });
+        }
+        let view = StatusWindow::new(&app, &async_channel::unbounded().0);
+        view.present(&state, None);
+        assert_eq!(view.selector.selected(), 1);
+        for (name, expected, absent) in [
+            ("work", "missing or replaced", "/notes"),
+            ("home", "/notes", "/project/draft"),
+        ] {
+            view.present(&state, Some(Some(name.into())));
+            let start = std::time::Instant::now();
+            while !contains(view.window.upcast_ref(), expected) {
+                assert!(
+                    start.elapsed() < Duration::from_secs(5),
+                    "missing {expected}"
+                );
+                glib::timeout_future(Duration::from_millis(20)).await;
+            }
+            assert!(!contains(view.window.upcast_ref(), absent));
+        }
+        view.window.close();
+    }
+}

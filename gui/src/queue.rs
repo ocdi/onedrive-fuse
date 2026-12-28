@@ -1,8 +1,9 @@
-//! Read journal names only while the local queue dialog is open. Neither
+//! Read journal names only while Sync status is open. Neither
 //! tray menus nor desktop notifications carry paths.
 use crate::{
-    profiles::Snapshot,
-    window::{dialog_actions, padded},
+    Action, Event, Sender,
+    profiles::{Profile, Snapshot},
+    window::{bytes, label, padded},
 };
 use anyhow::Result;
 use gtk::{gio, glib, prelude::*};
@@ -36,7 +37,7 @@ pub fn notify(app: &gtk::Application, old: &Snapshot, new: &Snapshot) {
         if previous.is_some_and(|o| p.cancelled > o.cancelled) {
             let note = gio::Notification::new("OneDrive · Deletion cancelled");
             note.set_body(Some(&format!(
-                "{} · Open the sync queue in Activity to check what happened.",
+                "{} · Open Sync status in Activity to check what happened.",
                 p.label()
             )));
             note.set_default_action("app.show-activity");
@@ -45,22 +46,58 @@ pub fn notify(app: &gtk::Application, old: &Snapshot, new: &Snapshot) {
     }
 }
 
-fn read(dir: &Path) -> Result<String> {
+#[derive(Clone, Debug, PartialEq)]
+struct Row {
+    icon: &'static str,
+    title: String,
+    detail: String,
+}
+
+#[derive(Debug, Default, PartialEq)]
+struct Report {
+    attention: Vec<Row>,
+    operations: Vec<Row>,
+    history: Vec<Row>,
+    review: bool,
+    more: bool,
+}
+
+fn display(path: &str) -> String {
+    path.chars().flat_map(char::escape_debug).collect()
+}
+
+fn read(dir: &Path) -> Result<Report> {
     let activity = crate::profiles::Activity::read(&std::fs::File::open(dir)?)
         .ok()
         .flatten();
-    read_with_pin(
+    let mut report = read_with_pin(
         dir,
         activity.as_ref().and_then(|a| a.pin.as_ref()),
         activity.as_ref().and_then(|a| a.space),
-    )
+    )?;
+    if let Some(activity) = activity {
+        let (uploads, downloads) = activity.active_transfers();
+        if uploads > 0 || downloads > 0 {
+            report.operations.insert(
+                0,
+                Row {
+                    icon: "view-refresh-symbolic",
+                    title: "Transferring now".into(),
+                    detail: format!(
+                        "Active uploads: {uploads}   ·   Active downloads: {downloads}"
+                    ),
+                },
+            );
+        }
+    }
+    Ok(report)
 }
 
 fn read_with_pin(
     dir: &Path,
     pin: Option<&crate::profiles::Pin>,
     space: Option<crate::profiles::DiskSpace>,
-) -> Result<String> {
+) -> Result<Report> {
     let conn = Connection::open_with_flags(
         dir.join("index.sqlite"),
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
@@ -81,12 +118,20 @@ fn read_with_pin(
             .filter(|s| s.starts_with('/'))
             .map(String::from)
     };
-    let mut lines = Vec::new();
+    let mut report = Report::default();
     if let Some(space) = space {
-        lines.push(space.message().into());
+        report.attention.push(Row {
+            icon: "drive-harddisk-symbolic",
+            title: "Local disk space".into(),
+            detail: space.message().into(),
+        });
     }
     if let Some(p) = pin.filter(|p| p.row == 0) {
-        lines.push(p.caption.clone());
+        report.operations.push(Row {
+            icon: "folder-download-symbolic",
+            title: "Offline download".into(),
+            detail: p.caption.clone(),
+        });
     }
     if db.table_exists(None, "pins")? {
         let reason = if db.table_exists(None, "pin_failures")? {
@@ -126,118 +171,133 @@ fn read_with_pin(
                     }
                 },
             };
-            lines.push(format!("{caption}\n{path:?}"));
-            if lines.len() > 500 {
+            let group = if pin.is_some_and(|p| p.row == id) {
+                &mut report.operations
+            } else {
+                &mut report.attention
+            };
+            group.push(Row {
+                icon: "folder-download-symbolic",
+                title: display(&path),
+                detail: caption.into(),
+            });
+            if report.attention.len() + report.operations.len() > 500 {
                 break;
             }
         }
     }
-    for (table, fields, filter) in [
+    let downloads = std::mem::take(&mut report.attention);
+    let parent_conflicts = db.table_exists(None, "upload_parent_conflicts")?;
+    for (table, fields, filter, icon) in [
+        ("files", "'Upload',NULL", "state!='clean'", "go-up-symbolic"),
+        ("pending_moves", "'Move',source", "1", "go-next-symbolic"),
+        (
+            "pending_dirs",
+            "'Create folder',NULL",
+            "1",
+            "folder-new-symbolic",
+        ),
         (
             "pending_deletes",
             "CASE WHEN folder THEN 'Delete folder' ELSE 'Delete file' END,NULL",
-            "",
+            "1",
+            "user-trash-symbolic",
         ),
-        ("pending_moves", "'Move',source", ""),
-        ("pending_dirs", "'Create folder',NULL", ""),
-        ("files", "'Upload',NULL", "WHERE state!='clean'"),
     ] {
         if !db.table_exists(None, table)? {
             continue;
         }
+        let changed = if table == "files" && parent_conflicts {
+            "EXISTS(SELECT 1 FROM upload_parent_conflicts c WHERE c.path=files.path)"
+        } else {
+            "0"
+        };
+        // Scope and prioritize before limiting so a large queue cannot hide a conflict.
         let mut stmt = db.prepare(&format!(
-            "SELECT path,state,{fields} FROM {table} {filter} ORDER BY path LIMIT 501"
+            "SELECT path,state,{fields},{changed} FROM {table}
+             WHERE {filter} AND substr(path,1,length(?1))=?1
+             ORDER BY (state IN ('conflict','interrupted')) DESC,path LIMIT 501"
         ))?;
-        let mut rows = stmt.query([])?;
+        let mut rows = stmt.query([format!("{root}/")])?;
         while let Some(row) = rows.next()? {
             let Some(path) = relative(row.get(0)?) else {
                 continue;
             };
             let state: String = row.get(1)?;
             let action: String = row.get(2)?;
-            let source = row
-                .get::<_, Option<String>>(3)?
-                .and_then(relative)
-                .map(|s| format!("{s:?} → "))
-                .unwrap_or_default();
-            lines.push(format!("{action} · {state}\n{source}{path:?}"));
+            let source = row.get::<_, Option<String>>(3)?.and_then(relative);
+            let title = match source {
+                Some(from) => format!("{} → {}", display(&from), display(&path)),
+                None => display(&path),
+            };
+            let attention = matches!(state.as_str(), "conflict" | "interrupted");
+            let detail = match state.as_str() {
+                "conflict" if row.get::<_, bool>(4)? => "The original OneDrive folder was missing or replaced. Your file is saved locally. Stop the mount and use onedrive-fuse rescue to save it elsewhere.".into(),
+                "conflict" if table == "pending_dirs" => "Folder conflict · Check the online folder and run onedrive-fuse status for recovery options.".into(),
+                "conflict" => {
+                    report.review = true;
+                    format!("{action} conflict · Review the local and online versions.")
+                }
+                "interrupted" => "Interrupted edit · The local file may be incomplete. Stop the mount and use onedrive-fuse rescue to inspect it.".into(),
+                "locked" => "Upload · File locked online".into(),
+                _ => format!("{action} · {state}"),
+            };
+            let item = Row {
+                icon,
+                title,
+                detail,
+            };
+            if attention {
+                report.attention.push(item);
+            } else {
+                report.operations.push(item);
+            }
         }
     }
-    if lines.len() > 500 {
-        lines.truncate(500);
-        lines.push(
-            "Showing the first 500 operations. Run onedrive-fuse status for the full list.".into(),
-        );
-    }
-    if lines.is_empty() {
-        lines.push("No pending operations.".into());
-    }
-    let mut notices = Vec::new();
+    report.attention.extend(downloads);
+    report.more = report.attention.len() + report.operations.len() > 500;
+    report.attention.truncate(500);
+    report.operations.truncate(500 - report.attention.len());
     for (path, reason) in crate::delete_status::notices(&db)? {
         if let Some(path) = relative(path) {
-            notices.push(format!("{path:?}\n{reason}"));
+            report.history.push(Row {
+                icon: "edit-undo-symbolic",
+                title: display(&path),
+                detail: reason.into(),
+            });
         }
     }
-    if !notices.is_empty() {
-        lines.insert(
-            0,
-            format!(
-                "Cancelled deletes · last 24 hours\n\n{}\n\nSync queue",
-                notices.join("\n\n")
-            ),
-        );
-    }
-    Ok(lines.join("\n\n"))
+    Ok(report)
 }
 
-pub fn open(parent: &gtk::Window, profile: &str, dir: &Path) {
-    let dialog = gtk::Dialog::builder()
-        .title(format!("Sync queue · {profile}"))
-        .transient_for(parent)
-        .destroy_with_parent(true)
-        .default_width(540)
-        .default_height(420)
-        .build();
-    dialog.add_button("Close", gtk::ResponseType::Close);
-    dialog_actions(&dialog, gtk::ResponseType::Close);
-    let text = gtk::TextView::builder()
-        .editable(false)
-        .cursor_visible(false)
-        .wrap_mode(gtk::WrapMode::WordChar)
-        .build();
-    text.buffer().set_text("Reading sync queue…");
-    let body = padded(gtk::Orientation::Vertical, 0, 16);
-    body.append(
-        &gtk::ScrolledWindow::builder()
-            .vexpand(true)
-            .child(&text)
-            .build(),
-    );
-    dialog.content_area().append(&body);
-    dialog.connect_response(|d, _| d.destroy());
-    dialog.present();
-    let dir = dir.to_owned();
-    glib::spawn_future_local(async move {
-        let mut previous = String::new();
-        while dialog.is_visible() {
-            let path = dir.clone();
-            let contents = gio::spawn_blocking(move || read(&path))
-                .await
-                .ok()
-                .and_then(Result::ok)
-                .unwrap_or_else(|| "Sync queue unavailable.".into());
-            if previous != contents {
-                text.buffer().set_text(&contents);
-                previous = contents;
-            }
-            glib::timeout_future(Duration::from_secs(1)).await;
-        }
-    });
-}
+mod view;
+pub use view::StatusWindow;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn conflicts_precede_the_queue_limit_and_stay_in_scope() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let db = Connection::open(tmp.path().join("index.sqlite"))?;
+        db.execute_batch("CREATE TABLE mount_scope(path); INSERT INTO mount_scope VALUES('/scope');
+            CREATE TABLE files(path,state);
+            CREATE TABLE upload_parent_conflicts(path PRIMARY KEY);
+            WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<510)
+            INSERT INTO files SELECT '/scope/a'||i,'queued' FROM n;
+            INSERT INTO files VALUES('/scope2/secret','conflict'),('/scope/z/draft','conflict'),('/scope/other','conflict');
+            INSERT INTO upload_parent_conflicts VALUES('/scope/z/draft');")?;
+        let report = read(tmp.path())?;
+        assert!(report.more && report.review);
+        assert_eq!(report.attention.len(), 2);
+        assert_eq!(report.operations.len(), 498);
+        assert_eq!(report.attention[1].title, "/z/draft");
+        assert!(report.attention[1].detail.contains("missing or replaced"));
+        db.execute("DELETE FROM files WHERE path='/scope/other'", [])?;
+        assert!(!read(tmp.path())?.review);
+        assert_eq!(display("/line\nbreak"), "/line\\nbreak");
+        Ok(())
+    }
     #[test]
     fn offline_downloads_match_the_live_pin_and_hide_completed_or_unrelated_paths() -> Result<()> {
         let tmp = tempfile::tempdir()?;
@@ -249,20 +309,24 @@ mod tests {
             row: 2,
             caption: "3/8 files ready".into(),
         };
-        let text = read_with_pin(tmp.path(), Some(&pin), None)?;
+        let report = read_with_pin(tmp.path(), Some(&pin), None)?;
+        assert_eq!(report.operations.len(), 1);
+        assert_eq!(report.operations[0].title, "/tree");
+        assert_eq!(report.operations[0].detail, "3/8 files ready");
+        assert_eq!(report.attention.len(), 1);
+        assert_eq!(report.attention[0].title, "/");
         assert!(
-            text.contains("3/8 files ready\n\"/tree\"") && text.contains("\"/\""),
-            "{text}"
+            read(tmp.path())?.attention[1]
+                .detail
+                .contains("Close open files")
         );
-        assert!(
-            !text.contains("private") && !text.contains("done") && !text.contains("Close open")
-        );
-        assert!(read(tmp.path())?.contains("Close open files"));
         db.execute("UPDATE pins SET complete=1", [])?;
-        assert_eq!(read(tmp.path())?, "No pending operations.");
+        assert_eq!(read(tmp.path())?, Report::default());
         assert!(
-            read_with_pin(tmp.path(), None, Some(crate::profiles::DiskSpace::Deferred))?
-                .contains("out of date")
+            read_with_pin(tmp.path(), None, Some(crate::profiles::DiskSpace::Deferred))?.attention
+                [0]
+            .detail
+            .contains("out of date")
         );
         Ok(())
     }
@@ -275,7 +339,10 @@ mod tests {
             CREATE TABLE pending_moves(path,state,source); INSERT INTO pending_moves VALUES('/scope/new','moving','/scope/old');
             CREATE TABLE pending_deletes(path,state,folder); INSERT INTO pending_deletes VALUES('/scope/folder','queued',1);
             CREATE TABLE delete_notices(path,reason,at); INSERT INTO delete_notices VALUES('/scope/kept','unsupported',unixepoch());")?;
-        let text = read(tmp.path())?;
+        let report = read(tmp.path())?;
+        assert_eq!(report.history.len(), 1);
+        assert_eq!(report.operations.len(), 3);
+        let text = format!("{report:?}");
         for expected in [
             "Upload · queued",
             "Move · moving",
