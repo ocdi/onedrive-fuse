@@ -243,7 +243,9 @@ It skips `large` when an `x-large` or `xx-large` entry already exists.
 **Maximum pending thumbnails** limits outstanding links across the
 mount, including both sizes and alternate URI spellings. The most
 recently opened size gets priority; initially this is `normal` on KDE
-and `large` elsewhere. For filenames with semicolons, the client also
+and `large` elsewhere. With room for at least two links, the client
+tries to keep one link at the other size to detect zoom changes.
+For filenames with semicolons, the client also
 prioritizes the URI spelling used by the active file manager.
 Change the limit in **Storage settings…**, set `thumbnail_limit = 10000`
 in the profile, or use `mount --cloud-thumbnails --thumbnail-limit 10000`

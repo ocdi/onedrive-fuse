@@ -382,6 +382,46 @@ fn dolphin_and_gnome_thumbnail_keys_share_one_budget() -> Result<()> {
 
 #[test]
 #[ignore = "requires /dev/fuse and fusermount3"]
+fn thumbnail_zoom_switch_at_capacity() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    fs::set_permissions(root, fs::Permissions::from_mode(0o700))?;
+    let mount = root.join("Drive");
+    let base = root.join("cache");
+    let local = Local(root.join("remote"));
+    fs::create_dir(&mount)?;
+    fs::create_dir(&local.0)?;
+    for name in ["a.jpg", "b.jpg", "c.jpg"] {
+        fs::write(local.0.join(name), b"original")?;
+    }
+    let drive = Arc::new(Photos(local, Arc::default()));
+    let items = drive.list("/")?;
+    let cache = Arc::new(Cache::open(&root.join("state"), 0)?);
+    let provider = Provider::start_in(&mount, drive, cache, root, &base, 2)?;
+    provider.registry.lock().preferred = Size::Normal;
+    let offer = |name: &str| {
+        let path = format!("/{name}");
+        provider.offer_at(&path, &path, &items[name], None, true);
+    };
+    offer("a.jpg");
+    offer("b.jpg");
+    let large = |name: &str| {
+        base.join("thumbnails/large").join(format!(
+            "{:x}.png",
+            Md5::digest(file_uri(&mount.join(name)).as_bytes())
+        ))
+    };
+    assert_eq!(provider.registry.lock().slots.len(), 2);
+    assert!(fs::read(large("a.jpg"))?.starts_with(b"\x89PNG"));
+    assert!(provider.registry.lock().preferred == Size::Large);
+    offer("c.jpg");
+    assert!(large("c.jpg").is_symlink());
+    assert!(provider.registry.lock().slots.len() <= 2);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires /dev/fuse and fusermount3"]
 fn thumbnail_refresh_and_child_navigation_at_capacity() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let root = tmp.path();
@@ -417,7 +457,8 @@ fn thumbnail_refresh_and_child_navigation_at_capacity() -> Result<()> {
     );
     assert_eq!(fs::read_dir(&mount)?.count(), 0);
     let base = root.join("cache");
-    let provider = Provider::start_in(&mount, drive.clone(), cache, root, &base, 2)?;
+    // Two active links plus one slot to detect a zoom change.
+    let provider = Provider::start_in(&mount, drive.clone(), cache, root, &base, 3)?;
     let offer = |path: &str, item: &Item| provider.offer_at(path, path, item, None, true);
     let initial = drive.list("/")?;
     offer("/a.jpg", &initial["a.jpg"]);
@@ -513,10 +554,11 @@ fn shared_thumbnails_verify_shortcuts_before_publication() -> Result<()> {
     for i in 0..295 {
         assert_eq!(
             cache(&large.join(format!("{i:03}.mp4"))).is_symlink(),
-            i >= 295 - 256
+            i >= 295 - 255
         );
     }
-    assert_eq!(fs::read_dir(base.join("thumbnails/large"))?.count(), 256);
+    assert_eq!(fs::read_dir(base.join("thumbnails/large"))?.count(), 255);
+    assert_eq!(fs::read_dir(base.join("thumbnails/normal"))?.count(), 1);
     // Looking up a file again should reclaim a slot from the large folder.
     fs::metadata(folder.join("clip.mp4"))?;
     let clip = cache(&folder.join("clip.mp4"));

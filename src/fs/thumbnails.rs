@@ -379,16 +379,25 @@ impl Registry {
         if let Some(id) = self.alternate.iter().find(|id| self.slots[id].opens == 0) {
             return Some(*id);
         }
-        // A second zoom level must not halve the active view's budget.
-        if let Some(id) = self.sizes[self.preferred.other() as usize]
-            .iter()
-            .find(|id| self.slots[id].opens == 0)
-        {
-            return Some(*id);
-        }
-        let (&id, slot) = self.slots.iter().find(|(_, slot)| slot.opens == 0)?;
-        let parent = slot.preview.uri.rsplit_once('/')?.0;
+        // Keep one way to detect a zoom change in the current folder.
+        // Otherwise only the preferred size could ever receive an open.
         let incoming = uri.rsplit_once('/')?.0;
+        let other = &self.sizes[self.preferred.other() as usize];
+        let spare = other.iter().copied().find(|id| self.slots[id].opens == 0);
+        if let Some(id) = spare
+            && (other.len() > 1 || self.slots[&id].preview.uri.rsplit_once('/')?.0 != incoming)
+        {
+            return Some(id);
+        }
+        let Some((&id, slot)) = self
+            .slots
+            .iter()
+            .find(|(_, slot)| slot.opens == 0 && slot.preview.class == self.preferred)
+        else {
+            // The first open at a new zoom can still be in flight.
+            return spare;
+        };
+        let parent = slot.preview.uri.rsplit_once('/')?.0;
         if incoming
             .strip_prefix(parent)
             .is_some_and(|rest| rest.starts_with('/'))
@@ -693,12 +702,23 @@ impl Provider {
         if registry.slots.len() >= self.limit {
             // Alternate spellings must never evict the shortcut links
             // just prepared for this directory.
-            if !primary || class != registry.preferred {
+            if !primary {
                 return;
             }
             let Some(old) = registry.victim(uri) else {
                 return;
             };
+            if class != registry.preferred {
+                let previous = &registry.slots[&old].preview;
+                if self.limit < 2
+                    || !registry.sizes[class as usize].is_empty()
+                    || previous.path == path
+                    || previous.uri.rsplit_once('/').map(|v| v.0)
+                        != uri.rsplit_once('/').map(|v| v.0)
+                {
+                    return;
+                }
+            }
             if !registry.remove(old) {
                 return;
             }
