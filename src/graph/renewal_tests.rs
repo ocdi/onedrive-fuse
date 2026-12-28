@@ -311,30 +311,46 @@ fn listed_thumbnail_is_reused_but_never_serialized() -> Result<()> {
 
 #[test]
 fn thumbnail_returns_server_backoff_without_retrying() -> Result<()> {
-    let (server, graph, row) = upload_fixture()?;
-    let addr = server.local_addr()?;
-    let version = item(&row)?.version.unwrap();
-    std::thread::scope(|s| -> Result<()> {
-        let worker = s.spawn(move || {
-            LOOPBACK.set(Some(addr));
-            graph.thumbnail("/sample.jpg", &version)
-        });
-        let mut stream = receive(
-            &server,
-            "GET /v1.0/drives/test/root:/sample.jpg",
-            Some("old"),
-        )?;
-        write!(
-            stream,
-            "HTTP/1.1 429 Slow down\r\nRetry-After: 45\r\nContent-Length: 0\r\n\r\n"
-        )?;
-        let err = worker.join().unwrap().unwrap_err();
-        assert_eq!(
-            err.downcast_ref::<crate::drive::RetryAfter>().unwrap().0,
-            Duration::from_secs(45)
-        );
-        Ok(())
-    })
+    for shortcut in [true, false] {
+        let (server, graph, row) = upload_fixture()?;
+        let addr = server.local_addr()?;
+        let version = item(&row)?.version.unwrap();
+        std::thread::scope(|s| -> Result<()> {
+            let worker = s.spawn(move || {
+                LOOPBACK.set(Some(addr));
+                if shortcut {
+                    graph.verify_thumbnail_shortcut(
+                        "/sample.jpg",
+                        &crate::drive::Shortcut {
+                            id: "alias".into(),
+                            drive: "other".into(),
+                            folder: "rootid".into(),
+                            destination: String::new(),
+                            owner: None,
+                        },
+                    )
+                } else {
+                    graph.thumbnail("/sample.jpg", &version).map(drop)
+                }
+            });
+            let mut stream = receive(
+                &server,
+                "GET /v1.0/drives/test/root:/sample.jpg",
+                Some("old"),
+            )?;
+            write!(
+                stream,
+                "HTTP/1.1 429 Slow down\r\nRetry-After: 45\r\nContent-Length: 0\r\n\r\n"
+            )?;
+            let err = worker.join().unwrap().unwrap_err();
+            assert_eq!(
+                err.downcast_ref::<crate::drive::RetryAfter>().unwrap().0,
+                Duration::from_secs(45)
+            );
+            Ok(())
+        })?;
+    }
+    Ok(())
 }
 
 #[test]

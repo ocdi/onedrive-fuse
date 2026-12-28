@@ -79,8 +79,50 @@ impl Preview {
 
     fn unlink(&self) {
         if self.owns_link() {
-            let _ = fs::remove_file(&self.link);
+            let _ = self.claim(None);
         }
+    }
+
+    // Inspect the entry actually displaced by rename, not just the name we
+    // checked before it. Exchange keeps the published path continuously valid.
+    fn claim(&self, png: Option<NamedTempFile>) -> Result<()> {
+        use rustix::fs::{CWD, RenameFlags, renameat_with};
+        let exchange = |path: &Path| {
+            renameat_with(CWD, path, CWD, &self.link, RenameFlags::EXCHANGE)
+                .map_err(io::Error::from)
+        };
+        let (temp, published) = if let Some(file) = png {
+            exchange(file.path())?;
+            (file, true)
+        } else {
+            let temp = NamedTempFile::new_in(self.link.parent().unwrap())?;
+            fs::rename(&self.link, temp.path())?;
+            (temp, false)
+        };
+        if fs::read_link(temp.path()).is_ok_and(|p| p == self.target) {
+            return Ok(());
+        }
+        // A desktop writer won the race. Don't drop its entry on rollback
+        // failure. Prefer an even newer desktop replacement if one appeared.
+        let (file, path) = temp.keep()?;
+        if published
+            && fs::symlink_metadata(&self.link).is_ok_and(|m| {
+                file.metadata()
+                    .is_ok_and(|ours| ours.ino() == m.ino() && ours.dev() == m.dev())
+            })
+        {
+            exchange(&path)?;
+            if fs::symlink_metadata(&path)?.ino() == file.metadata()?.ino() {
+                fs::remove_file(path)?;
+            }
+        } else if let Err(e) = renameat_with(CWD, &path, CWD, &self.link, RenameFlags::NOREPLACE) {
+            if e == rustix::io::Errno::EXIST {
+                fs::remove_file(path)?;
+            } else {
+                return Err(io::Error::from(e).into());
+            }
+        }
+        bail!("Thumbnail link changed")
     }
 
     fn publish(&self, bytes: &[u8]) -> Result<()> {
@@ -89,8 +131,7 @@ impl Preview {
         // The desktop may have evicted the link or supplied its own preview
         // while the request was running. Never open the destination for write.
         ensure!(self.owns_link(), "Thumbnail link changed");
-        file.persist(&self.link)?;
-        Ok(())
+        self.claim(Some(file))
     }
 
     fn fetch(&self, drive: &dyn Drive, cache: &Cache) -> Result<Vec<u8>> {

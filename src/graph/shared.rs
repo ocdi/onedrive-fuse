@@ -241,7 +241,7 @@ pub(super) fn inspect_children(
     path: &str,
     drive: &str,
     aliases: bool,
-    thumbnails: bool,
+    mut thumbnails: bool,
     mut get: impl FnMut(&str) -> Result<Value>,
     mut observe: impl FnMut(&str, &Value),
 ) -> Result<(Listing, Shortcuts)> {
@@ -273,6 +273,7 @@ pub(super) fn inspect_children(
                         == Some(libc::EINVAL) =>
             {
                 url = default_page.clone();
+                thumbnails = false;
                 continue;
             }
             other => other?,
@@ -298,7 +299,7 @@ pub(super) fn inspect_children(
                 let mut entry = item(row)?;
                 if thumbnails && !entry.folder {
                     // Some drives omit the relationship for files without
-                    // previews, or reject expansion for the entire listing.
+                    // previews even when expansion succeeds.
                     entry.has_thumbnail.get_or_insert(false);
                 }
                 entries.insert(name.into(), entry);
@@ -519,7 +520,7 @@ mod tests {
         let next = format!("{GRAPH}/drives/mine/items/p/children?token=next");
         for rejected in [false, true] {
             let mut requests = Vec::new();
-            inspect_children(
+            let (items, _) = inspect_children(
                 "root",
                 "/media",
                 "mine",
@@ -531,7 +532,9 @@ mod tests {
                         bail!(error(libc::EINVAL));
                     }
                     Ok(if url == next {
-                        json!({"value":[]})
+                        json!({"value":[{"name":"one.JPG","id":"1","eTag":"v","size":1,
+                            "parentReference":{"driveId":"mine"},"file":{},
+                            "lastModifiedDateTime":"2026-01-01T00:00:00Z"}]})
                     } else {
                         json!({"value":[], "@odata.nextLink": next})
                     })
@@ -539,6 +542,7 @@ mod tests {
                 |_, _| {},
             )?;
             assert!(requests[0].contains("/children?"));
+            assert_eq!(items["one.JPG"].has_thumbnail, (!rejected).then_some(false));
             assert!(requests[0].ends_with("&$expand=thumbnails"));
             if rejected {
                 assert!(!requests[1].contains("thumbnails"));

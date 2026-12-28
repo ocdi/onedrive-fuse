@@ -65,7 +65,7 @@ impl PreviewFolder {
     pub(super) fn fetch(&self, drive: &dyn Drive, path: &str, item: &Item) -> Result<Vec<u8>> {
         let verify = || {
             self.check(path)?;
-            drive.verify_shortcut(&self.alias, &self.owner.link)?;
+            drive.verify_thumbnail_shortcut(&self.alias, &self.owner.link)?;
             self.check(path)
         };
         verify()?;
@@ -75,6 +75,7 @@ impl PreviewFolder {
     }
 }
 
+#[derive(Clone)]
 struct Entry {
     ino: INodeNo,
     parent: INodeNo,
@@ -117,6 +118,18 @@ struct Registry {
     entries: Vec<Arc<Entry>>,
 }
 
+#[test]
+fn refreshed_thumbnail_keeps_shared_inode() {
+    let mut reg = Registry::default();
+    let mut item = Shared::placeholder(SystemTime::now(), false);
+    item.has_thumbnail = Some(false);
+    let first = reg.register(CATALOG, "key", "/photo.jpg", None, item.clone());
+    item.has_thumbnail = Some(true);
+    let refreshed = reg.register(CATALOG, "key", "/photo.jpg", None, item);
+    assert_eq!(first.ino, refreshed.ino);
+    assert_eq!(refreshed.item.has_thumbnail, Some(true));
+}
+
 impl Registry {
     fn revision(&self, key: &str) -> u64 {
         self.revisions.get(key).copied().unwrap_or_default()
@@ -134,13 +147,16 @@ impl Registry {
         let index = (parent, name.to_owned());
         let mut children = None;
         if let Some(&ino) = self.index.get(&index) {
-            let old = &self.entries[(ino.0 - FIRST - 1) as usize];
+            let old = &mut self.entries[(ino.0 - FIRST - 1) as usize];
             if old.key == key
                 && old.path == path
                 && old.link.as_deref() == link
                 && old.item.version == item.version
                 && old.item.folder == item.folder
             {
+                if old.item.has_thumbnail != item.has_thumbnail {
+                    Arc::make_mut(old).item.has_thumbnail = item.has_thumbnail;
+                }
                 return old.clone();
             }
             // An edit below a folder may also change its eTag. Keep the new
@@ -681,7 +697,8 @@ impl Shared {
                             && !s.listing.values().any(|i| i.has_thumbnail.is_some())
                     })
                 {
-                    *cached = None;
+                    // Keep counts available while the background worker relists.
+                    cached.as_mut().unwrap().generation = None;
                 }
             }
         }

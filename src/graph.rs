@@ -815,7 +815,7 @@ fn send_checked(
         let authorized = renewal_tests::route(authorized)?;
         let result = authorized.send().map_err(reqwest::Error::without_url);
         // Optional discovery can fail independently of normal drive access.
-        if operation != "socket_io" {
+        if !matches!(operation, "socket_io" | "thumbnail") {
             activity::network(result.is_ok());
         }
         // No HTTP request reached the destination if connection setup
@@ -1804,6 +1804,12 @@ impl Drive for Graph {
             shortcuts,
             hashes,
         })
+    }
+
+    fn verify_thumbnail_shortcut(&self, path: &str, link: &crate::drive::Shortcut) -> Result<()> {
+        let url = endpoint(&self.root, path, "") + "?$select=id,name,remoteItem,deleted";
+        let row = self.thumbnail_row(&url)?;
+        shared::verify(&row, &self.drive_id, path, link)
     }
 
     fn verify_shortcut(&self, path: &str, link: &crate::drive::Shortcut) -> Result<()> {

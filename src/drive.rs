@@ -298,6 +298,10 @@ pub trait Drive: Send + Sync {
     fn list_with_shortcuts(&self, path: &str) -> Result<(Listing, Shortcuts)> {
         Ok((self.list(path)?, Shortcuts::new()))
     }
+    fn verify_thumbnail_shortcut(&self, path: &str, link: &Shortcut) -> Result<()> {
+        self.verify_shortcut(path, link)
+    }
+
     fn verify_shortcut(&self, _path: &str, _link: &Shortcut) -> Result<()> {
         bail!(error(libc::EOPNOTSUPP))
     }

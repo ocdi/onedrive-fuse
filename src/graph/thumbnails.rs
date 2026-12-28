@@ -126,6 +126,13 @@ fn thumbnail_links_respect_large_listings_and_version_changes() {
 }
 
 impl Graph {
+    pub(super) fn thumbnail_row(&self, address: &str) -> Result<Value> {
+        let request = self.request(Method::GET, address)?.timeout(TIMEOUT);
+        Ok(serde_json::from_reader(
+            self.send("thumbnail", request)?.take(LIMIT),
+        )?)
+    }
+
     pub(super) fn fetch_shared_thumbnail(
         &self,
         link: &crate::drive::Shortcut,
@@ -137,10 +144,7 @@ impl Graph {
         let root = shared::address(&link.drive, &link.folder)?;
         let address = endpoint(&root, path, "");
         let checked = |query: &str| -> Result<Value> {
-            let request = self
-                .request(Method::GET, &format!("{address}{query}"))?
-                .timeout(TIMEOUT);
-            let row: Value = serde_json::from_reader(self.send("thumbnail", request)?.take(LIMIT))?;
+            let row = self.thumbnail_row(&format!("{address}{query}"))?;
             shared::check_file(&row, &link.drive, item)?;
             Ok(row)
         };
@@ -153,8 +157,7 @@ impl Graph {
 
     fn preview_metadata(&self, path: &str, version: &Version, expand: &str) -> Result<Value> {
         let address = endpoint(&self.root, path, "") + expand;
-        let request = self.request(Method::GET, &address)?.timeout(TIMEOUT);
-        let row: Value = serde_json::from_reader(self.send("thumbnail", request)?.take(LIMIT))?;
+        let row = self.thumbnail_row(&address)?;
         ensure!(
             row["remoteItem"].is_null()
                 && row["deleted"].is_null()

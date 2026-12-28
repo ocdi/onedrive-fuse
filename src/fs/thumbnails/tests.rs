@@ -117,6 +117,23 @@ fn preserve_entries_replaced_by_the_desktop() -> Result<()> {
     assert!(p.publish(b"data").is_err());
     p.unlink();
     assert_eq!(fs::read(&p.link)?, b"native");
+    // Simulate replacement between the ownership check and the rename.
+    for publish in [true, false] {
+        fs::remove_file(&p.link)?;
+        symlink(&p.target, &p.link)?;
+        assert!(p.owns_link());
+        let mut native = NamedTempFile::new_in(tmp.path())?;
+        native.write_all(b"native")?;
+        native.persist(&p.link)?;
+        let png = if publish {
+            Some(NamedTempFile::new_in(tmp.path())?)
+        } else {
+            None
+        };
+        assert!(p.claim(png).is_err());
+        assert_eq!(fs::read(&p.link)?, b"native");
+        assert_eq!(fs::read_dir(tmp.path())?.count(), 1);
+    }
     Ok(())
 }
 
