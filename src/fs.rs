@@ -23,6 +23,8 @@ mod conflicts;
 mod reads;
 #[cfg(test)]
 mod reconnect_tests;
+#[cfg(test)]
+mod office_lock_tests;
 pub(crate) mod shared;
 
 const TTL: Duration = Duration::from_secs(1);
@@ -1105,6 +1107,44 @@ impl Mount {
                 }
             }
             return self.begin(&node, flags, false);
+        }
+    }
+
+    fn create_file(
+        &self,
+        parent: INodeNo,
+        name: &OsStr,
+        flags: OpenFlags,
+    ) -> Result<(FileAttr, FileHandle)> {
+        let mut retry = self.uploads.as_ref();
+        loop {
+            let namespace = self.namespace.read();
+            let n = self.child(parent, name)?;
+            if self.trash_probe(&n) {
+                bail!(error(libc::EEXIST));
+            }
+            match self.begin(&n, flags, true) {
+                Ok(fh) => return Ok((self.attr(&n)?, fh)),
+                Err(e) => {
+                    let Some(uploads) = retry.take() else {
+                        return Err(e);
+                    };
+                    // The worker can claim the delete even during recreate_lock.
+                    // It needs the namespace exclusively to publish the result.
+                    if !office_lock(&n.path)
+                        || e.downcast_ref::<io::Error>()
+                            .and_then(io::Error::raw_os_error)
+                            != Some(libc::EBUSY)
+                        || !self.cache.deleting(&n.path)?
+                        || self.cache.delete_ready(&n.path)?
+                    {
+                        return Err(e);
+                    }
+                    drop(namespace);
+                    uploads.wait_for_running(&n.path);
+                    // Resolve the name again: a failed delete can restore a lock.
+                }
+            }
         }
     }
 
@@ -2484,15 +2524,7 @@ impl Filesystem for Mount {
                 Err(e) => reply.error(self.save_errno(e)),
             };
         }
-        let _guard = self.namespace.read();
-        let result = self.child(parent, name).and_then(|n| {
-            if self.trash_probe(&n) {
-                bail!(error(libc::EEXIST));
-            }
-            let fh = self.begin(&n, flags, true)?;
-            Ok((self.attr(&n)?, fh))
-        });
-        match result {
+        match self.create_file(parent, name, flags) {
             Ok((attr, fh)) => reply.created(&TTL, &attr, Generation(0), fh, DIRECT),
             Err(e) => reply.error(self.save_errno(e)),
         }

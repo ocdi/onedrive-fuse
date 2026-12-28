@@ -134,8 +134,9 @@ Directory replacement and rename exchange are unsupported.
   Workers wait for those deletes before trying their parent.
 - LibreOffice recreates `.~lock.…#` files during saves. While a file deletion
   is still queued, write-back can replace it locally with an edit bound to
-  the original lock's ID and version. Once deletion is in flight, the name
-  stays busy until the result is known. Synced locks can warn other LibreOffice
+  the original lock's ID and version. If deletion is already in flight,
+  creation waits up to 30 seconds for the worker and checks the name again.
+  An unresolved deletion still keeps the name busy. Synced locks can warn other LibreOffice
   users, but sync delays mean they cannot guarantee exclusive access.
 - If a file changed or someone added a child, the client cancels that delete
   and any queued parent deletes. Refresh Files to see the current contents.

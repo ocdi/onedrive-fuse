@@ -466,7 +466,7 @@ impl WriteBack {
         }
     }
 
-    pub fn wait_for_move(&self, path: &str) {
+    pub fn wait_for_running(&self, path: &str) {
         let until = Instant::now() + Duration::from_secs(30);
         let mut state = self.queue.state.lock();
         while state.running.contains(path) {
