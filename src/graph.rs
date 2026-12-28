@@ -1995,6 +1995,14 @@ impl Drive for Graph {
         };
         let current = match self.get(operation, &endpoint(&self.root, path, "")) {
             Ok(row) => {
+                // A same-named item in a replacement folder cannot be
+                // resolved by ordinary conflict review.
+                if version.is_none()
+                    && let Some(id) = parent_id
+                {
+                    self.verify_upload_parent(split(path).0, id)
+                        .map_err(before_upload_commit)?;
+                }
                 if self.shared_writes {
                     shared::check_member(&row, &self.drive_id, split(path).1)?;
                 }

@@ -470,6 +470,13 @@ fn queued_creation_survives_remote_parent_deletion_before_upload() -> Result<()>
 
 #[test]
 fn queued_creation_rejects_replaced_parent_after_reopen() -> Result<()> {
+    for collision in [false, true] {
+        replaced_parent_after_reopen(collision)?;
+    }
+    Ok(())
+}
+
+fn replaced_parent_after_reopen(collision: bool) -> Result<()> {
     let (server, graph, _) = upload_fixture()?;
     let addr = server.local_addr()?;
     let tmp = tempfile::tempdir()?;
@@ -530,8 +537,12 @@ fn queued_creation_rejects_replaced_parent_after_reopen() -> Result<()> {
                 "GET /v1.0/drives/test/root:/nested/file",
                 Some("old"),
             )?,
-            404,
-            "{}",
+            if collision { 200 } else { 404 },
+            if collision {
+                r#"{"id":"other","name":"file","file":{},"eTag":"v1","size":4}"#
+            } else {
+                "{}"
+            },
         )?;
         reply(
             receive(&server, "GET /v1.0/drives/test/root:/nested", Some("old"))?,
@@ -541,6 +552,13 @@ fn queued_creation_rejects_replaced_parent_after_reopen() -> Result<()> {
         assert!(worker.join().unwrap().is_err());
         let pending = cache.pending()?;
         assert_eq!(pending[0].state, "conflict");
+        assert!(
+            cache
+                .db
+                .lock()
+                .prepare("SELECT 1 FROM upload_parent_conflicts WHERE path=?")?
+                .exists([path])?
+        );
         assert_eq!(
             std::fs::read(cache.blobs.join(&pending[0].blob))?,
             b"private"
