@@ -78,7 +78,8 @@ selections can hit a 32 KiB message limit; select the parent folder instead.
 
 If OneDrive status changes while the menu is open, Nautilus may ask you to
 select the folders again before refreshing or pinning separately. This check
-also catches a folder replaced at the same path.
+detects a replacement at the same path only if the cached status revision
+already reflects the change.
 
 **View Recycle Bin** is also available by right-clicking empty space inside
 a mounted folder. It opens the [Personal bin](https://onedrive.live.com/recycle)
