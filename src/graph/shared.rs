@@ -277,6 +277,7 @@ pub(super) fn inspect_children(
                 url = default_page.clone();
                 entries.clear();
                 links.clear();
+                remote_names.clear();
                 seen.clear();
                 observe(None);
                 continue;
@@ -615,7 +616,11 @@ mod tests {
                             )
                         } else {
                             assert!(!url.contains("thumbnails") && url != next);
-                            Ok(json!({"value":[row]}))
+                            Ok(
+                                json!({"value":[row,{"name":"Old","id":"ordinary","eTag":"v","size":0,
+                                "parentReference":{"driveId":"mine"},"folder":{},
+                                "lastModifiedDateTime":"2026-01-01T00:00:00Z"}]}),
+                            )
                         }
                     },
                     |entry| match entry {
@@ -624,7 +629,8 @@ mod tests {
                     },
                 )?;
                 assert_eq!(calls, fail_at + 1);
-                assert_eq!(observed, ["one.JPG"]);
+                assert_eq!(observed, ["one.JPG", "Old"]);
+                assert!(items["Old"].folder);
                 assert!(links.is_empty());
                 assert_eq!(items["one.JPG"].has_thumbnail, Some(false));
             }
