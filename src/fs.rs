@@ -26,6 +26,9 @@ mod reads;
 #[cfg(test)]
 mod reconnect_tests;
 pub(crate) mod shared;
+mod thumbnails;
+#[cfg(test)]
+mod upload_race_tests;
 
 const TTL: Duration = Duration::from_secs(1);
 const DIRECT: FopenFlags = FopenFlags::FOPEN_DIRECT_IO;
@@ -296,6 +299,7 @@ impl Index {
 }
 
 pub struct Mount {
+    thumbnails: Option<thumbnails::Provider>,
     local: Overlay,
     pub(crate) delta: Option<crate::delta::Worker>,
     refresh: Option<browse::Refresh>,
@@ -305,6 +309,8 @@ pub struct Mount {
     pub(crate) notifier: Arc<std::sync::OnceLock<Notifier>>,
     // Stop accepting decisions before the write-back workers drain.
     conflicts: Option<conflicts::Server>,
+    // Drop shared senders before the ordinary pool joins the history writer.
+    pub(crate) shared_reads: Option<shared::reads::Pool>,
     pub(crate) reads: reads::Pool,
     uploads: Option<Arc<WriteBack>>,
     drive: Arc<dyn Drive>,
@@ -317,7 +323,6 @@ pub struct Mount {
     trash_probe: Option<String>,
     shared: Option<Arc<shared::Shared>>,
     shared_refresh: Option<shared::browse::Refresh>,
-    pub(crate) shared_reads: Option<shared::reads::Pool>,
     write: bool,
     ttl: Duration,
     started: SystemTime,
@@ -371,6 +376,7 @@ impl Mount {
         let mut index = Index::default();
         index.register(cache.root().to_owned());
         Ok(Self {
+            thumbnails: None,
             local: Overlay::load(&cache, Rules::new(Vec::new(), None)?)?,
             delta: None,
             refresh: None,
@@ -398,6 +404,27 @@ impl Mount {
 
     pub fn with_rules(mut self, rules: Rules) -> Self {
         self.local.rules = rules;
+        self
+    }
+
+    pub fn with_cloud_thumbnails(
+        mut self,
+        mount: &std::path::Path,
+        enabled: bool,
+        limit: std::num::NonZeroU16,
+    ) -> Self {
+        if enabled {
+            self.thumbnails = thumbnails::Provider::start(
+                mount,
+                self.drive.clone(),
+                self.cache.clone(),
+                usize::from(limit.get()),
+            )
+            .inspect_err(|e| {
+                eprintln!("Warning: continuing without OneDrive thumbnails: {e:#}. Desktop previews may download originals.");
+            })
+            .ok();
+        }
         self
     }
 
@@ -836,6 +863,13 @@ impl Mount {
                 && let Some(snapshot) = self.cache.browse_snapshot(&dir.path)?
             {
                 let mut age = snapshot.age;
+                if self.thumbnails.is_some()
+                    && snapshot.items.values().any(|i| !i.folder)
+                    && !snapshot.items.values().any(|i| i.has_thumbnail.is_some())
+                {
+                    // Delta can otherwise renew an old listing without previews.
+                    age = None;
+                }
                 if let Some(shared) = &self.shared {
                     if snapshot
                         .links
@@ -998,6 +1032,7 @@ impl Mount {
         }
         if n.path == self.cache.root() {
             return Ok(Some(Item {
+                has_thumbnail: None,
                 shared: false,
                 version: None,
                 folder: true,
@@ -1030,6 +1065,17 @@ impl Mount {
             Some(Contents::Complete(file)) => Some(Item::local(file)?),
             None => self.item(n, browse)?,
         };
+        drop(live);
+        // Files also enumerates subdirectories just to count their entries.
+        // Wait for a file lookup, but publish before GIO checks its cache.
+        if browse
+            && let (Some(provider), Some(item)) = (&self.thumbnails, &item)
+            && thumbnails::eligible(&n.path, item)
+            && self.local.path(&n.path)?.is_none()
+            && let Ok(relative) = self.cache.relative(&n.path)
+        {
+            provider.offer_at(&n.path, relative, item, None, true);
+        }
         Ok(item.map(|item| self.item_attr(n.ino, item)))
     }
 
@@ -1046,6 +1092,7 @@ impl Mount {
         let mut attr = self.item_attr(
             TRASH_MARKER,
             Item {
+                has_thumbnail: None,
                 shared: false,
                 size: 0,
                 modified: self.started,
@@ -1501,6 +1548,11 @@ impl Mount {
             }
             if live.refs == 0 {
                 let native = live.native;
+                if !n.unlinked
+                    && let Contents::Ranged(_, window) = &mut live.contents
+                {
+                    self.reads.finish_download(window);
+                }
                 *guard = None;
                 if !n.unlinked && !native {
                     self.cache.release(&n.path)?;
@@ -1853,7 +1905,7 @@ impl Mount {
         }
         let moved = moved?;
         let new = moved.version.as_ref().context("Missing moved version")?;
-        let updated = self.cache.moved(from, to, old, new, moved.folder);
+        let updated = self.cache.moved(from, to, old, new, &moved);
         if let Some(live) = src.live.lock().as_mut() {
             if updated.is_err() {
                 live.failed = true;
@@ -1893,7 +1945,12 @@ impl Mount {
 
     fn queue_delete(&self, uploads: &WriteBack, n: &Node, item: &Item) -> Result<()> {
         let version = item.version.as_ref().context("Missing delete version")?;
-        self.cache.queue_delete(&n.path, item.folder, version)?;
+        self.cache.queue_delete_with_size(
+            &n.path,
+            item.folder,
+            version,
+            (!item.folder).then_some(item.size),
+        )?;
         self.index.lock().relocate(&n.path, None);
         // Only schedule leaves. Otherwise the upload scheduler would give
         // a directory priority over its children, as it does for mkdir.
@@ -1980,6 +2037,13 @@ impl Mount {
         }
         *parent.listing.lock() = None;
         removed?;
+        Cache::completed_size(
+            &self.cache.db.lock(),
+            "delete",
+            &n.path,
+            None,
+            Some(item.size),
+        );
         self.index.lock().relocate(&n.path, None);
         self.cache.discard(&n.path)?;
         event!("unlink committed");
@@ -2230,6 +2294,7 @@ impl Filesystem for Mount {
             *self.parent(&n).listing.lock() = None;
             *n.listing.lock() = None;
             removed?;
+            Cache::completed(&self.cache.db.lock(), "delete_folder", &n.path, None);
             self.index.lock().relocate(&n.path, None);
             event!("empty directory removed");
             Ok(())
@@ -2247,6 +2312,9 @@ impl Filesystem for Mount {
     }
 
     fn init(&mut self, _: &Request, config: &mut KernelConfig) -> io::Result<()> {
+        if let (Some(provider), Some(uploads)) = (&self.thumbnails, &self.uploads) {
+            provider.watch_reconnect(uploads);
+        }
         let _ = config.add_capabilities(InitFlags::FUSE_ATOMIC_O_TRUNC);
         self.start_reads()?;
         if let Some(shared) = &self.shared
@@ -2638,6 +2706,7 @@ impl Filesystem for Mount {
                 self.cache.require_parent(&n.path)?;
                 self.cache.invalidate(&n.path)?;
                 self.drive.mkdir(self.cache.relative(&n.path)?)?;
+                Cache::completed(&self.cache.db.lock(), "folder", &n.path, None);
                 *self.parent(&n).listing.lock() = None;
             }
             drop(live);

@@ -34,6 +34,7 @@ pub(crate) fn init(db: &Connection) -> Result<()> {
 fn folder(created: i64) -> Item {
     Item {
         shared: false,
+        has_thumbnail: None,
         folder: true,
         version: None,
         size: 0,
@@ -303,6 +304,7 @@ impl Cache {
         )?;
         ensure!(removed == 1, "Missing folder creation");
         tx.commit()?;
+        Self::completed(&db, "folder", path, None);
         self.remember_folder(path, item);
         event!("write-back folder committed");
         Ok(())

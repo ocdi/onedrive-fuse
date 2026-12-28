@@ -96,7 +96,7 @@ impl Writers {
         Some(writer.edit.try_lock()?.file.metadata().ok()?.len())
     }
 
-    fn available(&self, key: &str, path: &str) -> Result<()> {
+    pub(super) fn available(&self, key: &str, path: &str) -> Result<()> {
         // RELEASE may arrive shortly after the editor has closed a temp file.
         let deadline = Instant::now() + Duration::from_millis(250);
         let mut open = self.open.lock();

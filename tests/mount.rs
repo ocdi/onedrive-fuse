@@ -83,6 +83,118 @@ fn start_cached(root: &Path) -> Result<Session> {
     start_config(root, true, "60", true)
 }
 
+#[test]
+#[ignore = "requires FUSE"]
+fn completion_history_survives_open_handles_and_reordered_reads() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let mount = root.join("mnt");
+    let remote = root.join("remote");
+    fs::create_dir(&mount)?;
+    fs::create_dir(&remote)?;
+    for name in ["notes", "reordered", "writable"] {
+        fs::write(remote.join(name), vec![42; 128 * 1024])?;
+    }
+    let _session = start_with_ttl(root, true, "60")?;
+    let db = rusqlite::Connection::open(root.join("state/index.sqlite"))?;
+    let count = |path: &str| -> rusqlite::Result<i64> {
+        db.query_row(
+            "SELECT count(*) FROM sync_history WHERE operation='download' AND path=?",
+            [path],
+            |row| row.get(0),
+        )
+    };
+    let wait_for_history = |path: &str| -> Result<()> {
+        let start = Instant::now();
+        while count(path)? == 0 {
+            ensure!(
+                start.elapsed() < Duration::from_secs(3),
+                "missing completion while reader is open"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(count(path)?, 1);
+        Ok(())
+    };
+    let mut buf = vec![0; 64 * 1024];
+    let open = File::open(mount.join("notes"))?;
+    open.read_exact_at(&mut buf, 0)?;
+    wait_for_history("/notes")?;
+    open.read_exact_at(&mut buf, 65536)?;
+    wait_for_history("/notes")?;
+    open.read_exact_at(&mut buf, 0)?;
+    drop(open);
+    let reordered = File::open(mount.join("reordered"))?;
+    reordered.read_exact_at(&mut buf, 65536)?;
+    reordered.read_exact_at(&mut buf, 0)?;
+    wait_for_history("/reordered")?;
+    let _editor = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(mount.join("writable"))?;
+    assert_eq!(count("/writable")?, 1);
+    assert_eq!(count("/notes")?, 1);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires FUSE"]
+fn completion_history_counts_full_read_ahead_without_duplicate_downloads() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let mount = root.join("mnt");
+    let remote = root.join("remote");
+    fs::create_dir(&mount)?;
+    fs::create_dir(&remote)?;
+    let contents = vec![42; 320 * 1024];
+    fs::write(remote.join("notes"), &contents)?;
+    fs::write(remote.join("preview"), &contents)?;
+    {
+        let _session = start_with_ttl(root, true, "60")?;
+        File::open(mount.join("preview"))?.read_exact_at(&mut [0; 512], 0)?;
+        assert_eq!(fs::read(mount.join("notes"))?, contents);
+        fs::write(mount.join("created"), b"saved")?;
+    }
+    let db = rusqlite::Connection::open(root.join("state/index.sqlite"))?;
+    let preview = || {
+        db.query_row(
+            "SELECT operation,size FROM sync_history WHERE path='/preview'",
+            [],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+        )
+    };
+    assert_eq!(preview()?, ("download".into(), contents.len() as i64));
+    assert_eq!(
+        db.query_row(
+            "SELECT read_bytes,retrieved FROM sync_history WHERE path='/preview'",
+            [],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+        )?,
+        (512, contents.len() as i64)
+    );
+    {
+        let _session = start_with_ttl(root, true, "60")?;
+        assert_eq!(fs::read(mount.join("notes"))?, contents);
+        assert_eq!(fs::read(mount.join("preview"))?, contents);
+    }
+    assert_eq!(preview()?, ("download".into(), contents.len() as i64));
+    let rows = db
+        .prepare("SELECT operation,path FROM sync_history WHERE at>0 ORDER BY operation,path")?
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    assert_eq!(
+        rows,
+        [
+            ("download".into(), "/notes".into()),
+            ("download".into(), "/preview".into()),
+            ("upload".into(), "/created".into())
+        ]
+    );
+    Ok(())
+}
+
 fn start_config(root: &Path, write: bool, ttl: &str, write_back: bool) -> Result<Session> {
     let mount = root.join("mnt");
     let mut cmd = client(root);

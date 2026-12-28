@@ -1,7 +1,10 @@
 //! Keep the FUSE dispatch threads free for metadata and interrupts while
 //! thumbnailers wait for Graph. The queue contains requests, never file data.
 use super::{Drive, Entry, Shared, error};
-use crate::fs::errno;
+use crate::{
+    cache::{DownloadCoverage, DownloadSender},
+    fs::errno,
+};
 use anyhow::{Result, bail};
 use fuser::{Errno, FileHandle, FileType, INodeNo, ReplyData, RequestId};
 use parking_lot::{Condvar, Mutex};
@@ -48,8 +51,15 @@ struct Window {
     expires: Instant,
 }
 
+struct Download {
+    path: String,
+    coverage: DownloadCoverage,
+}
+
 #[derive(Default)]
 struct State {
+    history: Option<DownloadSender>,
+    downloads: HashMap<FileHandle, Download>,
     pending: Vec<Job>,
     running: HashMap<FileHandle, Running>,
     windows: VecDeque<Window>,
@@ -59,6 +69,20 @@ struct State {
 }
 
 impl State {
+    // Coverage lives as long as the handle, even at zero TTL or after
+    // eviction of a read-ahead window. Count only bytes sent to the caller.
+    fn delivered(&mut self, read: &Read) {
+        let Some(download) = self.downloads.get_mut(&read.fh) else {
+            return;
+        };
+        download.coverage.delivered(read.offset, read.count);
+        if let Some(history) = &self.history {
+            download
+                .coverage
+                .report(&download.path, &read.entry.item, history);
+        }
+    }
+
     // Only serve previously unconsumed bytes to a continuing reader on
     // this exact open handle. A seek, reopen or expiry requires verification.
     fn hit(&mut self, read: &Read, shared: &Shared) -> Option<(Arc<Vec<u8>>, usize)> {
@@ -108,6 +132,10 @@ pub(crate) struct Pool {
 }
 
 impl Pool {
+    pub(crate) fn set_history(&self, history: DownloadSender) {
+        self.queue.state.lock().history = Some(history);
+    }
+
     pub(super) fn start(shared: Arc<Shared>, drive: Arc<dyn Drive>, ttl: Duration) -> Result<Self> {
         let mut pool = Self {
             shared,
@@ -168,6 +196,7 @@ impl Pool {
         };
         let mut state = self.queue.state.lock();
         if let Some((bytes, start)) = state.hit(&read, &self.shared) {
+            state.delivered(&read);
             drop(state);
             return reply.data(&bytes[start..start + count]);
         }
@@ -191,6 +220,11 @@ impl Pool {
         let mut state = self.queue.state.lock();
         if let Some(fh) = closed {
             state.windows.retain(|w| w.fh != fh);
+            if let Some(mut download) = state.downloads.remove(&fh)
+                && let Some(history) = &state.history
+            {
+                download.coverage.finish(history);
+            }
         }
         let mut replies: Vec<_> = state
             .pending
@@ -214,7 +248,14 @@ impl Pool {
 
 impl Drop for Pool {
     fn drop(&mut self) {
-        self.queue.state.lock().stopping = true;
+        {
+            let mut state = self.queue.state.lock();
+            state.stopping = true;
+            // The activity reporter can retain the queue after unmount.
+            // Release its sender before the history writer is joined.
+            state.history.take();
+            state.downloads.clear();
+        }
         self.queue.ready.notify_all();
         self.cancel(|_, _| true, None);
         for worker in self.workers.drain(..) {
@@ -246,6 +287,7 @@ impl Queue {
             if let Some((bytes, start)) = state.hit(&read, shared) {
                 drop(state);
                 if shared.registry.read().current(&read.entry) {
+                    self.state.lock().delivered(&read);
                     reply.data(&bytes[start..start + read.count]);
                 } else {
                     reply.error(Errno::ESTALE);
@@ -253,6 +295,10 @@ impl Queue {
                 continue;
             }
             let span = state.span(&read, ttl);
+            let partial = state
+                .downloads
+                .get(&read.fh)
+                .map_or(read.offset != 0, |d| d.coverage.partial(read.offset));
             state.running.insert(
                 read.fh,
                 Running {
@@ -263,13 +309,22 @@ impl Queue {
             drop(state);
 
             let epoch = shared.read_epoch.load(Ordering::Acquire);
-            let result = self.fetch(shared, drive, &read, span);
+            let result = self.fetch(shared, drive, &read, span, partial);
             let mut state = self.state.lock();
             let running = state.running.remove(&read.fh).unwrap();
             self.ready.notify_one();
             let Some(reply) = running.reply else { continue };
             match result {
-                Ok(bytes) => {
+                Ok((bytes, path)) => {
+                    if let Some(path) = path {
+                        let download = state.downloads.entry(read.fh).or_insert_with(|| Download {
+                            path: String::new(),
+                            coverage: DownloadCoverage::default(),
+                        });
+                        download.path = path;
+                        download.coverage.retrieved(read.offset, span);
+                        state.delivered(&read);
+                    }
                     if !ttl.is_zero() && span <= MAX_SPAN {
                         if state.windows.len() == MAX_WINDOWS {
                             state.windows.pop_front();
@@ -302,7 +357,8 @@ impl Queue {
         drive: &dyn Drive,
         read: &Read,
         span: usize,
-    ) -> Result<Arc<Vec<u8>>> {
+        partial: bool,
+    ) -> Result<(Arc<Vec<u8>>, Option<String>)> {
         let entry = &read.entry;
         let check = || {
             if self.state.lock().running[&read.fh].reply.is_none() {
@@ -314,8 +370,17 @@ impl Queue {
             Ok(())
         };
         check()?;
-        let link = shared.verified(drive, entry)?;
+        let (alias, link) = shared.verified_alias(drive, entry)?;
         check()?;
+        // The owner's path alone is ambiguous. Show the verified shortcut
+        // and store the same drive-scoped key as an ordinary download.
+        let path = format!("{alias}{}", entry.path);
+        let cache = shared.cache.upgrade();
+        let _transfer = cache.as_ref().map(|cache| {
+            cache
+                .live
+                .start(&path, false, entry.item.size, read.offset, partial)
+        });
         let mut bytes = vec![0; span];
         drive
             .shared_range(
@@ -335,7 +400,10 @@ impl Queue {
                 }
             })?;
         check()?;
-        Ok(Arc::new(bytes))
+        let absolute = cache
+            .as_ref()
+            .and_then(|cache| crate::scope::absolute(cache.root(), &path).ok());
+        Ok((Arc::new(bytes), absolute))
     }
 }
 
@@ -369,6 +437,40 @@ mod tests {
             expires: Instant::now() + Duration::from_secs(5),
         });
         (shared, state, read)
+    }
+
+    #[test]
+    fn shared_completion_is_per_handle_and_survives_window_eviction() {
+        let (_, mut state, mut read) = probe();
+        let (sender, completed) = std::sync::mpsc::sync_channel(2);
+        state.history = Some(sender);
+        for handle in [1, 2] {
+            let mut coverage = DownloadCoverage::default();
+            coverage.retrieved(if handle == 1 { 4096 } else { 0 }, FIRST);
+            state.downloads.insert(
+                FileHandle(handle),
+                Download {
+                    path: "/scope/Projects/video".into(),
+                    coverage,
+                },
+            );
+        }
+        read.count = read.entry.item.size as usize - 4096;
+        state.delivered(&read);
+        state.windows.clear();
+        read.offset = 0;
+        read.count = 4096;
+        read.fh = FileHandle(2);
+        state.delivered(&read);
+        assert!(!completed.try_recv().unwrap().full);
+        assert!(!completed.try_recv().unwrap().full);
+        read.fh = FileHandle(1);
+        state.delivered(&read);
+        state.delivered(&read);
+        let event = completed.try_recv().unwrap();
+        assert!(event.full);
+        assert_eq!(event.path, "/scope/Projects/video");
+        assert!(completed.try_recv().is_err());
     }
 
     #[test]

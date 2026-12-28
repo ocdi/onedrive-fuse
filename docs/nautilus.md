@@ -99,7 +99,7 @@ pinned folders or descendants, and folders inside GNOME Trash. You can
 recycle an entire `.Trash` or `.Trash-<uid>` directory after reviewing an
 extra warning. Its contents and restore records move together to the online
 bin and disappear from GNOME Trash. If the request
-fails, check the sync queue and OneDrive before trying again.
+fails, check **Sync status** and OneDrive before trying again.
 
 **Free up space** checks the current online item ID, eTag and size for
 each file. It skips open files, pending edits and moves, conflicts, pins,
@@ -108,7 +108,7 @@ both eligible and protected files. Notifications report the amount freed
 and skipped items. Close open files, wait for sync and retry if necessary.
 To free a pinned file, first **Unpin** it at the pin's origin.
 
-**Activity → Sync queue…** shows the selected path, scanning and file
+**Manage profiles → Sync status…** shows the selected path, scanning and file
 progress for offline downloads. Each selected folder counts as one operation,
 including all its descendants. An incomplete folder stays in the queue with
 retry advice. Separate pins on subfolders remain in effect if you unpin
@@ -127,7 +127,7 @@ If the new name after **Keep both** hasn't appeared, press **F5**.
 | Emblem | OneDrive column | Meaning |
 | --- | --- | --- |
 | Blue cloud | Needs download | No file data for the listed versions is cached. |
-| White down arrow on blue | Downloading for offline use | The selected folder is being scanned or downloaded, or this file is transferring. Check **Activity → Sync queue…** for progress. |
+| White down arrow on blue | Downloading for offline use | The selected folder is being scanned or downloaded, or this file is transferring. Check **Manage profiles → Sync status…** for progress. |
 | Half-blue circle | Partially downloaded | Some bytes or files are on this computer and some still need downloading. |
 | Half-blue circle | Some downloaded · rest unknown | Some files are cached, but the rest of the tree cannot be verified. |
 | Green check in a ring | Fully downloaded / Empty file | All bytes are available locally. Unpinned data can be evicted. |
@@ -200,3 +200,100 @@ download the next time Files needs a preview.
 Even with a cached thumbnail or previews disabled, Files can read the
 start of a file to identify its type. This can leave a partial badge.
 See the [preview measurements and cache policy](adr/0004-free-space-previews.md).
+
+## Experimental OneDrive thumbnails
+
+In **Configure profile**, enable **Use OneDrive thumbnails in GNOME
+Files** on the cache settings page and remount. For one online session,
+use `onedrive-fuse mount --cloud-thumbnails`. The option is off by default.
+It requires a private `XDG_RUNTIME_DIR` and permission to mount a second
+read-only FUSE filesystem there. No Nautilus extension is required.
+
+If preview setup fails, the main mount continues without OneDrive
+thumbnails and prints a warning to standard error (the journal for a
+login service). Files can then download originals for previews. Check
+the runtime and thumbnail cache permissions and FUSE availability,
+then remount to retry. The saved preference stays enabled.
+
+When listing a folder, the client requests thumbnail information alongside
+the children (`$expand=thumbnails`). This covers documents, videos, photos
+and any other file for which OneDrive advertises a usable preview. Only
+availability is saved with the directory listing. Signed links are kept
+in memory for reuse for up to two minutes. If an expanded page request
+fails, the client discards partial results and retries from page one
+without expansion, except for authentication issues or server backoff.
+Files without preview information in this fallback listing are skipped
+until a normal folder refresh.
+
+Older cached listings may lack preview information. For JPEG, PNG, HEIC,
+HEIF and WebP files (any extension case), the client offers a temporary
+link and checks with OneDrive when the desktop opens it. This avoids
+waiting for a folder refresh. If the listing already reports that a file
+has no usable preview, the client skips it. Other formats with unknown
+availability need a listing refresh.
+
+When Files asks for a non-hidden, versioned file's metadata, the client
+checks for a missing preview in
+`$XDG_CACHE_HOME/thumbnails/large` (normally `~/.cache/thumbnails/large`),
+and places a temporary link before returning the file attributes.
+It skips files with an existing `x-large` or
+`xx-large` entry. The client writes one PNG up to 256 pixels across;
+copying it to a larger cache size would add no detail.
+
+**Maximum pending thumbnails** limits outstanding links across the
+mount. Change it in the profile wizard, set `thumbnail_limit = 10000`
+in the profile, or use `mount --cloud-thumbnails --thumbnail-limit 10000`
+for one session (1–65,535). Older unopened links can be evicted to make
+room for a newly browsed folder. Files also inspects subfolders to count
+their contents, so the client gives recently used parent previews priority.
+Another file lookup can restore an evicted link as you scroll.
+Higher limits use more memory. Completed PNGs are managed by the desktop.
+
+Listing and `stat` alone fetch no preview images. Opening a link requests
+the medium preview (or small or large if necessary) and checks the file
+version. The client accepts JPEG or PNG preview images regardless of
+the original file format. Up to three
+requests can run concurrently. A successful fetch writes a private PNG
+and atomically renames it over the link. A normal unmount removes pending
+links owned by that mount. A crash, a full cache filesystem or lock
+contention during cleanup can leave dangling links. If a crash
+interrupts replacement of a desktop PNG, the next thumbnail-enabled mount
+checks the `large` cache for interrupted operations and restores displaced
+PNGs unless a newer desktop entry has appeared. This requires hard links
+and file locking in the thumbnail cache. Recovery skips busy entries
+until a later mount. Clearing the cache also removes
+the recovery files.
+
+This also works inside shared folder shortcuts. The client checks the
+shortcut before and after fetching a preview, obtains a fresh preview URL
+from the owner's folder and checks the file identity, version and size.
+Completed previews can remain in the desktop cache after access is revoked.
+The first shortcut in name order gets priority. Alternate shortcuts (up
+to two) and the resolved path use spare slots only.
+
+The profile window shows thumbnail bytes separately from
+file downloads after the first preview transfer. This total covers preview
+response bodies for the current mount, excluding listing metadata.
+
+**Browsing can still download data.** Files may request offscreen
+thumbnails, inspect the original to identify its type, or generate its own
+thumbnail when no preview is available. Existing cache entries,
+local-only directories and offline mounts use normal
+desktop behavior. See the [timing experiment](gnome-reads.md#when-must-the-entry-exist).
+
+The desktop names each PNG with the lowercase MD5 of the original's
+absolute, URI-escaped `file://` address plus `.png`. The PNG also contains
+the URI, modification time and size. Moving or renaming a file changes
+the cache key. **Free up space**, clearing the OneDrive cache and
+unmounting all leave completed thumbnails in the desktop cache.
+
+GNOME Settings Daemon [periodically cleans the shared cache](https://gitlab.gnome.org/GNOME/gnome-settings-daemon/-/blob/51.0/plugins/housekeeping/gsd-housekeeping-manager.c).
+It removes old entries, then the least recently accessed entries if the
+cache is too large. These are cleanup targets across applications; usage
+can temporarily exceed them. Check the limits in MiB and days:
+
+```sh
+gsettings get org.gnome.desktop.thumbnail-cache maximum-size
+gsettings get org.gnome.desktop.thumbnail-cache maximum-age
+du -sh "${XDG_CACHE_HOME:-$HOME/.cache}/thumbnails"
+```

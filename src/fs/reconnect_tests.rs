@@ -178,6 +178,76 @@ fn zero_ttl_parent_refresh_detaches_replaced_subtree_before_reconnect() -> Resul
 }
 
 #[test]
+fn remote_deletion_disappears_on_refresh_after_a_cold_read_fails() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("remote");
+    fs::create_dir(&root)?;
+    fs::write(root.join("note"), b"original")?;
+    let mount = Mount::new(
+        Box::new(Local(root.clone())),
+        Cache::open(&tmp.path().join("state"), 0)?,
+        true,
+        Duration::from_secs(60),
+    )?
+    .with_write_back()?;
+    let node = mount.child(INodeNo(1), OsStr::new("note"))?;
+    let item = mount.lookup_item(&node)?.unwrap();
+    fs::remove_file(root.join("note"))?;
+    let err = mount
+        .cache
+        .read_range(
+            &*mount.drive,
+            &node.path,
+            &item,
+            &mut Window::default(),
+            0,
+            &mut [0; 8],
+        )
+        .unwrap_err();
+    assert_eq!(errno(err), Errno::ENOENT);
+    // Expire the in-memory listing without sleeping or dropping the disk snapshot.
+    mount.parent(&node).listing.lock().as_mut().unwrap().0 = None;
+    assert!(mount.lookup_item(&node)?.is_none());
+    let snapshot = mount.cache.browse_snapshot("/")?.unwrap();
+    assert!(!snapshot.items.contains_key("note"));
+    assert!(mount.cache.pending()?.is_empty());
+    drop(mount);
+    assert!(!root.join("note").try_exists()?);
+    Ok(())
+}
+
+#[test]
+fn remote_deletion_preserves_queued_edit_for_rescue_after_restart() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let drive = Local(tmp.path().join("remote"));
+    fs::create_dir(&drive.0)?;
+    let remote = drive.0.join("note");
+    fs::write(&remote, b"old")?;
+    let state = tmp.path().join("state");
+    {
+        let cache = Cache::open(&state, 0)?;
+        cache.bind(&drive)?;
+        let listing = drive.list("/")?;
+        let file = cache.acquire(&drive, "/note", listing.get("note"), false, true)?;
+        cache.start_edit("/note")?;
+        file.write_all_at(b"saved", 0)?;
+        cache.enqueue("/note", &file, None)?;
+        cache.release("/note")?;
+        fs::remove_file(&remote)?;
+        assert!(cache.upload(&drive, "/note").is_err());
+    }
+    let cache = Cache::open(&state, 0)?;
+    cache.bind(&drive)?;
+    assert_eq!(cache.pending()?[0].state, "conflict");
+    let recovered = tmp.path().join("recovered");
+    cache.rescue("/note", &recovered)?;
+    assert_eq!(fs::read(recovered)?, b"saved");
+    assert!(!remote.try_exists()?);
+    assert!(cache.pending()?.is_empty());
+    Ok(())
+}
+
+#[test]
 fn zero_ttl_ignores_folder_identity_from_previous_mount() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let root = tmp.path().join("remote");

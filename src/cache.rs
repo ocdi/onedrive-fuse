@@ -14,7 +14,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tempfile::{NamedTempFile, TempPath};
 
 mod capacity;
+mod history;
 pub(crate) use capacity::DownloadLimit;
+pub(crate) use history::{DownloadEvent, DownloadSender};
 mod inventory;
 mod space;
 mod verify;
@@ -32,11 +34,148 @@ const REVISION_PREFIX: &str = ".revision-";
 #[derive(Default)]
 pub struct Window {
     current: Option<Extent>,
+    pub(crate) download: DownloadCoverage,
+}
+
+/// Track application reads separately from coverage including read-ahead.
+#[derive(Default)]
+pub(crate) struct DownloadCoverage {
+    retrieved: u64,
+    last_event: Option<DownloadEvent>,
+    read: Ranges,
+    covered: Ranges,
+    recorded: bool,
+}
+
+#[derive(Default)]
+struct Ranges {
+    read_through: u64,
+    ahead: Vec<std::ops::Range<u64>>,
+}
+
+impl DownloadCoverage {
+    // Count successful response payloads, including read-ahead and any
+    // repeated ranges. Cache hits don't contribute network bytes.
+    pub(crate) fn retrieved(&mut self, offset: u64, bytes: usize) {
+        if self.recorded {
+            return;
+        }
+        self.covered.insert(offset, bytes);
+        self.retrieved = self.retrieved.saturating_add(bytes as u64);
+    }
+
+    fn read_bytes(&self) -> u64 {
+        self.read.read_through
+            + self
+                .read
+                .ahead
+                .iter()
+                .map(|range| range.end - range.start)
+                .sum::<u64>()
+    }
+
+    pub(crate) fn finish(&mut self, history: &DownloadSender) {
+        if let Some(mut event) = self.last_event.take() {
+            let read = self.read_bytes();
+            if event.full || event.read != read || event.retrieved != self.retrieved {
+                event.read = read;
+                event.retrieved = self.retrieved;
+                event.at = now() / 1_000_000_000;
+                let _ = history.try_send(event);
+            }
+        }
+    }
+
+    pub(crate) fn partial(&self, offset: u64) -> bool {
+        offset > self.read.read_through
+    }
+
+    // Cached bytes can fill gaps between freshly downloaded ranges.
+    pub(crate) fn delivered(&mut self, offset: u64, count: usize) {
+        if !self.recorded {
+            self.read.insert(offset, count);
+            self.covered.insert(offset, count);
+        }
+    }
+}
+
+impl Ranges {
+    fn insert(&mut self, offset: u64, count: usize) {
+        if count == 0 {
+            return;
+        }
+        let end = offset + count as u64;
+        if offset <= self.read_through {
+            self.read_through = self.read_through.max(end);
+            while self
+                .ahead
+                .first()
+                .is_some_and(|r| r.start <= self.read_through)
+            {
+                self.read_through = self.read_through.max(self.ahead.remove(0).end);
+            }
+        } else {
+            // Parallel readers can deliver the tail before the middle. Keep
+            // disjoint runs, bounding memory for sparse random-access reads.
+            let first = self.ahead.partition_point(|r| r.end < offset);
+            let last = self.ahead.partition_point(|r| r.start <= end);
+            if first < last {
+                let merged = offset.min(self.ahead[first].start)..end.max(self.ahead[last - 1].end);
+                self.ahead.splice(first..last, [merged]);
+            } else if self.ahead.len() < 4096 {
+                self.ahead.insert(first, offset..end);
+            }
+        }
+    }
+}
+
+impl DownloadCoverage {
+    pub(crate) fn report(&mut self, path: &str, item: &Item, history: &DownloadSender) {
+        if self.recorded
+            || item.size == 0
+            || (self.read.read_through == 0 && self.read.ahead.is_empty())
+        {
+            return;
+        }
+        let full = self.covered.read_through == item.size || self.read.read_through == item.size;
+        if !full
+            && (self.retrieved == 0
+                || self
+                    .last_event
+                    .as_ref()
+                    .is_some_and(|last| last.at == now() / 1_000_000_000))
+        {
+            return;
+        }
+        let read = self.read_bytes();
+        if !full
+            && self
+                .last_event
+                .as_ref()
+                .is_some_and(|last| last.read == read && last.retrieved == self.retrieved)
+        {
+            return;
+        }
+        let mut event = DownloadEvent::new(path, item, read, self.retrieved);
+        event.full = full;
+        let partial = (!full).then(|| event.clone());
+        match history.try_send(event) {
+            Ok(()) => {
+                self.recorded = full;
+                self.last_event = partial;
+            }
+            // Retry on close without letting a stale partial replace the completion.
+            Err(std::sync::mpsc::TrySendError::Full(event)) if full => {
+                self.last_event = Some(event);
+            }
+            Err(_) => {}
+        }
+    }
 }
 
 impl Window {
     pub(crate) fn read_cached(
-        &self,
+        &mut self,
         offset: u64,
         len: usize,
         size: u64,
@@ -54,6 +193,7 @@ impl Window {
         };
         let mut buf = vec![0; len as usize];
         e.read(&mut buf, offset - e.start)?;
+        self.download.delivered(offset, buf.len());
         Ok(Some(buf))
     }
 
@@ -174,6 +314,7 @@ pub struct Cache {
     fresh_folders:
         Mutex<std::collections::BTreeMap<String, std::collections::HashMap<String, String>>>,
     pub(crate) pin_progress: Mutex<Option<activity::PinProgress>>,
+    pub(crate) live: activity::Live,
     preview_bytes: Arc<AtomicUsize>,
     pub(crate) deferred_space: Mutex<std::collections::HashSet<String>>,
     pub(crate) downloads: std::sync::Arc<crate::badges::Downloads>,
@@ -197,6 +338,7 @@ impl Drop for Cache {
         if self.lifecycle.lock().is_err() {
             event!("cache shutdown lock failed");
         }
+        let _ = self.flush_times();
     }
 }
 
@@ -249,6 +391,7 @@ impl Cache {
         // Let those lookups read the last committed state during a save.
         db.pragma_update(None, "journal_mode", "WAL")?;
         db.pragma_update(None, "synchronous", "FULL")?;
+        history::detach(&db)?;
         crate::metadata::init(&db)?;
         scope::init(&db)?;
         crate::folders::init(&db)?;
@@ -265,6 +408,11 @@ impl Cache {
             );
             CREATE INDEX IF NOT EXISTS by_parent ON files(parent,state);
             CREATE TABLE IF NOT EXISTS creation_parents(path TEXT PRIMARY KEY,id TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS upload_parent_conflicts(path TEXT PRIMARY KEY);
+            CREATE TRIGGER IF NOT EXISTS clear_parent_conflict AFTER DELETE ON files WHEN old.state='conflict'
+                BEGIN DELETE FROM upload_parent_conflicts WHERE path=old.path; END;
+            CREATE TRIGGER IF NOT EXISTS resolve_parent_conflict AFTER UPDATE OF state,path,blob ON files WHEN old.state='conflict'
+                BEGIN DELETE FROM upload_parent_conflicts WHERE path=old.path; END;
             CREATE TRIGGER IF NOT EXISTS clear_creation_parent AFTER DELETE ON files
                 BEGIN DELETE FROM creation_parents WHERE path=old.path; END;
             CREATE TRIGGER IF NOT EXISTS finish_creation AFTER UPDATE OF id ON files WHEN new.id IS NOT NULL
@@ -307,6 +455,9 @@ impl Cache {
             UPDATE files SET state='interrupted' WHERE state='editing';
         ",
         )?;
+        if history::init(&db).is_err() {
+            event!("sync history unavailable");
+        }
         // Upgrade the old path-only eviction view atomically. Never release
         // a copy from the original tree on the strength of a new root alone:
         // the cached file ID must also belong to a current child listing.
@@ -398,6 +549,7 @@ impl Cache {
             preview_bytes: Default::default(),
             deferred_space: Default::default(),
             downloads: Default::default(),
+            live: Default::default(),
             pin_publish: Mutex::default(),
             scope: Default::default(),
             use_listing_ids: true,
@@ -583,7 +735,7 @@ impl Cache {
         }
         let delete_notices = crate::delete_status::notices(&tx)?
             .into_iter()
-            .filter_map(|(path, reason)| {
+            .filter_map(|(path, reason, _)| {
                 Some((scope::relative(&selected, &path).ok()?.to_owned(), reason))
             })
             .collect();
@@ -1034,8 +1186,9 @@ impl Cache {
         to: &str,
         old: &Version,
         new: &Version,
-        folder: bool,
+        moved: &Item,
     ) -> Result<()> {
+        let folder = moved.folder;
         self.discard(to)?;
         let mut db = self.db.lock();
         let tx = db.transaction()?;
@@ -1060,6 +1213,7 @@ impl Cache {
             tx.execute("UPDATE members SET parent=?2||substr(parent,length(?1)+1) WHERE parent=?1 OR instr(parent,?1||'/')=1",params![from,to])?;
         }
         tx.commit()?;
+        Self::completed_size(&db, "move", to, Some(from), (!folder).then_some(moved.size));
         if folder && !self.use_listing_ids {
             let mut ids = self.fresh_folders.lock();
             let (src, name) = split(from);
@@ -1220,13 +1374,13 @@ impl Cache {
         let mut tmp = NamedTempFile::new_in(&self.blobs)?;
         event!("cache miss download={}", !editing);
         if !editing {
-            let _reservation = self.reserve(
-                remote.context("Missing remote metadata")?.size,
-                write,
-                Some(tmp.as_file()),
-            )?;
+            let total = remote.context("Missing remote metadata")?.size;
+            let _reservation = self.reserve(total, write, Some(tmp.as_file()))?;
             activity::MISSES.fetch_add(1, Relaxed);
             let source = self.move_source(path)?;
+            let _transfer = self
+                .live
+                .start(self.relative(path)?, false, total, 0, false);
             drive.download(
                 self.relative(source.as_deref().unwrap_or(path))?,
                 version.context("Missing version")?,
@@ -1306,6 +1460,9 @@ impl Cache {
         }
         db.commit()?;
         let (file, _) = tmp.keep()?;
+        if let Some(item) = remote.filter(|_| !editing) {
+            DownloadEvent::new(path, item, item.size, item.size).record(&conn);
+        }
         if let Some(old) = old {
             let _ = fs::remove_file(self.blobs.join(old.blob));
         }
@@ -1354,6 +1511,7 @@ impl Cache {
         Self::store_member(&tx, path, item)?;
         staged.keep()?;
         tx.commit()?;
+        DownloadEvent::new(path, item, item.size, item.size).record(&db);
         drop(db);
         for blob in std::iter::once(old).chain(ranges.iter().map(String::as_str)) {
             if fs::remove_file(self.blobs.join(blob)).is_err() {
@@ -1392,7 +1550,7 @@ impl Cache {
 
     fn extent(
         &self,
-        fetch: &impl Fn(&str, u64, &mut [u8]) -> Result<()>,
+        mut fetch: impl FnMut(&str, u64, &mut [u8]) -> Result<()>,
         path: &str,
         item: &Item,
         offset: u64,
@@ -1542,9 +1700,12 @@ impl Cache {
         offset: u64,
         dest: &mut [u8],
     ) -> Result<usize> {
-        self.read_range_with(path, item, window, offset, dest, |source, start, bytes| {
-            drive.read_range(source, item, start, bytes)
-        })
+        let count =
+            self.read_range_with(path, item, window, offset, dest, |source, start, bytes| {
+                drive.read_range(source, item, start, bytes)
+            })?;
+        window.download.delivered(offset, count);
+        Ok(count)
     }
 
     pub(crate) fn read_range_with(
@@ -1567,7 +1728,17 @@ impl Cache {
                 .is_none_or(|e| pos < e.start || pos >= e.end())
             {
                 let planned = window.plan(pos, (count - done) as u64, item.size, self.limit);
-                window.current = Some(self.extent(&fetch, path, item, pos, planned)?);
+                let get = |source: &str, start, bytes: &mut [u8]| {
+                    // A seek to the end is not a nearly finished download.
+                    let partial = window.download.partial(offset);
+                    let _transfer =
+                        self.live
+                            .start(self.relative(path)?, false, item.size, start, partial);
+                    fetch(source, start, bytes)?;
+                    window.download.retrieved(start, bytes.len());
+                    Ok(())
+                };
+                window.current = Some(self.extent(get, path, item, pos, planned)?);
             }
             let e = window.current.as_ref().unwrap();
             let len = (count - done).min((e.end() - pos) as usize);
@@ -1631,6 +1802,13 @@ impl Cache {
             bail!("Cannot confirm the original parent folder; check status");
         }
         event!("upload pending");
+        let _transfer = self.live.start(
+            relative,
+            true,
+            file.metadata().map_or(0, |m| m.len()),
+            0,
+            false,
+        );
         let item = match drive.upload_in(
             relative,
             entry.version.as_ref(),
@@ -1661,7 +1839,20 @@ impl Cache {
                     self.mark(path, "locked")?;
                     event!("upload locked; edit retained");
                 } else if matches!(code, Some(libc::ESTALE | libc::EEXIST)) {
-                    self.mark(path, "conflict")?;
+                    if err.is::<crate::drive::UploadParentChanged>() {
+                        let mut db = self.db.lock();
+                        let tx = db.transaction()?;
+                        let n =
+                            tx.execute("UPDATE files SET state='conflict' WHERE path=?", [path])?;
+                        ensure!(n == 1, "Missing cache record");
+                        tx.execute(
+                            "INSERT OR REPLACE INTO upload_parent_conflicts VALUES(?)",
+                            [path],
+                        )?;
+                        tx.commit()?;
+                    } else {
+                        self.mark(path, "conflict")?;
+                    }
                     event!("upload conflict; edit retained");
                 } else {
                     event!("upload failed; edit retained");
@@ -1683,6 +1874,7 @@ impl Cache {
         )?;
         Self::store_member(&tx, path, item)?;
         tx.commit()?;
+        Self::completed_size(&db, "upload", path, None, Some(item.size));
         event!("upload committed");
         Ok(())
     }
@@ -2062,7 +2254,16 @@ mod tests {
             .db
             .lock()
             .execute_batch("DROP TRIGGER reject_snapshot")?;
+        let downloads = || {
+            cache.db.lock().query_row(
+                "SELECT count(*) FROM sync_history WHERE operation='download'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+        };
+        assert_eq!(downloads()?, 0);
         cache.replace_conflict("/a", old, item, stage()?)?;
+        assert_eq!(downloads()?, 1);
         assert!(cache.pending()?.is_empty());
         assert!(!cache.blobs.join(old).exists());
         assert_eq!(cache.blobs.read_dir()?.count(), 1);

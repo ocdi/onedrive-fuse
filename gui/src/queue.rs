@@ -1,8 +1,10 @@
-//! Read journal names only while the local queue dialog is open. Neither
+//! Read journal names only while Sync status is open. Neither
 //! tray menus nor desktop notifications carry paths.
 use crate::{
-    profiles::Snapshot,
-    window::{dialog_actions, padded},
+    Action, Event, Sender,
+    conflicts::FileSelection,
+    profiles::{Profile, Snapshot},
+    window::{bytes, label, padded},
 };
 use anyhow::Result;
 use gtk::{gio, glib, prelude::*};
@@ -23,12 +25,13 @@ pub fn notify(app: &gtk::Application, old: &Snapshot, new: &Snapshot) {
         let before = previous.and_then(|p| p.live.as_ref()?.space);
         let now = p.live.as_ref().and_then(|a| a.space);
         let id = disk_id(p.name.as_deref());
+        let profile = p.name.as_deref().unwrap_or("").to_variant();
         if let Some(space) = now
             && now != before
         {
             let note = gio::Notification::new("OneDrive · Local disk space");
             note.set_body(Some(&format!("{} · {}", p.label(), space.message())));
-            note.set_default_action("app.show-activity");
+            note.set_default_action_and_target_value("app.review-conflicts", Some(&profile));
             app.send_notification(Some(&id), &note);
         } else if before.is_some() && now.is_none() {
             app.withdraw_notification(&id);
@@ -36,31 +39,145 @@ pub fn notify(app: &gtk::Application, old: &Snapshot, new: &Snapshot) {
         if previous.is_some_and(|o| p.cancelled > o.cancelled) {
             let note = gio::Notification::new("OneDrive · Deletion cancelled");
             note.set_body(Some(&format!(
-                "{} · Open the sync queue in Activity to check what happened.",
+                "{} · Open Sync status to check what happened.",
                 p.label()
             )));
-            note.set_default_action("app.show-activity");
+            note.set_default_action_and_target_value("app.review-conflicts", Some(&profile));
             app.send_notification(Some(&format!("delete:{}", p.label())), &note);
         }
     }
 }
 
-fn read(dir: &Path) -> Result<String> {
+#[derive(Clone, Debug, PartialEq)]
+struct Row {
+    resolve: Option<FileSelection>,
+    retrieved: Option<u64>,
+    size: Option<u64>,
+    icon: &'static str,
+    title: String,
+    detail: String,
+    at: Option<i64>,
+    progress: Option<f64>,
+}
+
+#[derive(Debug, Default, PartialEq)]
+struct Report {
+    conflicts: Vec<Row>,
+    more_conflicts: bool,
+    attention: Vec<Row>,
+    operations: Vec<Row>,
+    history: Vec<Row>,
+    history_unavailable: bool,
+    cancelled: Vec<Row>,
+    review: bool,
+    more: bool,
+}
+
+fn display(path: &str) -> String {
+    path.chars().flat_map(char::escape_debug).collect()
+}
+
+fn read(dir: &Path) -> Result<Report> {
     let activity = crate::profiles::Activity::read(&std::fs::File::open(dir)?)
         .ok()
         .flatten();
-    read_with_pin(
+    let mut report = read_with_pin(
         dir,
         activity.as_ref().and_then(|a| a.pin.as_ref()),
         activity.as_ref().and_then(|a| a.space),
-    )
+    )?;
+    if let Ok(active) = transfers(dir) {
+        report.merge(active);
+    }
+    Ok(report)
+}
+
+#[derive(serde::Deserialize)]
+struct Transfer {
+    path: String,
+    upload: bool,
+    at: i64,
+    done: u64,
+    total: u64,
+    partial: bool,
+}
+
+fn transfers(dir: &Path) -> Result<Vec<Transfer>> {
+    use std::{
+        io::Read,
+        os::{fd::AsRawFd, unix::net::UnixStream},
+    };
+    let dir = std::fs::File::open(dir)?;
+    let stream = UnixStream::connect(format!("/proc/self/fd/{}/transfers.sock", dir.as_raw_fd()))?;
+    anyhow::ensure!(
+        rustix::net::sockopt::socket_peercred(&stream)?.uid == rustix::process::getuid(),
+        "Unexpected transfer socket owner"
+    );
+    stream.set_read_timeout(Some(Duration::from_secs(1)))?;
+    let mut data = Vec::new();
+    stream.take(1024 * 1024).read_to_end(&mut data)?;
+    Ok(serde_json::from_slice(&data)?)
+}
+
+impl Report {
+    fn merge(&mut self, active: Vec<Transfer>) {
+        let mut live = Vec::new();
+        for transfer in active {
+            let title = display(&transfer.path);
+            if !transfer.upload {
+                self.history
+                    .retain(|row| row.icon != PARTIAL || row.title != title);
+            }
+            let icon = if transfer.upload {
+                "go-up-symbolic"
+            } else {
+                "go-down-symbolic"
+            };
+            let pending_icon = if transfer.upload {
+                "go-up-symbolic"
+            } else {
+                "folder-download-symbolic"
+            };
+            self.operations
+                .retain(|r| r.title != title || r.icon != pending_icon);
+            let action = if transfer.upload {
+                "Uploading"
+            } else if transfer.partial {
+                "Reading part of file"
+            } else {
+                "Downloading"
+            };
+            let progress = (!transfer.partial && transfer.total >= 1024 * 1024)
+                .then(|| transfer.done.min(transfer.total) as f64 / transfer.total as f64);
+            let detail = match progress {
+                Some(_) => format!(
+                    "{action} · {} of {}",
+                    bytes(transfer.done),
+                    bytes(transfer.total)
+                ),
+                None => format!("{action} · {}", bytes(transfer.total)),
+            };
+            live.push(Row {
+                resolve: None,
+                retrieved: None,
+                size: None,
+                icon,
+                title,
+                detail,
+                at: Some(transfer.at),
+                progress,
+            });
+        }
+        live.append(&mut self.operations);
+        self.operations = live;
+    }
 }
 
 fn read_with_pin(
     dir: &Path,
     pin: Option<&crate::profiles::Pin>,
     space: Option<crate::profiles::DiskSpace>,
-) -> Result<String> {
+) -> Result<Report> {
     let conn = Connection::open_with_flags(
         dir.join("index.sqlite"),
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
@@ -81,12 +198,42 @@ fn read_with_pin(
             .filter(|s| s.starts_with('/'))
             .map(String::from)
     };
-    let mut lines = Vec::new();
+    let mut report = Report::default();
+    let timed = db
+        .prepare("SELECT journal,path,at FROM sync_times LIMIT 0")
+        .is_ok();
+    let timestamp = |table: &str| {
+        if timed {
+            format!(
+                "(SELECT at FROM sync_times t WHERE t.journal='{table}' AND t.path={table}.path AND typeof(at)='integer')"
+            )
+        } else {
+            "NULL".into()
+        }
+    };
     if let Some(space) = space {
-        lines.push(space.message().into());
+        report.attention.push(Row {
+            resolve: None,
+            retrieved: None,
+            size: None,
+            progress: None,
+            icon: "drive-harddisk-symbolic",
+            title: "Local disk space".into(),
+            at: None,
+            detail: space.message().into(),
+        });
     }
     if let Some(p) = pin.filter(|p| p.row == 0) {
-        lines.push(p.caption.clone());
+        report.operations.push(Row {
+            resolve: None,
+            retrieved: None,
+            size: None,
+            progress: None,
+            icon: "folder-download-symbolic",
+            title: "Offline download".into(),
+            at: None,
+            detail: p.caption.clone(),
+        });
     }
     if db.table_exists(None, "pins")? {
         let reason = if db.table_exists(None, "pin_failures")? {
@@ -95,7 +242,7 @@ fn read_with_pin(
             "NULL"
         };
         let mut stmt = db.prepare(&format!(
-            "SELECT rowid,path,{reason} FROM pins WHERE complete IN (0,2) ORDER BY rowid"
+            "SELECT rowid,path,{reason},{} AS since FROM pins WHERE complete IN (0,2) ORDER BY since DESC,rowid",timestamp("pins")
         ))?;
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
@@ -126,118 +273,295 @@ fn read_with_pin(
                     }
                 },
             };
-            lines.push(format!("{caption}\n{path:?}"));
-            if lines.len() > 500 {
+            let group = if pin.is_some_and(|p| p.row == id) {
+                &mut report.operations
+            } else {
+                &mut report.attention
+            };
+            group.push(Row {
+                resolve: None,
+                retrieved: None,
+                size: None,
+                progress: None,
+                icon: "folder-download-symbolic",
+                title: display(&path),
+                detail: caption.into(),
+                at: row.get(3)?,
+            });
+            if report.attention.len() + report.operations.len() > 500 {
                 break;
             }
         }
     }
-    for (table, fields, filter) in [
+    let downloads = std::mem::take(&mut report.attention);
+    let parent_conflicts = db.table_exists(None, "upload_parent_conflicts")?;
+    for (table, fields, filter, icon) in [
+        ("files", "'Upload',NULL", "state!='clean'", "go-up-symbolic"),
+        ("pending_moves", "'Move',source", "1", "go-next-symbolic"),
+        (
+            "pending_dirs",
+            "'Create folder',NULL",
+            "1",
+            "folder-new-symbolic",
+        ),
         (
             "pending_deletes",
             "CASE WHEN folder THEN 'Delete folder' ELSE 'Delete file' END,NULL",
-            "",
+            "1",
+            "user-trash-symbolic",
         ),
-        ("pending_moves", "'Move',source", ""),
-        ("pending_dirs", "'Create folder',NULL", ""),
-        ("files", "'Upload',NULL", "WHERE state!='clean'"),
     ] {
         if !db.table_exists(None, table)? {
             continue;
         }
+        let changed = if table == "files" && parent_conflicts {
+            "EXISTS(SELECT 1 FROM upload_parent_conflicts c WHERE c.path=files.path)"
+        } else {
+            "0"
+        };
+        // Interrupted edits and rescue-only conflicts can fill the visible
+        // list. Keep the review action reachable for older conflicts too.
+        if matches!(table, "files" | "pending_moves") && !report.review {
+            report.review = db
+                .prepare(&format!(
+                    "SELECT 1 FROM {table} WHERE {filter} AND state='conflict' AND NOT ({changed})
+                 AND substr(path,1,length(?1))=?1 LIMIT 1"
+                ))?
+                .exists([format!("{root}/")])?;
+        }
         let mut stmt = db.prepare(&format!(
-            "SELECT path,state,{fields} FROM {table} {filter} ORDER BY path LIMIT 501"
+            "SELECT path,state,{fields},{changed},{} AS since FROM {table}
+             WHERE {filter} AND substr(path,1,length(?1))=?1
+             ORDER BY (state='conflict') DESC,(state='interrupted') DESC,since DESC,path LIMIT 501",
+            timestamp(table)
         ))?;
-        let mut rows = stmt.query([])?;
+        let mut rows = stmt.query([format!("{root}/")])?;
         while let Some(row) = rows.next()? {
             let Some(path) = relative(row.get(0)?) else {
                 continue;
             };
             let state: String = row.get(1)?;
             let action: String = row.get(2)?;
-            let source = row
-                .get::<_, Option<String>>(3)?
-                .and_then(relative)
-                .map(|s| format!("{s:?} → "))
-                .unwrap_or_default();
-            lines.push(format!("{action} · {state}\n{source}{path:?}"));
+            let source = row.get::<_, Option<String>>(3)?.and_then(relative);
+            let title = match &source {
+                Some(from) => format!("{} → {}", display(from), display(&path)),
+                None => display(&path),
+            };
+            let resolvable = state == "conflict"
+                && !row.get::<_, bool>(4)?
+                && (table == "files" || (table == "pending_moves" && source.is_some()));
+            let detail = match state.as_str() {
+                "conflict" if row.get::<_, bool>(4)? => "The original OneDrive folder was missing or replaced. Your file is saved locally. Stop the mount and use onedrive-fuse rescue to save it elsewhere.".into(),
+                "conflict" if table == "pending_dirs" => "Folder conflict · Check the online folder and run onedrive-fuse status for recovery options.".into(),
+                "conflict" if resolvable => format!("{action} conflict"),
+                "conflict" => format!("{action} conflict · Run onedrive-fuse status for recovery options."),
+                "interrupted" => "Interrupted edit · The local file may be incomplete. Stop the mount and use onedrive-fuse rescue to inspect it.".into(),
+                "locked" => "Upload · File locked online".into(),
+                _ => format!("{action} · {state}"),
+            };
+            let item = Row {
+                resolve: resolvable.then_some(FileSelection { path, source }),
+                retrieved: None,
+                size: None,
+                progress: None,
+                icon,
+                title,
+                detail,
+                at: row.get(5)?,
+            };
+            if state == "conflict" {
+                report.conflicts.push(item);
+            } else if state == "interrupted" {
+                report.attention.push(item);
+            } else {
+                report.operations.push(item);
+            }
         }
     }
-    if lines.len() > 500 {
-        lines.truncate(500);
-        lines.push(
-            "Showing the first 500 operations. Run onedrive-fuse status for the full list.".into(),
-        );
+    report.attention.extend(downloads);
+    report
+        .operations
+        .sort_by_key(|row| std::cmp::Reverse(row.at));
+    report
+        .conflicts
+        .sort_by_key(|row| (row.resolve.is_none(), std::cmp::Reverse(row.at)));
+    report.more = report.conflicts.len() + report.attention.len() + report.operations.len() > 500;
+    report.more_conflicts = report.conflicts.len() > 500;
+    report.conflicts.truncate(500);
+    report.attention.truncate(500 - report.conflicts.len());
+    report
+        .operations
+        .truncate(500 - report.conflicts.len() - report.attention.len());
+    // Optional metadata must never hide the recovery journal.
+    let history = || -> Result<Vec<Row>> {
+        let mut entries = Vec::new();
+        let size = if db.column_exists(None, "sync_history", "size")? {
+            "size"
+        } else {
+            "NULL"
+        };
+        let counts = if db.column_exists(None, "sync_history", "retrieved")?
+            && db.column_exists(None, "sync_history", "read_bytes")?
+        {
+            "retrieved,read_bytes"
+        } else {
+            "NULL,NULL"
+        };
+        let mut stmt = db.prepare(&format!(
+            "SELECT operation,path,source,at,{size},{counts} FROM sync_history
+             WHERE at >= unixepoch()-86400 ORDER BY at DESC,id DESC LIMIT 100",
+        ))?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let operation: String = row.get(0)?;
+            let path: String = row.get(1)?;
+            let path = if operation == "pin" && path == root {
+                "/".into()
+            } else if let Some(path) = relative(path) {
+                path
+            } else {
+                continue;
+            };
+            let amount = |i: usize| row.get::<_, i64>(i).ok().and_then(|n| n.try_into().ok());
+            let detail = match operation.as_str() {
+                "upload" => "Uploaded",
+                "download" => "Downloaded",
+                "partial" => "Partially downloaded",
+                "move" => "Moved or renamed",
+                "folder" => "Folder synced",
+                "delete" => "File deleted",
+                "delete_folder" => "Folder deleted",
+                "pin" => "Available offline",
+                _ => continue,
+            };
+            let title = match row.get::<_, Option<String>>(2)?.and_then(relative) {
+                Some(from) => format!("{} → {}", display(&from), display(&path)),
+                None => display(&path),
+            };
+            entries.push(Row {
+                resolve: None,
+                retrieved: amount(5),
+                size: amount(4),
+                progress: None,
+                icon: if operation == "partial" {
+                    PARTIAL
+                } else {
+                    COMPLETE
+                },
+                title,
+                detail: match (operation.as_str(), amount(6)) {
+                    ("partial", Some(read)) => format!("Partial read · {}", bytes(read)),
+                    _ => detail.into(),
+                },
+                at: row.get(3)?,
+            });
+        }
+        Ok(entries)
+    };
+    match history() {
+        Ok(rows) => report.history = rows,
+        Err(_) => report.history_unavailable = true,
     }
-    if lines.is_empty() {
-        lines.push("No pending operations.".into());
-    }
-    let mut notices = Vec::new();
-    for (path, reason) in crate::delete_status::notices(&db)? {
+    for (path, reason, at) in crate::delete_status::notices(&db)? {
         if let Some(path) = relative(path) {
-            notices.push(format!("{path:?}\n{reason}"));
+            report.cancelled.push(Row {
+                resolve: None,
+                retrieved: None,
+                size: None,
+                progress: None,
+                icon: "edit-undo-symbolic",
+                title: display(&path),
+                detail: reason.into(),
+                at: Some(at),
+            });
         }
     }
-    if !notices.is_empty() {
-        lines.insert(
-            0,
-            format!(
-                "Cancelled deletes · last 24 hours\n\n{}\n\nSync queue",
-                notices.join("\n\n")
-            ),
-        );
-    }
-    Ok(lines.join("\n\n"))
+    Ok(report)
 }
 
-pub fn open(parent: &gtk::Window, profile: &str, dir: &Path) {
-    let dialog = gtk::Dialog::builder()
-        .title(format!("Sync queue · {profile}"))
-        .transient_for(parent)
-        .destroy_with_parent(true)
-        .default_width(540)
-        .default_height(420)
-        .build();
-    dialog.add_button("Close", gtk::ResponseType::Close);
-    dialog_actions(&dialog, gtk::ResponseType::Close);
-    let text = gtk::TextView::builder()
-        .editable(false)
-        .cursor_visible(false)
-        .wrap_mode(gtk::WrapMode::WordChar)
-        .build();
-    text.buffer().set_text("Reading sync queue…");
-    let body = padded(gtk::Orientation::Vertical, 0, 16);
-    body.append(
-        &gtk::ScrolledWindow::builder()
-            .vexpand(true)
-            .child(&text)
-            .build(),
-    );
-    dialog.content_area().append(&body);
-    dialog.connect_response(|d, _| d.destroy());
-    dialog.present();
-    let dir = dir.to_owned();
-    glib::spawn_future_local(async move {
-        let mut previous = String::new();
-        while dialog.is_visible() {
-            let path = dir.clone();
-            let contents = gio::spawn_blocking(move || read(&path))
-                .await
-                .ok()
-                .and_then(Result::ok)
-                .unwrap_or_else(|| "Sync queue unavailable.".into());
-            if previous != contents {
-                text.buffer().set_text(&contents);
-                previous = contents;
-            }
-            glib::timeout_future(Duration::from_secs(1)).await;
-        }
-    });
-}
+const PARTIAL: &str = "onedrive-fuse-partial";
+const COMPLETE: &str = "onedrive-fuse-downloaded";
+mod view;
+pub use view::StatusWindow;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn recent_activity_is_scoped_timestamped_and_newest_first() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let db = Connection::open(tmp.path().join("index.sqlite"))?;
+        db.execute_batch(
+            "CREATE TABLE mount_scope(path); INSERT INTO mount_scope VALUES('/scope');
+            CREATE TABLE files(path,state); INSERT INTO files VALUES('/scope/note','queued');
+            CREATE TABLE sync_times(journal,path,at);
+            INSERT INTO sync_times VALUES('files','/scope/note',123);
+            CREATE TABLE sync_history(id INTEGER PRIMARY KEY,operation,path,source,at);
+            INSERT INTO sync_history(operation,path,source,at) VALUES
+              ('upload','/scope/note',NULL,unixepoch()),
+              ('move','/scope/new','/scope/note',unixepoch()),
+              ('move','/scope/incoming','/scope2/private',unixepoch()),
+              ('delete','/scope2/private',NULL,unixepoch()),
+              ('pin','/scope',NULL,unixepoch()-20),
+              ('folder','/scope/expired',NULL,unixepoch()-86401);",
+        )?;
+        let report = read(tmp.path())?;
+        assert_eq!(report.operations[0].at, Some(123));
+        assert_eq!(report.history.len(), 4);
+        assert_eq!(report.history[0].title, "/incoming");
+        assert_eq!(report.history[1].title, "/note → /new");
+        assert_eq!(report.history[2].detail, "Uploaded");
+        assert_eq!(report.history[3].title, "/");
+        assert!(report.history.iter().all(|r| r.at.is_some()));
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_history_does_not_hide_conflict_review() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let db = Connection::open(tmp.path().join("index.sqlite"))?;
+        db.execute_batch(
+            "CREATE TABLE files(path,state);
+            INSERT INTO files VALUES('/draft','conflict');
+            CREATE TABLE sync_times(bad_schema);
+            CREATE TABLE sync_history(bad_schema);",
+        )?;
+        let report = read(tmp.path())?;
+        assert!(report.review && report.history_unavailable);
+        assert_eq!(report.conflicts[0].title, "/draft");
+        assert_eq!(report.conflicts[0].at, None);
+        Ok(())
+    }
+
+    #[test]
+    fn conflicts_precede_the_queue_limit_and_stay_in_scope() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let db = Connection::open(tmp.path().join("index.sqlite"))?;
+        db.execute_batch("CREATE TABLE mount_scope(path); INSERT INTO mount_scope VALUES('/scope');
+            CREATE TABLE files(path,state);
+            CREATE TABLE upload_parent_conflicts(path PRIMARY KEY);
+            WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<510)
+            INSERT INTO files SELECT '/scope/a'||i,'queued' FROM n;
+            INSERT INTO files VALUES('/scope2/secret','conflict'),('/scope/z/draft','conflict'),('/scope/other','conflict');
+            INSERT INTO upload_parent_conflicts VALUES('/scope/z/draft');")?;
+        let report = read(tmp.path())?;
+        assert!(report.more && report.review);
+        assert_eq!(report.conflicts.len(), 2);
+        assert_eq!(report.operations.len(), 498);
+        assert_eq!(report.conflicts[0].resolve.as_ref().unwrap().path, "/other");
+        assert_eq!(report.conflicts[1].title, "/z/draft");
+        assert!(report.conflicts[1].resolve.is_none());
+        assert!(report.conflicts[1].detail.contains("missing or replaced"));
+        db.execute(
+            "UPDATE files SET state='interrupted' WHERE state='queued'",
+            [],
+        )?;
+        assert!(read(tmp.path())?.review);
+        db.execute("DELETE FROM files WHERE path='/scope/other'", [])?;
+        assert!(!read(tmp.path())?.review);
+        assert_eq!(display("/line\nbreak"), "/line\\nbreak");
+        Ok(())
+    }
     #[test]
     fn offline_downloads_match_the_live_pin_and_hide_completed_or_unrelated_paths() -> Result<()> {
         let tmp = tempfile::tempdir()?;
@@ -249,20 +573,26 @@ mod tests {
             row: 2,
             caption: "3/8 files ready".into(),
         };
-        let text = read_with_pin(tmp.path(), Some(&pin), None)?;
+        let report = read_with_pin(tmp.path(), Some(&pin), None)?;
+        assert_eq!(report.operations.len(), 1);
+        assert_eq!(report.operations[0].title, "/tree");
+        assert_eq!(report.operations[0].detail, "3/8 files ready");
+        assert_eq!(report.attention.len(), 1);
+        assert_eq!(report.attention[0].title, "/");
         assert!(
-            text.contains("3/8 files ready\n\"/tree\"") && text.contains("\"/\""),
-            "{text}"
+            read(tmp.path())?.attention[1]
+                .detail
+                .contains("Close open files")
         );
-        assert!(
-            !text.contains("private") && !text.contains("done") && !text.contains("Close open")
-        );
-        assert!(read(tmp.path())?.contains("Close open files"));
         db.execute("UPDATE pins SET complete=1", [])?;
-        assert_eq!(read(tmp.path())?, "No pending operations.");
+        let empty = read(tmp.path())?;
+        assert!(empty.history_unavailable);
+        assert!(empty.operations.is_empty() && empty.attention.is_empty());
         assert!(
-            read_with_pin(tmp.path(), None, Some(crate::profiles::DiskSpace::Deferred))?
-                .contains("out of date")
+            read_with_pin(tmp.path(), None, Some(crate::profiles::DiskSpace::Deferred))?.attention
+                [0]
+            .detail
+            .contains("out of date")
         );
         Ok(())
     }
@@ -275,7 +605,11 @@ mod tests {
             CREATE TABLE pending_moves(path,state,source); INSERT INTO pending_moves VALUES('/scope/new','moving','/scope/old');
             CREATE TABLE pending_deletes(path,state,folder); INSERT INTO pending_deletes VALUES('/scope/folder','queued',1);
             CREATE TABLE delete_notices(path,reason,at); INSERT INTO delete_notices VALUES('/scope/kept','unsupported',unixepoch());")?;
-        let text = read(tmp.path())?;
+        let report = read(tmp.path())?;
+        assert_eq!(report.cancelled.len(), 1);
+        assert!(report.cancelled[0].at.is_some());
+        assert_eq!(report.operations.len(), 3);
+        let text = format!("{report:?}");
         for expected in [
             "Upload · queued",
             "Move · moving",

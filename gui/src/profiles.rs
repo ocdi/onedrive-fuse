@@ -211,6 +211,25 @@ impl Profile {
         }
     }
 
+    pub fn connection(&self) -> String {
+        if self.starting.is_some()
+            || self.stopping
+            || self.problem.is_some()
+            || self.auth_issue().is_some()
+            || self.shared_recovery > 0
+        {
+            return self.description();
+        }
+        match &self.live {
+            None => "Stopped",
+            Some(a) if a.reconnecting => "Reconnecting",
+            Some(a) if a.offline => "Offline",
+            Some(a) if a.disconnected => "Connection failed",
+            Some(_) => "Mounted",
+        }
+        .into()
+    }
+
     pub fn description(&self) -> String {
         if self.starting.is_some() {
             return "Starting service…".into();
@@ -307,6 +326,7 @@ impl DiskSpace {
 
 #[derive(Clone, Default, PartialEq)]
 pub struct Activity {
+    pub thumbnail_bytes: u64,
     pub space: Option<DiskSpace>,
     auth: Option<Issue>,
     uploads: u64,
@@ -407,6 +427,10 @@ impl Activity {
         let (uploads, sent) = transfers(lines.next(), "Uploads: ")?;
         let (downloads, received) = transfers(lines.next(), "Downloads: ")?;
         Ok(Self {
+            thumbnail_bytes: lines
+                .clone()
+                .find_map(|line| line.strip_prefix("Thumbnail bytes: ")?.parse().ok())
+                .unwrap_or_default(),
             uploads,
             downloads,
             sent,
@@ -547,6 +571,7 @@ struct Counts {
 
 #[derive(Clone, Default)]
 struct Journal {
+    available: bool,
     unsynced: i64,
     incomplete_pins: i64,
     cancelled: i64,
@@ -631,6 +656,7 @@ impl Paths {
             None
         };
         let summary = Journal {
+            available: true,
             unsynced: totals.0,
             incomplete_pins: if tx.table_exists(None, "pins")?
                 && tx.table_exists(None, "mount_scope")?
@@ -762,7 +788,7 @@ impl Paths {
             if cfg.local.is_none() && journal.web_url.is_some() {
                 p.web_url = journal.web_url;
             }
-            p.state = Some(state);
+            p.state = journal.available.then_some(state);
         }
         Ok(())
     }

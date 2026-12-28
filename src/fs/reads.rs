@@ -1,6 +1,7 @@
 //! Ordinary files share one live window per inode. Keep complete files and
 //! window hits local even when every range worker is waiting for Graph.
 use super::{Cache, Contents, Drive, Index, Mount, WRITER, WriteBack, errno, error};
+use crate::cache::{DownloadEvent, DownloadSender};
 use anyhow::Result;
 use fuser::{Errno, FileHandle, INodeNo, ReplyData, RequestId};
 use parking_lot::{Condvar, Mutex, RwLock};
@@ -44,12 +45,14 @@ struct Queue {
 
 #[derive(Default)]
 pub(crate) struct Pool {
+    history: Option<DownloadSender>,
     next: AtomicU64,
     queue: Arc<Queue>,
     workers: Vec<JoinHandle<()>>,
 }
 
 struct Reader {
+    history: DownloadSender,
     namespace: Arc<RwLock<()>>,
     index: Arc<Mutex<Index>>,
     cache: Arc<Cache>,
@@ -57,9 +60,64 @@ struct Reader {
     uploads: Option<Arc<WriteBack>>,
 }
 
+#[test]
+fn cancelled_final_range_does_not_enter_history() -> Result<()> {
+    use crate::drive::Local;
+    use std::{ffi::OsStr, fs, time::Duration};
+    let tmp = tempfile::tempdir()?;
+    let remote = tmp.path().join("remote");
+    fs::create_dir(&remote)?;
+    fs::write(remote.join("notes"), vec![0; 512 * 1024])?;
+    let mount = Mount::new(
+        Box::new(Local(remote)),
+        Cache::open(&tmp.path().join("state"), 0)?,
+        false,
+        Duration::from_secs(60),
+    )?;
+    let node = mount.child(INodeNo(1), OsStr::new("notes"))?;
+    let fh = mount.begin(&node, fuser::OpenFlags(libc::O_RDONLY), false)?;
+    let (history, completed) = std::sync::mpsc::sync_channel(1);
+    let reader = Reader {
+        history,
+        namespace: mount.namespace.clone(),
+        index: mount.index.clone(),
+        cache: mount.cache.clone(),
+        drive: mount.drive.clone(),
+        uploads: None,
+    };
+    reader.read_at(node.ino, 256 * 1024, &mut [0; 2], &|| Ok(()), || true)?;
+    assert!(!completed.try_recv()?.full);
+    let mut head = vec![0; 256 * 1024];
+    reader.read_at(node.ino, 0, &mut head, &|| Ok(()), || false)?;
+    assert!(completed.try_recv().is_err());
+    reader.read_at(node.ino, 0, &mut head, &|| Ok(()), || true)?;
+    let event = completed.try_recv()?;
+    assert!(event.full);
+    assert_eq!(event.path, "/notes");
+    mount.finish(&node, fh, true)
+}
+
 impl Mount {
     pub(super) fn start_reads(&mut self) -> io::Result<()> {
+        // The last bytes can be a local window hit. Never queue that read
+        // behind network requests or wait for SQLite on the dispatch thread.
+        let (history, completed) = std::sync::mpsc::sync_channel::<DownloadEvent>(100);
+        let cache = self.cache.clone();
+        self.reads.workers.push(
+            thread::Builder::new()
+                .name("onedrive-history".into())
+                .spawn(move || {
+                    for download in completed {
+                        download.record(&cache.db.lock());
+                    }
+                })?,
+        );
+        self.reads.history = Some(history.clone());
+        if let Some(shared) = &self.shared_reads {
+            shared.set_history(history.clone());
+        }
         let reader = Arc::new(Reader {
+            history,
             namespace: self.namespace.clone(),
             index: self.index.clone(),
             cache: self.cache.clone(),
@@ -81,18 +139,27 @@ impl Mount {
     fn local_read(&self, ino: INodeNo, offset: u64, size: usize) -> Result<Option<Vec<u8>>> {
         let _names = self.namespace.read();
         let n = self.node(ino)?;
-        let Some(guard) = n.live.try_lock() else {
+        let Some(mut guard) = n.live.try_lock() else {
             return Ok(None);
         };
-        let live = guard.as_ref().ok_or_else(|| error(libc::EBADF))?;
-        match &live.contents {
+        let live = guard.as_mut().ok_or_else(|| error(libc::EBADF))?;
+        match &mut live.contents {
             Contents::Complete(file) => {
                 let mut buf = vec![0; size];
                 let len = file.read_at(&mut buf, offset)?;
                 buf.truncate(len);
                 Ok(Some(buf))
             }
-            Contents::Ranged(item, window) => window.read_cached(offset, size, item.size),
+            Contents::Ranged(item, window) => {
+                let hit = window.read_cached(offset, size, item.size)?;
+                if hit.is_some()
+                    && !n.unlinked
+                    && let Some(history) = &self.reads.history
+                {
+                    window.download.report(&n.path, item, history);
+                }
+                Ok(hit)
+            }
         }
     }
 
@@ -131,6 +198,12 @@ impl Mount {
 }
 
 impl Pool {
+    pub(super) fn finish_download(&self, window: &mut crate::cache::Window) {
+        if let Some(history) = &self.history {
+            window.download.finish(history);
+        }
+    }
+
     pub(super) fn handle(&self) -> FileHandle {
         FileHandle(WRITER.0 + 1 + self.next.fetch_add(1, Ordering::Relaxed))
     }
@@ -180,6 +253,7 @@ impl Pool {
 
 impl Drop for Pool {
     fn drop(&mut self) {
+        self.history.take();
         self.queue.state.lock().stopping = true;
         self.queue.ready.notify_all();
         self.cancel(|_, _| true);
@@ -215,15 +289,32 @@ impl Queue {
             state.running.insert(ino, request);
             drop(state);
             let mut buf = vec![0; size];
-            let result = reader.read_at(ino, offset, &mut buf, &|| {
-                if self.state.lock().running[&ino].reply.is_none() {
-                    return Err(error(libc::EINTR));
-                }
-                Ok(())
-            });
+            let mut claimed = None;
+            let result = reader.read_at(
+                ino,
+                offset,
+                &mut buf,
+                &|| {
+                    if self.state.lock().running[&ino].reply.is_none() {
+                        return Err(error(libc::EINTR));
+                    }
+                    Ok(())
+                },
+                || {
+                    claimed = self
+                        .state
+                        .lock()
+                        .running
+                        .get_mut(&ino)
+                        .unwrap()
+                        .reply
+                        .take();
+                    claimed.is_some()
+                },
+            );
             let request = self.state.lock().running.remove(&ino).unwrap();
             self.ready.notify_one();
-            if let Some(reply) = request.reply {
+            if let Some(reply) = claimed.or(request.reply) {
                 match result {
                     Ok(count) => reply.data(&buf[..count]),
                     Err(e) => reply.error(errno(e)),
@@ -240,6 +331,7 @@ impl Reader {
         offset: u64,
         buf: &mut [u8],
         wanted: &dyn Fn() -> Result<()>,
+        mut claim: impl FnMut() -> bool,
     ) -> Result<usize> {
         let mut retry = self.uploads.as_ref();
         loop {
@@ -252,18 +344,31 @@ impl Reader {
             let live = guard.as_mut().ok_or_else(|| error(libc::EBADF))?;
             let result = match &mut live.contents {
                 Contents::Complete(file) => return Ok(file.read_at(buf, offset)?),
-                Contents::Ranged(item, window) => self.cache.read_range_with(
-                    &n.path,
-                    item,
-                    window,
-                    offset,
-                    buf,
-                    |path, start, bytes| {
-                        self.drive
-                            .read_range_checked(path, item, start, bytes, wanted)?;
-                        wanted()
-                    },
-                ),
+                Contents::Ranged(item, window) => {
+                    let read = self.cache.read_range_with(
+                        &n.path,
+                        item,
+                        window,
+                        offset,
+                        buf,
+                        |path, start, bytes| {
+                            self.drive
+                                .read_range_checked(path, item, start, bytes, wanted)?;
+                            wanted()
+                        },
+                    );
+                    // Cancellation may have consumed the reply during range
+                    // persistence. Only count bytes once we own the reply.
+                    if let Ok(count) = read
+                        && claim()
+                    {
+                        window.download.delivered(offset, count);
+                        if !n.unlinked {
+                            window.download.report(&n.path, item, &self.history);
+                        }
+                    }
+                    read
+                }
             };
             // The PATCH can land between a range GET and its verification.
             // Release live so the worker can publish the new eTag, then

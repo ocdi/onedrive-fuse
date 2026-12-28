@@ -1,6 +1,6 @@
 # OneDrive Fuse privacy policy
 
-Last updated: 27 December 2026
+Last updated: 28 December 2026
 
 This policy covers the `onedrive-fuse` Linux client, OneDrive Activity and
 the project's file manager integration.
@@ -46,12 +46,29 @@ Work and school accounts may also be subject to your organization's policies.
   may be able to read them.
 - **Local files:** The client keeps directory listings, file names, identifiers,
   cached file contents, pending changes and recovery information across
-  sessions. **The client does not encrypt the cache or write journal.**
+  sessions. Sync status stores operation times and up to 100 recent
+  entries per profile, including paths of files downloaded on demand
+  and both names for moves. For shared downloads this includes the shortcut
+  name and the path below it. These names can remain in recent history
+  after access is removed. Partial reads, including previews, can appear
+  in history along with byte counts for reads and transfers. File sizes
+  and a fingerprint of the file ID and version
+  let the client match a partial download with its completion.
+  While Sync status is open, the tray requests active file names and byte
+  counts over a local socket restricted to your user. Live progress stays in memory.
+  Entries older than 24 hours are hidden and removed the next time the
+  client opens the cache or records a completion.
+  **The client does not encrypt the cache or write journal.**
   Keep the [profile and state directories](docs/profiles.md#find-your-profile)
   private. Consider disk encryption on shared or portable computers.
 - **Other applications** with access to the mount can read files and trigger
   downloads. File managers, editors and search tools may keep their own
   thumbnails, backups or indexes.
+- **Optional [OneDrive thumbnails](docs/nautilus.md#experimental-onedrive-thumbnails)**
+  store previews, local file URIs, sizes and modification times in the
+  desktop thumbnail cache. These can remain after unmounting, signing out
+  or clearing the OneDrive cache. This includes previews from shared
+  folders, even after the owner revokes access.
 - **Diagnostics:** Terminal output and system logs can contain private paths
   or sign-in details. Review the [diagnostics guide](docs/diagnostics.md)
   before sharing any output.
@@ -73,6 +90,12 @@ Work and school accounts may also be subject to your organization's policies.
    local removal, delete only the affected profile's configuration and state
    after checking for other profiles and saving anything you need. Remove
    any separate log files and backups according to your own retention needs.
+5. For complete removal, also check the desktop thumbnail cache under
+   `$XDG_CACHE_HOME/thumbnails` (normally `~/.cache/thumbnails`). Use
+   your desktop's thumbnail cleanup controls or remove entries for the
+   former mount's file URIs. The cache also contains unrelated previews.
+   Logout, unmounting, and revoking shared access leave completed PNGs
+   and their embedded file metadata there.
 
 ## Project website
 

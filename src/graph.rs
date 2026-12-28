@@ -28,6 +28,7 @@ mod renewal_tests;
 mod shared;
 mod sharing;
 mod target;
+mod thumbnails;
 mod transfer;
 pub use target::{Library, Target};
 
@@ -548,6 +549,7 @@ pub struct Graph {
     sessions: Option<Sessions>,
     // Signed capabilities for mounts without credential persistence.
     memory_sessions: Mutex<std::collections::HashMap<String, (String, Instant)>>,
+    thumbnail_links: std::sync::OnceLock<thumbnails::Links>,
     move_parents: move_parents::MoveParents,
     quota: Mutex<(Instant, Option<(u64, u64)>)>,
 }
@@ -594,6 +596,9 @@ fn item(row: &Value) -> Result<Item> {
         .as_str()
         .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok());
     Ok(Item {
+        has_thumbnail: row
+            .get("thumbnails")
+            .map(|_| thumbnails::url(row).is_some()),
         shared: row["shared"].is_object(),
         version: Some(Version {
             id: text(row, "id")?.into(),
@@ -835,7 +840,7 @@ fn send_checked(
         let authorized = renewal_tests::route(authorized)?;
         let result = authorized.send().map_err(reqwest::Error::without_url);
         // Optional discovery can fail independently of normal drive access.
-        if operation != "socket_io" {
+        if !matches!(operation, "socket_io" | "thumbnail") {
             activity::network(result.is_ok());
         }
         // No HTTP request reached the destination if connection setup
@@ -880,7 +885,10 @@ fn send_checked(
             .and_then(|r| r.headers().get("retry-after")?.to_str().ok());
         // Discovery and reconnect already have interruptible backoff.
         if retry
-            && !matches!(operation, "socket_io" | "reconnect" | CHECK_LOCK)
+            && !matches!(
+                operation,
+                "socket_io" | "reconnect" | "thumbnail" | CHECK_LOCK
+            )
             && !(crate::writeback::queue_retry()
                 && matches!(
                     operation,
@@ -971,6 +979,8 @@ fn send_checked(
                 | "delta_root"
                 | "socket_io"
                 | "list_children"
+                | "shared_children"
+                | "thumbnail"
                 | "download_metadata"
                 | "download"
                 | "verify_download"
@@ -1132,6 +1142,7 @@ impl Graph {
             root: String::new(),
             sessions,
             memory_sessions: Default::default(),
+            thumbnail_links: Default::default(),
             move_parents: move_parents::MoveParents::default(),
             quota: Mutex::new((Instant::now(), None)),
         };
@@ -1222,17 +1233,18 @@ impl Graph {
     }
 
     fn verify_upload_parent(&self, parent: &str, id: &str) -> Result<()> {
+        let changed = || error(libc::ESTALE).context(crate::drive::UploadParentChanged);
         match self.move_parent(parent, None) {
             Ok(actual) if actual == id => Ok(()),
-            Ok(_) => Err(error(libc::ESTALE)),
+            Ok(_) => Err(changed()),
             Err(e)
                 if matches!(
                     e.downcast_ref::<io::Error>()
                         .and_then(io::Error::raw_os_error),
-                    Some(libc::ENOENT | libc::ENOTDIR)
+                    Some(libc::ENOENT | libc::ENOTDIR | libc::ESTALE)
                 ) =>
             {
-                Err(error(libc::ESTALE))
+                Err(changed())
             }
             Err(e) => Err(e),
         }
@@ -1502,16 +1514,19 @@ impl Graph {
         path: &str,
         folder_id: Option<&str>,
         allow: &dyn Fn() -> bool,
-        observe: impl FnMut(&str, &Value),
+        mut observe: impl FnMut(Option<(&str, &Value)>),
     ) -> Result<(Listing, crate::drive::Shortcuts)> {
         let preference = shared::listing_preference(&self.root, path, &self.drive_id);
         let root = folder_id.map(|id| self.by_id(id));
+        let links = self.thumbnail_links.get();
+        let mut previews = thumbnails::Batch::default();
         let mut requests = 0;
         let entries = shared::inspect_children(
             root.as_deref().unwrap_or(&self.root),
             if folder_id.is_some() { "/" } else { path },
             &self.drive_id,
             true,
+            links.is_some(),
             |url| {
                 ensure!(allow(), "Prefetch deferred");
                 requests += 1;
@@ -1527,8 +1542,18 @@ impl Graph {
                     .json()
                     .map_err(reqwest::Error::without_url)?)
             },
-            observe,
+            |entry| {
+                if entry.is_none() {
+                    previews = thumbnails::Batch::default();
+                } else if let (Some(links), Some((name, row))) = (links, entry) {
+                    previews.observe(name, row, links.limit);
+                }
+                observe(entry);
+            },
         )?;
+        if let Some(links) = links {
+            links.remember(previews, &entries.0);
+        }
         // A listing by ID can reveal the same descendant moves as a path
         // listing. Invalidate even if subsequent path verification fails.
         self.move_parents.listed(path);
@@ -1588,7 +1613,7 @@ impl Drive for Graph {
     }
 
     fn list_folder_id(&self, path: &str, id: &str) -> Result<(Listing, crate::drive::Shortcuts)> {
-        self.list_observed(path, Some(id), &|| true, |_, _| {})
+        self.list_observed(path, Some(id), &|| true, |_| {})
     }
 
     fn verify_folder_id(&self, path: &str, id: &str) -> Result<()> {
@@ -1832,8 +1857,17 @@ impl Drive for Graph {
         Ok(item)
     }
 
+    fn enable_thumbnail_listings(&self, limit: usize) {
+        self.thumbnail_links
+            .get_or_init(|| thumbnails::Links::new(limit));
+    }
+
+    fn thumbnail(&self, path: &str, version: &Version) -> Result<Vec<u8>> {
+        self.fetch_thumbnail(path, version)
+    }
+
     fn list_with_shortcuts(&self, path: &str) -> Result<(Listing, crate::drive::Shortcuts)> {
-        self.list_observed(path, None, &|| true, |_, _| {})
+        self.list_observed(path, None, &|| true, |_| {})
     }
 
     fn prefetch_listing(
@@ -1842,13 +1876,18 @@ impl Drive for Graph {
         folder_id: Option<&str>,
         allow: &dyn Fn() -> bool,
     ) -> Result<(Listing, crate::drive::Shortcuts)> {
-        self.list_observed(path, folder_id, allow, |_, _| {})
+        self.list_observed(path, folder_id, allow, |_| {})
     }
 
     fn verification_listing(&self, path: &str) -> Result<crate::drive::VerificationListing> {
         let mut hashes = std::collections::BTreeMap::new();
         let mut duplicate = false;
-        let (items, shortcuts) = self.list_observed(path, None, &|| true, |name, row| {
+        let (items, shortcuts) = self.list_observed(path, None, &|| true, |entry| {
+            let Some((name, row)) = entry else {
+                hashes.clear();
+                duplicate = false;
+                return;
+            };
             // Include folder and alias names so a changing page cannot
             // silently replace an earlier entry or hide its descendants.
             duplicate |= hashes
@@ -1864,6 +1903,12 @@ impl Drive for Graph {
             shortcuts,
             hashes,
         })
+    }
+
+    fn verify_thumbnail_shortcut(&self, path: &str, link: &crate::drive::Shortcut) -> Result<()> {
+        let url = endpoint(&self.root, path, "") + "?$select=id,name,remoteItem,deleted";
+        let row = self.thumbnail_row(&url)?;
+        shared::verify(&row, &self.drive_id, path, link)
     }
 
     fn verify_shortcut(&self, path: &str, link: &crate::drive::Shortcut) -> Result<()> {
@@ -1900,9 +1945,15 @@ impl Drive for Graph {
     ) -> Result<Listing> {
         let root = shared::address(&link.drive, &link.folder)?;
         let folder = shared::address(&link.drive, folder_id)?;
-        let listing = shared::children(&folder, "/", &link.drive, false, |url| {
-            self.get("shared_children", url)
-        })?
+        let listing = shared::inspect_children(
+            &folder,
+            "/",
+            &link.drive,
+            false,
+            self.thumbnail_links.get().is_some(),
+            |url| self.get("shared_children", url),
+            |_| {},
+        )?
         .0;
         // A stale open directory must never follow a replacement at its path
         // or expose children of a folder moved out of the shared subtree.
@@ -1916,6 +1967,15 @@ impl Drive for Graph {
             )?;
         }
         Ok(listing)
+    }
+
+    fn shared_thumbnail(
+        &self,
+        link: &crate::drive::Shortcut,
+        path: &str,
+        item: &Item,
+    ) -> Result<Vec<u8>> {
+        self.fetch_shared_thumbnail(link, path, item)
     }
 
     fn shared_parent(
@@ -1963,6 +2023,7 @@ impl Drive for Graph {
             root,
             sessions: None,
             memory_sessions: Default::default(),
+            thumbnail_links: Default::default(),
             move_parents: Default::default(),
             quota: Mutex::new((Instant::now(), None)),
         }))
@@ -2082,6 +2143,14 @@ impl Drive for Graph {
         let mut content = None;
         let current = match self.get(operation, &endpoint(&self.root, path, "")) {
             Ok(row) => {
+                // A same-named item in a replacement folder cannot be
+                // resolved by ordinary conflict review.
+                if version.is_none()
+                    && let Some(id) = parent_id
+                {
+                    self.verify_upload_parent(split(path).0, id)
+                        .map_err(before_upload_commit)?;
+                }
                 if self.shared_writes {
                     shared::check_member(&row, &self.drive_id, split(path).1)?;
                 }
@@ -2552,14 +2621,16 @@ impl Graph {
             size,
         )?;
         let mut response = response;
-        response
-            .read_exact(dest)
-            .context("Incomplete OneDrive range")?;
+        for chunk in dest.chunks_mut(64 * 1024) {
+            response
+                .read_exact(chunk)
+                .context("Incomplete OneDrive range")?;
+            progress.advance(chunk.len() as u64);
+        }
         ensure!(response.read(&mut [0])? == 0, "Oversized OneDrive range");
         if offset == 0 && dest.len() as u64 == size {
             integrity::check_full_range(dest, row)?;
         }
-        progress.advance(dest.len() as u64);
         Ok(())
     }
 }

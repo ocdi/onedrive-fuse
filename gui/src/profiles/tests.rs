@@ -26,6 +26,19 @@ Downloads: 0 active, 0 bytes remaining, 2048 bytes transferred
 Cache hits: 3/4 (75.0%)\n";
 
 #[test]
+fn thumbnail_traffic_is_separate_from_original_downloads() {
+    let mut p = Profile {
+        live: Some(Activity::parse(REPORT).unwrap()),
+        ..Default::default()
+    };
+    assert!(!crate::window::transfer_totals(&p).contains("Thumbnails"));
+    p.live = Some(Activity::parse(&format!("{REPORT}Thumbnail bytes: 4096\n")).unwrap());
+    let totals = crate::window::transfer_totals(&p);
+    assert!(totals.contains("↓ 2.0 KiB received"));
+    assert!(totals.contains("Thumbnails: 4.0 KiB received"));
+}
+
+#[test]
 fn starting_survives_scans_until_the_profile_and_mount_are_ready() {
     let now = Instant::now();
     let mount = PathBuf::from("/mnt/work");
@@ -273,6 +286,21 @@ fn delete_notices_follow_the_mounted_folder_without_inflating_pending_counts() -
     assert_eq!((p.unsynced, p.cancelled, p.conflicts), (2, 1, 0));
     assert_eq!(p.incomplete_pins, 2);
     Ok(())
+}
+
+#[test]
+fn empty_state_directory_does_not_offer_sync_status() {
+    let home = tempdir().unwrap();
+    let mut paths = paths(home.path());
+    write(
+        &paths.config.join("onedrive-fuse/config.toml"),
+        "mountpoint = '~/Drive'",
+    );
+    fs::create_dir_all(&paths.state).unwrap();
+    fs::set_permissions(&paths.state, fs::Permissions::from_mode(0o700)).unwrap();
+    let snapshot = paths.scan();
+    assert!(snapshot.profiles[0].problem.is_none());
+    assert!(snapshot.profiles[0].state.is_none());
 }
 
 #[test]
