@@ -119,7 +119,7 @@ fn completion_history_survives_open_handles_and_reordered_reads() -> Result<()> 
     let mut buf = vec![0; 64 * 1024];
     let open = File::open(mount.join("notes"))?;
     open.read_exact_at(&mut buf, 0)?;
-    assert_eq!(count("/notes")?, 0);
+    wait_for_history("/notes")?;
     open.read_exact_at(&mut buf, 65536)?;
     wait_for_history("/notes")?;
     open.read_exact_at(&mut buf, 0)?;
@@ -139,7 +139,7 @@ fn completion_history_survives_open_handles_and_reordered_reads() -> Result<()> 
 
 #[test]
 #[ignore = "requires FUSE"]
-fn completion_history_promotes_cached_previews_without_duplicate_downloads() -> Result<()> {
+fn completion_history_counts_full_read_ahead_without_duplicate_downloads() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let root = tmp.path();
     let mount = root.join("mnt");
@@ -163,7 +163,7 @@ fn completion_history_promotes_cached_previews_without_duplicate_downloads() -> 
             |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
         )
     };
-    assert_eq!(preview()?, ("partial".into(), contents.len() as i64));
+    assert_eq!(preview()?, ("download".into(), contents.len() as i64));
     assert_eq!(
         db.query_row(
             "SELECT read_bytes,retrieved FROM sync_history WHERE path='/preview'",

@@ -37,26 +37,37 @@ pub struct Window {
     pub(crate) download: DownloadCoverage,
 }
 
-/// Track delivered ranges independently of any retained file bytes.
+/// Track application reads separately from coverage including read-ahead.
 #[derive(Default)]
 pub(crate) struct DownloadCoverage {
     retrieved: u64,
     last_event: Option<DownloadEvent>,
+    read: Ranges,
+    covered: Ranges,
+    recorded: bool,
+}
+
+#[derive(Default)]
+struct Ranges {
     read_through: u64,
     ahead: Vec<std::ops::Range<u64>>,
-    recorded: bool,
 }
 
 impl DownloadCoverage {
     // Count successful response payloads, including read-ahead and any
     // repeated ranges. Cache hits don't contribute network bytes.
-    pub(crate) fn retrieved(&mut self, bytes: usize) {
+    pub(crate) fn retrieved(&mut self, offset: u64, bytes: usize) {
+        if self.recorded {
+            return;
+        }
+        self.covered.insert(offset, bytes);
         self.retrieved = self.retrieved.saturating_add(bytes as u64);
     }
 
     fn read_bytes(&self) -> u64 {
-        self.read_through
+        self.read.read_through
             + self
+                .read
                 .ahead
                 .iter()
                 .map(|range| range.end - range.start)
@@ -76,13 +87,21 @@ impl DownloadCoverage {
     }
 
     pub(crate) fn partial(&self, offset: u64) -> bool {
-        offset > self.read_through
+        offset > self.read.read_through
     }
 
-    // Track bytes actually delivered. Read-ahead alone can fetch the entire
-    // file for a thumbnail, and a cache hit needs no transfer history.
+    // Cached bytes can fill gaps between freshly downloaded ranges.
     pub(crate) fn delivered(&mut self, offset: u64, count: usize) {
-        if self.recorded || count == 0 {
+        if !self.recorded {
+            self.read.insert(offset, count);
+            self.covered.insert(offset, count);
+        }
+    }
+}
+
+impl Ranges {
+    fn insert(&mut self, offset: u64, count: usize) {
+        if count == 0 {
             return;
         }
         let end = offset + count as u64;
@@ -108,19 +127,23 @@ impl DownloadCoverage {
             }
         }
     }
+}
 
+impl DownloadCoverage {
     pub(crate) fn report(&mut self, path: &str, item: &Item, history: &DownloadSender) {
-        if self.recorded || item.size == 0 {
+        if self.recorded
+            || item.size == 0
+            || (self.read.read_through == 0 && self.read.ahead.is_empty())
+        {
             return;
         }
-        let full = self.read_through == item.size;
+        let full = self.covered.read_through == item.size || self.read.read_through == item.size;
         if !full
             && (self.retrieved == 0
                 || self
                     .last_event
                     .as_ref()
-                    .is_some_and(|last| last.at == now() / 1_000_000_000)
-                || (self.read_through == 0 && self.ahead.is_empty()))
+                    .is_some_and(|last| last.at == now() / 1_000_000_000))
         {
             return;
         }
@@ -133,7 +156,8 @@ impl DownloadCoverage {
         {
             return;
         }
-        let event = DownloadEvent::new(path, item, read, self.retrieved);
+        let mut event = DownloadEvent::new(path, item, read, self.retrieved);
+        event.full = full;
         let partial = (!full).then(|| event.clone());
         match history.try_send(event) {
             Ok(()) => {
@@ -1710,7 +1734,7 @@ impl Cache {
                         self.live
                             .start(self.relative(path)?, false, item.size, start, partial);
                     fetch(source, start, bytes)?;
-                    window.download.retrieved(bytes.len());
+                    window.download.retrieved(start, bytes.len());
                     Ok(())
                 };
                 window.current = Some(self.extent(get, path, item, pos, planned)?);

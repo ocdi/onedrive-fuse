@@ -322,7 +322,7 @@ impl Queue {
                             coverage: DownloadCoverage::default(),
                         });
                         download.path = path;
-                        download.coverage.retrieved(span);
+                        download.coverage.retrieved(read.offset, span);
                         state.delivered(&read);
                     }
                     if !ttl.is_zero() && span <= MAX_SPAN {
@@ -446,7 +446,7 @@ mod tests {
         state.history = Some(sender);
         for handle in [1, 2] {
             let mut coverage = DownloadCoverage::default();
-            coverage.retrieved(FIRST);
+            coverage.retrieved(if handle == 1 { 4096 } else { 0 }, FIRST);
             state.downloads.insert(
                 FileHandle(handle),
                 Download {

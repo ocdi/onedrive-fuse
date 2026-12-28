@@ -270,6 +270,38 @@ mod tests {
     }
 
     #[test]
+    fn overlapping_read_ahead_completes_only_when_the_gap_is_filled() -> Result<()> {
+        let item = Item {
+            size: 100,
+            version: None,
+            shared: false,
+            folder: false,
+            modified: UNIX_EPOCH,
+        };
+        let (tx, rx) = std::sync::mpsc::sync_channel(4);
+        let mut coverage = DownloadCoverage::default();
+        coverage.retrieved(60, 40);
+        coverage.retrieved(0, 50);
+        coverage.retrieved(20, 30);
+        coverage.delivered(0, 1);
+        coverage.report("/file", &item, &tx);
+        let partial = rx.try_recv()?;
+        assert_eq!(partial.retrieved, 120);
+        assert!(!partial.full);
+        coverage.retrieved(50, 10);
+        coverage.delivered(50, 1);
+        coverage.report("/file", &item, &tx);
+        let complete = rx.try_recv()?;
+        assert!(complete.full);
+        assert_eq!((complete.read, complete.retrieved), (2, 130));
+        coverage.delivered(0, 100);
+        coverage.report("/file", &item, &tx);
+        coverage.finish(&tx);
+        assert!(rx.try_recv().is_err());
+        Ok(())
+    }
+
+    #[test]
     fn close_reports_distinct_reads_and_retries_a_blocked_completion() -> Result<()> {
         let item = Item {
             size: 100,
@@ -280,11 +312,11 @@ mod tests {
         };
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         let mut coverage = DownloadCoverage::default();
-        coverage.retrieved(100);
+        coverage.retrieved(0, 80);
         coverage.delivered(10, 20);
         coverage.report("/file", &item, &tx);
         coverage.delivered(20, 30);
-        coverage.retrieved(30);
+        coverage.retrieved(10, 50);
         assert_eq!(rx.try_recv()?.read, 20);
         coverage.finish(&tx);
         let partial = rx.try_recv()?;
@@ -419,7 +451,10 @@ mod tests {
         let mut window = Window {
             download: DownloadCoverage {
                 retrieved: 4,
-                read_through: 2,
+                read: Ranges {
+                    read_through: 2,
+                    ..Default::default()
+                },
                 ..Default::default()
             },
             current: Some(Extent {

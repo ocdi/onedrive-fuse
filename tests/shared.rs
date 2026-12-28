@@ -1154,25 +1154,33 @@ fn shared_download_history_counts_delivered_bytes_per_handle() -> Result<()> {
         assert_eq!(live.len(), 1);
         assert_eq!(live[0]["path"], "/Projects/nested/notes");
         assert_eq!(live[0]["upload"], false);
-        // Read-ahead may have fetched the whole file. Two separate previews
-        // covering complementary halves must not count as a completed read.
+        // With buffering, the first request covers the whole file. With
+        // zero TTL, complementary reads on separate handles remain partial.
         let mut tail = [0; 8];
         other.read_exact_at(&mut tail, 5)?;
         assert_eq!(&tail, b"'s bytes");
-        assert!(downloads()?.is_empty());
         let partials = || {
             db.query_row(
             "SELECT count(*) FROM sync_history WHERE operation='partial' AND path='/Projects/nested/notes' AND size=13",
             [], |r| r.get::<_, i64>(0))
         };
         let deadline = Instant::now() + Duration::from_secs(3);
-        while partials()? == 0 {
+        while if ttl.is_zero() {
+            partials()? == 0
+        } else {
+            downloads()?.is_empty()
+        } {
             if Instant::now() >= deadline {
-                bail!("missing partial shared read");
+                bail!("missing shared read history");
             }
             thread::sleep(Duration::from_millis(10));
         }
-        assert_eq!(partials()?, 1);
+        if ttl.is_zero() {
+            assert_eq!(partials()?, 1);
+            assert!(downloads()?.is_empty());
+        } else {
+            assert_eq!(partials()?, 0);
+        }
         first.read_exact_at(&mut tail, 5)?;
         let deadline = Instant::now() + Duration::from_secs(3);
         while downloads()?.is_empty() {
@@ -1191,7 +1199,7 @@ fn shared_download_history_counts_delivered_bytes_per_handle() -> Result<()> {
                 [],
                 |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
             )?,
-            (13, 13)
+            (if ttl.is_zero() { 13 } else { 5 }, 13)
         );
         assert_eq!(partials()?, 0);
     }

@@ -33,8 +33,8 @@ of active transfers, up to 500 pending items and recent history, newest first.
 Files of 1 MiB or more show a thin progress bar during sequential transfers.
 Seeking into a file shows a partial read without a percentage.
 Pending rows show when the current state began. **All activity** shows
-partial downloads with a half-filled circle, including previews. Reading
-the full version or installing it in the cache replaces its partial row
+partial downloads with a half-filled circle. Once the ranges fetched or
+read from cache cover the whole version, Sync status replaces its partial row
 with the green Nautilus checkmark and the completion time. **Partial read**
 counts distinct bytes delivered by the mount. **Fetched** counts successful
 remote reads in that session, including read-ahead and repeated ranges.
@@ -45,7 +45,9 @@ History keeps the latest 100 entries per profile from the last 24 hours,
 including uploads, moves, folder syncs, deletions, pins and downloads.
 Shared downloads use a verified shortcut path. When several shortcuts point
 to the same folder, the displayed name can differ from the one you opened.
-Each shared reader must read the entire file to count as a completion.
+Read-ahead can complete a download even for a small preview. Shared downloads
+track coverage separately for each open handle. The checkmark records a
+completed transfer and does not guarantee offline availability.
 History is best effort: a file read in more than 4,096 disjoint ranges
 or a burst of completions while the journal is busy can leave entries out.
 Times are local. Hover over a timestamp for the full date and time zone.

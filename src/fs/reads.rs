@@ -67,7 +67,7 @@ fn cancelled_final_range_does_not_enter_history() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let remote = tmp.path().join("remote");
     fs::create_dir(&remote)?;
-    fs::write(remote.join("notes"), b"abcd")?;
+    fs::write(remote.join("notes"), vec![0; 512 * 1024])?;
     let mount = Mount::new(
         Box::new(Local(remote)),
         Cache::open(&tmp.path().join("state"), 0)?,
@@ -85,11 +85,12 @@ fn cancelled_final_range_does_not_enter_history() -> Result<()> {
         drive: mount.drive.clone(),
         uploads: None,
     };
-    reader.read_at(node.ino, 0, &mut [0; 2], &|| Ok(()), || true)?;
+    reader.read_at(node.ino, 256 * 1024, &mut [0; 2], &|| Ok(()), || true)?;
     assert!(!completed.try_recv()?.full);
-    reader.read_at(node.ino, 2, &mut [0; 2], &|| Ok(()), || false)?;
+    let mut head = vec![0; 256 * 1024];
+    reader.read_at(node.ino, 0, &mut head, &|| Ok(()), || false)?;
     assert!(completed.try_recv().is_err());
-    reader.read_at(node.ino, 2, &mut [0; 2], &|| Ok(()), || true)?;
+    reader.read_at(node.ino, 0, &mut head, &|| Ok(()), || true)?;
     let event = completed.try_recv()?;
     assert!(event.full);
     assert_eq!(event.path, "/notes");
