@@ -6,6 +6,7 @@
 #include <QCoreApplication>
 #include <QCryptographicHash>
 #include <QDBusConnection>
+#include <QDBusError>
 #include <QDBusMessage>
 #include <QDir>
 #include <QFile>
@@ -28,7 +29,7 @@
 // transitions take place under the configuration lock below.
 using Leases = QMap<QString, std::shared_ptr<QFile>>;
 
-static bool update(const QSet<QString> &wanted, Leases &owned)
+static bool update(const QSet<QString> &wanted, Leases &owned, bool &reload)
 {
     const auto dir = QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation);
     if (!QDir().mkpath(dir))
@@ -76,11 +77,14 @@ static bool update(const QSet<QString> &wanted, Leases &owned)
             continue;
         next.remove(path);
         const int fd = it.value()->handle();
-        if (flock(fd, LOCK_EX | LOCK_NB) == 0) {
-            entries.removeOne(path);
-        } else if (errno != EWOULDBLOCK || flock(fd, LOCK_SH | LOCK_NB) != 0) {
+        // The config lock serializes all lease changes. Downgrade immediately:
+        // a later write failure must leave the original shared lease usable.
+        const bool last = flock(fd, LOCK_EX | LOCK_NB) == 0;
+        const int error = errno;
+        if (flock(fd, LOCK_SH | LOCK_NB) != 0 || (!last && error != EWOULDBLOCK))
             return false;
-        }
+        if (last)
+            entries.removeOne(path);
     }
     for (const auto &path : entries)
         excluded.insert(QDir::cleanPath(path));
@@ -132,9 +136,7 @@ static bool update(const QSet<QString> &wanted, Leases &owned)
         const auto bytes = input.readAll();
         if (input.error() != QFileDevice::NoError || output.write(bytes) != bytes.size() || !output.commit())
             return false;
-        auto message = QDBusMessage::createMethodCall("org.kde.baloo", "/", "org.kde.baloo.main", "updateConfig");
-        message.setAutoStartService(false);
-        QDBusConnection::sessionBus().send(message);
+        reload = true;
     }
     for (auto it = owned.cbegin(); it != owned.cend(); ++it) {
         if (!next.contains(it.key()) && flock(it.value()->handle(), LOCK_EX | LOCK_NB) == 0)
@@ -142,6 +144,21 @@ static bool update(const QSet<QString> &wanted, Leases &owned)
     }
     owned = std::move(next);
     return true;
+}
+
+static bool notifyIndexer(bool &reload)
+{
+    if (!reload)
+        return true;
+    auto message = QDBusMessage::createMethodCall("org.kde.baloo", "/", "org.kde.baloo.main", "updateConfig");
+    message.setAutoStartService(false);
+    const auto reply = QDBusConnection::sessionBus().call(message, QDBus::Block, 350);
+    // An absent indexer reads the file on startup. Otherwise keep an
+    // unconfirmed reload pending even if the next request changes no paths.
+    reload = reply.type() != QDBusMessage::ReplyMessage
+        && QDBusError(reply).type() != QDBusError::ServiceUnknown
+        && reply.errorName() != "org.freedesktop.DBus.Error.NameHasNoOwner";
+    return !reload;
 }
 
 int main(int argc, char **argv)
@@ -154,6 +171,7 @@ int main(int argc, char **argv)
     std::signal(SIGPIPE, SIG_IGN);
     QCoreApplication app(argc, argv);
     Leases owned;
+    bool reload = false;
     std::string line;
     while (std::getline(std::cin, line)) {
         const auto doc = QJsonDocument::fromJson(QByteArray::fromStdString(line));
@@ -163,17 +181,20 @@ int main(int argc, char **argv)
         for (const auto &value : doc.array()) {
             const auto path = value.toString();
             if (!QDir::isAbsolutePath(path) || path == "/" || QDir::cleanPath(path) != path)
-                return update({}, owned) ? 1 : 2;
+                return update({}, owned, reload) && notifyIndexer(reload) ? 1 : 2;
             if (path.contains('$'))
                 continue;
-            wanted.insert(path + '/');
+            // Baloo uses QDir::cleanPath for matching. Keep a distinct raw
+            // spelling so cleanup never removes a replacement saved by KDE.
+            wanted.insert(path + "/./");
         }
-        std::cout << (update(wanted, owned) ? '+' : '-') << std::flush;
+        const bool saved = update(wanted, owned, reload);
+        std::cout << (!saved ? '-' : notifyIndexer(reload) ? '+' : '?') << std::flush;
     }
     // Three 500 ms lock attempts fit inside the mount's two-second deadline.
     for (int attempt = 0; attempt < 3; ++attempt) {
-        if (owned.isEmpty() || update({}, owned))
-            return 0;
+        if (owned.isEmpty() || update({}, owned, reload))
+            return notifyIndexer(reload) ? 0 : 3;
     }
     return 1;
 }

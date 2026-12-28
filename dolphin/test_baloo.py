@@ -1,11 +1,16 @@
 """Use the real KConfig PathList reader and writer in a private environment."""
+import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import time
 
+
+if "--private-bus" not in sys.argv:
+    os.execvp("dbus-run-session", ["dbus-run-session", "--", sys.executable, *sys.argv, "--private-bus"])
 
 with tempfile.TemporaryDirectory() as tmp:
     home = Path(tmp)
@@ -15,7 +20,7 @@ with tempfile.TemporaryDirectory() as tmp:
     config.write_text(original)
     config.chmod(0o644)
     env = dict(HOME=tmp, XDG_CONFIG_HOME=tmp, XDG_CONFIG_DIRS=tmp, XDG_RUNTIME_DIR=tmp,
-               DBUS_SESSION_BUS_ADDRESS="unix:path=" + tmp + "/none", LANG="C.UTF-8")
+               DBUS_SESSION_BUS_ADDRESS=os.environ["DBUS_SESSION_BUS_ADDRESS"], LANG="C.UTF-8")
     with subprocess.Popen([sys.argv[1]], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           env=env) as helper:
         def apply(*folders):
@@ -28,21 +33,29 @@ with tempfile.TemporaryDirectory() as tmp:
             return data.split("exclude folders[$e]=")[1].splitlines()[0].split(",")
 
         # The folder need not exist during replay. A later creation is covered.
-        assert "$HOME/Drive/sub/" in apply("Drive/sub")
+        assert "$HOME/Drive/sub/./" in apply("Drive/sub")
         assert config.stat().st_mode & 0o777 == 0o600
         (home / "Drive/sub").mkdir(parents=True)
         paths = apply("Drive", "Drive/sub", "Drive/explicit", "Drive/private")
-        assert "$HOME/Drive/" in paths and "$HOME/Drive/explicit/" not in paths
+        assert "$HOME/Drive/./" in paths and "$HOME/Drive/explicit/./" not in paths
         assert paths.count("$HOME/Drive/private/") == 1
         paths = apply("Drive/sub")
-        assert "$HOME/Drive/" not in paths and "$HOME/Drive/sub/" in paths
+        assert "$HOME/Drive/./" not in paths and "$HOME/Drive/sub/./" in paths
+        # Fail after upgrading the old lease but before acquiring the new one.
+        blocked = str(home / "blocked")
+        digest = hashlib.sha256((tmp + "\n" + blocked + "/./").encode()).hexdigest()
+        (home / ("onedrive-fuse-baloo-" + digest)).mkdir()
+        helper.stdin.write((json.dumps([blocked]) + "\n").encode())
+        helper.stdin.flush()
+        assert helper.stdout.read(1) == b"-"
+        apply("Drive/sub")
         # Another mount reuses the same path while this session shuts down.
         with subprocess.Popen([sys.argv[1]], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                               env=env) as other:
             other.stdin.write((json.dumps([str(home / "Drive/sub")]) + "\n").encode())
             other.stdin.flush()
             assert other.stdout.read(1) == b"+"
-            assert "$HOME/Drive/sub/" in apply()
+            assert "$HOME/Drive/sub/./" in apply()
             other.stdin.close()
             assert other.wait(timeout=4) == 0
         assert "$HOME/Drive/sub/" not in config.read_text()
@@ -66,6 +79,23 @@ with tempfile.TemporaryDirectory() as tmp:
         time.sleep(0.65)
         lock.unlink()
         assert helper.wait(timeout=4) == 0
+    assert config.read_text() == original.replace("unrelated/", "new/")
+    # A replacement selected in KDE has the same clean path, but belongs to the user.
+    with subprocess.Popen([sys.argv[1]], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          env=env) as helper:
+        helper.stdin.write(b'["/Drive"]\n')
+        helper.stdin.flush()
+        assert helper.stdout.read(1) == b"+"
+        replacement = config.read_text().replace("/Drive/./", "/Drive/")
+        config.write_text(replacement)
+    assert config.read_text() == replacement and "/Drive/" in replacement
+    config.write_text(original.replace("unrelated/", "new/"))
+    # Unreachable bus: retry notification even on an unchanged list, and
+    # distinguish a failed reload from failure to restore the file.
+    result = subprocess.run([sys.argv[1]], input=b'["/Drive"]\n["/Drive"]\n',
+                            stdout=subprocess.PIPE, timeout=4,
+                            env=dict(env, DBUS_SESSION_BUS_ADDRESS="unix:path=" + tmp + "/none"))
+    assert result.stdout == b"??" and result.returncode == 3
     assert config.read_text() == original.replace("unrelated/", "new/")
     # Fail cleanup visibly rather than rewriting a newly added variable.
     with subprocess.Popen([sys.argv[1]], stdin=subprocess.PIPE, stdout=subprocess.PIPE,

@@ -27,7 +27,7 @@ jobs:
         run: |
           apt-get update
           apt-get install -y --no-install-recommends \
-            ca-certificates git build-essential pkg-config python3 qmake6 qt6-base-dev \
+            ca-certificates git build-essential pkg-config python3 dbus-daemon qmake6 qt6-base-dev \
             qt6-base-dev-tools qt6-qpa-plugins libkf6kio-dev libkf6coreaddons-dev libkf6config-dev
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

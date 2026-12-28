@@ -132,6 +132,11 @@ folder created at the old path inherits that path's rule.
   helper uses KDE's configuration library to add paths to Baloo's excluded
   folders without removing existing rules. Explicit inclusions take precedence.
   The helper sets `baloofilerc` to owner-only access when writing folder paths.
+  Temporary entries end in `/./` so the helper can distinguish them from
+  ordinary replacements saved in KDE. Baloo treats both spellings alike.
+  If Baloo cannot confirm a reload, the mount logs a warning. Selected-folder
+  mode retries automatically; for a whole-drive exclusion, remount after
+  restoring the desktop session bus.
   If the home path contains a comma or backslash, a path contains a dollar
   sign, or the exclusion list is inherited or uses
   variables other than `$HOME/`, the helper can skip the update to avoid

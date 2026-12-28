@@ -11,7 +11,7 @@ The standard packages do not include the plugins. From the repository
 root, on a Debian or Ubuntu system with KDE Frameworks 6:
 
 ```sh
-sudo apt install build-essential pkg-config python3 qt6-base-dev qt6-base-dev-tools qmake6 libkf6kio-dev libkf6coreaddons-dev libkf6config-dev
+sudo apt install build-essential pkg-config python3 dbus-daemon qt6-base-dev qt6-base-dev-tools qmake6 libkf6kio-dev libkf6coreaddons-dev libkf6config-dev
 make -C dolphin
 make -C dolphin check
 sudo make -C dolphin install
