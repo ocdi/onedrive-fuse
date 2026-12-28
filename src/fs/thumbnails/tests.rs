@@ -137,7 +137,7 @@ fn preserve_entries_replaced_by_the_desktop() -> Result<()> {
     for replacements in [1, 4, 5] {
         let mut written = 0;
         let result = p.claim_with(Some(NamedTempFile::new_in(tmp.path())?), || {
-            if written < replacements {
+            while written < replacements {
                 written += 1;
                 let mut next = NamedTempFile::new_in(tmp.path()).unwrap();
                 write!(next, "native-{written}").unwrap();
@@ -149,6 +149,12 @@ fn preserve_entries_replaced_by_the_desktop() -> Result<()> {
         assert_eq!(fs::read_to_string(&p.link)?, format!("native-{written}"));
         assert_eq!(fs::read_dir(tmp.path())?.count(), 1);
     }
+    let result = p.claim_with(Some(NamedTempFile::new_in(tmp.path())?), || {
+        fs::remove_file(&p.link).unwrap();
+    });
+    assert!(result.is_err());
+    assert_eq!(fs::read(&p.link)?, b"native-5");
+    assert_eq!(fs::read_dir(tmp.path())?.count(), 1);
     Ok(())
 }
 
@@ -166,6 +172,17 @@ fn thumbnail_startup_failure_keeps_ordinary_listing_available() -> Result<()> {
     )?;
     // Every absolute cache directory overlaps this synthetic mount root.
     // Startup must reject it before creating a directory or attempting FUSE.
+    let err = Provider::start_in(
+        Path::new("/"),
+        mount.drive.clone(),
+        mount.cache.clone(),
+        tmp.path(),
+        &tmp.path().join("cache"),
+        10,
+    )
+    .err()
+    .expect("overlapping mount");
+    assert_eq!(err.to_string(), "Overlapping thumbnail directories");
     let mount = mount.with_cloud_thumbnails(Path::new("/"), true, 10u16.try_into()?);
     assert!(mount.thumbnails.is_none());
     assert_eq!(mount.drive.list("/")?["readme.txt"].size, 5);

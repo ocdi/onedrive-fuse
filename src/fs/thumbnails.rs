@@ -114,8 +114,11 @@ impl Preview {
             Ok(path)
         };
         let (file, path) = if let Some(file) = png {
-            exchange(file.path())?;
             let (file, path) = file.keep()?;
+            if let Err(e) = exchange(&path) {
+                let _ = fs::remove_file(path);
+                return Err(e.into());
+            }
             (Some(file), path)
         } else {
             (None, take_current()?)
@@ -124,48 +127,35 @@ impl Preview {
             fs::remove_file(path)?;
             return Ok(());
         }
-        // A desktop writer won the race. Don't drop its entry on rollback
-        // failure. Prefer an even newer desktop replacement if one appeared.
-        let restore = if let Some(file) = file {
-            let mut expected = file.metadata()?.ino();
-            // If another writer wins between stat and exchange, the displaced
-            // entry is newer. Restore that one next. Bound work under churn.
-            for _ in 0..4 {
-                if fs::symlink_metadata(&self.link)?.ino() != expected {
-                    fs::remove_file(path)?;
-                    bail!("Thumbnail replaced again");
-                }
-                let restoring = fs::symlink_metadata(&path)?.ino();
-                before_restore();
-                exchange(&path)?;
-                if fs::symlink_metadata(&path)?.ino() == expected {
-                    fs::remove_file(path)?;
-                    bail!("Thumbnail link changed");
-                }
-                expected = restoring;
+        // Only the collision path briefly vacates the cache name. Restore
+        // newest first, so any concurrent writer wins without another swap.
+        let restore = |candidate: &Path| -> io::Result<()> {
+            match renameat_with(CWD, candidate, CWD, &self.link, RenameFlags::NOREPLACE) {
+                Ok(()) => Ok(()),
+                Err(rustix::io::Errno::EXIST) => fs::remove_file(candidate),
+                Err(e) => Err(e.into()),
             }
-            // Continuous writers defeated every exchange. Claim the visible
-            // entry once and compare it *after* the rename. A later writer
-            // can fill the gap and wins unconditionally via NOREPLACE below.
-            before_restore();
-            let current = take_current()?;
-            if fs::symlink_metadata(&current)?.ino() == expected {
-                fs::remove_file(current)?;
-                path
-            } else {
-                fs::remove_file(path)?;
-                current
-            }
-        } else {
-            path
         };
-        if let Err(e) = renameat_with(CWD, &restore, CWD, &self.link, RenameFlags::NOREPLACE) {
-            if e == rustix::io::Errno::EXIST {
-                fs::remove_file(restore)?;
-            } else {
-                return Err(io::Error::from(e).into());
+        if let Some(file) = file {
+            before_restore();
+            // The open PNG pins its inode. No desktop inode is ever
+            // compared across renames. On inspection failure keep the
+            // visible candidate rather than deleting an unknown file.
+            if let Ok(current) = take_current() {
+                let ours = file
+                    .metadata()
+                    .and_then(|m| Ok(fs::symlink_metadata(&current)?.ino() == m.ino()));
+                let result = if matches!(ours, Ok(true)) {
+                    fs::remove_file(current)
+                } else {
+                    restore(&current)
+                };
+                restore(&path)?;
+                result?;
+                bail!("Thumbnail link changed");
             }
         }
+        restore(&path)?;
         bail!("Thumbnail link changed")
     }
 
