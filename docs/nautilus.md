@@ -219,8 +219,11 @@ When listing a folder, the client requests thumbnail information alongside
 the children (`$expand=thumbnails`). This covers documents, videos, photos
 and any other file for which OneDrive advertises a usable preview. Only
 availability is saved with the directory listing. Signed links are kept
-in memory for reuse for up to two minutes. If Graph rejects expansion
-with HTTP 400, the client retries the ordinary listing.
+in memory for reuse for up to two minutes. If an expanded page request
+fails, the client discards partial results and retries from page one
+without expansion, except for authentication issues or server backoff.
+Files without preview information in this fallback listing are skipped
+until a normal folder refresh.
 
 Older cached listings may lack preview information. For JPEG, PNG, HEIC,
 HEIF and WebP files (any extension case), the client offers a temporary

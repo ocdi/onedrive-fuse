@@ -944,6 +944,7 @@ fn send_checked(
                 | "delta_root"
                 | "socket_io"
                 | "list_children"
+                | "shared_children"
                 | "thumbnail"
                 | "download_metadata"
                 | "download"
@@ -1451,7 +1452,7 @@ impl Graph {
         &self,
         path: &str,
         folder_id: Option<&str>,
-        mut observe: impl FnMut(&str, &Value),
+        mut observe: impl FnMut(Option<(&str, &Value)>),
     ) -> Result<(Listing, crate::drive::Shortcuts)> {
         let preference = shared::listing_preference(&self.root, path, &self.drive_id);
         let root = folder_id.map(|id| self.by_id(id));
@@ -1473,11 +1474,13 @@ impl Graph {
                     .json()
                     .map_err(reqwest::Error::without_url)?)
             },
-            |name, row| {
-                if let Some(links) = links {
+            |entry| {
+                if entry.is_none() {
+                    previews = thumbnails::Batch::default();
+                } else if let (Some(links), Some((name, row))) = (links, entry) {
                     previews.observe(name, row, links.limit);
                 }
-                observe(name, row);
+                observe(entry);
             },
         )?;
         if let Some(links) = links {
@@ -1528,7 +1531,7 @@ impl Drive for Graph {
     }
 
     fn list_folder_id(&self, path: &str, id: &str) -> Result<(Listing, crate::drive::Shortcuts)> {
-        self.list_observed(path, Some(id), |_, _| {})
+        self.list_observed(path, Some(id), |_| {})
     }
 
     fn verify_folder_id(&self, path: &str, id: &str) -> Result<()> {
@@ -1782,13 +1785,18 @@ impl Drive for Graph {
     }
 
     fn list_with_shortcuts(&self, path: &str) -> Result<(Listing, crate::drive::Shortcuts)> {
-        self.list_observed(path, None, |_, _| {})
+        self.list_observed(path, None, |_| {})
     }
 
     fn verification_listing(&self, path: &str) -> Result<crate::drive::VerificationListing> {
         let mut hashes = std::collections::BTreeMap::new();
         let mut duplicate = false;
-        let (items, shortcuts) = self.list_observed(path, None, |name, row| {
+        let (items, shortcuts) = self.list_observed(path, None, |entry| {
+            let Some((name, row)) = entry else {
+                hashes.clear();
+                duplicate = false;
+                return;
+            };
             // Include folder and alias names so a changing page cannot
             // silently replace an earlier entry or hide its descendants.
             duplicate |= hashes
@@ -1853,7 +1861,7 @@ impl Drive for Graph {
             false,
             self.thumbnail_links.get().is_some(),
             |url| self.get("shared_children", url),
-            |_, _| {},
+            |_| {},
         )?
         .0;
         // A stale open directory must never follow a replacement at its path
