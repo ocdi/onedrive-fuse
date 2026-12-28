@@ -66,6 +66,25 @@ fn bytes(size: u64) -> String {
     format!("{value:.1} TiB")
 }
 
+pub(crate) fn transfer_totals(p: &Profile) -> String {
+    let Some(a) = &p.live else {
+        return format!("{} unsynced", p.unsynced);
+    };
+    let mut text = format!(
+        "↑ {} sent   ↓ {} received   ·   {} unsynced",
+        bytes(a.sent),
+        bytes(a.received),
+        p.unsynced
+    );
+    if a.thumbnail_bytes > 0 {
+        text.push_str(&format!(
+            "\nThumbnails: {} received",
+            bytes(a.thumbnail_bytes)
+        ));
+    }
+    text
+}
+
 fn profile_row(p: &Profile, state: &Snapshot, events: &Sender, delta: &Label) -> gtk::Frame {
     let card = gtk::Frame::new(None);
     let body = padded(Orientation::Vertical, 6, 14);
@@ -101,16 +120,8 @@ fn profile_row(p: &Profile, state: &Snapshot, events: &Sender, delta: &Label) ->
         warning.set_max_width_chars(60);
         body.append(&warning);
     }
-    if let Some(live) = &p.live {
-        body.append(&label(
-            &format!(
-                "↑ {} sent    ↓ {} received    ·    {} unsynced",
-                bytes(live.sent),
-                bytes(live.received),
-                p.unsynced
-            ),
-            "caption",
-        ));
+    if p.live.is_some() {
+        body.append(&label(&transfer_totals(p), "caption"));
         delta.set_wrap(true);
         delta.set_tooltip_text(Some("Last successful check for remote changes, in local time. The polling interval adjusts to filesystem activity."));
         body.append(delta);

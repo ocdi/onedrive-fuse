@@ -24,6 +24,7 @@ mod reads;
 #[cfg(test)]
 mod reconnect_tests;
 pub(crate) mod shared;
+mod thumbnails;
 
 const TTL: Duration = Duration::from_secs(1);
 const DIRECT: FopenFlags = FopenFlags::FOPEN_DIRECT_IO;
@@ -294,6 +295,7 @@ impl Index {
 }
 
 pub struct Mount {
+    thumbnails: Option<thumbnails::Provider>,
     local: Overlay,
     pub(crate) delta: Option<crate::delta::Worker>,
     refresh: Option<browse::Refresh>,
@@ -369,6 +371,7 @@ impl Mount {
         let mut index = Index::default();
         index.register(cache.root().to_owned());
         Ok(Self {
+            thumbnails: None,
             local: Overlay::load(&cache, Rules::new(Vec::new(), None)?)?,
             delta: None,
             refresh: None,
@@ -396,6 +399,27 @@ impl Mount {
 
     pub fn with_rules(mut self, rules: Rules) -> Self {
         self.local.rules = rules;
+        self
+    }
+
+    pub fn with_cloud_thumbnails(
+        mut self,
+        mount: &std::path::Path,
+        enabled: bool,
+        limit: std::num::NonZeroU16,
+    ) -> Self {
+        if enabled {
+            self.thumbnails = thumbnails::Provider::start(
+                mount,
+                self.drive.clone(),
+                self.cache.clone(),
+                usize::from(limit.get()),
+            )
+            .inspect_err(|e| {
+                eprintln!("Warning: continuing without OneDrive thumbnails: {e:#}. Desktop previews may download originals.");
+            })
+            .ok();
+        }
         self
     }
 
@@ -827,6 +851,13 @@ impl Mount {
                 && let Some(snapshot) = self.cache.browse_snapshot(&dir.path)?
             {
                 let mut age = snapshot.age;
+                if self.thumbnails.is_some()
+                    && snapshot.items.values().any(|i| !i.folder)
+                    && !snapshot.items.values().any(|i| i.has_thumbnail.is_some())
+                {
+                    // Delta can otherwise renew an old listing without previews.
+                    age = None;
+                }
                 if let Some(shared) = &self.shared {
                     if snapshot
                         .links
@@ -989,6 +1020,7 @@ impl Mount {
         }
         if n.path == self.cache.root() {
             return Ok(Some(Item {
+                has_thumbnail: None,
                 shared: false,
                 version: None,
                 folder: true,
@@ -1021,6 +1053,17 @@ impl Mount {
             Some(Contents::Complete(file)) => Some(Item::local(file)?),
             None => self.item(n, browse)?,
         };
+        drop(live);
+        // Files also enumerates subdirectories just to count their entries.
+        // Wait for a file lookup, but publish before GIO checks its cache.
+        if browse
+            && let (Some(provider), Some(item)) = (&self.thumbnails, &item)
+            && thumbnails::eligible(&n.path, item)
+            && self.local.path(&n.path)?.is_none()
+            && let Ok(relative) = self.cache.relative(&n.path)
+        {
+            provider.offer_at(&n.path, relative, item, None, true);
+        }
         Ok(item.map(|item| self.item_attr(n.ino, item)))
     }
 
@@ -1037,6 +1080,7 @@ impl Mount {
         let mut attr = self.item_attr(
             TRASH_MARKER,
             Item {
+                has_thumbnail: None,
                 shared: false,
                 size: 0,
                 modified: self.started,
@@ -2173,6 +2217,9 @@ impl Filesystem for Mount {
     }
 
     fn init(&mut self, _: &Request, config: &mut KernelConfig) -> io::Result<()> {
+        if let (Some(provider), Some(uploads)) = (&self.thumbnails, &self.uploads) {
+            provider.watch_reconnect(uploads);
+        }
         let _ = config.add_capabilities(InitFlags::FUSE_ATOMIC_O_TRUNC);
         self.start_reads()?;
         if let Some(shared) = &self.shared

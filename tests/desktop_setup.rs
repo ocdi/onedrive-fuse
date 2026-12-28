@@ -259,6 +259,8 @@ fn retry_invalid_mount_and_pin_without_losing_other_settings() -> Result<()> {
     let mut pin = finish();
     pin["pin"] = json!(true);
     pin["no_trash"] = json!(true);
+    pin["cloud_thumbnails"] = json!(true);
+    pin["thumbnail_limit"] = json!(2345);
     let events = run(&mut client(tmp.path()), &[connect(), bad, pin])?;
     assert_eq!(events[2]["event"], "invalid");
     assert!(events.iter().any(|e| e["event"] == "progress"));
@@ -268,12 +270,18 @@ fn retry_invalid_mount_and_pin_without_losing_other_settings() -> Result<()> {
     assert_eq!(settings["local_only"][0].as_str(), Some("build"));
     assert_eq!(settings["cache_mib"].as_integer(), Some(256));
     assert_eq!(settings["no_trash"].as_bool(), Some(true));
+    assert_eq!(settings["cloud_thumbnails"].as_bool(), Some(true));
+    assert_eq!(settings["thumbnail_limit"].as_integer(), Some(2345));
     // A helper predating the setting can still edit this profile safely.
     let events = run(&mut client(tmp.path()), &[connect(), finish()])?;
     assert_eq!(events[0]["options"]["no_trash"], true);
+    assert_eq!(events[0]["options"]["cloud_thumbnails"], true);
+    assert_eq!(events[0]["options"]["thumbnail_limit"], 2345);
     assert_eq!(events.last().unwrap()["event"], "done");
     let saved: toml::Value = toml::from_str(&fs::read_to_string(&config)?)?;
     assert_eq!(saved["no_trash"].as_bool(), Some(true));
+    assert_eq!(saved["cloud_thumbnails"].as_bool(), Some(true));
+    assert_eq!(saved["thumbnail_limit"].as_integer(), Some(2345));
     assert_eq!(config.metadata()?.permissions().mode() & 0o777, 0o600);
     let db = rusqlite::Connection::open(
         tmp.path()

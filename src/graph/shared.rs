@@ -225,14 +225,15 @@ pub(super) fn listing_preference(root: &str, path: &str, drive: &str) -> Option<
     .then_some("Include-Feature=AddToOneDrive")
 }
 
-pub(super) fn children(
+#[cfg(test)]
+fn children(
     root: &str,
     path: &str,
     drive: &str,
     aliases: bool,
     get: impl FnMut(&str) -> Result<Value>,
 ) -> Result<(Listing, Shortcuts)> {
-    inspect_children(root, path, drive, aliases, get, |_, _| {})
+    inspect_children(root, path, drive, aliases, false, get, |_| {})
 }
 
 pub(super) fn inspect_children(
@@ -240,9 +241,11 @@ pub(super) fn inspect_children(
     path: &str,
     drive: &str,
     aliases: bool,
+    mut thumbnails: bool,
     mut get: impl FnMut(&str) -> Result<Value>,
-    mut observe: impl FnMut(&str, &Value),
+    mut observe: impl FnMut(Option<(&str, &Value)>),
 ) -> Result<(Listing, Shortcuts)> {
+    let requested = thumbnails;
     let default_page = endpoint(
         root,
         path,
@@ -250,7 +253,12 @@ pub(super) fn inspect_children(
     );
     // Graph normally returns 200 children. Ask for more on the first
     // request only; subsequent pages must use the exact continuation URL.
-    let mut url = format!("{default_page}&$top=999");
+    let mut url = if thumbnails {
+        // Keep the default page size when including potentially large signed URLs.
+        format!("{default_page},thumbnails&$expand=thumbnails")
+    } else {
+        format!("{default_page}&$top=999")
+    };
     let mut seen = HashSet::new();
     let mut entries = Listing::new();
     let mut links = Shortcuts::new();
@@ -258,14 +266,32 @@ pub(super) fn inspect_children(
     loop {
         ensure!(seen.insert(url.clone()), "Repeated folder listing page");
         let page = match get(&url) {
+            // Restart from page one, discarding *all* partial results,
+            // including hashes and signed URLs. Respect server backoff.
+            Err(e)
+                if thumbnails
+                    && !e.is::<crate::drive::RetryAfter>()
+                    && !e.is::<crate::auth_status::Issue>() =>
+            {
+                thumbnails = false;
+                url = default_page.clone();
+                entries.clear();
+                links.clear();
+                remote_names.clear();
+                seen.clear();
+                observe(None);
+                continue;
+            }
             // Some backends reject large page sizes with HTTP 400.
             Err(e)
                 if seen.len() == 1
+                    && url != default_page
                     && e.downcast_ref::<std::io::Error>()
                         .and_then(std::io::Error::raw_os_error)
                         == Some(libc::EINVAL) =>
             {
                 url = default_page.clone();
+                thumbnails = false;
                 continue;
             }
             other => other?,
@@ -275,7 +301,7 @@ pub(super) fn inspect_children(
             if !valid_name(name) || !row["deleted"].is_null() {
                 continue;
             }
-            observe(name, row);
+            observe(Some((name, row)));
             if !row["remoteItem"].is_null() {
                 remote_names.insert(name.to_lowercase());
                 // Do not follow another reference within a target, even to
@@ -289,7 +315,14 @@ pub(super) fn inspect_children(
                 if !in_drive(row, drive) {
                     bail!(error(libc::ESTALE));
                 }
-                entries.insert(name.into(), item(row)?);
+                let mut entry = item(row)?;
+                if requested && !entry.folder {
+                    // Some drives omit the relationship for files without
+                    // previews. Also mark fallback snapshots as checked
+                    // until the next ordinary refresh.
+                    entry.has_thumbnail.get_or_insert(false);
+                }
+                entries.insert(name.into(), entry);
             }
         }
         match &page["@odata.nextLink"] {
@@ -512,6 +545,116 @@ mod tests {
     }
 
     #[test]
+    fn thumbnail_expansion_preserves_continuations_and_can_fall_back() -> Result<()> {
+        let next = format!("{GRAPH}/drives/mine/items/p/children?token=next");
+        for rejected in [false, true] {
+            let mut requests = Vec::new();
+            let (items, _) = inspect_children(
+                "root",
+                "/media",
+                "mine",
+                true,
+                true,
+                |url| {
+                    requests.push(url.to_owned());
+                    if rejected && requests.len() == 1 {
+                        bail!(error(libc::EINVAL));
+                    }
+                    Ok(if url == next {
+                        json!({"value":[{"name":"one.JPG","id":"1","eTag":"v","size":1,
+                            "parentReference":{"driveId":"mine"},"file":{},
+                            "lastModifiedDateTime":"2026-01-01T00:00:00Z"}]})
+                    } else {
+                        json!({"value":[], "@odata.nextLink": next})
+                    })
+                },
+                |_| {},
+            )?;
+            assert!(requests[0].contains("/children?"));
+            assert_eq!(items["one.JPG"].has_thumbnail, Some(false));
+            assert!(requests[0].ends_with("&$expand=thumbnails"));
+            if rejected {
+                assert!(!requests[1].contains("thumbnails"));
+            }
+            assert_eq!(requests.len(), 2 + usize::from(rejected));
+            assert_eq!(requests.last(), Some(&next));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn thumbnail_fallback_discards_partial_pages_and_respects_backoff() -> Result<()> {
+        let next = format!("{GRAPH}/drives/mine/items/p/children?token=next");
+        for aliases in [true, false] {
+            for fail_at in [1, 2] {
+                let mut calls = 0;
+                let mut observed = Vec::new();
+                let (items, links) = inspect_children(
+                    "root",
+                    "/",
+                    "mine",
+                    aliases,
+                    true,
+                    |url| {
+                        calls += 1;
+                        if calls == fail_at {
+                            assert!(if calls == 1 {
+                                url.contains("$expand")
+                            } else {
+                                url == next
+                            });
+                            bail!(error(libc::EIO));
+                        }
+                        let row = json!({"name":"one.JPG","id":"1","eTag":"v","size":1,
+                        "parentReference":{"driveId":"mine"},"file":{},
+                        "lastModifiedDateTime":"2026-01-01T00:00:00Z"});
+                        if calls < fail_at {
+                            Ok(
+                                json!({"value":[row,{"name":"old","id":"alias","remoteItem":{
+                            "id":"folder","folder":{},"parentReference":{"driveId":"other"}
+                        }}],"@odata.nextLink":next}),
+                            )
+                        } else {
+                            assert!(!url.contains("thumbnails") && url != next);
+                            Ok(
+                                json!({"value":[row,{"name":"Old","id":"ordinary","eTag":"v","size":0,
+                                "parentReference":{"driveId":"mine"},"folder":{},
+                                "lastModifiedDateTime":"2026-01-01T00:00:00Z"}]}),
+                            )
+                        }
+                    },
+                    |entry| match entry {
+                        Some((name, _)) => observed.push(name.to_owned()),
+                        None => observed.clear(),
+                    },
+                )?;
+                assert_eq!(calls, fail_at + 1);
+                assert_eq!(observed, ["one.JPG", "Old"]);
+                assert!(items["Old"].folder);
+                assert!(links.is_empty());
+                assert_eq!(items["one.JPG"].has_thumbnail, Some(false));
+            }
+        }
+        let mut calls = 0;
+        let result = inspect_children(
+            "root",
+            "/",
+            "mine",
+            true,
+            true,
+            |_| {
+                calls += 1;
+                Err(error(libc::EAGAIN)
+                    .context(crate::drive::RetryAfter(std::time::Duration::from_secs(10))))
+            },
+            |_| {},
+        );
+        assert!(result.unwrap_err().is::<crate::drive::RetryAfter>());
+        assert_eq!(calls, 1);
+        Ok(())
+    }
+
+    #[test]
     fn large_page_falls_back_only_on_an_invalid_initial_query() -> Result<()> {
         let mut requests = Vec::new();
         children("root", "/", "mine", true, |url| {
@@ -522,6 +665,7 @@ mod tests {
             Ok(json!({"value":[]}))
         })?;
         assert_eq!(requests.len(), 2);
+        assert!(!requests[0].contains("thumbnails"));
         assert_eq!(requests[0], format!("{}&$top=999", requests[1]));
         let mut calls = 0;
         assert!(
