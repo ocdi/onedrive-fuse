@@ -66,6 +66,8 @@ selections can hit a 32 KiB message limit; select the parent folder instead.
 | Action | What happens |
 | --- | --- |
 | Always keep on this device | Download and pin files, including nested files. Completed pins [refresh automatically](cache.md#pin-files-for-offline-use) in one-minute batches when delta polling is enabled. Repeat to finish an interrupted pin. |
+| Refresh offline copy | Check a directly pinned folder for new or changed files and download them now. |
+| Pin separately | A parent pin already keeps this folder offline. Add a separate pin so it stays offline if you unpin the parent. |
 | Unpin | Remove the explicit pins you selected. A parent pin still protects its children. Unpinned data is eligible for normal cache eviction. |
 | Free up space | Verify the saved versions online, then discard eligible local file data and partial ranges. This leaves cloud files, directory listings and GNOME thumbnails in place. |
 | Share… | [Inspect access](sharing.md#inspect-and-add-access) and copy existing links for one synced item. On writable mounts, invite people or create a sharing link after review. |
@@ -73,6 +75,11 @@ selections can hit a 32 KiB message limit; select the parent folder instead.
 | View Recycle Bin | Open the full online bin in your browser, where you can select items and choose **Restore**. |
 | Recycle folder… | Confirm moving a single folder **and all its online contents** to the OneDrive Recycle Bin, including unseen and newly added files. |
 | Resolve conflicts… | **Keep both**, **Overwrite online** with your version, or **Overwrite local** to discard your edit and use the OneDrive version. **Apply to all** covers only the remaining files in that review. Requires an online write-back mount and the matching GTK executable. |
+
+If OneDrive status changes while the menu is open, Nautilus may ask you to
+select the folders again before refreshing or pinning separately. This check
+detects a replacement at the same path only if the cached status revision
+already reflects the change.
 
 **View Recycle Bin** is also available by right-clicking empty space inside
 a mounted folder. It opens the [Personal bin](https://onedrive.live.com/recycle)
