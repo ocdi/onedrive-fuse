@@ -184,7 +184,9 @@ The window closes when the service command finishes.
   `/proc` to name your processes holding the mount. Release those handles;
   the client will finish automatically. Ctrl+C again requests an update.
 - **Still shutting down:** the client is finishing saves and stopping background
-  tasks. A directory request already in progress can take time to return.
+  tasks. Ordinary background directory refreshes stop between pages.
+  Requests already in progress, including retries, and refreshes of shared
+  folders can still take time to finish.
   Conflicts stay saved locally and do not require a decision before exit.
   The log shows `directory listing continuing request=…` for additional
   requests in a listing and reports when an active background refresh stops.
