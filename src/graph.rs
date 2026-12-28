@@ -1492,6 +1492,7 @@ impl Graph {
     ) -> Result<(Listing, crate::drive::Shortcuts)> {
         let preference = shared::listing_preference(&self.root, path, &self.drive_id);
         let root = folder_id.map(|id| self.by_id(id));
+        let mut requests = 0;
         let entries = shared::inspect_children(
             root.as_deref().unwrap_or(&self.root),
             if folder_id.is_some() { "/" } else { path },
@@ -1499,6 +1500,10 @@ impl Graph {
             true,
             |url| {
                 ensure!(allow(), "Prefetch deferred");
+                requests += 1;
+                if requests > 1 {
+                    event!("directory listing continuing request={requests}");
+                }
                 let mut request = self.request(Method::GET, url)?;
                 if let Some(value) = preference {
                     request = request.header("Prefer", value);

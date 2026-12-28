@@ -538,17 +538,18 @@ impl Cache {
     }
 
     /// Read a shutdown snapshot without waiting for the journal writer.
-    pub(crate) fn shutdown_counts(&self) -> Result<(i64, i64, i64, i64)> {
+    pub(crate) fn shutdown_counts(&self) -> Result<(i64, i64, i64, i64, i64)> {
         let shared = Self::shared_edits(self.blobs.parent().unwrap())?.len() as i64;
         let db = self.lookup.try_lock().context("Lookup busy")?;
         Ok(db.query_row(
             "SELECT count(*), count(*) FILTER (WHERE state IN ('queued','locked')),
                     count(*) FILTER (WHERE state IN ('pending','moving','deleting')),
+                    count(*) FILTER (WHERE state='conflict'),
                     (SELECT count(*) FROM pending_dirs)+(SELECT count(*) FROM pending_deletes WHERE folder)
              FROM (SELECT state FROM files WHERE state!='clean' UNION ALL SELECT state FROM pending_moves
                    UNION ALL SELECT state FROM pending_deletes WHERE NOT folder)",
             [],
-            |row| Ok((row.get::<_,i64>(0)? + shared, row.get(1)?, row.get(2)?, row.get(3)?)),
+            |row| Ok((row.get::<_,i64>(0)? + shared, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
         )?)
     }
     /// Inspect a live mount without acquiring the writer lock or running recovery.

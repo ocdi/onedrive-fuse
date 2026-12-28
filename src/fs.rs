@@ -2207,6 +2207,9 @@ impl Filesystem for Mount {
     }
 
     fn destroy(&self) {
+        if let Some(refresh) = &self.refresh {
+            refresh.stop();
+        }
         if let Some(tx) = &self.shutdown {
             let _ = tx.send(crate::shutdown::Event::Disconnected);
         }

@@ -88,10 +88,10 @@ pub fn run_with_ready(
 
 fn summary(cache: &Cache) -> String {
     match cache.shutdown_counts() {
-        Ok((0, _, _, 0)) => "0 unsynced files".into(),
-        Ok((total, queued, pending, folders)) => format!(
-            "{total} unsynced file(s): {queued} queued, {pending} pending, {} other; {folders} unsynced folder(s)",
-            total - queued - pending
+        Ok((0, _, _, _, 0)) => "0 unsynced files".into(),
+        Ok((total, queued, pending, conflicts, folders)) => format!(
+            "{total} unsynced file(s): {queued} queued, {pending} pending, {conflicts} in conflict, {} other; {folders} unsynced folder(s)",
+            total - queued - pending - conflicts
         ),
         Err(_) => "sync status unavailable".into(),
     }
@@ -123,20 +123,20 @@ fn monitor(rx: Receiver<Event>, mut unmount: SessionUnmounter, id: Option<u64>, 
                 started.get_or_insert_with(Instant::now);
                 interval = Duration::from_secs(2);
                 progress!(
-                    "FUSE disconnected. Finishing local saves and uploads: {}.",
+                    "FUSE disconnected. Stopping background tasks and finishing saves: {}.",
                     summary(cache)
                 );
             }
             Ok(Event::Finished(success)) => {
                 let outcome = if success { "stopped" } else { "session failed" };
                 match cache.shutdown_counts() {
-                    Ok((0, _, _, 0)) => {
+                    Ok((0, _, _, _, 0)) => {
                         progress!("OneDrive {outcome}: 0 unsynced files.")
                     }
-                    Ok((count, _, _, 0)) => progress!(
+                    Ok((count, _, _, _, 0)) => progress!(
                         "OneDrive {outcome}: {count} unsynced file(s) remain. Check `status` before continuing."
                     ),
-                    Ok((count, _, _, folders)) => progress!(
+                    Ok((count, _, _, _, folders)) => progress!(
                         "OneDrive {outcome}: {count} unsynced file(s) and {folders} folder(s) remain. Check `status` before continuing."
                     ),
                     Err(_) => progress!(
@@ -150,7 +150,7 @@ fn monitor(rx: Receiver<Event>, mut unmount: SessionUnmounter, id: Option<u64>, 
                 let elapsed = started.unwrap().elapsed().as_secs();
                 let sync = summary(cache);
                 if disconnected {
-                    progress!("Still finishing saves and uploads after {elapsed}s: {sync}.");
+                    progress!("Still shutting down after {elapsed}s: {sync}.");
                 } else {
                     progress!(
                         "Waiting for FUSE to disconnect after {elapsed}s: {sync}. Close open files and leave mounted directories."

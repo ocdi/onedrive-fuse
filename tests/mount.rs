@@ -1672,6 +1672,7 @@ fn write_back_preserves_remote_and_local_versions_on_conflict() -> Result<()> {
     assert!(status(root)?.contains("conflict"));
     assert_eq!(fs::read(&remote)?, b"remote change");
     let log = fs::read_to_string(root.join("events.log"))?;
+    assert!(log.contains("1 in conflict, 0 other"));
     assert!(log.contains("OneDrive stopped: 1 unsynced file(s) remain"));
     Ok(())
 }

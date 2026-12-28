@@ -312,7 +312,7 @@ pub trait Drive: Send + Sync {
     fn list_with_shortcuts(&self, path: &str) -> Result<(Listing, Shortcuts)> {
         Ok((self.list(path)?, Shortcuts::new()))
     }
-    /// Speculative listings may yield before any page. Never publish a prefix.
+    /// Background listings may yield before any page. Never publish a prefix.
     fn prefetch_listing(
         &self,
         path: &str,
