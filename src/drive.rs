@@ -15,6 +15,25 @@ pub fn error(code: i32) -> anyhow::Error {
 #[derive(Debug)]
 pub(crate) struct RetryAfter(pub Duration);
 
+/// Locally chosen listing backoff when Graph did not supply a deadline.
+#[derive(Debug)]
+pub(crate) struct ListingBackoff(pub Duration);
+
+impl std::fmt::Display for ListingBackoff {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Temporary listing backoff")
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct FolderChanged;
+
+impl std::fmt::Display for FolderChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Selection changed")
+    }
+}
+
 /// The backend knows that this attempt could not have committed file
 /// content. Never infer this from a transport error at the journal layer.
 #[derive(Debug)]
@@ -272,7 +291,7 @@ pub trait Drive: Send + Sync {
             self.list(parent)?.get(name).is_some_and(
                 |item| item.folder && item.version.as_ref().is_some_and(|v| v.id == id)
             ),
-            "Selection changed"
+            FolderChanged
         );
         Ok(())
     }
@@ -292,6 +311,19 @@ pub trait Drive: Send + Sync {
     }
     fn list_with_shortcuts(&self, path: &str) -> Result<(Listing, Shortcuts)> {
         Ok((self.list(path)?, Shortcuts::new()))
+    }
+    /// Speculative listings may yield before any page. Never publish a prefix.
+    fn prefetch_listing(
+        &self,
+        path: &str,
+        folder_id: Option<&str>,
+        allow: &dyn Fn() -> bool,
+    ) -> Result<(Listing, Shortcuts)> {
+        anyhow::ensure!(allow(), "Prefetch deferred");
+        match folder_id {
+            Some(id) => self.list_folder_id(path, id),
+            None => self.list_with_shortcuts(path),
+        }
     }
     fn verify_shortcut(&self, _path: &str, _link: &Shortcut) -> Result<()> {
         bail!(error(libc::EOPNOTSUPP))
@@ -513,7 +545,7 @@ impl Drive for Local {
         let meta = folder.metadata()?;
         ensure!(
             meta.is_dir() && format!("{}:{}", meta.dev(), meta.ino()) == id,
-            "Selection changed"
+            FolderChanged
         );
         let root = PathBuf::from(format!("/proc/self/fd/{}", folder.as_raw_fd()));
         Ok((Self::entries(&root)?, Shortcuts::new()))

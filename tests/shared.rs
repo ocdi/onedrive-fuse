@@ -35,6 +35,8 @@ struct Access {
     changes: Mutex<Vec<Change>>,
     hold_listings: parking_lot::Mutex<bool>,
     held_root: AtomicBool,
+    root_continuations: AtomicUsize,
+    child_gate: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
     owner_lists: AtomicUsize,
     scoped: AtomicBool,
     polls: AtomicUsize,
@@ -114,6 +116,33 @@ impl Drive for Drives {
             bail!("Timed out waiting for listing release");
         }
         Ok((items, links))
+    }
+    fn prefetch_listing(
+        &self,
+        path: &str,
+        folder_id: Option<&str>,
+        allow: &dyn Fn() -> bool,
+    ) -> Result<(Listing, Shortcuts)> {
+        anyhow::ensure!(allow(), "Prefetch deferred");
+        if let Some(id) = folder_id {
+            self.mine.verify_folder_id(path, id)?;
+        }
+        let listing = self.list_with_shortcuts(path)?;
+        if path == "/Work"
+            && let Some((started, resume)) = self.access.child_gate.lock().unwrap().take()
+        {
+            started.send(())?;
+            resume.recv_timeout(Duration::from_secs(5))?;
+        }
+        // The gate in list_with_shortcuts blocks the first page. Ask the
+        // scheduler again before accepting the simulated continuation.
+        if path == "/" && self.access.held_root.load(Ordering::Acquire) {
+            anyhow::ensure!(allow(), "Continuation deferred");
+            self.access
+                .root_continuations
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(listing)
     }
     fn verify_shortcut(&self, path: &str, link: &Shortcut) -> Result<()> {
         if self.access.revoked.load(Ordering::Acquire) {
@@ -623,6 +652,156 @@ fn delta_reuses_ordinary_listings_but_rechecks_shortcut_parents() -> Result<()> 
         assert!(Instant::now() < deadline, "removed shortcut still listed");
         thread::sleep(Duration::from_millis(20));
     }
+    session.umount_and_join()?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires /dev/fuse and fusermount3"]
+fn warmup_rechecks_saved_root_before_expanding_former_folders() -> Result<()> {
+    let (tmp, access) = fixture()?;
+    let home = tmp.path();
+    let m = home.join("mnt");
+    let old = home.join("mine/Former");
+    fs::create_dir(&old)?;
+    let first = mount(home, &access, Duration::from_secs(60))?;
+    let session = fuser::Session::new(first, &m, &fuser::Config::default())?.spawn()?;
+    assert!(m.join("Former").is_dir());
+    session.umount_and_join()?;
+    fs::remove_dir(old)?;
+    access.add("/Former", "replacement", "b");
+    access.listings.lock().unwrap().clear();
+    *access.hold_listings.lock() = true;
+    let second =
+        mount(home, &access, Duration::from_secs(60))?.with_delta(Duration::from_secs(30))?;
+    let state = home.join("state");
+    let _stats = activity::Server::start(&state, &second)?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !activity::read(&state)?.contains("Delta: last success 2") {
+        assert!(Instant::now() < deadline, "no successful baseline");
+        thread::sleep(Duration::from_millis(10));
+    }
+    let session = fuser::Session::new(second, &m, &fuser::Config::default())?.spawn()?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !access.held_root.load(Ordering::Acquire) {
+        assert!(Instant::now() < deadline, "root verification never started");
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(m.join("Work").is_dir());
+    *access.hold_listings.lock() = false;
+    access.resume.notify_all();
+    while !access.listings.lock().unwrap().contains_key("/Work") {
+        assert!(Instant::now() < deadline, "missing ordinary sibling");
+        thread::sleep(Duration::from_millis(10));
+    }
+    session.umount_and_join()?;
+    assert_eq!(access.root_continuations.load(Ordering::Relaxed), 1);
+    assert_eq!(access.listings.lock().unwrap()["/"], 1);
+    assert!(!access.listings.lock().unwrap().contains_key("/Former"));
+    assert_eq!(access.owner_lists.load(Ordering::Relaxed), 0);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires /dev/fuse and fusermount3"]
+fn prefetch_follows_browsing_without_contacting_shortcut_owners() -> Result<()> {
+    let (tmp, access) = fixture()?;
+    let home = tmp.path();
+    fs::create_dir_all(home.join("mine/Work/first/second"))?;
+    fs::write(home.join("mine/marker"), b"")?;
+    *access.hold_listings.lock() = true;
+    let mount =
+        mount(home, &access, Duration::from_secs(60))?.with_delta(Duration::from_secs(30))?;
+    let m = home.join("mnt");
+    let state = home.join("state");
+    let _stats = activity::Server::start(&state, &mount)?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !activity::read(&state)?.contains("Delta: last success 2") {
+        assert!(Instant::now() < deadline, "no successful baseline");
+        thread::sleep(Duration::from_millis(10));
+    }
+    let session = fuser::Session::new(mount, &m, &fuser::Config::default())?.spawn()?;
+    let wait = |path: &str| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !access.listings.lock().unwrap().contains_key(path) {
+            assert!(Instant::now() < deadline, "missing {path}");
+            thread::sleep(Duration::from_millis(10));
+        }
+    };
+    wait("/");
+    // A lookup racing the mount request must share its result and leave
+    // sibling warmup intact even though nobody enumerates the root.
+    let lookup = thread::spawn({
+        let marker = m.join("marker");
+        move || marker.metadata()
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !activity::read(&state)?.contains("foreground joins: 1") {
+        assert!(
+            Instant::now() < deadline,
+            "lookup did not join the root flight"
+        );
+    }
+    *access.hold_listings.lock() = false;
+    access.resume.notify_all();
+    lookup.join().unwrap()?;
+    wait("/Work");
+    assert!(!access.listings.lock().unwrap().contains_key("/Work/first"));
+    fs::read_dir(m.join("Work"))?.collect::<std::io::Result<Vec<_>>>()?;
+    wait("/Work/first");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !activity::read(&state)?.contains("Directory listings: 0 queued, 0 active") {
+        assert!(Instant::now() < deadline, "listing worker did not drain");
+    }
+    let listings = access.listings.lock().unwrap();
+    assert_eq!(listings["/"], 1);
+    assert_eq!(listings["/Work"], 1);
+    assert_eq!(listings["/Work/first"], 1);
+    assert!(!listings.contains_key("/Work/first/second"));
+    assert_eq!(access.owner_lists.load(Ordering::Relaxed), 0);
+    assert_eq!(access.bytes.load(Ordering::Relaxed), 0);
+    drop(listings);
+    session.umount_and_join()?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires /dev/fuse and fusermount3"]
+fn joined_lookup_retries_current_path_after_remote_replacement() -> Result<()> {
+    let (tmp, access) = fixture()?;
+    let home = tmp.path();
+    let state = home.join("state");
+    let m = home.join("mnt");
+    let work = home.join("mine/Work");
+    fs::write(work.join("old"), b"old")?;
+    let (started, ready) = mpsc::channel();
+    let (resume, wait) = mpsc::channel();
+    *access.child_gate.lock().unwrap() = Some((started, wait));
+    let mount =
+        mount(home, &access, Duration::from_secs(60))?.with_delta(Duration::from_secs(30))?;
+    let _stats = activity::Server::start(&state, &mount)?;
+    let session = fuser::Session::new(mount, &m, &fuser::Config::default())?.spawn()?;
+    ready.recv_timeout(Duration::from_secs(5))?;
+    let lookup = thread::spawn(move || {
+        fs::read_dir(m.join("Work"))?
+            .map(|entry| entry.map(|e| e.file_name()))
+            .collect::<std::io::Result<Vec<_>>>()
+    });
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while !activity::read(&state)?.contains("foreground joins: 1") {
+        assert!(
+            Instant::now() < deadline,
+            "reader did not join child listing"
+        );
+    }
+    fs::rename(&work, home.join("former"))?;
+    fs::create_dir(&work)?;
+    fs::write(work.join("current"), b"current")?;
+    resume.send(())?;
+    let names = lookup.join().unwrap()?;
+    assert!(names.iter().any(|name| name == "current"));
+    assert!(!names.iter().any(|name| name == "old"));
+    assert_eq!(access.listings.lock().unwrap()["/Work"], 2);
     session.umount_and_join()?;
     Ok(())
 }
