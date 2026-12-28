@@ -194,7 +194,10 @@ impl Reservation<'_> {
     pub fn newer_save_waiting(&self) -> bool {
         let state = self.queue.state.lock();
         state.cancelled.contains(&self.path)
-            || (state.locks.contains_key(&self.path) && state.deadlines.contains_key(&self.path))
+            // A queued delete can become a replacement after the worker's
+            // first check but before it acquires the inode.
+            || ((crate::fs::office_lock(&self.path) || state.locks.contains_key(&self.path))
+                && state.deadlines.contains_key(&self.path))
             || state.saves.pending.contains_key(&self.path)
                 && state
                     .deadlines
@@ -651,6 +654,7 @@ mod tests {
         let later = Instant::now() + DELAY;
         queue.state.lock().schedule(path.into(), later);
         assert!(upload.superseded());
+        assert!(upload.newer_save_waiting());
         drop(upload);
         let mut state = queue.state.lock();
         assert_eq!(state.deadlines[path], later);

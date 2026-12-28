@@ -30,7 +30,7 @@ pub(crate) mod shared;
 const TTL: Duration = Duration::from_secs(1);
 const DIRECT: FopenFlags = FopenFlags::FOPEN_DIRECT_IO;
 
-fn office_lock(path: &str) -> bool {
+pub(crate) fn office_lock(path: &str) -> bool {
     split(path)
         .1
         .strip_prefix(".~lock.")
@@ -1145,6 +1145,14 @@ impl Mount {
                     }
                     drop(namespace);
                     uploads.wait_for_publication(&n.path);
+                    // A successful delete evicts the cached name. Another
+                    // editor may already have claimed it on OneDrive.
+                    if !self.cache.deleting(&n.path)? {
+                        ensure!(
+                            !self.drive.lock_exists(self.cache.relative(&n.path)?)?,
+                            error(libc::EEXIST)
+                        );
+                    }
                     // Resolve the name again: a failed delete can restore a lock.
                 }
             }

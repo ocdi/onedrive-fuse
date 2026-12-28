@@ -5,6 +5,7 @@ use std::{fs, path::Path, sync::mpsc, thread};
 const TIMEOUT: Duration = Duration::from_secs(10);
 
 struct PausedDelete {
+    reclaim: bool,
     local: Local,
     paused: mpsc::Sender<()>,
     resume: Mutex<mpsc::Receiver<()>>,
@@ -41,13 +42,17 @@ impl Drive for PausedDelete {
     fn remove_file(&self, path: &str, version: &Version) -> Result<()> {
         self.paused.send(())?;
         self.resume.lock().recv_timeout(TIMEOUT)?;
-        self.local.remove_file(path, version)
+        self.local.remove_file(path, version)?;
+        if self.reclaim {
+            fs::write(self.local.0.join(split(path).1), b"another editor")?;
+        }
+        Ok(())
     }
 }
 
 #[test]
 fn office_lock_create_waits_for_delete_and_rechecks_ownership() -> Result<()> {
-    for changed in [false, true] {
+    for (changed, reclaim) in [(false, false), (true, false), (false, true)] {
         let tmp = tempfile::tempdir()?;
         let root = tmp.path().join("remote");
         fs::create_dir(&root)?;
@@ -57,6 +62,7 @@ fn office_lock_create_waits_for_delete_and_rechecks_ownership() -> Result<()> {
         let (paused, reached) = mpsc::channel();
         let (resume, go) = mpsc::channel();
         let drive = PausedDelete {
+            reclaim,
             local: Local(root),
             paused,
             resume: Mutex::new(go),
@@ -96,7 +102,7 @@ fn office_lock_create_waits_for_delete_and_rechecks_ownership() -> Result<()> {
             );
             Ok(result.recv_timeout(TIMEOUT)?)
         })?;
-        if changed {
+        if changed || reclaim {
             assert_eq!(errno(result.unwrap_err()), Errno::EEXIST);
             assert_eq!(fs::read(&remote)?, b"another editor");
         } else {

@@ -1553,6 +1553,20 @@ fn before_upload_commit(err: anyhow::Error) -> anyhow::Error {
 }
 
 impl Drive for Graph {
+    fn lock_exists(&self, path: &str) -> Result<bool> {
+        match self.get(CHECK_NEW_UPLOAD, &endpoint(&self.root, path, "")) {
+            Ok(_) => Ok(true),
+            Err(e)
+                if e.downcast_ref::<io::Error>()
+                    .and_then(io::Error::raw_os_error)
+                    == Some(libc::ENOENT) =>
+            {
+                Ok(false)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     fn probe_connection(&self) -> Result<()> {
         let request = self
             .request(Method::GET, &format!("{}?$select=id", self.root))?

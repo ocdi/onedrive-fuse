@@ -280,6 +280,11 @@ pub trait Drive: Send + Sync {
         Ok(())
     }
     fn list(&self, path: &str) -> Result<Listing>;
+    /// Bypass cached listings when a competing editor could have taken a lock.
+    fn lock_exists(&self, path: &str) -> Result<bool> {
+        let (parent, name) = split(path);
+        Ok(self.list(parent)?.contains_key(name))
+    }
     /// Checked pins and evictions must enumerate the folder selected by its parent.
     /// A backend without identity-bound enumeration must fail closed.
     fn list_folder_id(&self, _path: &str, _id: &str) -> Result<(Listing, Shortcuts)> {
