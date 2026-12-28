@@ -919,7 +919,10 @@ fn send_checked(
         && !unmodified
         && status != StatusCode::TOO_MANY_REQUESTS
         && !(operation == "upload_chunk" && matches!(status.as_u16(), 408 | 500 | 502 | 503 | 504))
-        && graph_url(response.url().as_str())
+        && (graph_url(response.url().as_str())
+            || (cfg!(test)
+                && operation == CHECK_LOCK
+                && response.url().host_str() == Some("127.0.0.1")))
     {
         body = serde_json::from_reader(response.by_ref().take(16 * 1024)).unwrap_or_default();
         if expected_absence(operation, status, &body) {
@@ -940,6 +943,10 @@ fn send_checked(
         || (operation == "socket_io" && matches!(status.as_u16(), 400 | 403 | 404 | 405 | 501))
     {
         return Err(error(libc::EOPNOTSUPP));
+    }
+    // Only the validated itemNotFound response above proves a lock is free.
+    if operation == CHECK_LOCK && status == StatusCode::NOT_FOUND {
+        return Err(error(libc::EIO));
     }
     let err = graph_error(status, &body);
     if authenticated && status == StatusCode::UNAUTHORIZED {

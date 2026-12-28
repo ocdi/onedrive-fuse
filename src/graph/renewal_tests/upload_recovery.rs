@@ -74,21 +74,38 @@ fn run_upload(
 }
 
 #[test]
-fn foreground_lock_check_fails_closed_without_retrying_throttling() -> Result<()> {
+fn foreground_lock_check_requires_confirmed_absence_and_skips_throttle_retries() -> Result<()> {
     let (server, graph, _) = upload_fixture()?;
     let addr = server.local_addr()?;
-    std::thread::scope(|scope| -> Result<()> {
-        let worker = scope.spawn(|| {
-            LOOPBACK.set(Some(addr));
-            graph.lock_exists("/file")
-        });
-        let get = receive(&server, "GET /v1.0/drives/test/root:/file", Some("old"))?;
-        reply(get, 429, "{}")?;
-        assert!(worker.join().unwrap().is_err());
-        server.set_nonblocking(true)?;
-        assert_eq!(server.accept().unwrap_err().kind(), io::ErrorKind::WouldBlock);
-        Ok(())
-    })
+    for (code, body, absent) in [
+        (429, "{}", false),
+        (404, "invalid", false),
+        (404, r#"{"error":{"code":"other"}}"#, false),
+        (404, r#"{"error":{"code":"itemNotFound"}}"#, true),
+    ] {
+        std::thread::scope(|scope| -> Result<()> {
+            let worker = scope.spawn(|| {
+                LOOPBACK.set(Some(addr));
+                graph.lock_exists("/file")
+            });
+            let get = receive(&server, "GET /v1.0/drives/test/root:/file", Some("old"))?;
+            reply(get, code, body)?;
+            let result = worker.join().unwrap();
+            if absent {
+                assert!(!result?);
+            } else {
+                assert!(result.is_err());
+            }
+            server.set_nonblocking(true)?;
+            assert_eq!(
+                server.accept().unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+            server.set_nonblocking(false)?;
+            Ok(())
+        })?;
+    }
+    Ok(())
 }
 
 #[test]
