@@ -406,10 +406,6 @@ fn delta_caption(line: &str) -> Option<String> {
 }
 
 impl Activity {
-    pub fn active_transfers(&self) -> (u64, u64) {
-        (self.uploads, self.downloads)
-    }
-
     fn parse(text: &str) -> Result<Self> {
         let mut lines = text.lines();
         let header = lines

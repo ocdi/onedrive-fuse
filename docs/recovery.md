@@ -136,7 +136,7 @@ list. Review compares your incoming copy
 with the current OneDrive listing.
 
 If a new file's original folder disappeared or was replaced before upload,
-**Needs attention** shows the saved file's path even if the folder is gone
+**Sync status** shows the saved file's path even if the folder is gone
 from the mount. The client keeps the local edit and won't upload it to a
 different folder with the same name. Stop the mount and [rescue the file](#rescue-a-file)
 to a new location outside the mount. Older conflicts may lack the folder

@@ -53,6 +53,7 @@ struct Row {
     title: String,
     detail: String,
     at: Option<i64>,
+    progress: Option<f64>,
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -79,23 +80,84 @@ fn read(dir: &Path) -> Result<Report> {
         activity.as_ref().and_then(|a| a.pin.as_ref()),
         activity.as_ref().and_then(|a| a.space),
     )?;
-    if let Some(activity) = activity {
-        let (uploads, downloads) = activity.active_transfers();
-        if uploads > 0 || downloads > 0 {
-            report.operations.insert(
-                0,
-                Row {
-                    icon: "view-refresh-symbolic",
-                    title: "Transferring now".into(),
-                    at: None,
-                    detail: format!(
-                        "Active uploads: {uploads}   ·   Active downloads: {downloads}"
-                    ),
-                },
-            );
-        }
+    if let Ok(active) = transfers(dir) {
+        report.merge(active);
     }
     Ok(report)
+}
+
+#[derive(serde::Deserialize)]
+struct Transfer {
+    path: String,
+    upload: bool,
+    at: i64,
+    done: u64,
+    total: u64,
+    partial: bool,
+}
+
+fn transfers(dir: &Path) -> Result<Vec<Transfer>> {
+    use std::{
+        io::Read,
+        os::{fd::AsRawFd, unix::net::UnixStream},
+    };
+    let dir = std::fs::File::open(dir)?;
+    let stream = UnixStream::connect(format!("/proc/self/fd/{}/transfers.sock", dir.as_raw_fd()))?;
+    anyhow::ensure!(
+        rustix::net::sockopt::socket_peercred(&stream)?.uid == rustix::process::getuid(),
+        "Unexpected transfer socket owner"
+    );
+    stream.set_read_timeout(Some(Duration::from_secs(1)))?;
+    let mut data = Vec::new();
+    stream.take(1024 * 1024).read_to_end(&mut data)?;
+    Ok(serde_json::from_slice(&data)?)
+}
+
+impl Report {
+    fn merge(&mut self, active: Vec<Transfer>) {
+        let mut live = Vec::new();
+        for transfer in active {
+            let title = display(&transfer.path);
+            let icon = if transfer.upload {
+                "go-up-symbolic"
+            } else {
+                "go-down-symbolic"
+            };
+            let pending_icon = if transfer.upload {
+                "go-up-symbolic"
+            } else {
+                "folder-download-symbolic"
+            };
+            self.operations
+                .retain(|r| r.title != title || r.icon != pending_icon);
+            let action = if transfer.upload {
+                "Uploading"
+            } else if transfer.partial {
+                "Reading part of file"
+            } else {
+                "Downloading"
+            };
+            let progress = (!transfer.partial && transfer.total >= 1024 * 1024)
+                .then(|| transfer.done.min(transfer.total) as f64 / transfer.total as f64);
+            let detail = match progress {
+                Some(_) => format!(
+                    "{action} · {} of {}",
+                    bytes(transfer.done),
+                    bytes(transfer.total)
+                ),
+                None => format!("{action} · {}", bytes(transfer.total)),
+            };
+            live.push(Row {
+                icon,
+                title,
+                detail,
+                at: Some(transfer.at),
+                progress,
+            });
+        }
+        live.append(&mut self.operations);
+        self.operations = live;
+    }
 }
 
 fn read_with_pin(
@@ -136,6 +198,7 @@ fn read_with_pin(
     };
     if let Some(space) = space {
         report.attention.push(Row {
+            progress: None,
             icon: "drive-harddisk-symbolic",
             title: "Local disk space".into(),
             at: None,
@@ -144,6 +207,7 @@ fn read_with_pin(
     }
     if let Some(p) = pin.filter(|p| p.row == 0) {
         report.operations.push(Row {
+            progress: None,
             icon: "folder-download-symbolic",
             title: "Offline download".into(),
             at: None,
@@ -194,6 +258,7 @@ fn read_with_pin(
                 &mut report.attention
             };
             group.push(Row {
+                progress: None,
                 icon: "folder-download-symbolic",
                 title: display(&path),
                 detail: caption.into(),
@@ -262,6 +327,7 @@ fn read_with_pin(
                 _ => format!("{action} · {state}"),
             };
             let item = Row {
+                progress: None,
                 icon,
                 title,
                 detail,
@@ -313,6 +379,7 @@ fn read_with_pin(
                 None => display(&path),
             };
             report.completed.push(Row {
+                progress: None,
                 icon: "object-select-symbolic",
                 title,
                 detail: detail.into(),
@@ -323,6 +390,7 @@ fn read_with_pin(
     for (path, reason, at) in crate::delete_status::notices(&db)? {
         if let Some(path) = relative(path) {
             report.cancelled.push(Row {
+                progress: None,
                 icon: "edit-undo-symbolic",
                 title: display(&path),
                 detail: reason.into(),

@@ -2463,14 +2463,16 @@ impl Graph {
             size,
         )?;
         let mut response = response;
-        response
-            .read_exact(dest)
-            .context("Incomplete OneDrive range")?;
+        for chunk in dest.chunks_mut(64 * 1024) {
+            response
+                .read_exact(chunk)
+                .context("Incomplete OneDrive range")?;
+            progress.advance(chunk.len() as u64);
+        }
         ensure!(response.read(&mut [0])? == 0, "Oversized OneDrive range");
         if offset == 0 && dest.len() as u64 == size {
             integrity::check_full_range(dest, row)?;
         }
-        progress.advance(dest.len() as u64);
         Ok(())
     }
 }

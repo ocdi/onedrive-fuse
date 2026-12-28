@@ -17,6 +17,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 static START: LazyLock<Instant> = LazyLock::new(Instant::now);
+mod live;
+pub(crate) use live::Live;
 // The private queue can match a live operation to its SQLite row without
 // exposing paths in the activity report or writing progress to disk.
 #[derive(Default)]
@@ -73,6 +75,7 @@ impl Transfer<'_> {
         self.1 -= n;
         self.0.remaining.fetch_sub(n, Relaxed);
         self.0.transferred.fetch_add(n, Relaxed);
+        live::advance(n);
     }
 }
 impl Drop for Transfer<'_> {
@@ -135,6 +138,8 @@ impl Server {
         }
         let listener = UnixListener::bind(&path)?;
         listener.set_nonblocking(true)?;
+        let details = live::listen(&dir).ok();
+        let details_path = live::socket(&dir);
         let (tx, rx) = mpsc::channel();
         // Never delay a tray request behind cache database writes or unlinks.
         let (stop, maintenance) = mpsc::channel::<()>();
@@ -158,6 +163,11 @@ impl Server {
                     rx.recv_timeout(Duration::from_millis(200)),
                     Err(mpsc::RecvTimeoutError::Timeout)
                 ) {
+                    if let Some(listener) = &details
+                        && let Ok((client, _)) = listener.accept()
+                    {
+                        let _ = cache.live.send(client);
+                    }
                     if let Ok((mut client, _)) = listener.accept() {
                         let _ = client.set_nonblocking(true);
                         let mut report = snapshot(delta.as_deref());
@@ -183,6 +193,9 @@ impl Server {
                         }
                         let _ = client.write_all(report.as_bytes());
                     }
+                }
+                if details.is_some() {
+                    let _ = fs::remove_file(details_path);
                 }
             })?;
         Ok(Self(dir, Some(tx), Some(worker), Some(stop), Some(cleanup)))

@@ -28,17 +28,20 @@ opens automatically and closing it quits the app.
 
 Choose **Sync status…** on a profile in **Manage profiles** to see conflicts, offline
 downloads, uploads, folder creations, moves and deletes. The list updates
-every second and shows up to 500 items, with **Needs attention** first.
+about once a second. Items needing attention stay above a scrolling list
+of active transfers, up to 500 pending items and recent history, newest first.
+Files of 1 MiB or more show a thin progress bar during sequential transfers.
+Seeking into a file shows a partial read without a percentage.
 Pending rows show when the current state began. Select **Completed** to skip
 past pending work and see the latest 100 confirmed operations per profile
 from the last 24 hours, newest first. History includes uploads, moves,
 folder syncs, deletions, pins and files read from start to finish through
-on-demand downloads. Downloads appear when the last reader closes the file.
+on-demand downloads. Downloads enter history when the last reader closes the file.
 Times are local. Hover over a timestamp for the full date and time zone.
 The history survives restart and includes changes made while the window was
 closed. Operations from before the update may lack timestamps. Partial
 previews, cache hits and remote changes from other devices are excluded.
-Cancelled deletions appear separately with recovery advice for up to a day.
+Cancelled deletions appear in **All activity** with recovery advice for up to a day.
 File names stay out of tray menus and
 desktop notifications. Use `onedrive-fuse status --watch` for the full queue.
 
@@ -187,7 +190,9 @@ and keeps `common` for the saved sign-in.
   for manual recovery and terminal commands.
 
 The app discovers default and named profiles using the CLI's configuration
-and state directories. It reads `activity.sock` and counts unsynced edits in
+and state directories. While Sync status is open, it requests live transfer
+names and byte counts from the mount's private `transfers.sock`. It reads
+`activity.sock` for aggregate counters and counts unsynced edits in
 the SQLite journal with a read-only connection. Counts include files, moves
 and folders across the whole profile. The app sends conflict choices to the
 mount over its private `conflicts.sock`. Byte totals cover the current mount

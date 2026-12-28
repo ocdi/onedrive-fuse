@@ -190,6 +190,7 @@ pub struct Cache {
     fresh_folders:
         Mutex<std::collections::BTreeMap<String, std::collections::HashMap<String, String>>>,
     pub(crate) pin_progress: Mutex<Option<activity::PinProgress>>,
+    pub(crate) live: activity::Live,
     preview_bytes: Arc<AtomicUsize>,
     pub(crate) deferred_space: Mutex<std::collections::HashSet<String>>,
     pub(crate) downloads: std::sync::Arc<crate::badges::Downloads>,
@@ -420,6 +421,7 @@ impl Cache {
             preview_bytes: Default::default(),
             deferred_space: Default::default(),
             downloads: Default::default(),
+            live: Default::default(),
             pin_publish: Mutex::default(),
             scope: Default::default(),
             use_listing_ids: true,
@@ -1242,13 +1244,13 @@ impl Cache {
         let mut tmp = NamedTempFile::new_in(&self.blobs)?;
         event!("cache miss download={}", !editing);
         if !editing {
-            let _reservation = self.reserve(
-                remote.context("Missing remote metadata")?.size,
-                write,
-                Some(tmp.as_file()),
-            )?;
+            let total = remote.context("Missing remote metadata")?.size;
+            let _reservation = self.reserve(total, write, Some(tmp.as_file()))?;
             activity::MISSES.fetch_add(1, Relaxed);
             let source = self.move_source(path)?;
+            let _transfer = self
+                .live
+                .start(self.relative(path)?, false, total, 0, false);
             drive.download(
                 self.relative(source.as_deref().unwrap_or(path))?,
                 version.context("Missing version")?,
@@ -1590,6 +1592,11 @@ impl Cache {
             {
                 let planned = window.plan(pos, (count - done) as u64, item.size, self.limit);
                 let get = |source: &str, start, bytes: &mut [u8]| {
+                    // A seek to the end is not a nearly finished download.
+                    let partial = offset > window.read_through && start > window.read_through;
+                    let _transfer =
+                        self.live
+                            .start(self.relative(path)?, false, item.size, start, partial);
                     fetch(source, start, bytes)?;
                     window.fetched = true;
                     Ok(())
@@ -1659,6 +1666,13 @@ impl Cache {
             bail!("Cannot confirm the original parent folder; check status");
         }
         event!("upload pending");
+        let _transfer = self.live.start(
+            relative,
+            true,
+            file.metadata().map_or(0, |m| m.len()),
+            0,
+            false,
+        );
         let item = match drive.upload_in(
             relative,
             entry.version.as_ref(),

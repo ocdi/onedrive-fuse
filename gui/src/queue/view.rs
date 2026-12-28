@@ -31,40 +31,37 @@ fn list(model: &gio::ListStore) -> gtk::ListView {
         let data = item.item().and_downcast::<glib::BoxedAnyObject>().unwrap();
         let row = data.borrow::<Row>();
         let body = padded(Horizontal, 12, 12);
-        if row.icon.is_empty() {
-            body.set_margin_top(18);
-            body.append(&label(&row.title, "heading"));
-            let count = label(&row.detail, "dim-label");
-            count.set_hexpand(true);
-            count.set_xalign(1.);
-            body.append(&count);
-        } else {
-            let icon = gtk::Image::from_icon_name(row.icon);
-            icon.set_pixel_size(20);
-            if row.icon == "dialog-warning-symbolic" {
-                icon.add_css_class("warning");
-            } else if row.icon == "object-select-symbolic" {
-                icon.add_css_class("success");
+        let icon = gtk::Image::from_icon_name(row.icon);
+        icon.set_pixel_size(20);
+        if row.icon == "dialog-warning-symbolic" {
+            icon.add_css_class("warning");
+        } else if row.icon == "object-select-symbolic" {
+            icon.add_css_class("success");
+        }
+        body.append(&icon);
+        let column = gtk::Box::new(Vertical, 4);
+        let title = caption(&row.title, "body");
+        title.set_selectable(true);
+        column.append(&title);
+        column.append(&caption(&row.detail, "dim-label"));
+        if let Some(fraction) = row.progress {
+            let bar = gtk::ProgressBar::new();
+            bar.set_fraction(fraction);
+            bar.set_tooltip_text(Some(&format!("{:.0}%", fraction * 100.)));
+            column.append(&bar);
+        }
+        body.append(&column);
+        if let Some(at) = row.at
+            && let Ok(local) = glib::DateTime::from_unix_local(at)
+            && let Ok(stamp) = local.format("%b %e\n%H:%M:%S")
+        {
+            let time = label(&stamp, "caption");
+            time.add_css_class("dim-label");
+            time.set_justify(gtk::Justification::Right);
+            if let Ok(full) = local.format("%c %Z") {
+                time.set_tooltip_text(Some(&full));
             }
-            body.append(&icon);
-            let column = gtk::Box::new(Vertical, 4);
-            let title = caption(&row.title, "body");
-            title.set_selectable(true);
-            column.append(&title);
-            column.append(&caption(&row.detail, "dim-label"));
-            body.append(&column);
-            if let Some(at) = row.at
-                && let Ok(local) = glib::DateTime::from_unix_local(at)
-                && let Ok(stamp) = local.format("%b %e\n%H:%M:%S")
-            {
-                let time = label(&stamp, "caption");
-                time.add_css_class("dim-label");
-                time.set_justify(gtk::Justification::Right);
-                if let Ok(full) = local.format("%c %Z") {
-                    time.set_tooltip_text(Some(&full));
-                }
-                body.append(&time);
-            }
+            body.append(&time);
         }
         item.set_child(Some(&body));
     });
@@ -77,15 +74,20 @@ fn list(model: &gio::ListStore) -> gtk::ListView {
 }
 
 fn rows(mut report: Report, completed_only: bool) -> Vec<Row> {
-    if completed_only {
-        report.attention.clear();
-        report.operations.clear();
-        report.cancelled.clear();
-        report.more = false;
+    let mut result = Vec::new();
+    if !completed_only {
+        for row in &mut report.attention {
+            row.icon = "dialog-warning-symbolic";
+        }
+        result.append(&mut report.operations);
+        result.append(&mut report.cancelled);
     }
-    let empty_history = report.completed.is_empty();
-    if empty_history {
+    if report.completed.is_empty()
+        && result.is_empty()
+        && (completed_only || report.attention.is_empty())
+    {
         report.completed.push(Row {
+            progress: None,
             icon: "document-open-recent-symbolic",
             title: if report.history_unavailable {
                 "History is not available for this profile yet."
@@ -100,37 +102,18 @@ fn rows(mut report: Report, completed_only: bool) -> Vec<Row> {
             at: None,
         });
     }
-    let mut result = Vec::new();
-    for (section, group) in [
-        ("Needs attention", report.attention),
-        ("Sync operations", report.operations),
-        ("Recently completed · Last 24 hours", report.completed),
-        ("Cancelled deletions · Last 24 hours", report.cancelled),
-    ] {
-        if group.is_empty() {
-            continue;
-        }
-        result.push(Row {
-            icon: "",
-            title: section.into(),
-            detail: if empty_history && section == "Recently completed · Last 24 hours" {
-                String::new()
-            } else {
-                group.len().to_string()
-            },
-            at: None,
-        });
-        for mut row in group {
-            if section == "Needs attention" {
-                row.icon = "dialog-warning-symbolic";
-            }
-            result.push(row);
-        }
+    result.append(&mut report.completed);
+    // Stable order for same-second changes; retain the journal's completion order.
+    result.sort_by_key(|row| std::cmp::Reverse(row.at));
+    // Keep recovery actions reachable even after a burst of downloads.
+    if !completed_only {
+        result.splice(..0, report.attention);
     }
-    if report.more {
+    if !completed_only && report.more {
         result.push(Row {
+            progress: None,
             icon: "dialog-information-symbolic",
-            title: "Showing 500 items".into(),
+            title: "Showing the first 500 pending items".into(),
             at: None,
             detail: "Run onedrive-fuse status for the full list.".into(),
         });
@@ -304,6 +287,7 @@ impl StatusWindow {
             };
             let mut previous = Vec::new();
             while window.is_visible() {
+                let started = std::time::Instant::now();
                 let _ = changes.try_recv();
                 let Some(dir) = selected() else { break };
                 let path = dir.clone();
@@ -339,7 +323,10 @@ impl StatusWindow {
                 } else {
                     stack.set_visible_child(&scroll);
                 }
-                let _ = glib::future_with_timeout(Duration::from_secs(1), changes.recv()).await;
+                let delay = Duration::from_secs(1)
+                    .saturating_sub(started.elapsed())
+                    .max(Duration::from_millis(100));
+                let _ = glib::future_with_timeout(delay, changes.recv()).await;
             }
             model.remove_all();
         });
@@ -429,6 +416,7 @@ mod tests {
     #[test]
     fn completed_filter_shows_history_even_with_a_full_queue() {
         let row = |title: &str| Row {
+            progress: None,
             icon: "go-up-symbolic",
             title: title.into(),
             detail: String::new(),
@@ -441,9 +429,49 @@ mod tests {
             ..Default::default()
         };
         let filtered = rows(report, true);
-        assert_eq!(filtered.len(), 2);
-        assert_eq!(filtered[1].title, "done");
-        assert!(rows(Report::default(), true)[1].title.contains("24 hours"));
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].title, "done");
+        assert!(rows(Report::default(), true)[0].title.contains("24 hours"));
+    }
+
+    #[test]
+    fn live_rows_replace_pending_uploads_and_sort_with_history() {
+        let mut report = Report::default();
+        let pending = Row {
+            icon: "go-up-symbolic",
+            title: "/a".into(),
+            detail: "queued".into(),
+            at: Some(1),
+            progress: None,
+        };
+        report.operations.push(pending.clone());
+        report.completed.push(Row {
+            title: "/previous".into(),
+            at: Some(3),
+            ..pending
+        });
+        let transfer = |path: &str, at, upload, partial, total| Transfer {
+            path: path.into(),
+            at,
+            upload,
+            partial,
+            done: total / 2,
+            total,
+        };
+        report.merge(vec![
+            transfer("/a", 2, true, false, 100),
+            transfer("/movie", 4, false, false, 8 << 20),
+            transfer("/seek", 5, false, true, 8 << 20),
+        ]);
+        let list = rows(report, false);
+        assert_eq!(
+            list.iter().map(|r| r.title.as_str()).collect::<Vec<_>>(),
+            ["/seek", "/movie", "/previous", "/a"]
+        );
+        assert_eq!(list[0].progress, None);
+        assert_eq!(list[1].progress, Some(0.5));
+        assert!(list[3].detail.starts_with("Uploading"));
+        assert_eq!(list[3].progress, None);
     }
 
     fn contains(widget: &gtk::Widget, text: &str) -> bool {
@@ -514,12 +542,40 @@ mod tests {
             }
             assert!(!contains(view.window.upcast_ref(), absent));
         }
+        let listener =
+            std::os::unix::net::UnixListener::bind(tmp.path().join("home/transfers.sock")).unwrap();
+        let sender = std::thread::spawn(move || {
+            use std::io::Write;
+            let (mut socket, _) = listener.accept().unwrap();
+            socket.write_all(br#"[{"path":"/movie","upload":false,"at":123,"done":2097152,"total":8388608,"partial":false}]"#).unwrap();
+        });
+        fn progress(widget: &gtk::Widget) -> Option<f64> {
+            if let Some(bar) = widget.downcast_ref::<gtk::ProgressBar>() {
+                return Some(bar.fraction());
+            }
+            let mut child = widget.first_child();
+            while let Some(w) = child {
+                if let Some(fraction) = progress(&w) {
+                    return Some(fraction);
+                }
+                child = w.next_sibling();
+            }
+            None
+        }
+        let start = std::time::Instant::now();
+        while progress(view.window.upcast_ref()) != Some(0.25) {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            glib::timeout_future(Duration::from_millis(20)).await;
+        }
+        sender.join().unwrap();
+        assert!(contains(view.window.upcast_ref(), "Downloading"));
         let db = Connection::open(tmp.path().join("home/index.sqlite")).unwrap();
         db.execute_batch(
             "BEGIN;
              DELETE FROM files;
              CREATE TABLE sync_history(id INTEGER PRIMARY KEY,operation,path,source,at);
              INSERT INTO sync_history VALUES(1,'upload','/notes',NULL,unixepoch());
+             INSERT INTO sync_history VALUES(2,'download','/movie',NULL,unixepoch());
              COMMIT;",
         )
         .unwrap();
@@ -528,8 +584,9 @@ mod tests {
             assert!(start.elapsed() < Duration::from_secs(5));
             glib::timeout_future(Duration::from_millis(20)).await;
         }
-        assert!(contains(view.window.upcast_ref(), "Recently completed"));
-        assert!(contains(view.window.upcast_ref(), "Completed (1)"));
+        assert!(contains(view.window.upcast_ref(), "Completed (2)"));
+        assert!(contains(view.window.upcast_ref(), "Downloaded"));
+        assert_eq!(progress(view.window.upcast_ref()), None);
         assert!(!contains(view.window.upcast_ref(), "Upload · queued"));
         view.window.close();
     }
