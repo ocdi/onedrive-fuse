@@ -8,7 +8,7 @@ a local sync folder.
 
 | Client | How files arrive | What you can use offline | After the client stops |
 | --- | --- | --- | --- |
-| **OneDrive Fuse** | Reads parts of files on demand | Pin whole folders. Optional write-back queues edits to cached files. | Remount offline to use the cache |
+| **OneDrive Fuse** | Reads parts of files on demand | Pin whole folders. New profiles use write-back by default online. | Remount offline to use the cache. Offline edits require explicit write access. |
 | [onedriver](https://github.com/jstaf/onedriver) | Downloads files on demand | Read previously opened files when the connection drops | Remount to use the cache |
 | [rclone mount](https://rclone.org/commands/rclone_mount/) | Streams data or caches ranges with `--vfs-cache-mode full` | For a complete offline folder, use [rclone copy](https://rclone.org/commands/rclone_copy/) before leaving | Local copies remain; the mount closes |
 | [abraunegg/onedrive](https://github.com/abraunegg/onedrive) | Syncs files selected by filters | Read and edit synced files locally | Synced files remain |

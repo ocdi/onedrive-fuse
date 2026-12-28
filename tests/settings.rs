@@ -100,7 +100,7 @@ fn simple_setup_skips_registration_prompts_and_rejects_occupied_folders() -> Res
     assert!(!output.contains("Application (client) ID"));
     assert!(!output.contains("Local space to keep free"));
     let saved: toml::Value = toml::from_str(&fs::read_to_string(config)?)?;
-    assert_eq!(saved["mode"].as_str(), Some("read-only"));
+    assert_eq!(saved["mode"].as_str(), Some("write-back"));
     assert_eq!(saved["tenant"].as_str(), Some("consumers"));
     assert_eq!(
         saved["client_id"].as_str(),
@@ -135,6 +135,7 @@ fn cache_without_configuration_still_prompts_for_remote_folder() -> Result<()> {
     let path = home.join("config/onedrive-fuse/profiles/personal.toml");
     let config: toml::Value = toml::from_str(&fs::read_to_string(path)?)?;
     assert_eq!(config["folder"].as_str(), Some("/Documents"));
+    assert_eq!(config["mode"].as_str(), Some("read-only"));
     assert_eq!(fs::read(profile.join("index.sqlite"))?, b"fixture");
     Ok(())
 }
@@ -162,7 +163,8 @@ fn percentage_cache_defaults_and_legacy_profile_overrides() -> Result<()> {
         assert!(p.wait()?.success());
         Ok(toml::from_str(&fs::read_to_string(&path)?)?)
     };
-    let config = setup(b"~/Drive\n\nn\n")?;
+    let config = setup(b"~/Drive\nread-only\nn\n")?;
+    assert_eq!(config["mode"].as_str(), Some("read-only"));
     assert_eq!(config["tenant"].as_str(), Some("consumers"));
     assert_eq!(
         config["client_id"].as_str(),
@@ -172,6 +174,7 @@ fn percentage_cache_defaults_and_legacy_profile_overrides() -> Result<()> {
     let config = setup(b"y\n\n\n\n\n\nn\n17%\n-\n")?;
     assert_eq!(config["tenant"].as_str(), Some("consumers"));
     assert_eq!(config["cache_free_percent"].as_integer(), Some(17));
+    assert_eq!(config["mode"].as_str(), Some("read-only"));
     let config = setup(b"y\n\n\n\n\n\nn\n128\n-\n")?;
     assert_eq!(config["cache_mib"].as_integer(), Some(128));
     let config = setup(b"y\n\n\n\n\n\nn\n\n-\n")?;
@@ -199,7 +202,7 @@ fn percentage_cache_defaults_and_legacy_profile_overrides() -> Result<()> {
 }
 
 #[test]
-fn known_library_setup_is_read_only_and_preserves_the_selected_id() -> Result<()> {
+fn known_library_setup_defaults_to_write_back_and_preserves_the_selected_id() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let home = tmp.path();
     let mut setup = client(home)
@@ -219,7 +222,7 @@ fn known_library_setup_is_read_only_and_preserves_the_selected_id() -> Result<()
     assert_eq!(config["drive_id"].as_str(), Some("b!team_1"));
     assert_eq!(config["folder"].as_str(), Some("/Design Team"));
     assert_eq!(config["tenant"].as_str(), Some("organizations"));
-    assert_eq!(config["mode"].as_str(), Some("read-only"));
+    assert_eq!(config["mode"].as_str(), Some("write-back"));
     assert!(home.join("SharePoint/personal").is_dir());
     let out = client(home)
         .args(["setup", "--drive-id", "other"])

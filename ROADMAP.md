@@ -61,7 +61,8 @@ maintenance.
 ## v0.6.0 (beta)
 
 1. [x] Simplify first-run setup with the [OneDrive Fuse application](docs/setup.md)
-   and preserve existing profiles' custom registrations.
+   and default new profiles to write-back. Preserve existing profiles'
+   access modes and custom registrations.
 2. [x] [Resume queued saves](docs/cache.md#connection-lost-during-write-back)
    after temporary connection failures.
 3. [x] [Batch repeated saves](docs/filesystem.md#background-uploads) during

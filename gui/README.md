@@ -97,7 +97,8 @@ uses your default web browser for Microsoft sign-in.
    [SharePoint permissions](../docs/setup.md#sharepoint-online) for site discovery.
 2. Check the suggested folder is empty and outside other sync folders.
    Choose file access, whether to remember sign-in and whether to mount at
-   login. Read-only is the default. The wizard suggests a unique profile
+   login. New profiles default to **Read and write · background uploads**.
+   Choose **Read only** to prevent changes. The wizard suggests a unique profile
    name and a folder for each account.
 3. Choose **Sign in with Microsoft**. New profiles using the built-in
    registration open your system browser. Return to the setup window, review the

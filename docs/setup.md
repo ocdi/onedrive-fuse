@@ -108,8 +108,9 @@ select the original remote folder during recovery.
 - **OneDrive folder:** choose `/` for the entire drive or an existing folder
   such as `/Documents`. **Local mount directory** is where that folder will
   appear on Linux. Setup can create `~/OneDriveMount` for you.
-- **Access:** start with `read-only`. See [write modes](filesystem.md#choose-a-write-mode)
-  before enabling uploads or deletes.
+- **Access:** new profiles default to [write-back](filesystem.md#choose-a-write-mode).
+  Saves upload in the background and deletions affect OneDrive. Choose
+  `read-only` to browse and download without changing files.
 - **Remember sign-in:** choose yes to store the refresh token in the
   [desktop keyring](profiles.md#remembered-sign-in). Leave logging off unless needed.
 - **Local cache:** new profiles aim to keep 10% of the local disk free.
@@ -163,7 +164,8 @@ onedrive-fuse --profile engineering setup \
 1. Supply the **site URL**, such as `https://contoso.sharepoint.com/teams/Design`.
    Remove any library path, page name, sharing link or query string.
 2. Keep `organizations` or enter your directory ID. Choose `/` for the
-   whole library or a folder within it such as `/General`. Start read-only.
+   whole library or a folder within it such as `/General`. Choose `read-only`
+   if you don't want edits and deletions to affect the team library.
 3. Sign in and choose a document library by number. Setup saves its Graph
    `drive_id` and suggests `~/SharePoint/engineering`. Later mounts skip
    site discovery even if the library was renamed.

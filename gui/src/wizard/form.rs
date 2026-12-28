@@ -152,6 +152,9 @@ impl Form {
                 "Shared folders request Files.ReadWrite.All. Where you have edit access, saves and deletions affect the owner’s files immediately."
             });
         });
+        if create {
+            mode.set_selected(Mode::WriteBack as u32);
+        }
         let remember = CheckButton::with_label("Remember sign-in in the desktop keyring");
         remember.set_active(defaults.remember);
         if !create {
@@ -767,6 +770,7 @@ mod tests {
         );
         let account = form.account(false).unwrap();
         assert!(account.remember && !account.browser && !account.fresh);
+        assert!(account.mode == Mode::ReadOnly);
         window.destroy();
     }
 
@@ -845,6 +849,8 @@ mod tests {
         assert_eq!(reset.thumbnail_limit.unwrap().get(), 10_000);
         assert!(reset.indexing == Some(Indexing::ExcludeAll));
         assert_eq!(form.cache.values(), (384, None));
+        assert!(form.account(false).unwrap().mode == Mode::WriteBack);
+        form.mode.set_selected(Mode::ReadOnly as u32);
         assert!(form.account(false).unwrap().mode == Mode::ReadOnly);
         assert_eq!(form.account(false).unwrap().shared_folders, Some(false));
         form.shared_folders.set_active(true);
