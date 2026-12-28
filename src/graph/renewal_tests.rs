@@ -335,6 +335,33 @@ fn thumbnail_body_stall_requests_cooldown() -> Result<()> {
 }
 
 #[test]
+fn prefetch_addresses_verified_folder_and_yields_between_pages() -> Result<()> {
+    let (server, graph, _) = upload_fixture()?;
+    let addr = server.local_addr()?;
+    std::thread::scope(|s| -> Result<()> {
+        let worker = s.spawn(move || {
+            LOOPBACK.set(Some(addr));
+            let first = std::cell::Cell::new(true);
+            let err = graph
+                .prefetch_listing("/tree", Some("selected"), &|| first.replace(false))
+                .unwrap_err();
+            assert!(err.to_string().contains("Prefetch deferred"));
+        });
+        reply(
+            receive(
+                &server,
+                "GET /v1.0/drives/test/items/selected/children",
+                Some("old"),
+            )?,
+            200,
+            r#"{"value":[],"@odata.nextLink":"https://graph.microsoft.com/v1.0/drives/test/items/selected/children?token=2"}"#,
+        )?;
+        worker.join().unwrap();
+        Ok(())
+    })
+}
+
+#[test]
 fn thumbnail_returns_server_backoff_without_retrying() -> Result<()> {
     for shortcut in [true, false] {
         let (server, graph, row) = upload_fixture()?;

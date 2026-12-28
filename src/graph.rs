@@ -963,19 +963,22 @@ fn send_checked(
                     | "upload_status"
             ) && matches!(status.as_u16(), 408 | 500 | 502 | 504)))
     {
-        let seconds = response
+        let deadline = response
             .headers()
             .get("retry-after")
             .and_then(|s| s.to_str().ok())
-            .and_then(retry_after)
-            .unwrap_or(
-                if operation == "reconnect" || operation == "upload_chunk" && !refused_put {
-                    0
-                } else {
-                    30
-                },
-            );
+            .and_then(retry_after);
+        let seconds = deadline.unwrap_or(
+            if operation == "reconnect" || operation == "upload_chunk" && !refused_put {
+                0
+            } else {
+                30
+            },
+        );
         let err = err.context(crate::drive::RetryAfter(Duration::from_secs(seconds)));
+        if deadline.is_none() && matches!(operation, "list_children" | "verify_folder") {
+            return Err(err.context(crate::drive::ListingBackoff(Duration::from_secs(seconds))));
+        }
         return Err(if refused_put {
             before_upload_commit(err)
         } else {
@@ -1452,6 +1455,7 @@ impl Graph {
         &self,
         path: &str,
         folder_id: Option<&str>,
+        allow: &dyn Fn() -> bool,
         mut observe: impl FnMut(Option<(&str, &Value)>),
     ) -> Result<(Listing, crate::drive::Shortcuts)> {
         let preference = shared::listing_preference(&self.root, path, &self.drive_id);
@@ -1465,6 +1469,7 @@ impl Graph {
             true,
             links.is_some(),
             |url| {
+                ensure!(allow(), "Prefetch deferred");
                 let mut request = self.request(Method::GET, url)?;
                 if let Some(value) = preference {
                     request = request.header("Prefer", value);
@@ -1531,7 +1536,7 @@ impl Drive for Graph {
     }
 
     fn list_folder_id(&self, path: &str, id: &str) -> Result<(Listing, crate::drive::Shortcuts)> {
-        self.list_observed(path, Some(id), |_| {})
+        self.list_observed(path, Some(id), &|| true, |_| {})
     }
 
     fn verify_folder_id(&self, path: &str, id: &str) -> Result<()> {
@@ -1542,7 +1547,7 @@ impl Drive for Graph {
                 && row["folder"].is_object()
                 && row["remoteItem"].is_null()
                 && row["deleted"].is_null(),
-            "Selection changed"
+            crate::drive::FolderChanged
         );
         Ok(())
     }
@@ -1785,13 +1790,22 @@ impl Drive for Graph {
     }
 
     fn list_with_shortcuts(&self, path: &str) -> Result<(Listing, crate::drive::Shortcuts)> {
-        self.list_observed(path, None, |_| {})
+        self.list_observed(path, None, &|| true, |_| {})
+    }
+
+    fn prefetch_listing(
+        &self,
+        path: &str,
+        folder_id: Option<&str>,
+        allow: &dyn Fn() -> bool,
+    ) -> Result<(Listing, crate::drive::Shortcuts)> {
+        self.list_observed(path, folder_id, allow, |_| {})
     }
 
     fn verification_listing(&self, path: &str) -> Result<crate::drive::VerificationListing> {
         let mut hashes = std::collections::BTreeMap::new();
         let mut duplicate = false;
-        let (items, shortcuts) = self.list_observed(path, None, |entry| {
+        let (items, shortcuts) = self.list_observed(path, None, &|| true, |entry| {
             let Some((name, row)) = entry else {
                 hashes.clear();
                 duplicate = false;
@@ -3020,27 +3034,42 @@ mod tests {
             .timeout(Duration::from_secs(5))
             .build()?;
         for (operation, status, seconds) in [
-            ("delta", 429, 600),
-            ("delta_root", 503, 600),
-            ("socket_io", 429, 600),
-            ("list_children", 429, 600),
-            ("download", 503, 600),
+            ("delta", 429, Some(600)),
+            ("delta_root", 503, Some(600)),
+            ("socket_io", 429, Some(600)),
+            ("list_children", 429, Some(600)),
+            ("verify_folder", 503, Some(600)),
+            ("list_children", 429, None),
+            ("verify_folder", 503, None),
+            ("download", 503, Some(600)),
         ] {
             let err = std::thread::scope(|scope| -> Result<_> {
-                let request = client.get(&url);
+                // A non-replayable request exercises the exhausted-retry
+                // branch without waiting for the inline retry timer.
+                let request = if seconds.is_none() {
+                    client
+                        .get(&url)
+                        .body(reqwest::blocking::Body::new(std::io::empty()))
+                } else {
+                    client.get(&url)
+                };
                 let response = scope.spawn(move || send(operation, request, |r, _| Ok((r, None))));
                 let (mut stream, _) = server.accept()?;
                 stream.set_read_timeout(Some(Duration::from_secs(5)))?;
                 assert!(stream.read(&mut [0; 1024])? > 0);
+                let header = seconds
+                    .map(|n| format!("Retry-After: {n}\r\n"))
+                    .unwrap_or_default();
                 write!(
                     stream,
-                    "HTTP/1.1 {status} Throttled\r\nRetry-After: {seconds}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+                    "HTTP/1.1 {status} Throttled\r\n{header}Connection: close\r\nContent-Length: 0\r\n\r\n"
                 )?;
                 Ok(response.join().unwrap().unwrap_err())
             })?;
+            assert_eq!(err.is::<crate::drive::ListingBackoff>(), seconds.is_none());
             assert_eq!(
                 err.downcast_ref::<crate::drive::RetryAfter>().unwrap().0,
-                Duration::from_secs(seconds)
+                Duration::from_secs(seconds.unwrap_or(30))
             );
         }
         Ok(())

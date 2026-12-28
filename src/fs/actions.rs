@@ -30,7 +30,18 @@ pub(super) enum Fetch<'a> {
     Desktop,
     PinFolder(&'a str),
     Background(&'a Arc<super::Node>, u64),
+    AfterUnlink(&'a Arc<super::Node>, u64),
+    Prefetch(&'a Arc<super::Node>, u64, &'a super::browse::Queue),
     Rmdir(&'a Arc<super::Node>, u64),
+}
+
+#[derive(Debug)]
+pub(super) struct ListingBusy;
+
+impl std::fmt::Display for ListingBusy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Listing busy")
+    }
 }
 
 #[derive(Deserialize)]
@@ -72,6 +83,8 @@ fn is_zero(count: &usize) -> bool {
 }
 
 pub(crate) struct Actions {
+    prefetch_ttl: Duration,
+    browse: Option<Arc<super::browse::Queue>>,
     pin_queue: Arc<PinQueue>,
     write: bool,
     recycle_tree: bool,
@@ -150,6 +163,10 @@ fn free_skips_replaced_folder_and_repopulated_descendants() -> Result<()> {
 impl Actions {
     pub(crate) fn new(mount: &Mount) -> Self {
         Self {
+            // Speculation only uses recently verified parents, even if
+            // healthy delta tracking permits longer reuse for browsing.
+            prefetch_ttl: mount.ttl.min(Duration::from_secs(30)),
+            browse: mount.refresh.as_ref().map(|r| r.queue.clone()),
             write: mount.write,
             pin_queue: mount.pin_queue.clone(),
             recycle_tree: mount.write && mount.drive.can_recycle_tree(),
@@ -317,7 +334,14 @@ impl Actions {
         source: Fetch<'_>,
     ) -> Result<Listing> {
         ensure!(!stop.load(Ordering::Acquire), "Stopping");
-        let (node, stamp, generation, previous) = {
+        let explicit = self.browse.as_ref().filter(|_| {
+            matches!(
+                source,
+                Fetch::Desktop | Fetch::PinFolder(_) | Fetch::Rmdir(..)
+            )
+        });
+        let _foreground = explicit.map(|q| q.foreground());
+        let (node, stamp, generation, previous, flight) = {
             let _names = self.namespace.read();
             let relative = self.cache.relative(dir)?;
             ensure!(
@@ -328,7 +352,11 @@ impl Actions {
             );
             let node = self.index.lock().register(dir.into());
             let generation = node.invalidations.load(Ordering::Relaxed);
-            if let Fetch::Background(old, version) | Fetch::Rmdir(old, version) = source {
+            if let Fetch::Background(old, version)
+            | Fetch::AfterUnlink(old, version)
+            | Fetch::Prefetch(old, version, _)
+            | Fetch::Rmdir(old, version) = source
+            {
                 ensure!(
                     Arc::ptr_eq(old, &node) && generation == version,
                     "Folder changed"
@@ -337,7 +365,53 @@ impl Actions {
             let cached = node
                 .listing
                 .try_lock_for(Duration::from_millis(50))
-                .context("Listing busy")?;
+                .context(ListingBusy)?;
+            // Only the mount root needs its children returned for expansion.
+            // Leave existing rows (including invalidated ones) to normal refresh.
+            let mut member = None;
+            if matches!(source, Fetch::Prefetch(..)) && dir != self.cache.root() {
+                if cached.is_some() {
+                    return Ok(Listing::new());
+                }
+                if self
+                    .cache
+                    .lookup
+                    .lock()
+                    .prepare_cached("SELECT 1 FROM directories WHERE path = ?")?
+                    .exists([dir])?
+                {
+                    return Ok(Listing::new());
+                }
+                // An ordinary folder may have become a shortcut while
+                // unmounted. Only expand verified ordinary members.
+                let (parent, name) = split(dir);
+                let parent = self
+                    .index
+                    .lock()
+                    .paths
+                    .get(parent)
+                    .cloned()
+                    .context("Parent missing")?;
+                // Parent-first operations may already be waiting for this
+                // child lock; skip speculative work rather than blocking.
+                member = parent.listing.try_lock().and_then(|listing| {
+                    let (Some(stamp), items) = listing.as_ref()? else {
+                        return None;
+                    };
+                    if stamp.elapsed() >= self.prefetch_ttl
+                        || *node.rejected_parent.lock() == Some(*stamp)
+                        || parent.verified_generation.load(Ordering::Acquire)
+                            != parent.invalidations.load(Ordering::Relaxed)
+                    {
+                        return None;
+                    }
+                    let item = items.get(name).filter(|item| item.folder)?;
+                    Some((item.version.as_ref()?.id.clone(), *stamp))
+                });
+                if member.is_none() {
+                    return Ok(Listing::new());
+                }
+            }
             if let Some((Some(when), listing)) = cached.as_ref()
                 && *when >= start
                 && !matches!(source, Fetch::PinFolder(_))
@@ -345,26 +419,99 @@ impl Actions {
                 return Ok(listing.clone());
             }
             let stamp = cached.as_ref().and_then(|p| p.0);
+            if let Some(queue) = explicit {
+                queue.supersede(&node);
+            }
             let previous = self.cache.snapshot(dir)?;
-            if matches!(source, Fetch::Background(..)) {
+            if matches!(source, Fetch::Background(..) | Fetch::AfterUnlink(..)) {
+                // Synchronous unlink deliberately sets checked=-2. Rebuild
+                // that parent without making its old entries browsable.
                 ensure!(
-                    previous.as_ref().is_some_and(|(checked, _)| *checked >= -1),
+                    previous.as_ref().is_some_and(|(checked, _)| {
+                        *checked >= -1
+                            || (*checked == -2 && matches!(source, Fetch::AfterUnlink(..)))
+                    }),
                     "No reusable listing"
                 );
             }
+            let flight = if let Fetch::Prefetch(_, _, queue) = source {
+                ensure!(
+                    previous.is_none() || dir == self.cache.root(),
+                    "Listing changed"
+                );
+                Some((queue, queue.begin(&node, generation), member))
+            } else {
+                None
+            };
             drop(cached);
-            (node, stamp, generation, previous)
+            (node, stamp, generation, previous, flight)
         };
         let relative = self.cache.relative(dir)?;
-        let (listing, links) = if let Fetch::PinFolder(id) = source {
+        let fetched = if let Some((queue, sender, member)) = flight {
+            let folder_id = member.as_ref().map(|(id, _)| id.as_str());
+            let cancelled = std::cell::Cell::new(false);
+            let allow = || {
+                let allow = queue.allow_page(&node, generation);
+                cancelled.set(!allow);
+                allow
+            };
+            // Enumerate by ID, then confirm the path still names that folder
+            // before handing the response to either publisher.
+            let page = self
+                .drive
+                .prefetch_listing(relative, folder_id, &allow)
+                .and_then(|page| {
+                    if let Some(id) = folder_id {
+                        ensure!(allow(), "Prefetch deferred");
+                        self.drive.verify_folder_id(relative, id)?;
+                    }
+                    Ok(page)
+                });
+            if let Err(err) = page {
+                // Drop the sender on an obsolete ID. The joining reader
+                // resolves the current path, without accepting the old page.
+                let delay = err.downcast_ref::<crate::drive::RetryAfter>().map(|r| r.0);
+                if cancelled.get() {
+                    return Err(err);
+                }
+                if let Some((_, parent_stamp)) = member
+                    && delay.is_none()
+                    && (err.is::<crate::drive::FolderChanged>()
+                        || err
+                            .downcast_ref::<std::io::Error>()
+                            .and_then(|e| e.raw_os_error())
+                            == Some(libc::ENOENT))
+                {
+                    *node.rejected_parent.lock() = Some(parent_stamp);
+                    return Err(err);
+                }
+                let local = err.is::<crate::drive::ListingBackoff>();
+                let _ = sender.send(Err(err));
+                if let Some(delay) = delay {
+                    if local {
+                        return Err(anyhow::anyhow!("Prefetch deferred")
+                            .context(crate::drive::ListingBackoff(delay)));
+                    }
+                    return Err(anyhow::anyhow!("Prefetch throttled")
+                        .context(crate::drive::RetryAfter(delay)));
+                }
+                anyhow::bail!("Prefetch failed");
+            }
+            // Leave the complete result available until a reader or this
+            // worker owns the listing lock and can publish it.
+            sender
+                .send(page.map(|(items, links)| (items, links, member.map(|(id, _)| id))))
+                .map_err(|_| anyhow::anyhow!("Listing abandoned"))?;
+            None
+        } else if let Fetch::PinFolder(id) = source {
             let (items, links) = self.drive.list_folder_id(relative, id)?;
             self.drive.verify_folder_id(relative, id)?;
-            (items, self.shared.is_some().then_some(links))
+            Some((items, self.shared.is_some().then_some(links), None))
         } else if self.shared.is_some() {
             let (items, links) = self.drive.list_with_shortcuts(relative)?;
-            (items, Some(links))
+            Some((items, Some(links), None))
         } else {
-            (self.drive.list(relative)?, None)
+            Some((self.drive.list(relative)?, None, None))
         };
         ensure!(!stop.load(Ordering::Acquire), "Stopping");
         let names = self.namespace.read();
@@ -382,15 +529,48 @@ impl Actions {
         let mut cached = node
             .listing
             .try_lock_for(Duration::from_millis(50))
-            .context("Listing busy")?;
+            .context(ListingBusy)?;
         ensure!(
-            node.invalidations.load(Ordering::Relaxed) == generation
-                && cached.as_ref().and_then(|p| p.0) == stamp
-                && self.cache.snapshot(dir)? == previous,
-            "Listing changed"
+            node.invalidations.load(Ordering::Relaxed) == generation,
+            "Folder changed"
         );
+        let (listing, links, folder_id) = if let Fetch::Prefetch(_, _, queue) = source
+            && fetched.is_none()
+        {
+            // A lookup that joined the flight may have populated the root
+            // without a readdir. Expand from its current listing.
+            if previous.is_none()
+                && let Some((_, items)) = cached.as_ref()
+            {
+                return Ok(items.clone());
+            }
+            let (items, links, id) = queue.collect(&node).context("Listing unavailable")??;
+            (items, self.shared.is_some().then_some(links), id)
+        } else {
+            fetched.context("Listing unavailable")?
+        };
+        ensure!(self.cache.snapshot(dir)? == previous, "Listing changed");
+        if cached.as_ref().and_then(|p| p.0) != stamp {
+            // A first lookup can load the same saved root into memory while
+            // its verification is running. It did not fetch a newer listing.
+            let (when, items) = cached.as_ref().context("Listing changed")?;
+            let (_, bytes) = previous.as_ref().context("Listing changed")?;
+            ensure!(
+                matches!(source, Fetch::Prefetch(..))
+                    && stamp.is_none()
+                    && dir == self.cache.root()
+                    && when.is_some_and(|t| t < start)
+                    && serde_json::from_slice::<Listing>(bytes)? == *items,
+                "Listing changed"
+            );
+        }
         let mut changed = cached.as_ref().is_none_or(|p| p.1 != listing);
-        let mut detached = self.cache.store_browsed(dir, &listing, links.as_ref())?;
+        let mut detached = self.cache.store_verified_listing(
+            dir,
+            &listing,
+            links.as_ref(),
+            folder_id.as_deref(),
+        )?;
         if !self.cache.use_listing_ids {
             detached.extend(self.cache.observe_folders(dir, &listing));
         }
@@ -401,6 +581,8 @@ impl Actions {
             changed |= shared.revision.load(Ordering::Acquire) != before;
         }
         *cached = Some((Some(Instant::now()), listing.clone()));
+        node.verified_generation
+            .store(generation, Ordering::Release);
         drop(cached);
         drop(names);
         // Linux holds the victim directory's inode lock until rmdir replies.

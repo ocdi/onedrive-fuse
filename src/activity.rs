@@ -126,6 +126,7 @@ impl Server {
         let cache = mount.cache.clone();
         let auth = mount.auth_reporter();
         let reconnecting = mount.reconnect_reporter();
+        let listings = mount.listing_reporter();
         let reads = mount.reads.reporter();
         let shared = mount.shared_reads.as_ref().map(|reads| reads.reporter());
         LazyLock::force(&START);
@@ -183,6 +184,9 @@ impl Server {
                             report.push('\n');
                         }
                         report.push_str(&reads());
+                        if let Some(line) = listings() {
+                            report.push_str(&line);
+                        }
                         if let Some(shared) = &shared {
                             report.push_str(&shared());
                         }

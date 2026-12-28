@@ -168,6 +168,11 @@ struct Node {
     // Also changes when delta invalidates an already-empty listing while
     // a background pin is fetching it without the namespace lock.
     invalidations: AtomicU64,
+    // A disk snapshot alone never authorizes speculative child requests.
+    verified_generation: AtomicU64,
+    // Parent listing that supplied a stale ID for this child.
+    rejected_parent: Mutex<Option<Instant>>,
+    requested: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Default)]
@@ -233,6 +238,9 @@ impl Index {
                     recheck: Mutex::new(()),
                     listing: Mutex::new(None),
                     invalidations: AtomicU64::new(0),
+                    verified_generation: AtomicU64::new(u64::MAX),
+                    rejected_parent: Mutex::new(None),
+                    requested: false.into(),
                 });
                 self.nodes.push(node.clone());
                 node
@@ -274,6 +282,9 @@ impl Index {
                 recheck: Mutex::new(()),
                 listing: Mutex::new(None),
                 invalidations: AtomicU64::new(0),
+                verified_generation: AtomicU64::new(u64::MAX),
+                rejected_parent: Mutex::new(None),
+                requested: false.into(),
             });
             self.nodes[old.ino.0 as usize - 1] = node.clone();
             if to.is_some() {
@@ -313,6 +324,11 @@ pub struct Mount {
 }
 
 impl Mount {
+    pub(crate) fn listing_reporter(&self) -> impl Fn() -> Option<String> + use<> {
+        let queue = self.refresh.as_ref().map(|r| r.queue.clone());
+        move || queue.as_ref().map(|q| q.report())
+    }
+
     pub(crate) fn reconnect_reporter(&self) -> impl Fn() -> bool + use<> {
         let report = self.uploads.as_ref().map(|u| u.reporter());
         move || report.as_ref().is_some_and(|f| f())
@@ -426,10 +442,10 @@ impl Mount {
         }
         let (namespace, index) = (self.namespace.clone(), self.index.clone());
         let (cache, notifier) = (self.cache.clone(), self.notifier.clone());
-        let mut pins = actions::Refresh::start(&self)?;
         let refresh = browse::Refresh::start(&self)?;
         let queue = refresh.queue.clone();
         self.refresh = Some(refresh);
+        let mut pins = actions::Refresh::start(&self)?;
         self.delta = Some(crate::delta::Worker::start(
             self.drive.clone(),
             cache.clone(),
@@ -442,6 +458,9 @@ impl Mount {
                 let dirty = cache.apply_delta(root, batch)?;
                 pins.schedule(&dirty);
                 if dirty.is_empty() {
+                    if guard.is_some() {
+                        queue.reset_flight();
+                    }
                     return Ok(());
                 }
                 let nodes = index.lock().paths.values().cloned().collect::<Vec<_>>();
@@ -450,7 +469,8 @@ impl Mount {
                     if dirty.contains(&n.path) {
                         n.invalidations.fetch_add(1, Ordering::Relaxed);
                         let listed = n.listing.lock().take().is_some();
-                        if (listed || queue.contains(n))
+                        if ((listed && n.requested.load(Ordering::Relaxed))
+                            || queue.refresh_requested(n))
                             && cache.needs_refresh(&n.path).unwrap_or(false)
                         {
                             queue.schedule(n);
@@ -458,6 +478,9 @@ impl Mount {
                         parents.insert(n.path.as_str(), n.ino);
                     }
                 }
+                // A cold listing has no membership index yet. Restart it
+                // after applying all generation changes from this batch.
+                queue.reset_flight();
                 drop(guard);
                 if let Some(notify) = notifier.get() {
                     for n in &nodes {
@@ -488,6 +511,11 @@ impl Mount {
         let (drive, cache) = (self.drive.clone(), self.cache.clone());
         let (namespace, index) = (self.namespace.clone(), self.index.clone());
         let notifier = self.notifier.clone();
+        let browse = self.refresh.as_ref().map(|r| r.queue.clone());
+        let member_changed = move |parent: &Arc<Node>| match &browse {
+            Some(queue) => queue.member_changed(parent),
+            None => parent.invalidations.fetch_add(1, Ordering::Relaxed),
+        };
         let check = drive.clone();
         let probe = move || check.probe_connection();
         self.uploads = Some(Arc::new(WriteBack::start(probe, move |job| {
@@ -561,6 +589,7 @@ impl Mount {
                     let mut cached = parent.listing.lock();
                     let mut contents = node.listing.lock();
                     cache.publish_folder(path, &item, &children)?;
+                    member_changed(&parent);
                     if let Some((_, listing)) = cached.as_mut() {
                         listing.insert(name.into(), item);
                     }
@@ -595,6 +624,10 @@ impl Mount {
                 cache
                     .commit_move(path, &moved, confirmed)
                     .inspect_err(|err| cache.move_failed(path, err))?;
+                member_changed(&src);
+                if !Arc::ptr_eq(&src, &dst) {
+                    member_changed(&dst);
+                }
                 if let Some((_, listing)) = src.listing.lock().as_mut() {
                     crate::moves::remove_source(listing, src_name, &old);
                 }
@@ -643,7 +676,19 @@ impl Mount {
                 // uploads. Apply only this member to the persistent snapshot.
                 let mut cached = parent.listing.lock();
                 cache.commit_upload(path, &item)?;
+                // A cold prefetch has no snapshot to patch or compare.
+                let old = member_changed(&parent);
                 if let Some((_, listing)) = cached.as_mut() {
+                    // The confirmed file patch leaves folder identities and
+                    // the original verification time unchanged.
+                    if !item.folder
+                        && listing.get(name).is_none_or(|entry| !entry.folder)
+                        && parent.verified_generation.load(Ordering::Acquire) == old
+                    {
+                        parent
+                            .verified_generation
+                            .store(old.wrapping_add(1), Ordering::Release);
+                    }
                     listing.insert(name.into(), item);
                 }
                 Ok(())
@@ -727,6 +772,33 @@ impl Mount {
         Ok(())
     }
 
+    // A parent refresh can commit a replacement between a successful
+    // handoff and publication. Only retry an ordinary, still-listed member.
+    fn replacement_folder_id(&self, path: &str) -> Result<String> {
+        let (parent, name) = split(path);
+        let snapshot = self
+            .cache
+            .browse_snapshot(parent)?
+            .ok_or_else(|| error(libc::ESTALE))?;
+        let relative = self.cache.relative(path)?;
+        if snapshot.age.is_none()
+            || snapshot
+                .links
+                .as_ref()
+                .is_some_and(|links| links.contains_key(name))
+            || self.shared.as_ref().is_some_and(|s| s.protected(relative))
+        {
+            bail!(error(libc::ESTALE));
+        }
+        snapshot
+            .items
+            .get(name)
+            .filter(|item| item.folder)
+            .and_then(|item| item.version.as_ref())
+            .map(|v| v.id.clone())
+            .ok_or_else(|| error(libc::ESTALE))
+    }
+
     fn with_listing<T>(
         &self,
         dir: &Arc<Node>,
@@ -737,6 +809,7 @@ impl Mount {
             bail!(error(libc::ESTALE));
         }
         let recheck = (!browse && self.refresh.is_some()).then(|| dir.recheck.lock());
+        dir.requested.store(true, Ordering::Relaxed);
         let mut cached = dir.listing.lock();
         if let Some(path) = self.local.path(&dir.path)? {
             return Ok(f(&Local(path).list("/")?));
@@ -802,7 +875,7 @@ impl Mount {
             }
             if let Some((stamp, items)) = cached.as_ref() {
                 if stamp.is_none_or(|when| when.elapsed() >= ttl) {
-                    refresh.queue.schedule(dir);
+                    refresh.queue.browsed(dir);
                 }
                 return Ok(f(items));
             }
@@ -824,17 +897,37 @@ impl Mount {
                 ));
             } else {
                 let relative = self.cache.relative(&dir.path)?;
+                let generation = dir.invalidations.load(Ordering::Relaxed);
+                let _probe = self.refresh.as_ref().filter(|_| !browse).map(|r| {
+                    let guard = r.queue.foreground();
+                    r.queue.supersede(dir);
+                    guard
+                });
                 let fetch = || -> Result<_> {
+                    if browse
+                        && let Some(refresh) = &self.refresh
+                        // A previously saved root may have been invalidated
+                        // by a synchronous mutation while verification ran.
+                        && self.cache.snapshot(&dir.path)?.is_none()
+                        && let Some(result) = refresh.queue.join(dir)
+                    {
+                        let (items, links, id) = result?;
+                        return Ok((items, self.shared.is_some().then_some(links), id));
+                    }
+                    let _foreground = self
+                        .refresh
+                        .as_ref()
+                        .filter(|_| browse)
+                        .map(|r| r.queue.foreground());
                     if self.shared.is_some() {
                         let (items, links) = self.drive.list_with_shortcuts(relative)?;
-                        Ok((items, Some(links)))
+                        Ok((items, Some(links), None))
                     } else {
-                        Ok((self.drive.list(relative)?, None))
+                        Ok((self.drive.list(relative)?, None, None))
                     }
                 };
-                let (items, links) = if recheck.is_some() {
+                let (mut items, mut links, folder_id) = if recheck.is_some() {
                     let previous = self.cache.snapshot(&dir.path)?;
-                    let generation = dir.invalidations.load(Ordering::Relaxed);
                     let start = Instant::now();
                     let result = MutexGuard::unlocked(&mut cached, fetch);
                     if let Some((Some(when), items)) = &*cached
@@ -852,9 +945,55 @@ impl Mount {
                     fetch()?
                 };
                 if !self.ttl.is_zero() {
-                    let detached = self
-                        .cache
-                        .store_browsed(&dir.path, &items, links.as_ref())?;
+                    let stored = self.cache.store_verified_listing(
+                        &dir.path,
+                        &items,
+                        links.as_ref(),
+                        folder_id.as_deref(),
+                    );
+                    let detached = match stored {
+                        Err(err)
+                            if browse
+                                && folder_id.is_some()
+                                && generation == dir.invalidations.load(Ordering::Relaxed)
+                                && err
+                                    .downcast_ref::<io::Error>()
+                                    .and_then(io::Error::raw_os_error)
+                                    == Some(libc::ESTALE) =>
+                        {
+                            let id = self.replacement_folder_id(&dir.path)?;
+                            let _foreground = self.refresh.as_ref().map(|r| r.queue.foreground());
+                            // A path can change away and back during enumeration.
+                            // Bind the entries to the ID, then check the path too.
+                            let (listed, shortcuts) = self
+                                .drive
+                                .list_folder_id(relative, &id)
+                                .and_then(|page| {
+                                    self.drive.verify_folder_id(relative, &id)?;
+                                    Ok(page)
+                                })
+                                .map_err(|e| {
+                                    if e.is::<crate::drive::FolderChanged>() {
+                                        err
+                                    } else {
+                                        e
+                                    }
+                                })?;
+                            items = listed;
+                            links = self.shared.is_some().then_some(shortcuts);
+                            ensure!(
+                                generation == dir.invalidations.load(Ordering::Relaxed),
+                                error(libc::ESTALE)
+                            );
+                            self.cache.store_verified_listing(
+                                &dir.path,
+                                &items,
+                                links.as_ref(),
+                                Some(&id),
+                            )?
+                        }
+                        other => other?,
+                    };
                     Index::forget(&self.index, &self.cache, self.shared.as_deref(), &detached);
                 } else if self.write {
                     let detached = self.cache.observe_folders(&dir.path, &items);
@@ -865,6 +1004,7 @@ impl Mount {
                 }
                 event!("directory refreshed entries={}", items.len());
                 *cached = Some((Some(Instant::now()), items));
+                dir.verified_generation.store(generation, Ordering::Release);
             }
         }
         Ok(f(&cached.as_ref().unwrap().1))
@@ -1805,7 +1945,13 @@ impl Mount {
         let removed = self
             .drive
             .remove_file(self.cache.relative(&n.path)?, version);
-        *self.parent(n).listing.lock() = None;
+        let parent = self.parent(n);
+        if let Some(refresh) = &self.refresh {
+            refresh.queue.after_unlink(&parent);
+        } else {
+            parent.invalidations.fetch_add(1, Ordering::Relaxed);
+        }
+        *parent.listing.lock() = None;
         removed?;
         self.index.lock().relocate(&n.path, None);
         self.cache.discard(&n.path)?;
@@ -2111,6 +2257,9 @@ impl Filesystem for Mount {
                 }
             }
         }
+        if let Some(refresh) = &self.refresh {
+            refresh.queue.warm(self);
+        }
         Ok(())
     }
 
@@ -2307,6 +2456,7 @@ impl Filesystem for Mount {
                         .unwrap_or_default();
                     Ok((items, extra))
                 })??;
+                let mut ahead = Vec::new();
                 let mut entries = Vec::with_capacity(items.len() + extra.len() + 2);
                 entries.push((".".into(), ino, FileType::Directory));
                 entries.push(("..".into(), self.parent(&n).ino, FileType::Directory));
@@ -2317,7 +2467,13 @@ impl Filesystem for Mount {
                         FileType::RegularFile
                     };
                     let child = self.child(ino, OsStr::new(name))?;
+                    if item.folder && self.refresh.is_some() && ahead.len() < browse::CAPACITY {
+                        ahead.push(child.clone());
+                    }
                     entries.push((name.clone(), child.ino, kind));
+                }
+                if let Some(refresh) = &self.refresh {
+                    refresh.queue.ahead(ahead, n.path == self.cache.root());
                 }
                 for (name, (child, kind)) in extra {
                     if !items.contains_key(&name) {
