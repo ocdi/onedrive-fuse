@@ -39,6 +39,35 @@ class File(GObject.GObject):
 
 
 class StatusTests(unittest.TestCase):
+    def test_only_cloud_and_shortcut_emblems_change_during_outage(self):
+        provider = status.OneDriveStatus()
+        badges = {"cloud": "online", "pin": "pinned", "part": "partial",
+                  "edit": "pending", "copy": "cached", "problem": "conflict"}
+        files = {name: File("/Work/" + name) for name in [*badges, "link"]}
+        hints = dict(offline=False, local=False, directory="/",
+                     shortcuts={"links": {"link": {"owner": "Alex"}}})
+        mount = ("1", "0:1")
+        provider.cache["/Work"] = (mount, 1, badges, hints)
+        with patch.object(GLib, "timeout_add", return_value=1):
+            for file in files.values():
+                provider.update_file_info(file)
+            for revision, offline in [(2, True), (3, False)]:
+                provider.inflight.add("/Work")
+                provider._finish("/Work", (mount, revision, badges, dict(hints, offline=offline)))
+                for name, file in files.items():
+                    if name not in ("cloud", "link"):
+                        self.assertEqual(file.invalidations, 0)
+                        continue
+                    self.assertEqual(file.invalidations, revision - 1)
+                    file.emblems.clear()
+                    provider.update_file_info(file)
+                    cloud = "onedrive-fuse-cloud-offline" if offline else "onedrive-fuse-cloud"
+                    self.assertEqual(file.emblems, [cloud, status.INCOMING] if name == "link" else [cloud])
+                    self.assertIn("Unavailable offline" if offline else "Needs download",
+                                  file.attributes[status.ATTRIBUTE])
+                rows = provider.get_models([files["link"]])[0].props.model
+                self.assertEqual(list(rows)[-1].props.value, "Unavailable offline" if offline else "Online only")
+
     def test_share_dialog_is_single_selection_online_and_opt_in(self):
         provider = status.OneDriveStatus()
         mount = ("1", "0:1")

@@ -21,7 +21,7 @@ class Overlay : public KOverlayIconPlugin {
 
         QString state(const QString &name) const
         {
-            return boundaries.contains(name) ? QString{} : snapshot.badges.value(name).toString();
+            return boundaries.contains(name) ? QString{} : snapshot.displayState(name);
         }
     };
     QHash<QString, Directory> directories;
@@ -71,7 +71,7 @@ class Overlay : public KOverlayIconPlugin {
             boundaries == it->boundaries)
             return;
         for (const auto &name : std::as_const(it->names)) {
-            const auto next = boundaries.contains(name) ? QString{} : current.badges.value(name).toString();
+            const auto next = boundaries.contains(name) ? QString{} : current.displayState(name);
             if (it->state(name) != next)
                 changed.enqueue(dir + "/" + name);
         }

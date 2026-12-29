@@ -129,6 +129,7 @@ If the new name after **Keep both** hasn't appeared, press **F5**.
 | Emblem | OneDrive column | Meaning |
 | --- | --- | --- |
 | Blue cloud | Needs download | No file data for the listed versions is cached. |
+| Crossed-out cloud | Unavailable offline | The file or folder contents need a download. The blue cloud returns when the mount reconnects. |
 | White down arrow on blue | Downloading for offline use | The selected folder is being scanned or downloaded, or this file is transferring. Check **Manage profiles → Sync status…** for progress. |
 | Half-blue circle | Partially downloaded | Some bytes or files are on this computer and some still need downloading. |
 | Half-blue circle | Some downloaded · rest unknown | Some files are cached, but the rest of the tree cannot be verified. |
@@ -146,7 +147,7 @@ If the new name after **Keep both** hasn't appeared, press **F5**.
 Sharing also appears in **Properties → OneDrive** for a single item.
 The absence of an emblem does not establish that a file is private.
 The availability or sync emblem stays visible alongside the sharing emblem.
-Incoming items show a blue cloud and **Shared with me · Read-only**
+Incoming items show a cloud (crossed out while offline) and **Shared with me · Read-only**
 on read-only mounts or **Shared with me · Online only** on writable mounts.
 Properties shows the shared folder name and owner when known. Microsoft
 checks your permission to edit each item when you save. Cache

@@ -124,6 +124,14 @@ static void selection()
     current.hints.remove("protected_by_pin");
     current.hints["offline"] = true;
     CHECK(commands(pick, current).keys() == QStringList{"unpin"});
+    auto cloud = current;
+    cloud.badges["file"] = "online";
+    CHECK(icons(cloud.displayState("file")) == QStringList{"onedrive-dolphin-cloud-offline"});
+    CHECK(label(cloud.displayState("file")) == "Unavailable offline");
+    for (const auto &name : {"a", "b", "c"})
+        CHECK(cloud.displayState(name) == cloud.badges.value(name).toString());
+    cloud.hints["offline"] = false;
+    CHECK(icons(cloud.displayState("file")) == icons("online"));
     auto search = current;
     search.hints["search_exclusions"] = QJsonArray{};
     auto folder = pick;

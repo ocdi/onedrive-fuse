@@ -21,6 +21,7 @@ BATCH_MS = 16
 REFRESH_MS = 750
 STATES = {
     "online": ("onedrive-fuse-cloud", "Needs download"),
+    "unavailable": ("onedrive-fuse-cloud-offline", "Unavailable offline"),
     "cached": ("onedrive-fuse-downloaded", "Fully downloaded"),
     "empty": ("onedrive-fuse-downloaded", "Empty file"),
     "pinned": ("onedrive-fuse-pinned", "Pinned offline"),
@@ -516,6 +517,13 @@ def shortcut(current, name):
     return None
 
 
+def availability(current, name):
+    state = "online" if shortcut(current, name) else current and current[2].get(name)
+    if state == "online" and len(current) == 4 and current[3].get("offline"):
+        return "unavailable"
+    return state
+
+
 def sharing(current, name):
     info = shortcut(current, name)
     if info:
@@ -564,7 +572,8 @@ class OneDriveStatus(GObject.GObject, Nautilus.InfoProvider, Nautilus.ColumnProv
                     rows.append(Nautilus.PropertiesItem.new(label, value))
             if info.get("writable"):
                 rows.append(Nautilus.PropertiesItem.new("Editing", "Subject to owner permissions"))
-            rows.append(Nautilus.PropertiesItem.new("Availability", "Online only"))
+            label = "Unavailable offline" if current[3].get("offline") else "Online only"
+            rows.append(Nautilus.PropertiesItem.new("Availability", label))
         return [Nautilus.PropertiesModel.new("OneDrive", rows)]
 
     def get_background_items(self, folder):
@@ -708,10 +717,8 @@ class OneDriveStatus(GObject.GObject, Nautilus.InfoProvider, Nautilus.ColumnProv
         first = previous is None or previous() != file
         files[name] = file.weak_ref()
         current = self.cache.get(directory)
-        status = current and current[2].get(name)
+        status = availability(current, name)
         incoming = shortcut(current, name)
-        if incoming:
-            status = "online"
         shared = sharing(current, name)
         labels = []
         if status:
@@ -786,7 +793,7 @@ class OneDriveStatus(GObject.GObject, Nautilus.InfoProvider, Nautilus.ColumnProv
         if (old and old[3:]) != (current and current[3:]) or before != after:
             self.emit_items_updated_signal()
         for name, ref in list(files.items()):
-            if (before.get(name) == after.get(name)
+            if (availability(old, name) == availability(current, name)
                     and sharing(old, name) == sharing(current, name)):
                 continue
             file = ref()

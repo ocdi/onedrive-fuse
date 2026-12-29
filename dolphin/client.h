@@ -32,6 +32,10 @@ struct Status {
     Mount mount;
     QJsonValue revision = QJsonValue::Null;
     QJsonObject badges, hints;
+    QString displayState(const QString &name) const {
+        const auto state = badges.value(name).toString();
+        return state == "online" && hints.value("offline").toBool() ? QStringLiteral("unavailable") : state;
+    }
 };
 void status(QObject *owner, const Mount &, const QString &dir, const Status &previous,
             std::function<void(Status)> done, const QStringList &targets = {});
