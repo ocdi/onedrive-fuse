@@ -326,7 +326,9 @@ impl Cache {
     pub fn cancel_move(&self, path: &str) -> Result<()> {
         let mut db = self.db.lock();
         let tx = db.transaction()?;
-        let path = scope::absolute(&scope::confirmed_selection(&tx)?, path)?;
+        // Setup cannot switch folders with a pending move. Cancellation
+        // must remain available if that move blocks online recovery.
+        let path = scope::absolute(&scope::selected(&tx)?, path)?;
         let source: String = tx
             .query_row(
                 "DELETE FROM pending_moves WHERE path=? RETURNING source",
@@ -435,6 +437,10 @@ mod tests {
         assert_eq!(cache.clear_clean()?, 0);
         let file = cache.cached("/dir/a", Some(&listed["a"]), false)?.unwrap();
         assert_eq!(io::read_to_string(file)?, "ours");
+        cache
+            .db
+            .lock()
+            .execute("INSERT INTO setup_pending VALUES(1)", [])?;
         cache.cancel_move("/dir/a")?;
         assert!(cache.pending_moves()?.is_empty());
         assert_eq!(fs::read(drive.0.join("a"))?, b"ours");

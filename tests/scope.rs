@@ -493,6 +493,12 @@ fn refused_profile_save_keeps_offline_root_listing() -> Result<()> {
     assert_eq!(checked()?, before);
     assert!(open()?.offline().is_err());
     assert!(open()?.bind(&*retained).is_err());
+    let rejected = open()?
+        .with_profile_path(&profile)
+        .bind_for_setup(&mut child, true, |_| anyhow::bail!("profile busy"))
+        .unwrap_err();
+    assert_eq!(rejected.to_string(), "profile busy");
+    assert!(open()?.offline().is_err());
     assert!(open()?.bind(&child).is_err());
     assert!(
         open()?
