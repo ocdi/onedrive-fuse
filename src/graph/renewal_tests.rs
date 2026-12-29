@@ -1003,12 +1003,69 @@ fn second_unauthorized_forbidden_and_anonymous_denials_stop() -> Result<()> {
 }
 
 #[test]
+fn replay_commit_failure_only_counts_against_graph() -> Result<()> {
+    let health = SessionHealth::default();
+    let fail = || -> Result<()> { Err(anyhow::anyhow!("offline").context(Issue::Temporary)) };
+    let error = health
+        .sharepoint
+        .track(|| health.graph.track(fail).context(CommitCheckFailed))
+        .unwrap_err();
+    assert!(error.is::<CommitCheckFailed>());
+    assert_eq!(health.graph.issue(), Some(Issue::Retrying));
+    health.graph.track(|| Ok(()))?;
+    assert_eq!(health.issue(), None);
+    assert!(health.sharepoint.track(fail).is_err());
+    assert_eq!(health.issue(), Some(Issue::Retrying));
+    Ok(())
+}
+
+#[test]
+fn late_success_restarts_grace_without_overwriting_newer_status() {
+    let mut report = AuthReport::default();
+    let start = Instant::now();
+    report.record(1, Some(Issue::Temporary), start);
+    report.record(0, None, start + Duration::from_secs(5));
+    assert_eq!(report.issue, Some(Issue::Retrying));
+    report.record(2, Some(Issue::Temporary), start + Duration::from_secs(30));
+    assert_eq!(report.issue, Some(Issue::Retrying));
+    report.record(3, Some(Issue::Temporary), start + Duration::from_secs(60));
+    assert_eq!(report.issue, Some(Issue::Temporary));
+}
+
+#[test]
+fn refresh_alert_requires_another_failure_after_the_grace_period() {
+    let health = SessionHealth::default();
+    let start = Instant::now();
+    let fail = |resource: &AuthHealth, seq, seconds| {
+        resource.latest.lock().record(
+            seq,
+            Some(Issue::Temporary),
+            start + Duration::from_secs(seconds),
+        );
+    };
+    fail(&health.sharepoint, 0, 0);
+    fail(&health.graph, 0, 10);
+    fail(&health.sharepoint, 1, 29);
+    fail(&health.graph, 1, 30);
+    assert_eq!(health.issue(), Some(Issue::Retrying));
+    fail(&health.sharepoint, 2, 30);
+    assert_eq!(health.issue(), Some(Issue::Temporary));
+    health
+        .sharepoint
+        .latest
+        .lock()
+        .record(3, None, start + Duration::from_secs(31));
+    fail(&health.sharepoint, 4, 60);
+    assert_eq!(health.issue(), Some(Issue::Retrying));
+}
+
+#[test]
 fn refresh_reports_a_safe_reason_and_recovers_only_on_authenticated_success() -> Result<()> {
     let health = AuthHealth::default();
     for (code, reason, issue) in [
         (400, "invalid_grant", Issue::SignIn),
-        (400, "temporarily_unavailable", Issue::Temporary),
-        (503, "temporarily_unavailable", Issue::Temporary),
+        (400, "temporarily_unavailable", Issue::Retrying),
+        (503, "temporarily_unavailable", Issue::Retrying),
     ] {
         let (server, http, mut auth) = setup()?;
         auth.get_mut().tokens.expires_in = 1;

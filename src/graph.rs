@@ -135,6 +135,8 @@ impl SessionHealth {
             Some(Issue::SignIn)
         } else if self.save_failed.load(Relaxed) {
             Some(Issue::Keyring)
+        } else if requests.contains(&Some(Issue::Temporary)) {
+            Some(Issue::Temporary)
         } else {
             requests.into_iter().flatten().next()
         }
@@ -153,7 +155,41 @@ impl SessionHealth {
 #[derive(Default)]
 struct AuthHealth {
     sequence: AtomicU64,
-    latest: Mutex<(u64, Option<Issue>)>,
+    latest: Mutex<AuthReport>,
+}
+
+#[derive(Default)]
+struct AuthReport {
+    sequence: u64,
+    issue: Option<Issue>,
+    first_failure: Option<Instant>,
+}
+
+impl AuthReport {
+    fn record(&mut self, sequence: u64, issue: Option<Issue>, now: Instant) {
+        if sequence < self.sequence {
+            // A late success interrupts the failure streak without
+            // replacing the newer request's displayed status.
+            if issue.is_none() {
+                self.first_failure = None;
+            }
+            return;
+        }
+        self.sequence = sequence;
+        // Concurrent requests can all fail while Wi-Fi reconnects. Escalate
+        // only on a new failure after 30 seconds of awake time.
+        self.issue = if issue == Some(Issue::Temporary) {
+            let first = *self.first_failure.get_or_insert(now);
+            if now.duration_since(first) < Duration::from_secs(30) {
+                Some(Issue::Retrying)
+            } else {
+                Some(Issue::Temporary)
+            }
+        } else {
+            self.first_failure = None;
+            issue
+        };
+    }
 }
 
 impl AuthHealth {
@@ -162,20 +198,20 @@ impl AuthHealth {
         let result = run();
         let issue = match &result {
             Ok(_) => None,
+            // The nested Graph request already tracked its own failure.
+            // It must not start the upload host's refresh grace period.
+            Err(e) if e.is::<CommitCheckFailed>() => return result,
             Err(e) => match e.downcast_ref::<Issue>() {
                 Some(issue @ (Issue::SignIn | Issue::Temporary)) => Some(*issue),
                 _ => return result,
             },
         };
-        let mut current = self.latest.lock();
-        if started >= current.0 {
-            *current = (started, issue);
-        }
+        self.latest.lock().record(started, issue, Instant::now());
         result
     }
 
     fn issue(&self) -> Option<Issue> {
-        self.latest.lock().1
+        self.latest.lock().issue
     }
 }
 

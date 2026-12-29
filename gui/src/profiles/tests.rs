@@ -113,6 +113,11 @@ fn auth_status_survives_delta_updates_and_distinguishes_connectivity() {
             Status::Error,
         ),
         (
+            "Authentication: refresh retry pending",
+            Some(Issue::Retrying),
+            Status::Waiting,
+        ),
+        (
             "Authentication: refresh unavailable",
             Some(Issue::Temporary),
             Status::Waiting,

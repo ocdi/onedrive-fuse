@@ -115,7 +115,7 @@ impl Snapshot {
             .profiles
             .iter()
             .filter_map(Profile::auth_issue)
-            .find(|i| *i != Issue::Temporary || status != Status::Error)
+            .find(|i| !i.is_temporary() || status != Status::Error)
         {
             return issue.title().into();
         }
@@ -183,7 +183,7 @@ impl Profile {
             return Status::Error;
         }
         if let Some(issue) = self.auth_issue() {
-            return if issue == Issue::Temporary {
+            return if issue.is_temporary() {
                 Status::Waiting
             } else {
                 Status::Error
@@ -244,7 +244,7 @@ impl Profile {
             return "Shared file recovery · run onedrive-fuse status".into();
         }
         if let Some(issue) = self.auth_issue()
-            && (issue != Issue::Temporary || self.conflicts == 0)
+            && (!issue.is_temporary() || self.conflicts == 0)
         {
             return issue.title().into();
         }

@@ -353,6 +353,21 @@ fn state_path(base: Option<PathBuf>, profile: Option<&str>) -> Result<PathBuf> {
     Ok(state)
 }
 
+// Snapshot the previous unattended failure before a slow connection attempt
+// can outlive the marker's 90-second freshness window.
+fn startup_reporter(state: &Path, unattended: bool) -> impl Fn(&anyhow::Error) + Copy + '_ {
+    let repeated = unattended && auth_status::startup(state).is_some_and(Issue::is_temporary);
+    move |err| {
+        if unattended {
+            let issue = match err.downcast_ref::<Issue>().copied() {
+                Some(Issue::Temporary) if !repeated => Some(Issue::Retrying),
+                issue => issue,
+            };
+            startup_issue(state, issue);
+        }
+    }
+}
+
 // Only called after checking profile state. Startup reporting is best effort;
 // never mask the actual login error or save the server's error text.
 fn startup_issue(state: &Path, issue: Option<Issue>) {
@@ -367,6 +382,59 @@ fn startup_issue(state: &Path, issue: Option<Issue>) {
     } else {
         let _ = std::fs::remove_file(path);
     }
+}
+
+#[test]
+fn startup_refresh_alert_requires_a_recent_failure() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let state = dir.path();
+    let failure = anyhow::anyhow!("refresh failed").context(Issue::Temporary);
+    startup_reporter(state, true)(&failure);
+    assert_eq!(auth_status::startup(state), Some(Issue::Retrying));
+    let report = startup_reporter(state, true);
+    std::fs::File::open(state.join(auth_status::STARTUP))?
+        .set_modified(std::time::SystemTime::now() - Duration::from_secs(91))?;
+    assert_eq!(auth_status::startup(state), None);
+    report(&failure);
+    assert_eq!(auth_status::startup(state), Some(Issue::Temporary));
+    std::fs::File::open(state.join(auth_status::STARTUP))?
+        .set_modified(std::time::SystemTime::now() - Duration::from_secs(91))?;
+    startup_reporter(state, true)(&failure);
+    assert_eq!(auth_status::startup(state), Some(Issue::Retrying));
+    startup_issue(state, None);
+    startup_reporter(state, true)(&failure);
+    assert_eq!(auth_status::startup(state), Some(Issue::Retrying));
+    Ok(())
+}
+
+// Run each attempt in a fresh process, as the service manager does. Only
+// the connection failure is simulated; the marker ages on the real clock.
+#[test]
+#[ignore = "waits for the 90-second startup marker to expire"]
+fn slow_unattended_restart() -> Result<()> {
+    const ATTEMPT: &str = "ONEDRIVE_TEST_STARTUP_ATTEMPT";
+    if let Ok(attempt) = std::env::var(ATTEMPT) {
+        let state = Path::new(".");
+        let report = startup_reporter(state, true);
+        if attempt == "second" {
+            assert_eq!(auth_status::startup(state), Some(Issue::Retrying));
+            std::thread::sleep(Duration::from_secs(91));
+            assert_eq!(auth_status::startup(state), None);
+        }
+        report(&anyhow::anyhow!("offline").context(Issue::Temporary));
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    for (attempt, expected) in [("first", Issue::Retrying), ("second", Issue::Temporary)] {
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args(["--ignored", "--exact", "slow_unattended_restart"])
+            .current_dir(dir.path())
+            .env(ATTEMPT, attempt)
+            .status()?;
+        assert!(status.success());
+        assert_eq!(auth_status::startup(dir.path()), Some(expected));
+    }
+    Ok(())
 }
 
 fn main() -> Result<()> {
@@ -757,11 +825,7 @@ fn main() -> Result<()> {
             separate(&state, &mount)?;
             let rules = settings.rules()?;
             let unattended = source.non_interactive && !offline;
-            let report = |err: &anyhow::Error| {
-                if unattended {
-                    startup_issue(&state, err.downcast_ref::<Issue>().copied());
-                }
-            };
+            let report = startup_reporter(&state, unattended);
             let drive = if offline {
                 cache.offline()?
             } else {
