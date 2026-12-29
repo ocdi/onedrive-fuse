@@ -1003,6 +1003,23 @@ fn second_unauthorized_forbidden_and_anonymous_denials_stop() -> Result<()> {
 }
 
 #[test]
+fn replay_commit_failure_only_counts_against_graph() -> Result<()> {
+    let health = SessionHealth::default();
+    let fail = || -> Result<()> { Err(anyhow::anyhow!("offline").context(Issue::Temporary)) };
+    let error = health
+        .sharepoint
+        .track(|| health.graph.track(fail).context(CommitCheckFailed))
+        .unwrap_err();
+    assert!(error.is::<CommitCheckFailed>());
+    assert_eq!(health.graph.issue(), Some(Issue::Retrying));
+    health.graph.track(|| Ok(()))?;
+    assert_eq!(health.issue(), None);
+    assert!(health.sharepoint.track(fail).is_err());
+    assert_eq!(health.issue(), Some(Issue::Retrying));
+    Ok(())
+}
+
+#[test]
 fn refresh_alert_requires_another_failure_after_the_grace_period() {
     let health = SessionHealth::default();
     let start = Instant::now();
@@ -1013,18 +1030,19 @@ fn refresh_alert_requires_another_failure_after_the_grace_period() {
             start + Duration::from_secs(seconds),
         );
     };
-    fail(&health.graph, 0, 0);
-    fail(&health.graph, 1, 29);
     fail(&health.sharepoint, 0, 0);
+    fail(&health.graph, 0, 10);
+    fail(&health.sharepoint, 1, 29);
+    fail(&health.graph, 1, 30);
     assert_eq!(health.issue(), Some(Issue::Retrying));
-    fail(&health.sharepoint, 1, 30);
+    fail(&health.sharepoint, 2, 30);
     assert_eq!(health.issue(), Some(Issue::Temporary));
     health
         .sharepoint
         .latest
         .lock()
-        .record(2, None, start + Duration::from_secs(31));
-    fail(&health.sharepoint, 3, 60);
+        .record(3, None, start + Duration::from_secs(31));
+    fail(&health.sharepoint, 4, 60);
     assert_eq!(health.issue(), Some(Issue::Retrying));
 }
 

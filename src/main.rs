@@ -376,6 +376,10 @@ fn startup_refresh_alert_requires_a_recent_failure() -> Result<()> {
     assert_eq!(auth_status::startup(state), Some(Issue::Retrying));
     startup_issue(state, Some(Issue::Temporary));
     assert_eq!(auth_status::startup(state), Some(Issue::Temporary));
+    std::fs::File::open(state.join(auth_status::STARTUP))?
+        .set_modified(std::time::SystemTime::now() - Duration::from_secs(91))?;
+    startup_issue(state, Some(Issue::Temporary));
+    assert_eq!(auth_status::startup(state), Some(Issue::Retrying));
     startup_issue(state, None);
     startup_issue(state, Some(Issue::Temporary));
     assert_eq!(auth_status::startup(state), Some(Issue::Retrying));

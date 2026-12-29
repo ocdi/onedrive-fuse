@@ -193,6 +193,9 @@ impl AuthHealth {
         let result = run();
         let issue = match &result {
             Ok(_) => None,
+            // The nested Graph request already tracked its own failure.
+            // It must not start the upload host's refresh grace period.
+            Err(e) if e.is::<CommitCheckFailed>() => return result,
             Err(e) => match e.downcast_ref::<Issue>() {
                 Some(issue @ (Issue::SignIn | Issue::Temporary)) => Some(*issue),
                 _ => return result,
