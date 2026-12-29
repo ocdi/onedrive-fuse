@@ -29,7 +29,7 @@ mod wizard;
 use gtk::prelude::*;
 use std::path::PathBuf;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 enum Action {
     Show,
     Refresh,
@@ -44,6 +44,7 @@ enum Action {
     ViewOnline(Option<String>),
     Add,
     Preferences,
+    Defaults,
     Storage(Option<String>),
     Setup(Option<String>),
     Mount(Option<String>),

@@ -255,7 +255,7 @@ impl Tray for Indicator {
         items.push(button("Add profile…", "list-add", Action::Add));
         items.push(MenuItem::Separator);
         items.push(button(
-            "General settings…",
+            "Settings…",
             "preferences-system",
             Action::Preferences,
         ));

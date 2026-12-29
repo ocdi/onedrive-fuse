@@ -161,7 +161,7 @@ impl Form {
             account.append(&shared_folders);
             account.append(&shared_note);
             account.append(&remember);
-            account.append(&note("Continue reuses a remembered sign-in when available. Read-only and writable access use separate sign-ins. Microsoft may ask you to approve new permissions."));
+            account.append(&note("Browsing or saving reuses a remembered sign-in when available. Read-only and writable access use separate sign-ins. Microsoft may ask you to approve new permissions."));
         }
         let fresh = CheckButton::with_label("Sign in again instead of using the saved account");
         fresh.set_visible(!create);
@@ -623,6 +623,23 @@ impl Form {
             login: self.login.is_active(),
             mount: self.mount.is_active(),
         })
+    }
+
+    pub fn edit_settings(&self, managed: bool) {
+        // Saving settings should leave a stopped profile stopped by default.
+        self.mount.set_active(false);
+        self.preferences(managed);
+        let trash = self.no_trash.clone();
+        self.mode.connect_selected_notify(move |mode| {
+            trash.set_sensitive(mode.selected() != 0);
+        });
+        let login = self.login.clone();
+        self.remember.connect_toggled(move |remember| {
+            if !remember.is_active() {
+                login.set_active(false);
+            }
+            login.set_sensitive(!managed && remember.is_active());
+        });
     }
 
     pub fn preferences(&self, managed: bool) {

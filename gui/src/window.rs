@@ -16,6 +16,88 @@ fn on_click(button: &Button, events: &Sender, action: Action) {
     button.connect_clicked(move |_| send(&events, action.clone()));
 }
 
+fn settings(parent: &gtk::ApplicationWindow, state: &Snapshot, events: &Sender) -> gtk::Window {
+    let window = gtk::Window::builder()
+        .title("Settings")
+        .transient_for(parent)
+        .modal(true)
+        .destroy_with_parent(true)
+        .default_width(480)
+        .build();
+    let body = padded(Orientation::Vertical, 12, 20);
+    window.set_child(Some(
+        &gtk::ScrolledWindow::builder()
+            .child(&body)
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .propagate_natural_height(true)
+            .max_content_height(540)
+            .build(),
+    ));
+    let shortcut = |text: &str, action: Action| {
+        let button = Button::with_label(text);
+        let weak = window.downgrade();
+        let events = events.clone();
+        button.connect_clicked(move |_| {
+            if let Some(window) = weak.upgrade() {
+                window.destroy();
+                send(&events, action.clone());
+            }
+        });
+        button
+    };
+    body.append(&label("Profiles", "title-3"));
+    let mut any = false;
+    for p in state
+        .profiles
+        .iter()
+        .filter(|p| p.configured && p.kind != "Local")
+    {
+        any = true;
+        let card = gtk::Frame::new(None);
+        let row = padded(Orientation::Vertical, 8, 14);
+        let name = label(p.label(), "heading");
+        name.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        name.set_tooltip_text(Some(p.label()));
+        row.append(&name);
+        let note = label(&p.description(), "dim-label");
+        note.set_wrap(true);
+        note.set_max_width_chars(48);
+        row.append(&note);
+        let actions = Box::new(Orientation::Horizontal, 8);
+        for (_, _, action) in tray::profile_actions(p, state) {
+            match action {
+                Action::Setup(_) => actions.prepend(&shortcut("Configure profile…", action)),
+                Action::Storage(_) => actions.append(&shortcut("Storage settings…", action)),
+                _ => (),
+            }
+        }
+        if p.live.is_some() && actions.first_child().is_some() {
+            let help = label(
+                if p.managed {
+                    "Stop the service to change account, folder or startup settings."
+                } else {
+                    "Unmount to change account, folder or startup settings."
+                },
+                "dim-label",
+            );
+            help.set_wrap(true);
+            help.set_max_width_chars(48);
+            row.append(&help);
+        }
+        row.append(&actions);
+        card.set_child(Some(&row));
+        body.append(&card);
+    }
+    if !any {
+        body.append(&label("No saved cloud profiles yet.", "dim-label"));
+    }
+    body.append(&gtk::Separator::new(Orientation::Horizontal));
+    body.append(&shortcut("Defaults for new profiles…", Action::Defaults));
+    body.append(&shortcut("Add profile…", Action::Add));
+    window.present();
+    window
+}
+
 pub(crate) fn padded(direction: Orientation, gap: i32, padding: i32) -> Box {
     let container = Box::new(direction, gap);
     container.set_margin_start(padding);
@@ -218,7 +300,7 @@ impl View {
         on_click(&refresh, events, Action::Refresh);
         bar.pack_start(&refresh);
         let settings = Button::from_icon_name("preferences-system-symbolic");
-        settings.set_tooltip_text(Some("General settings"));
+        settings.set_tooltip_text(Some("Settings"));
         on_click(&settings, events, Action::Preferences);
         bar.pack_end(&settings);
         window.set_titlebar(Some(&bar));
@@ -573,6 +655,7 @@ pub fn run(app: &gtk::Application, show: bool) {
                 Event::Action(
                     action @ (Action::Add
                     | Action::Preferences
+                    | Action::Defaults
                     | Action::Storage(_)
                     | Action::Setup(_)
                     | Action::Mount(_)
@@ -581,6 +664,25 @@ pub fn run(app: &gtk::Application, show: bool) {
                     window.present();
                     if let Some(dialog) = setup.upgrade() {
                         dialog.present();
+                        continue;
+                    }
+                    if matches!(action, Action::Preferences) {
+                        setup.set(Some(&settings(&window, &current, &events)));
+                        continue;
+                    }
+                    // The mount may have changed while Settings was open.
+                    if let Action::Setup(name) | Action::Storage(name) = &action
+                        && !current.profiles.iter().any(|p| {
+                            p.name == *name
+                                && tray::profile_actions(p, &current)
+                                    .iter()
+                                    .any(|(_, _, candidate)| candidate == &action)
+                        })
+                    {
+                        let _ = events.try_send(Event::Error(
+                            "Profile status changed. Reopen Settings to see the available options."
+                                .into(),
+                        ));
                         continue;
                     }
                     if let Action::Storage(name) = action {
@@ -593,7 +695,7 @@ pub fn run(app: &gtk::Application, show: bool) {
                         continue;
                     }
                     let new_profile = match &action {
-                        Action::Add | Action::Preferences => true,
+                        Action::Add | Action::Defaults => true,
                         Action::Setup(name) => !current
                             .profiles
                             .iter()
@@ -608,7 +710,7 @@ pub fn run(app: &gtk::Application, show: bool) {
                                 continue;
                             }
                         };
-                        if matches!(action, Action::Preferences) {
+                        if matches!(action, Action::Defaults) {
                             setup.set(Some(&prefs.open(&window)));
                             continue;
                         }
@@ -652,4 +754,57 @@ pub fn run(app: &gtk::Application, show: bool) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[gtk::test]
+    #[ignore = "needs a GTK display"]
+    fn settings_routes_only_stopped_profiles_to_the_editor() {
+        fn buttons(widget: &gtk::Widget, found: &mut Vec<Button>) {
+            if let Some(button) = widget.downcast_ref::<Button>() {
+                found.push(button.clone());
+            }
+            let mut child = widget.first_child();
+            while let Some(item) = child {
+                buttons(&item, found);
+                child = item.next_sibling();
+            }
+        }
+        let parent = gtk::ApplicationWindow::builder().build();
+        let (tx, rx) = async_channel::unbounded();
+        let mut state = Snapshot::default();
+        for name in ["mounted", "stopped"] {
+            state.profiles.push(Profile {
+                name: Some(name.into()),
+                configured: true,
+                kind: "OneDrive",
+                live: (name == "mounted").then(Default::default),
+                ..Default::default()
+            });
+        }
+        let dialog = settings(&parent, &state, &tx);
+        let mut items = vec![];
+        buttons(dialog.upcast_ref(), &mut items);
+        let find = |text: &str| {
+            items
+                .iter()
+                .filter(|b| b.label().as_deref() == Some(text))
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(find("Storage settings…").len(), 2);
+        assert_eq!(find("Defaults for new profiles…").len(), 1);
+        assert_eq!(find("Add profile…").len(), 1);
+        let configure = find("Configure profile…");
+        assert_eq!(configure.len(), 1);
+        configure[0].emit_clicked();
+        assert!(
+            matches!(rx.try_recv(), Ok(Event::Action(Action::Setup(Some(name)))) if name == "stopped")
+        );
+        assert!(!dialog.is_visible());
+        parent.destroy();
+    }
 }

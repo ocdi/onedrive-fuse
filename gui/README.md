@@ -68,12 +68,18 @@ if you want the panel icon.
 
 ## General settings
 
-Use the gear in **Manage profiles** or choose **General settings** in the tray. Set
-the public Microsoft application ID, cache limit per profile, whether
-to remember sign-in and **Skip Trash in GNOME Files** (`no_trash`).
-These defaults apply to new profiles created from the desktop. For an
-existing profile, stop the mount and use **Configure profile → Storage and startup**
-to change [Trash behavior](../docs/filesystem.md#skip-gnome-trash).
+Use the gear in **Manage profiles** or choose **Settings** in the tray.
+Find your saved profile and choose **Configure profile**. Switch directly between
+**Account**, **Folders**, and **Storage and startup**. Choose **Review changes**
+and **Save**. A stopped profile stays stopped unless you select **Mount now**.
+
+While mounted, use **Storage settings** to change cache and thumbnail limits
+for the next mount without signing in. Stop the service or unmount before
+editing other settings, including [Trash behavior](../docs/filesystem.md#skip-gnome-trash).
+
+**Defaults for new profiles** sets the public Microsoft application ID, cache
+limit, remembered sign-in and **Skip Trash in GNOME Files** (`no_trash`) for
+future profiles. **Add profile** opens the setup wizard.
 
 Leave the application ID blank for automatic detection. The wizard checks
 `ONEDRIVE_CLIENT_ID`, then `client_id` in the default profile (`config.toml`).
@@ -157,10 +163,10 @@ Clearing **Remember sign-in** skips the keyring. To delete existing saved
 credentials, unmount and run `onedrive-fuse --profile NAME logout`.
 Cancelling before Finish leaves the profile unchanged. To edit a profile,
 stop its service or unmount it, then choose **Configure profile**.
-**Continue** checks the saved sign-in for the selected access mode.
+**Browse** and **Save** check the saved sign-in for the selected access mode.
 Switching from write-back to [shared folders](../docs/sharing.md) may
-require a separate read-only sign-in. The wizard checks the drive before
-showing the folder picker. For an existing personal drive with tenant
+require a separate read-only sign-in. The client checks the drive before
+listing remote folders. For an existing personal drive with tenant
 `common`, it directs fresh sign-ins to Microsoft's personal account picker
 and keeps `common` for the saved sign-in.
 

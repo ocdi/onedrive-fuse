@@ -221,7 +221,7 @@ impl Preferences {
 
     pub fn open(self, parent: &gtk::ApplicationWindow) -> gtk::Window {
         let dialog = gtk::Dialog::builder()
-            .title("General settings")
+            .title("Defaults for new profiles")
             .transient_for(parent)
             .modal(true)
             .destroy_with_parent(true)
