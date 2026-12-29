@@ -397,6 +397,36 @@ fn startup_refresh_alert_requires_a_recent_failure() -> Result<()> {
     Ok(())
 }
 
+// Run each attempt in a fresh process, as the service manager does. Only
+// the connection failure is simulated; the marker ages on the real clock.
+#[test]
+#[ignore = "waits for the 90-second startup marker to expire"]
+fn slow_unattended_restart() -> Result<()> {
+    const ATTEMPT: &str = "ONEDRIVE_TEST_STARTUP_ATTEMPT";
+    if let Ok(attempt) = std::env::var(ATTEMPT) {
+        let state = Path::new(".");
+        let report = startup_reporter(state, true);
+        if attempt == "second" {
+            assert_eq!(auth_status::startup(state), Some(Issue::Retrying));
+            std::thread::sleep(Duration::from_secs(91));
+            assert_eq!(auth_status::startup(state), None);
+        }
+        report(&anyhow::anyhow!("offline").context(Issue::Temporary));
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    for (attempt, expected) in [("first", Issue::Retrying), ("second", Issue::Temporary)] {
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args(["--ignored", "--exact", "slow_unattended_restart"])
+            .current_dir(dir.path())
+            .env(ATTEMPT, attempt)
+            .status()?;
+        assert!(status.success());
+        assert_eq!(auth_status::startup(dir.path()), Some(expected));
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     let profile = cli.profile.as_deref();

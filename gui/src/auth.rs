@@ -66,7 +66,7 @@ fn changes(old: &Snapshot, new: &Snapshot, mut emit: impl FnMut(&Profile, Option
     }
 }
 
-pub fn notify(app: &gtk::Application, old: &Snapshot, new: &Snapshot) {
+pub fn notify(app: &impl IsA<gio::Application>, old: &Snapshot, new: &Snapshot) {
     changes(old, new, |profile, issue| {
         let id = format!("auth:{}", profile.name.as_deref().unwrap_or(""));
         let Some(issue) = issue else {
@@ -88,6 +88,92 @@ pub fn notify(app: &gtk::Application, old: &Snapshot, new: &Snapshot) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires dbus-run-session"]
+    fn desktop_notification_delivery() -> anyhow::Result<()> {
+        use gtk::glib;
+        const CHILD: &str = "ONEDRIVE_TEST_NOTIFICATION_BUS";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new("dbus-run-session")
+                .arg("--")
+                .arg(std::env::current_exe()?)
+                .args([
+                    "--ignored",
+                    "--exact",
+                    "auth::tests::desktop_notification_delivery",
+                ])
+                .env(CHILD, "1")
+                .env("GNOTIFICATION_BACKEND", "gtk")
+                .status()?;
+            anyhow::ensure!(status.success(), "Private notification test failed");
+            return Ok(());
+        }
+
+        // Receive the actual GIO messages without a display or a user's bus.
+        let bus = gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE)?;
+        let interface = gio::DBusNodeInfo::for_xml(
+            r#"<node><interface name="org.gtk.Notifications">
+            <method name="AddNotification"><arg type="s"/><arg type="s"/><arg type="a{sv}"/></method>
+            <method name="RemoveNotification"><arg type="s"/><arg type="s"/></method>
+            </interface></node>"#,
+        )?.lookup_interface("org.gtk.Notifications").unwrap();
+        let (tx, rx) = async_channel::unbounded();
+        let _registration = bus
+            .register_object("/org/gtk/Notifications", &interface)
+            .method_call(move |_, _, _, _, method, args, call| {
+                let _ = tx.try_send((method.to_owned(), args));
+                call.return_value(None);
+            })
+            .build()?;
+        bus.call_sync(
+            Some("org.freedesktop.DBus"),
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus",
+            "RequestName",
+            Some(&("org.gtk.Notifications", 0u32).to_variant()),
+            None,
+            gio::DBusCallFlags::NONE,
+            5000,
+            gio::Cancellable::NONE,
+        )?;
+        let app = gio::Application::new(
+            Some("org.example.OneDriveTest"),
+            gio::ApplicationFlags::empty(),
+        );
+        app.register(gio::Cancellable::NONE)?;
+        let clear = Snapshot::default();
+        let mut retry = Snapshot::default();
+        retry.profiles.push(Profile {
+            name: Some("work".into()),
+            startup_issue: Some(Issue::Retrying),
+            ..Default::default()
+        });
+        let mut alert = retry.clone();
+        alert.profiles[0].startup_issue = Some(Issue::Temporary);
+        notify(&app, &clear, &retry);
+        notify(&app, &retry, &alert);
+        notify(&app, &alert, &alert);
+        notify(&app, &alert, &clear);
+        glib::MainContext::default().block_on(async {
+            for expected in ["AddNotification", "RemoveNotification"] {
+                let (method, args) =
+                    glib::future_with_timeout(std::time::Duration::from_secs(5), rx.recv())
+                        .await??;
+                assert_eq!(method, expected);
+                assert_eq!(args.child_get::<String>(0), "org.example.OneDriveTest");
+                assert_eq!(args.child_get::<String>(1), "auth:work");
+                if method == "AddNotification" {
+                    let note = glib::VariantDict::new(Some(&args.child_value(2)));
+                    assert_eq!(
+                        note.lookup::<String>("title")?.as_deref(),
+                        Some("OneDrive · Sign-in refresh delayed")
+                    );
+                }
+            }
+            Ok(())
+        })
+    }
 
     #[test]
     fn notify_once_per_profile_and_withdraw_on_recovery_or_removal() {
