@@ -576,7 +576,10 @@ impl Mount {
             None => parent.invalidations.fetch_add(1, Ordering::Relaxed),
         };
         let check = drive.clone();
-        let probe = move || check.probe_connection();
+        let probe = move || match check.connectivity() {
+            Some(link) => link.probe(None, || check.probe_connection()),
+            None => check.probe_connection(),
+        };
         self.uploads = Some(Arc::new(WriteBack::start(probe, move |job| {
             let path = job.path.as_str();
             let names = namespace.read();
@@ -596,6 +599,14 @@ impl Mount {
                 drop(names);
                 let result = delete.send(&*drive, relative);
                 let guard = namespace.write();
+                if result
+                    .as_ref()
+                    .is_err_and(|e| e.is::<crate::drive::NamespaceDeferred>())
+                {
+                    cache.defer_delete(path)?;
+                    job.reconnect(Duration::ZERO);
+                    return Ok(());
+                }
                 let restored = cache.finish_delete(path, &delete, &result)?;
                 if result.is_ok() {
                     let parent = index.lock().register(dir.into());
@@ -644,7 +655,7 @@ impl Mount {
                     return Ok(());
                 }
                 drop(names);
-                return cache.reconcile_folder(&*drive, path, true, |item, children| {
+                let result = cache.reconcile_folder(&*drive, path, true, |item, children| {
                     // Publish under the two listing locks, in parent-first
                     // order. Unrelated FUSE operations can keep running.
                     let _names = namespace.read();
@@ -662,12 +673,27 @@ impl Mount {
                     *contents = Some((Some(Instant::now()), children));
                     Ok(())
                 });
+                if result
+                    .as_ref()
+                    .is_err_and(|e| e.is::<crate::drive::NamespaceDeferred>())
+                {
+                    job.reconnect(Duration::ZERO);
+                    return Ok(());
+                }
+                return result;
             }
             if cache.move_source(path)?.is_some() {
                 // Both names remain reserved by the journal. No FUSE or
                 // listing lock is held across the conditional remote move.
                 drop(names);
-                let (source, old, moved, confirmed) = cache.transfer_move(&*drive, path, false)?;
+                let (source, old, moved, confirmed) =
+                    match cache.transfer_move(&*drive, path, false) {
+                        Err(e) if e.is::<crate::drive::NamespaceDeferred>() => {
+                            job.reconnect(Duration::ZERO);
+                            return Ok(());
+                        }
+                        result => result?,
+                    };
                 let (src_dir, src_name) = split(&source);
                 let (src, dst, node) = {
                     let mut index = index.lock();

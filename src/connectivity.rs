@@ -34,6 +34,7 @@ struct State {
 pub struct Connectivity {
     enabled: AtomicBool,
     down: AtomicBool,
+    probe: Mutex<()>,
     state: Mutex<State>,
     changed: Condvar,
 }
@@ -103,14 +104,40 @@ impl Connectivity {
         }
     }
 
-    fn complete(&self, generation: u64, result: anyhow::Result<()>) {
-        let now = crate::boottime();
-        let mut state = self.state.lock();
+    // Both the write queue and the link monitor check the same Graph root.
+    // Serialize them and share the server deadline across link transitions.
+    pub(crate) fn probe(
+        &self,
+        generation: Option<u64>,
+        check: impl FnOnce() -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        let _probe = self.probe.lock();
+        {
+            let state = self.state.lock();
+            let remaining = state.throttle.saturating_sub(crate::boottime());
+            if !remaining.is_zero() {
+                return Err(anyhow::anyhow!(RetryAfter(remaining)));
+            }
+            if generation.is_some_and(|g| g != state.generation)
+                || generation.is_none() && self.disconnected()
+            {
+                return Err(crate::drive::error(libc::ENETDOWN));
+            }
+        }
+        let result = check();
         if let Err(err) = &result
             && let Some(delay) = err.downcast_ref::<RetryAfter>()
         {
-            state.throttle = now.saturating_add(delay.0);
+            let mut state = self.state.lock();
+            state.throttle = state
+                .throttle
+                .max(crate::boottime().saturating_add(delay.0));
         }
+        result
+    }
+
+    fn complete(&self, generation: u64, result: anyhow::Result<()>) {
+        let mut state = self.state.lock();
         if generation != state.generation {
             return;
         }
@@ -149,7 +176,7 @@ impl Connectivity {
             let Some(target) = drive.upgrade() else {
                 return;
             };
-            let result = target.probe_connection();
+            let result = self.probe(Some(generation), || target.probe_connection());
             drop(target);
             self.complete(generation, result);
             state = self.state.lock();
@@ -321,16 +348,43 @@ mod tests {
         assert!(link.disconnected());
         link.manager(connected(70));
         let second = link.state.lock().generation;
+        link.complete(second, Ok(()));
         let before = crate::boottime();
-        link.complete(
-            second,
-            Err(anyhow::anyhow!(RetryAfter(Duration::from_secs(90)))),
+        assert!(
+            link.probe(None, || Err(anyhow::anyhow!(RetryAfter(
+                Duration::from_secs(90)
+            ))))
+            .is_err()
         );
         link.manager(connected(40));
         link.manager(None);
         assert!(link.disconnected());
         assert!(link.state.lock().throttle >= before + Duration::from_secs(90));
         assert!(link.state.lock().next.is_none());
+        let generation = link.state.lock().generation;
+        assert!(
+            link.probe(Some(generation), || panic!("throttle bypassed"))
+                .unwrap_err()
+                .is::<RetryAfter>()
+        );
+    }
+
+    #[test]
+    fn successful_graph_checks_do_not_reset_transfer_backoff() {
+        let link = Connectivity::default();
+        let queue = crate::writeback::WriteBack::default();
+        queue.monitor(&link);
+        for seconds in [2, 4, 8] {
+            link.manager(Some(false));
+            queue.reconnect("/file", Duration::ZERO);
+            // Simulate the transfer deadline elapsing before recovery.
+            queue.expire_pause();
+            link.manager(Some(true));
+            let generation = link.state.lock().generation;
+            link.complete(generation, Ok(()));
+            assert!(!queue.reconnecting());
+            assert_eq!(queue.last_backoff(), Duration::from_secs(seconds));
+        }
     }
 
     #[test]

@@ -1,11 +1,10 @@
 //! Graph can return a signed link, a Graph URL, or a SharePoint URL that
 //! requires a separate Entra access token. Never forward tokens on redirects.
-use super::{Auth, Graph, boottime, graph_url, renew_token, send_checked, target::sharepoint_host};
-use anyhow::{Context, Result, ensure};
-use reqwest::{
-    Method,
-    blocking::{RequestBuilder, Response},
+use super::{
+    Auth, Graph, Response, boottime, graph_url, renew_token, send_checked, target::sharepoint_host,
 };
+use anyhow::{Context, Result, ensure};
+use reqwest::{Method, blocking::RequestBuilder};
 use serde_json::Value;
 use std::time::Duration;
 use url::Url;

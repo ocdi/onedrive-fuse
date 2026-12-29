@@ -17,6 +17,32 @@ pub fn error(code: i32) -> anyhow::Error {
 #[derive(Debug)]
 pub(crate) struct RetryAfter(pub Duration);
 
+/// The connection failed before the namespace mutation could be sent.
+/// Never attach this to an ambiguous PATCH, POST or DELETE response.
+#[derive(Debug)]
+pub(crate) struct NamespaceDeferred;
+
+impl std::fmt::Display for NamespaceDeferred {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Waiting for a connection before sending the change")
+    }
+}
+
+pub(crate) fn before_mutation(err: anyhow::Error) -> anyhow::Error {
+    if err
+        .downcast_ref::<io::Error>()
+        .and_then(io::Error::raw_os_error)
+        == Some(libc::ENETDOWN)
+        || err
+            .downcast_ref::<reqwest::Error>()
+            .is_some_and(|e| e.is_connect() || e.is_timeout())
+    {
+        err.context(NamespaceDeferred)
+    } else {
+        err
+    }
+}
+
 /// Locally chosen listing backoff when Graph did not supply a deadline.
 #[derive(Debug)]
 pub(crate) struct ListingBackoff(pub Duration);

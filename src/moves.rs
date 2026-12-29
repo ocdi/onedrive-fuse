@@ -165,6 +165,7 @@ impl Cache {
             )?;
             row
         };
+        let can_defer = !manual && replacement.is_none() && state == "queued";
         let result = (|| {
             let original: Item = serde_json::from_slice(&bytes)?;
             let v = original.version.context("Missing move version")?;
@@ -227,6 +228,24 @@ impl Cache {
             );
             Ok((from, v, moved, true))
         })();
+        if let Err(err) = &result
+            && err.is::<crate::drive::NamespaceDeferred>()
+        {
+            // A replacement may already have updated the destination before
+            // the source DELETE was blocked. Keep it for manual inspection.
+            if !can_defer {
+                self.move_failed(path, err);
+                return Err(error(libc::ENETDOWN).context("Move needs verification"));
+            }
+            ensure!(
+                self.db.lock().execute(
+                    "UPDATE pending_moves SET state='queued' WHERE path=? AND state='moving'",
+                    [path],
+                )? == 1,
+                "Missing move reservation"
+            );
+            return result;
+        }
         result.inspect_err(|err| {
             // An ordinary move never needs the contents. On collision try
             // to retain a complete, verified copy even if only a thumbnail

@@ -209,7 +209,7 @@ impl Cache {
                 }
                 Ok(())
             };
-            check()?;
+            check().map_err(crate::drive::before_mutation)?;
             // Once we know the ID, a failed verification or publication
             // must never turn recovery back into a name-based merge.
             let confirmed: Option<String> = self
@@ -260,7 +260,9 @@ impl Cache {
             publish(item, children)
         })();
         if let Err(e) = &result {
-            let state = if matches!(
+            let state = if automatic && e.is::<crate::drive::NamespaceDeferred>() {
+                "queued"
+            } else if matches!(
                 errno(e),
                 Some(libc::EEXIST | libc::ENOTDIR | libc::ESTALE | libc::ELOOP)
             ) {

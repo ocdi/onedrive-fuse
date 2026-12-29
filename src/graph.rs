@@ -5,7 +5,7 @@ use crate::drive::{Drive, Item, Listing, Replacement, Version, check, error, spl
 use crate::{activity, boottime};
 use anyhow::{Context, Result, bail, ensure};
 use parking_lot::Mutex;
-use reqwest::blocking::{Client, RequestBuilder, Response};
+use reqwest::blocking::{Client, RequestBuilder};
 use reqwest::header::{ACCEPT_ENCODING, CONTENT_RANGE, RANGE};
 use reqwest::{Method, StatusCode, redirect::Policy};
 use serde::Deserialize;
@@ -316,7 +316,11 @@ fn auth_error(stage: &str, status: StatusCode, body: &Value) -> anyhow::Error {
     anyhow::anyhow!("Microsoft {stage} failed (HTTP {status}, {reason}{detail}). {hint}")
 }
 
-fn auth_response(response: Response, stage: &str, polling: bool) -> Result<Value> {
+fn auth_response(
+    response: reqwest::blocking::Response,
+    stage: &str,
+    polling: bool,
+) -> Result<Value> {
     let status = response.status();
     let body: Value = response
         .json()
@@ -837,8 +841,52 @@ fn send(
     send_checked(None, operation, request, authorize, || Ok(()))
 }
 
+// reqwest returns after headers. Watch body reads separately so a stalled
+// listing or download is detected without classifying disk errors as outages.
+struct Response {
+    inner: reqwest::blocking::Response,
+    monitor: Option<Arc<crate::drive::Connectivity>>,
+}
+
+impl std::fmt::Debug for Response {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Response")
+            .field(&self.inner.status())
+            .finish()
+    }
+}
+
+impl std::ops::Deref for Response {
+    type Target = reqwest::blocking::Response;
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+impl Response {
+    fn json<T: serde::de::DeserializeOwned>(self) -> reqwest::Result<T> {
+        self.inner.json().inspect_err(|e| {
+            if let Some(link) = self.monitor {
+                link.failed(e);
+            }
+        })
+    }
+}
+
+impl Read for Response {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.inner.read(buf).inspect_err(|e| {
+            if let Some(link) = &self.monitor
+                && let Some(err) = e.get_ref().and_then(|e| e.downcast_ref::<reqwest::Error>())
+            {
+                link.failed(err);
+            }
+        })
+    }
+}
+
 fn send_checked(
-    network: Option<&crate::drive::Connectivity>,
+    network: Option<&Arc<crate::drive::Connectivity>>,
     operation: &'static str,
     mut request: RequestBuilder,
     mut authorize: impl FnMut(
@@ -869,6 +917,11 @@ fn send_checked(
     let unsent = |err| {
         if matches!(operation, "upload_empty" | "upload_chunk") {
             before_upload_commit(err)
+        } else if matches!(
+            operation,
+            "rename" | "create_folder" | "recycle_folder" | "recycle_file"
+        ) {
+            crate::drive::before_mutation(err)
         } else {
             err
         }
@@ -895,7 +948,11 @@ fn send_checked(
         #[cfg(test)]
         let authorized = renewal_tests::route(authorized)?;
         let result = authorized.send().map_err(reqwest::Error::without_url);
-        if let (Some(link), Err(err)) = (monitor, &result) {
+        if let (Some(link), Err(err)) = (monitor, &result)
+            // An ambiguous chunk has its own read-only session check. Let
+            // that check establish connectivity before blocking recovery.
+            && !(operation == "upload_chunk" && err.is_timeout())
+        {
             link.failed(err);
         }
         // Optional discovery can fail independently of normal drive access.
@@ -904,6 +961,15 @@ fn send_checked(
         }
         // No HTTP request reached the destination if connection setup
         // failed. Keep timeouts and lost responses on the uncertain path.
+        if matches!(
+            operation,
+            "rename" | "create_folder" | "recycle_folder" | "recycle_file"
+        ) && result
+            .as_ref()
+            .is_err_and(|e| e.is_connect() && !e.is_timeout())
+        {
+            return Err(unsent(result.unwrap_err().into()));
+        }
         if matches!(operation, "upload_chunk" | "upload_empty")
             && crate::writeback::queue_retry()
             && result
@@ -1005,7 +1071,10 @@ fn send_checked(
         status.as_u16(),
     );
     if status.is_success() || unmodified {
-        return Ok(response);
+        return Ok(Response {
+            inner: response,
+            monitor: monitor.cloned(),
+        });
     }
     if (operation == "shared_delta" && matches!(status.as_u16(), 405 | 501))
         || (operation == "socket_io" && matches!(status.as_u16(), 400 | 403 | 404 | 405 | 501))
@@ -1634,7 +1703,15 @@ impl Graph {
 // Separate interrupted body reads (including reqwest decode errors) from
 // malformed JSON. Only the caller knows whether a commit was possible.
 fn upload_json(response: Response) -> Result<Value> {
-    let bytes = response.bytes().map_err(reqwest::Error::without_url)?;
+    let bytes = response
+        .inner
+        .bytes()
+        .inspect_err(|e| {
+            if let Some(link) = response.monitor {
+                link.failed(e);
+            }
+        })
+        .map_err(reqwest::Error::without_url)?;
     Ok(serde_json::from_slice(&bytes)?)
 }
 
@@ -1785,7 +1862,9 @@ impl Drive for Graph {
         // otherwise recycle an entire tree with a single DELETE.
         let url = endpoint(&self.root, path, "")
             + "?$select=id,name,eTag,cTag,folder,size,lastModifiedDateTime,remoteItem,deleted,parentReference";
-        let row = self.get("check_folder", &url)?;
+        let row = self
+            .get("check_folder", &url)
+            .map_err(crate::drive::before_mutation)?;
         if row["name"] != split(path).1 || row["id"] != version.id {
             bail!(error(libc::ESTALE));
         }
@@ -1793,7 +1872,9 @@ impl Drive for Graph {
             shared::check_member(&row, &self.drive_id, split(path).1)?;
         }
         let url = self.by_id(&version.id);
-        let children = self.get("check_empty", &format!("{url}/children?$top=1&$select=id"))?;
+        let children = self
+            .get("check_empty", &format!("{url}/children?$top=1&$select=id"))
+            .map_err(crate::drive::before_mutation)?;
         let delete = empty_delete(
             self.request(Method::DELETE, &url)?,
             &row,
@@ -2440,6 +2521,9 @@ impl Drive for Graph {
                         && crate::writeback::queue_retry()
                         && (e.is::<crate::drive::RetryAfter>() || e.is::<reqwest::Error>()) =>
                 {
+                    if let Some(err) = e.downcast_ref::<reqwest::Error>() {
+                        self.health.network.failed(err);
+                    }
                     return Err(before_upload_commit(e));
                 }
                 Err(e)
@@ -2532,7 +2616,14 @@ impl Drive for Graph {
         let url = if let Some(id) = parent_id {
             format!("{}/children", self.by_id(id))
         } else if self.shared_writes && parent != "/" {
-            format!("{}/children", self.by_id(&self.move_parent(parent, None)?))
+            format!(
+                "{}/children",
+                self.by_id(
+                    &self
+                        .move_parent(parent, None)
+                        .map_err(crate::drive::before_mutation)?
+                )
+            )
         } else {
             endpoint(&self.root, parent, "/children")
         };
@@ -2602,13 +2693,18 @@ impl Drive for Graph {
         version: &Version,
         parent_id: Option<&str>,
     ) -> Result<Item> {
-        let source = self.verify_path(from, version)?;
+        let source = self
+            .verify_path(from, version)
+            .map_err(crate::drive::before_mutation)?;
         let (parent, name) = split(to);
         let folder = if parent == split(from).0 {
             None
         } else {
             // Even the drive root requires its actual item ID.
-            Some(self.move_parent(parent, parent_id)?)
+            Some(
+                self.move_parent(parent, parent_id)
+                    .map_err(crate::drive::before_mutation)?,
+            )
         };
         let body = move_body(
             name,
@@ -2648,7 +2744,9 @@ impl Drive for Graph {
     }
 
     fn remove_file(&self, path: &str, version: &Version) -> Result<()> {
-        let current = self.verify_path(path, version)?;
+        let current = self
+            .verify_path(path, version)
+            .map_err(crate::drive::before_mutation)?;
         check(Some(&current), Some(version))?;
         let delete = self
             .request(Method::DELETE, &self.by_id(&version.id))?

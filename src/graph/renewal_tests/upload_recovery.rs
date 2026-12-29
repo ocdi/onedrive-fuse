@@ -479,9 +479,46 @@ fn unsent_puts_and_short_preflight_throttles_return_to_queue() -> Result<()> {
 }
 
 #[test]
+fn unsent_namespace_changes_remain_queued() -> Result<()> {
+    let (_server, graph, row) = upload_fixture()?;
+    let tmp = tempfile::tempdir()?;
+    let cache = Cache::open(&tmp.path().join("state"), 0)?;
+    cache.bind(&graph)?;
+    graph.health.network.manager(Some(false));
+    let original = item(&row)?;
+    cache.queue_move("/file", "/dir/renamed", &original, Some("parent"))?;
+    let err = cache
+        .transfer_move(&graph, "/dir/renamed", false)
+        .unwrap_err();
+    assert!(err.is::<crate::drive::NamespaceDeferred>());
+    assert_eq!(cache.pending_moves()?[0].state, "queued");
+    cache.queue_folder("/new")?;
+    assert!(cache.claim_folder("/new")?);
+    let err = cache
+        .reconcile_folder(&graph, "/new", true, |_, _| unreachable!())
+        .unwrap_err();
+    assert!(err.is::<crate::drive::NamespaceDeferred>());
+    assert_eq!(cache.pending_folders()?[0].1, "queued");
+    cache.queue_delete("/old", false, original.version.as_ref().unwrap())?;
+    let delete = cache.claim_delete("/old")?.unwrap();
+    let err = delete.send(&graph, "/old").unwrap_err();
+    assert!(err.is::<crate::drive::NamespaceDeferred>());
+    cache.defer_delete("/old")?;
+    assert!(cache.delete_ready("/old")?);
+    Ok(())
+}
+
+#[test]
 fn uncertain_final_put_retries_only_after_confirmed_offset() -> Result<()> {
-    for long_delay in [false, true] {
-        let (server, graph, row) = upload_fixture()?;
+    for (long_delay, timeout) in [(false, false), (true, false), (false, true)] {
+        let (server, mut graph, row) = upload_fixture()?;
+        if timeout {
+            graph.health.network.enable_for_test();
+            graph.http = Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_millis(500))
+                .build()?;
+        }
         let addr = server.local_addr()?;
         let tmp = tempfile::tempdir()?;
         let cache = Cache::open(&tmp.path().join("state"), 0)?;
@@ -510,7 +547,8 @@ fn uncertain_final_put_retries_only_after_confirmed_offset() -> Result<()> {
                 );
                 assert_eq!(cache.pending()?[0].state, "pending");
             } else {
-                drop(first);
+                // Keep the socket open without headers for the timeout case.
+                let _stalled = timeout.then_some(first);
                 receive(&server,"GET /v1.0/last",None)?.write_all(b"HTTP/1.1 429 Busy\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?;
                 reply(
                     receive(&server, "GET /v1.0/last", None)?,

@@ -177,11 +177,9 @@ pub(crate) struct Reservation<'a> {
 impl Queue {
     fn reconnect(&self, path: &str, after: Duration) {
         let mut state = self.state.lock();
-        // The shared monitor already owns the reconnect probe. Preserve
-        // independent pauses (notably a server-supplied Retry-After).
-        if !state.disconnected || !after.is_zero() {
-            state.pause(after);
-        }
+        // A reachable Graph root does not guarantee the transfer host is
+        // available. Keep increasing the delay until an upload succeeds.
+        state.pause(after);
         if !state.stopping {
             state.schedule(path.into(), Instant::now());
         }
@@ -385,7 +383,16 @@ impl WriteBack {
         let queue = Arc::downgrade(&self.queue);
         link.subscribe(move |down| {
             if let Some(queue) = queue.upgrade() {
-                queue.state.lock().disconnected = down;
+                let mut state = queue.state.lock();
+                state.disconnected = down;
+                if !down
+                    && !state.probing
+                    && state
+                        .paused
+                        .is_some_and(|(start, delay)| start.elapsed() >= delay)
+                {
+                    state.paused = None;
+                }
                 queue.changed.notify_all();
                 queue.finished.notify_all();
             }
@@ -396,6 +403,14 @@ impl WriteBack {
         self.queue.reconnect(path, after);
     }
 
+    #[cfg(test)]
+    pub fn expire_pause(&self) {
+        self.queue.state.lock().paused.as_mut().unwrap().1 = Duration::ZERO;
+    }
+    #[cfg(test)]
+    pub fn last_backoff(&self) -> Duration {
+        self.queue.state.lock().backoff
+    }
     #[cfg(test)]
     pub fn pause_delay(&self) -> Option<Duration> {
         self.queue.state.lock().paused.map(|(_, delay)| delay)

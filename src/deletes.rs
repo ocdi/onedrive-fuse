@@ -201,6 +201,17 @@ impl Cache {
             .optional()?)
     }
 
+    pub(crate) fn defer_delete(&self, path: &str) -> Result<()> {
+        ensure!(
+            self.db.lock().execute(
+                "UPDATE pending_deletes SET state='queued' WHERE path=? AND state='deleting'",
+                [path],
+            )? == 1,
+            "Missing delete reservation"
+        );
+        Ok(())
+    }
+
     /// Atomically publish the result with the change to the visibility
     /// overlay. Return the cancelled paths for in-memory invalidation.
     pub(crate) fn finish_delete(

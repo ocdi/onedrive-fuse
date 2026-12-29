@@ -182,6 +182,39 @@ fn upload_fixture() -> Result<(TcpListener, Graph, Value)> {
 }
 
 #[test]
+fn stalled_bodies_pause_the_mount_except_for_previews() -> Result<()> {
+    for operation in ["delta", "download", "thumbnail"] {
+        let (server, graph, _) = upload_fixture()?;
+        graph.health.network.enable_for_test();
+        let url = format!("http://{}/file", server.local_addr()?);
+        std::thread::scope(|scope| -> Result<()> {
+            let work = scope.spawn(|| -> Result<()> {
+                let mut response = graph.send(
+                    operation,
+                    graph.http.get(url).timeout(Duration::from_millis(300)),
+                )?;
+                if operation == "delta" {
+                    response.json::<Value>()?;
+                } else {
+                    response.read_exact(&mut [0; 4])?;
+                }
+                Ok(())
+            });
+            let mut stream = receive(&server, "GET /file", Some("old"))?;
+            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n{")?;
+            assert!(work.join().unwrap().is_err());
+            assert_eq!(
+                graph.disconnected(),
+                operation != "thumbnail",
+                "{operation}"
+            );
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
 fn connection_failure_blocks_other_requests_before_authorization() -> Result<()> {
     let (server, graph, _) = upload_fixture()?;
     let addr = server.local_addr()?;
@@ -192,7 +225,16 @@ fn connection_failure_blocks_other_requests_before_authorization() -> Result<()>
     let err = graph.send("delta", get()).unwrap_err();
     assert!(err.downcast_ref::<reqwest::Error>().unwrap().is_connect());
     assert!(graph.disconnected());
-    for op in ["delta", "thumbnail", "socket_io", "upload_chunk"] {
+    for op in [
+        "delta",
+        "thumbnail",
+        "socket_io",
+        "upload_chunk",
+        "rename",
+        "create_folder",
+        "recycle_file",
+        "recycle_folder",
+    ] {
         let err = send_checked(
             Some(network),
             op,
@@ -208,6 +250,13 @@ fn connection_failure_blocks_other_requests_before_authorization() -> Result<()>
         assert_eq!(
             err.is::<crate::drive::UploadDeferred>(),
             op == "upload_chunk"
+        );
+        assert_eq!(
+            err.is::<crate::drive::NamespaceDeferred>(),
+            matches!(
+                op,
+                "rename" | "create_folder" | "recycle_file" | "recycle_folder"
+            )
         );
     }
     assert!(graph.auth_issue().is_none());
