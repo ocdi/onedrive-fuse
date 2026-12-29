@@ -97,7 +97,10 @@ fn race_first_upload(destination: Option<&str>, after_commit: bool) -> Result<()
     let release = thread::spawn(move || -> Result<()> {
         let deadline = Instant::now() + TIMEOUT;
         while !namespace.is_locked_exclusive() {
-            ensure!(Instant::now() < deadline, "mutation never entered namespace");
+            ensure!(
+                Instant::now() < deadline,
+                "mutation never entered namespace"
+            );
             thread::park_timeout(Duration::from_millis(1));
         }
         resume.send(())?;
@@ -123,7 +126,10 @@ fn race_first_upload(destination: Option<&str>, after_commit: bool) -> Result<()
     assert!(cache.pending()?.is_empty());
     assert!(cache.pending_deletes()?.is_empty());
     assert!(!root.join("note").try_exists()?);
-    assert_eq!(fs::read_dir(&root)?.count(), usize::from(destination.is_some()));
+    assert_eq!(
+        fs::read_dir(&root)?.count(),
+        usize::from(destination.is_some())
+    );
     if let Some(to) = destination {
         assert_eq!(fs::read(root.join(to))?, b"saved");
     }
