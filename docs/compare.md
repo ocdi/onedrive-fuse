@@ -14,12 +14,13 @@ a local sync folder.
 | [abraunegg/onedrive](https://github.com/abraunegg/onedrive) | Syncs files selected by filters | Read and edit synced files locally | Synced files remain |
 | [Insync](https://www.insynchq.com/onedrive) | Selective sync through a desktop app | Read and edit locally synced files | Synced files remain |
 
-## What OneDrive Fuse does on the desktop
+## OneDrive Fuse 0.6.0 on the desktop
 
 | Task | What happens | What to check |
 | --- | --- | --- |
+| Connect an account | The setup wizard uses a built-in Microsoft application ID. Choose **Sign in with Microsoft** and finish in your browser. | No app registration is needed for most users. Your organization may require [approval or its own application ID](setup.md). |
 | Preview a photo library | GNOME Files and Dolphin can use [cloud thumbnails](nautilus.md#experimental-onedrive-thumbnails) instead of reading each original. | Look for **OneDrive thumbnails in Files and Dolphin** in Storage settings. It's experimental and off by default. Missing previews can still trigger downloads. |
-| Limit background downloads | Builds with [search indexing controls](https://github.com/ocdi/onedrive-fuse/pull/46) can exclude a drive or selected folders from GNOME LocalSearch and KDE Baloo. | Look for **Background search indexing** in your profile. KDE requires the optional Dolphin helper. Excluded files may be missing from desktop search. |
+| Limit background downloads | New profiles exclude the whole drive from GNOME LocalSearch and KDE Baloo by default. [Search indexing controls](profiles.md#background-search-indexing) also let you exclude selected folders. | KDE requires the optional Dolphin helper. Excluded files may be missing from desktop search. Existing profiles keep their settings. |
 | Browse nested folders | Cached listings survive remounts. [Directory prefetch](cache.md#directory-refresh) loads nearby folder names without downloading file contents. | Prefetch requires delta tracking. Cached listings can briefly be out of date. |
 | Take a folder offline | Right-click to pin the folder and its contents. | Enable the [GNOME Files extension](nautilus.md) or build the [Dolphin plugins](dolphin.md) separately. |
 | Lose your connection while editing | An online [write-back mount](cache.md#connection-lost-during-write-back) can resume queued uploads when the connection returns. | Check `onedrive-fuse status` for conflicts. Shared shortcuts require a connection for edits. |
@@ -28,9 +29,8 @@ a local sync folder.
 | Check local files | [Verify a file or folder](recovery.md#verify-a-file-or-folder) against OneDrive and [review conflicts](recovery.md#review-file-conflicts) in OneDrive Activity. | Choose **Keep both** to preserve competing edits. |
 | Share from GNOME Files | [Inspect access](sharing.md), invite people or create a sharing link. | Invites and new links require a writable mount. |
 
-Using v0.5.0? That release predates cloud thumbnails, directory prefetch,
-Dolphin plugins, automatic write-back reconnection and `sync-now`.
-Check the [release notes](https://github.com/ocdi/onedrive-fuse/releases) for your build.
+Using v0.5.0? If setup asks for a client ID, copy the [public ID](setup.md).
+See the [release notes](https://github.com/ocdi/onedrive-fuse/releases) for changes since your build.
 
 ## Browse a large drive and keep selected files offline
 

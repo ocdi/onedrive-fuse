@@ -52,10 +52,13 @@ and choose **Quit tray** before reopening OneDrive Activity.
 
 ## Quick setup
 
+Starting with 0.6.0, OneDrive Fuse includes a public Microsoft application ID.
+Most users can sign in without registering an app. If your organization requires
+approval or an older release asks for a client ID, see [Microsoft setup](docs/setup.md).
+
 1. Open [**OneDrive Activity → Add profile**](gui/README.md#set-up-a-profile).
    Choose an empty folder outside other sync folders and start with **Read only**.
-   If prompted, enter the [public application ID](docs/setup.md). Choose whether
-   to remember sign-in and mount at login.
+   Choose whether to remember sign-in and mount at login.
 2. For a subfolder, offline downloads, shared shortcuts or custom registration,
    expand **Advanced settings**. Otherwise keep the defaults for on-demand
    access to the whole drive.

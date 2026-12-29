@@ -5,11 +5,11 @@ on a flight. Here's how to prepare it without downloading the whole drive.
 
 ## Open a file online
 
-If your release asks for an Application (client) ID under **Sign-in options**,
-use the [public ID in the setup guide](setup.md) or your organization's ID.
+OneDrive Fuse 0.6.0 includes a Microsoft application ID. If an older release
+asks for one, see the [setup guide](setup.md).
 
 1. [Install OneDrive Fuse](https://onedrive-fuse.ocdi.au/download). Open **OneDrive Activity → Add profile**. Choose an empty folder outside any existing sync folder and select **Read only**. Leave the full offline download option off.
-2. Sign in, select **Finish → Open folder** and browse to a small test document.
+2. Choose **Sign in with Microsoft** and finish in your browser. Return to the wizard, select **Finish → Open folder** and browse to a small test document.
 3. Open it in your usual app. The client fetches the bytes the app reads. Some apps and previewers read the entire file.
 
 ## Pin the folder before you travel
