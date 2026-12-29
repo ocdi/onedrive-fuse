@@ -370,6 +370,7 @@ impl Mount {
     pub(crate) fn badges(&self) -> crate::badges::Source {
         let mut source =
             crate::badges::Source::new(&self.cache, self.drive.offline(), !self.ttl.is_zero());
+        source.connectivity = self.drive.connectivity().cloned();
         source.shortcuts = self.shared.clone();
         source.folder_indexing = self.folder_indexing.is_some() && !self.ttl.is_zero();
         source.sharing = self.drive.sharing().is_some() && !self.drive.offline();

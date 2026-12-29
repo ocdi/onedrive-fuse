@@ -252,6 +252,7 @@ fn changes(db: &Connection, dir: &str) -> Result<Badges> {
 }
 
 pub(crate) struct Source {
+    pub(crate) connectivity: Option<std::sync::Arc<crate::drive::Connectivity>>,
     pub(crate) folder_indexing: bool,
     pub(crate) sharing: bool,
     downloads: std::sync::Arc<Downloads>,
@@ -292,6 +293,7 @@ fn pin_membership(db: &Connection) -> Result<BTreeMap<String, PinCoverage>> {
 impl Source {
     pub(crate) fn new(cache: &Cache, offline: bool, snapshots: bool) -> Self {
         Self {
+            connectivity: None,
             downloads: cache.downloads.clone(),
             folder_indexing: false,
             sharing: false,
@@ -390,6 +392,10 @@ impl Source {
         if let Some(s) = &self.shortcuts {
             version = version.wrapping_add(s.revision.load(std::sync::atomic::Ordering::Acquire));
         }
+        // Link changes need no SQLite write. Use the same sample for the
+        // revision and menu, without relaxing snapshot checks on live mounts.
+        let offline = self.offline || self.connectivity.as_ref().is_some_and(|c| c.disconnected());
+        version = version.wrapping_mul(2) | i64::from(offline);
         if previous == Some(version) {
             return Ok(serde_json::to_vec(&(version, None::<Badges>))?);
         }
@@ -431,7 +437,7 @@ impl Source {
             }
         }
         let mut hints = serde_json::json!({
-            "directory": path, "local": local, "offline": self.offline,
+            "directory": path, "local": local, "offline": offline,
             "recycle_tree": self.recycle_tree,
             "sharing": self.sharing,
             "recycle_bin": self.recycle_bin,
@@ -791,6 +797,47 @@ mod tests {
         cache.store_directory("/", &local.list("/")?)?;
         assert_eq!(source.directory(&cache.lookup.lock(), "/")?["A"], "unknown");
         assert!(cache.directory("/A/empty", Duration::MAX)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn offline_hints_refresh_without_database_writes() -> Result<()> {
+        use std::sync::{Arc, mpsc};
+        let tmp = tempfile::tempdir()?;
+        let local = Local(tmp.path().join("remote"));
+        fs::create_dir(&local.0)?;
+        fs::write(local.0.join("cloud"), "data")?;
+        let cache = Cache::open(&tmp.path().join("state"), 0)?;
+        cache.bind(&local)?;
+        cache.store_directory("/", &local.list("/")?)?;
+        let mut db = cache.lookup.lock();
+        let link = Arc::new(crate::drive::Connectivity::default());
+        let mut source = Source::new(&cache, false, true);
+        source.connectivity = Some(link.clone());
+        let mut ask = |previous: &Value| -> Result<Value> {
+            let request = serde_json::to_vec(&json!(["/", previous, true]))?;
+            Ok(serde_json::from_slice(&source.reply(&mut db, &request)?)?)
+        };
+        let initial = ask(&Value::Null)?;
+        assert_eq!(initial[2]["offline"], false);
+        link.manager(Some(false));
+        let down = ask(&initial[0])?;
+        assert_eq!(down[2]["offline"], true);
+        assert_eq!(down[1]["cloud"], "online");
+        link.manager(Some(true));
+        assert!(ask(&down[0])?[1].is_null());
+        let (tx, rx) = mpsc::channel();
+        link.subscribe(move |down| {
+            if !down {
+                let _ = tx.send(());
+            }
+        });
+        let drive: Arc<dyn Drive> = Arc::new(local);
+        link.start_probes(Arc::downgrade(&drive))?;
+        rx.recv_timeout(Duration::from_secs(3))?;
+        let restored = ask(&down[0])?;
+        assert_eq!(restored[2]["offline"], false);
+        assert_eq!(restored[1], initial[1]);
         Ok(())
     }
 

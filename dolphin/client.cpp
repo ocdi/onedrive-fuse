@@ -96,6 +96,7 @@ QString localPath(const QUrl &url)
 struct Badge { QString icon, text; };
 static const QHash<QString, Badge> badges = {
     {"online", {"cloud", "Online only"}},
+    {"unavailable", {"cloud-offline", "Unavailable offline"}},
     {"cached", {"downloaded", "Fully downloaded"}},
     {"empty", {"downloaded", "Empty file"}},
     {"pinned", {"pinned", "Pinned offline"}},

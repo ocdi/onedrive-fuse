@@ -51,6 +51,7 @@ items, **Show status** lists each name and its status.
 | Emblem | Meaning |
 | --- | --- |
 | Cloud | Online only; opening the file requires a download. |
+| Crossed-out cloud | Unavailable offline. The file or folder contents need a download. The cloud returns when the mount reconnects. |
 | Outlined check | Fully downloaded or empty. Cached copies can be evicted. |
 | Solid check | Pinned offline. A pin covers a snapshot. |
 | Partial or question mark | Some content is missing or the mount cannot verify the whole folder. |

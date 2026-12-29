@@ -158,10 +158,10 @@ void populate(QMenu *menu, const Selection &selection, const Status &current)
     QStringList lines;
     for (const auto &path : selection.paths) {
         const auto name = path.mid(selection.directory.size() + 1);
-        lines.append(name + ": " + label(current.badges.value(name).toString()));
+        lines.append(name + ": " + label(current.displayState(name)));
     }
     const auto caption = lines.size() == 1
-        ? "Status: " + label(current.badges.value(selection.paths.first().mid(selection.directory.size() + 1)).toString())
+        ? "Status: " + label(current.displayState(selection.paths.first().mid(selection.directory.size() + 1)))
         : QString("Show status for %1 items…").arg(lines.size());
     menu->addAction(caption, [lines] { showStatus(lines); });
     const auto available = commands(selection, current);
