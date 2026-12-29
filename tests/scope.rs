@@ -425,11 +425,56 @@ fn browser_link_tracks_the_last_successfully_bound_folder() -> Result<()> {
 }
 
 #[test]
+fn refused_profile_save_keeps_offline_root_listing() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let state = tmp.path().join("state");
+    let open = || Cache::open(&state, LIMIT);
+    let root = View::new(tmp.path(), "/");
+    fs::create_dir(tmp.path().join("Projects"))?;
+    let cache = open()?;
+    cache.bind(&root)?;
+    let mut listing = root.list("/")?;
+    listing
+        .get_mut("Projects")
+        .unwrap()
+        .version
+        .as_mut()
+        .unwrap()
+        .id = "previous".into();
+    drop(cache);
+    let db = Connection::open(state.join("index.sqlite"))?;
+    db.execute(
+        "INSERT INTO directories VALUES('/',1,?)",
+        [serde_json::to_vec(&listing)?],
+    )?;
+    db.execute(
+        "INSERT INTO members VALUES('/','Projects','previous',1)",
+        [],
+    )?;
+    let checked = || {
+        db.query_row("SELECT checked FROM directories WHERE path='/'", [], |r| {
+            r.get::<_, i64>(0)
+        })
+    };
+    let before = checked()?;
+    assert_ne!(before, -2);
+    let mut child = View::new(tmp.path(), VIEW);
+    let err = open()?
+        .bind_for_setup(&mut child, |_| anyhow::bail!("profile busy"))
+        .unwrap_err();
+    assert_eq!(err.to_string(), "profile busy");
+    assert_eq!(checked()?, before);
+    open()?.bind_for_setup(&mut child, |_| Ok(()))?;
+    assert_eq!(checked()?, -2);
+    Ok(())
+}
+
+#[test]
 fn refused_profile_save_preserves_offline_folder_and_web_url() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let state = tmp.path().join("state");
     let open = || Cache::open(&state, LIMIT);
-    let first = View::new(tmp.path(), VIEW);
+    let mut first = View::new(tmp.path(), VIEW);
     let mut second = View::new(tmp.path(), SIBLING);
     open()?.bind(&first)?;
     let selection = || -> Result<(String, String)> {
@@ -440,7 +485,17 @@ fn refused_profile_save_preserves_offline_folder_and_web_url() -> Result<()> {
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?)
     };
+    Connection::open(state.join("index.sqlite"))?.execute(
+        "UPDATE mount_web SET url='https://example.invalid/previous'",
+        [],
+    )?;
     let before = selection()?;
+    assert!(
+        open()?
+            .bind_for_setup(&mut first, |_| anyhow::bail!("profile busy"))
+            .is_err()
+    );
+    assert_eq!(selection()?, before);
     let err = open()?
         .bind_for_setup(&mut second, |_| anyhow::bail!("profile busy"))
         .unwrap_err();

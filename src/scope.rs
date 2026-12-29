@@ -209,6 +209,7 @@ fn upgrade(tx: &Transaction<'_>, prefix: &str) -> Result<()> {
 pub(crate) struct PendingSelection {
     identity: String,
     path: String,
+    chain: Vec<Folder>,
     url: Option<String>,
 }
 
@@ -227,11 +228,13 @@ impl Cache {
         if let Some(PendingSelection {
             identity,
             path,
+            chain,
             url,
         }) = pending
         {
             let mut db = self.db.lock();
             let tx = db.transaction()?;
+            record_chain(&tx, &chain)?;
             Self::store_selection(&tx, &identity, &path, url.as_deref())?;
             self.select(path)?;
             tx.commit()?;
@@ -306,19 +309,23 @@ impl Cache {
                 }
             } else {
                 upgrade(&tx, &path)?;
+                if setup {
+                    Self::store_selection(&tx, legacy, &path, None)?;
+                }
             }
             tx.execute("UPDATE drive SET identity=?", [&stable])?;
         } else if stored.is_none() {
             tx.execute("INSERT INTO drive VALUES(?)", [&stable])?;
         }
-        record_chain(&tx, &chain)?;
         let shadow: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM local_dirs WHERE path=?1 OR instr(?1,path||'/')=1)",
             [&path],
             |r| r.get(0),
         )?;
         ensure!(!shadow, "A local-only directory covers this mount path");
-        if setup && changing {
+        // Recording a replacement child can invalidate the previous root's
+        // offline listing. Even an unchanged folder can have a new web URL.
+        if setup && previous.is_some() {
             ensure!(
                 self.scope.get().is_none(),
                 "Reopen the cache to change folders"
@@ -327,9 +334,11 @@ impl Cache {
             return Ok(Some(PendingSelection {
                 identity,
                 path,
+                chain,
                 url: drive.web_url().map(str::to_owned),
             }));
         }
+        record_chain(&tx, &chain)?;
         Self::store_selection(&tx, &identity, &path, drive.web_url())?;
         self.select(path)?;
         tx.commit()?;
