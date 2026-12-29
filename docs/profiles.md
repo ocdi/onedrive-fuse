@@ -257,6 +257,9 @@ process, leave the folder or close the file and retry. The client installs
 the new link or copy before requesting a normal restart and checks for the mount
 for up to 30 seconds after restart. A stopped service stays stopped. The
 login startup setting, profile, keyring and cache are preserved.
+If the client cannot verify that the configured mount belongs to the service
+(for example, its desktop actions socket is unavailable), check the mountpoint
+and stop the service before updating. Start it again after the update.
 
 With older packages that lack `service update`, use `service stop` then
 `service install` with the new executable. This enables and starts the service.

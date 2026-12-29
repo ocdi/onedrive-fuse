@@ -268,6 +268,24 @@ WantedBy=default.target
         }
     }
 
+    fn main_pid(&self) -> Result<i32> {
+        let result = Command::new("systemctl")
+            .args([
+                "--user",
+                "show",
+                "--property=MainPID",
+                "--value",
+                &self.unit,
+            ])
+            .output()?;
+        let pid = std::str::from_utf8(&result.stdout)?.trim().parse::<i32>()?;
+        ensure!(
+            result.status.success() && pid > 0,
+            "Cannot identify the service process"
+        );
+        Ok(pid)
+    }
+
     fn update(&self, profile: Option<&str>) -> Result<()> {
         let settings = Settings::load(&settings::path(profile)?)?;
         let path = settings
@@ -290,10 +308,16 @@ WantedBy=default.target
             mountpoint::is_ours(&mount)?,
             "No OneDrive mount at the configured path. Check service status before updating."
         );
-        onedrive_fuse::shutdown::check_idle(&mount)?;
+        let pid = self.main_pid()?;
+        onedrive_fuse::shutdown::check_service_idle(&mount, pid)
+            .context("Cannot safely update this mount. Check open files and the configured mountpoint, or stop the service before updating.")?;
         // Linux keeps the old executable open. Finish installing the new
         // files before asking systemd to stop the current process.
         self.install_files(profile)?;
+        ensure!(
+            self.main_pid()? == pid,
+            "Service changed during update. Check service status."
+        );
         println!("Restarting {}...", self.unit);
         systemctl(&["try-restart", &self.unit])?;
         // Type=exec reports success before sign-in and FUSE initialization.
