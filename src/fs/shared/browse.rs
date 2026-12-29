@@ -98,7 +98,7 @@ impl Refresh {
                             (!interrupted).then(|| snapshot.stamp())
                         };
                         let result = shared.check_listing(&*drive, &job.entry, job.revision, ttl, prior);
-                        if result.as_ref().is_err_and(|err| retry.retain(err, drive.disconnected())) {
+                        if result.as_ref().is_err_and(|err| retry.retain(err)) {
                             interrupted = true;
                             continue;
                         }

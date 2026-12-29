@@ -39,19 +39,20 @@ struct Job {
 }
 
 // A link can recover between the failed read and the worker handling it.
-// While disconnected the queue parks. Otherwise allow just one immediate
-// retry per job, since a transport error need not bring the whole link down.
+// Allow one retry per job across reconnects: a successful root probe does
+// not guarantee that the same directory can be listed.
 #[derive(Default)]
 pub(super) struct RefreshRetry {
     retried: bool,
 }
 
 impl RefreshRetry {
-    pub(super) fn retain(&mut self, err: &anyhow::Error, disconnected: bool) -> bool {
-        if !crate::drive::interrupted(err) || err.is::<RetryAfter>() {
+    pub(super) fn retain(&mut self, err: &anyhow::Error) -> bool {
+        if self.retried || !crate::drive::interrupted(err) || err.is::<RetryAfter>() {
             return false;
         }
-        disconnected || !std::mem::replace(&mut self.retried, true)
+        self.retried = true;
+        true
     }
 }
 
@@ -586,7 +587,7 @@ impl Refresh {
                         }
                         let now = Instant::now();
                         state.backoff(&err, now, still_speculative);
-                        if job.retry.retain(&err, state.disconnected)
+                        if job.retry.retain(&err)
                             && let Some(priority) = active
                         {
                             state.retain_interrupted(job, priority);
@@ -1332,32 +1333,47 @@ mod tests {
     fn fast_recovery_retries_interrupted_refresh_only_once() {
         let mut retry = RefreshRetry::default();
         let err = crate::drive::error(libc::ENETDOWN);
-        assert!(!retry.retain(&crate::drive::error(libc::EACCES), false));
-        assert!(retry.retain(&err, true));
-        assert!(retry.retain(&err, false));
-        assert!(!retry.retain(&err, false));
-        assert!(!retry.retain(&err.context(RetryAfter(Duration::from_secs(90))), true));
+        assert!(!retry.retain(&crate::drive::error(libc::EACCES)));
+        assert!(!retry.retain(
+            &crate::drive::error(libc::ENETDOWN).context(RetryAfter(Duration::from_secs(90)))
+        ));
+        assert!(retry.retain(&err));
+        assert!(!retry.retain(&err));
     }
 
     #[test]
     fn interrupted_delta_refresh_survives_reconnect_without_a_browse() {
         let queue = Queue::default();
-        let node = Index::default().register("/dir".into());
+        let mut index = Index::default();
+        let node = index.register("/dir".into());
+        let other = index.register("/other".into());
         queue.schedule(&node);
-        let job = queue.next().unwrap();
+        let mut job = queue.next().unwrap();
+        queue.schedule(&other);
         let mut state = queue.state.lock();
         let (_, _, priority) = state.active.take().unwrap();
         state.disconnected = true;
         let deadline = Instant::now() + Duration::from_secs(90);
         state.paused = Some(deadline);
+        let interrupted = crate::drive::error(libc::ENETDOWN);
+        assert!(job.retry.retain(&interrupted));
         state.retain_interrupted(job, priority);
         assert_eq!(state.paused, Some(deadline));
-        assert_eq!(state.pending.len(), 1);
+        assert_eq!(state.pending.len(), 2);
         state.paused = None;
         state.disconnected = false;
         drop(state);
-        let retry = queue.next().unwrap();
+        let mut retry = queue.next().unwrap();
         assert!(retry.priority == Priority::Delta && retry.node.ino == node.ino);
+        // Another outage on the same listing must let the sibling run
+        // after the next successful root probe.
+        let mut state = queue.state.lock();
+        state.disconnected = true;
+        state.active = None;
+        assert!(!retry.retry.retain(&interrupted));
+        state.disconnected = false;
+        drop(state);
+        assert_eq!(queue.next().unwrap().node.ino, other.ino);
     }
 
     #[test]
