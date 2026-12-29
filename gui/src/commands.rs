@@ -182,6 +182,15 @@ pub fn run(action: Action) -> Result<()> {
             let result = cli(name.as_deref(), binary)?
                 .args(["service", verb])
                 .output()?;
+            if verb == "update" && !result.status.success() {
+                let error = String::from_utf8_lossy(&result.stderr);
+                if error.contains("Mount is busy.") {
+                    bail!("Mount is busy. Close open files and leave mounted folders, then retry.");
+                }
+                bail!(
+                    "Could not update the service. Check the profile settings and service status. Run the service update command in a terminal for details."
+                );
+            }
             ensure!(
                 result.status.success(),
                 "Could not {verb} the service: {}",

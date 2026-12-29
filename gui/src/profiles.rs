@@ -739,7 +739,7 @@ impl Paths {
         Ok(path)
     }
 
-    fn read_profile(&mut self, p: &mut Profile) -> Result<()> {
+    fn read_profile(&mut self, p: &mut Profile, package: Option<&Path>) -> Result<()> {
         let root = self.config.join("onedrive-fuse");
         let (path, unit) = match &p.name {
             Some(name) => (
@@ -779,14 +779,12 @@ impl Paths {
             );
         }
         p.can_install = cfg.mountpoint.is_some() && (cfg.remember || cfg.local.is_some());
-        let packaged = p.managed
-            && p.can_install
-            && std::env::current_exe()
-                .is_ok_and(|exe| exe.with_file_name("onedrive-fuse") == Path::new(PACKAGE));
+        let package = package.filter(|_| p.managed && p.can_install);
         let link = self
             .home
             .join(".local/lib/onedrive-fuse")
             .join(unit.trim_end_matches(".service"));
+        p.update_service = package.is_some_and(|pkg| needs_update(&link, pkg, &unit, None));
         p.mount = cfg
             .mountpoint
             .map(|path| self.expand(path))
@@ -820,6 +818,10 @@ impl Paths {
                 "Unsafe state directory"
             );
             p.live = Activity::read(&dir).context("Activity unavailable")?;
+            if let (Some(pkg), Some(pid)) = (package, p.live.as_ref().and_then(|a| a.peer_pid)) {
+                let peer = PathBuf::from(format!("/proc/{pid}"));
+                p.update_service = needs_update(&link, pkg, &unit, Some(&peer));
+            }
             if p.live.is_none() && p.managed && cfg.local.is_none() {
                 p.startup_issue = auth_status::startup(&state);
             }
@@ -835,14 +837,6 @@ impl Paths {
                 p.web_url = journal.web_url;
             }
             p.state = journal.available.then_some(state);
-        }
-        if packaged {
-            let peer = p
-                .live
-                .as_ref()
-                .and_then(|a| a.peer_pid)
-                .map(|pid| PathBuf::from(format!("/proc/{pid}")));
-            p.update_service = needs_update(&link, Path::new(PACKAGE), &unit, peer.as_deref());
         }
         Ok(())
     }
@@ -878,6 +872,10 @@ impl Paths {
                 }
             }
         }
+        let package = std::env::current_exe()
+            .ok()
+            .filter(|exe| exe.with_file_name("onedrive-fuse") == Path::new(PACKAGE))
+            .map(|_| Path::new(PACKAGE));
         let profiles = names
             .into_iter()
             .map(|name| {
@@ -886,7 +884,7 @@ impl Paths {
                     ..Default::default()
                 };
                 // A bad profile must not prevent the rest of the menu updating.
-                if let Err(e) = self.read_profile(&mut p) {
+                if let Err(e) = self.read_profile(&mut p, package) {
                     // Only expose the short context, never raw configuration or SQL errors.
                     p.problem = Some(e.to_string());
                 }

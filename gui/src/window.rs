@@ -506,6 +506,10 @@ pub fn run(app: &gtk::Application, show: bool) {
                             .iter()
                             .any(|p| p.name == name && p.update_service)
                     {
+                        let _ = events.try_send(Event::Error(
+                            "The service status changed. Check the profile before trying again."
+                                .into(),
+                        ));
                         continue;
                     }
                     let mount = current
