@@ -139,6 +139,12 @@ fn profile_row(p: &Profile, state: &Snapshot, events: &Sender, delta: &Label) ->
             "warning",
         ));
     }
+    if p.update_service && !p.stopping {
+        body.append(&label(
+            "This service is using a different copy of OneDrive Fuse.",
+            "warning",
+        ));
+    }
     let actions = tray::profile_actions(p, state);
     if !actions.is_empty() {
         let controls = gtk::FlowBox::builder()
@@ -493,7 +499,19 @@ pub fn run(app: &gtk::Application, show: bool) {
                         }
                     });
                 }
-                Event::Action(Action::Service(name, verb @ ("stop" | "restart"))) => {
+                Event::Action(Action::Service(name, verb @ ("stop" | "restart" | "update"))) => {
+                    if verb == "update"
+                        && !current
+                            .profiles
+                            .iter()
+                            .any(|p| p.name == name && p.update_service)
+                    {
+                        let _ = events.try_send(Event::Error(
+                            "The service status changed. Check the profile before trying again."
+                                .into(),
+                        ));
+                        continue;
+                    }
                     let mount = current
                         .profiles
                         .iter()
@@ -544,26 +562,47 @@ pub fn run(app: &gtk::Application, show: bool) {
                     status.as_ref().unwrap().present(&current, target);
                     let _ = wake.try_send(());
                 }
-                Event::Action(Action::Service(name, "uninstall")) => {
+                Event::Action(Action::Service(name, verb @ ("uninstall" | "confirm-update"))) => {
                     window.present();
                     if let Some(dialog) = setup.upgrade() {
                         dialog.present();
                         continue;
                     }
+                    let profile = name.as_deref().unwrap_or("Default");
+                    let (title, detail, button, command) = if verb == "confirm-update" {
+                        (
+                            format!("Update service for {profile}?"),
+                            "Use the system package for this profile and future upgrades. Close open files and leave mounted folders first. A running service will restart. A stopped service will stay stopped.",
+                            "Update service",
+                            "update",
+                        )
+                    } else {
+                        (
+                            format!("Disable login startup for {profile}?"),
+                            "This removes the profile’s systemd user service. Your profile, saved sign-in, cached files and pending edits will stay on this computer.",
+                            "Disable startup",
+                            "uninstall",
+                        )
+                    };
                     let dialog = gtk::MessageDialog::builder()
                         .transient_for(&window)
                         .modal(true)
                         .destroy_with_parent(true)
-                        .text(format!("Disable login startup for {}?", name.as_deref().unwrap_or("Default")))
-                        .secondary_text("This removes the profile’s systemd user service. Your profile, saved sign-in, cached files and pending edits will stay on this computer.")
+                        .text(title)
+                        .secondary_text(detail)
                         .build();
                     dialog.add_button("Cancel", gtk::ResponseType::Cancel);
-                    dialog.add_button("Disable startup", gtk::ResponseType::Accept);
+                    dialog.add_button(button, gtk::ResponseType::Accept);
                     dialog_actions(&dialog, gtk::ResponseType::Cancel);
                     let events = events.clone();
                     dialog.connect_response(move |dialog, response| {
                         if response == gtk::ResponseType::Accept {
-                            dispatch(Action::Service(name.clone(), "uninstall"), &events);
+                            let action = Action::Service(name.clone(), command);
+                            if command == "update" {
+                                send(&events, action);
+                            } else {
+                                dispatch(action, &events);
+                            }
                         }
                         dialog.close();
                     });

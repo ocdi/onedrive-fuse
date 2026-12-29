@@ -146,6 +146,7 @@ pub struct Profile {
     pub name: Option<String>,
     pub configured: bool,
     pub managed: bool,
+    pub update_service: bool,
     pub starting: Option<Instant>,
     pub stopping: bool,
     pub can_install: bool,
@@ -326,6 +327,7 @@ impl DiskSpace {
 
 #[derive(Clone, Default, PartialEq)]
 pub struct Activity {
+    peer_pid: Option<i32>,
     pub thumbnail_bytes: u64,
     pub space: Option<DiskSpace>,
     auth: Option<Issue>,
@@ -427,6 +429,7 @@ impl Activity {
         let (uploads, sent) = transfers(lines.next(), "Uploads: ")?;
         let (downloads, received) = transfers(lines.next(), "Downloads: ")?;
         Ok(Self {
+            peer_pid: None,
             thumbnail_bytes: lines
                 .clone()
                 .find_map(|line| line.strip_prefix("Thumbnail bytes: ")?.parse().ok())
@@ -486,6 +489,7 @@ impl Activity {
         let mut text = String::new();
         stream.take(4096).read_to_string(&mut text)?;
         let mut live = Self::parse(&text)?;
+        live.peer_pid = Some(peer.pid.as_raw_pid());
         // The socket's "no requests" also occurs before the first online read.
         // Only report explicit offline mode if the serving process requested it.
         if let Ok(args) = fs::read(format!("/proc/{}/cmdline", peer.pid.as_raw_pid())) {
@@ -493,6 +497,34 @@ impl Activity {
         }
         Ok(Some(live))
     }
+}
+
+pub const PACKAGE: &str = "/usr/bin/onedrive-fuse";
+
+fn identity(path: &Path) -> Option<(u64, u64)> {
+    fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
+}
+
+// A private copy needs migration even if it currently matches. A linked
+// service can still be running the old inode after a package upgrade.
+fn needs_update(link: &Path, package: &Path, unit: &str, peer: Option<&Path>) -> bool {
+    let Some(installed) = identity(package) else {
+        return false;
+    };
+    if fs::read_link(link).as_deref().ok() != Some(package) {
+        return true;
+    }
+    // The same profile can be mounted manually while its service is stopped.
+    // Check the peer's systemd cgroup without launching systemctl on each scan.
+    peer.is_some_and(|proc| {
+        identity(&proc.join("exe")).is_some_and(|id| id != installed)
+            && fs::read_to_string(proc.join("cgroup")).is_ok_and(|groups| {
+                groups.lines().any(|line| {
+                    (line.starts_with("0::") || line.contains(":name=systemd:"))
+                        && line.rsplit('/').next() == Some(unit)
+                })
+            })
+    })
 }
 
 #[derive(Default, Deserialize)]
@@ -707,7 +739,7 @@ impl Paths {
         Ok(path)
     }
 
-    fn read_profile(&mut self, p: &mut Profile) -> Result<()> {
+    fn read_profile(&mut self, p: &mut Profile, package: Option<&Path>) -> Result<()> {
         let root = self.config.join("onedrive-fuse");
         let (path, unit) = match &p.name {
             Some(name) => (
@@ -716,7 +748,7 @@ impl Paths {
             ),
             None => (root.join("config.toml"), "onedrive-fuse.service".into()),
         };
-        p.managed = private_file(&self.config.join("systemd/user").join(unit))
+        p.managed = private_file(&self.config.join("systemd/user").join(&unit))
             .is_ok_and(|s| s.starts_with("# Managed by onedrive-fuse service install\n"));
         p.kind = "Profile";
         p.configured = path.try_exists().context("Check configuration")?;
@@ -747,6 +779,12 @@ impl Paths {
             );
         }
         p.can_install = cfg.mountpoint.is_some() && (cfg.remember || cfg.local.is_some());
+        let package = package.filter(|_| p.managed && p.can_install);
+        let link = self
+            .home
+            .join(".local/lib/onedrive-fuse")
+            .join(unit.trim_end_matches(".service"));
+        p.update_service = package.is_some_and(|pkg| needs_update(&link, pkg, &unit, None));
         p.mount = cfg
             .mountpoint
             .map(|path| self.expand(path))
@@ -780,6 +818,10 @@ impl Paths {
                 "Unsafe state directory"
             );
             p.live = Activity::read(&dir).context("Activity unavailable")?;
+            if let (Some(pkg), Some(pid)) = (package, p.live.as_ref().and_then(|a| a.peer_pid)) {
+                let peer = PathBuf::from(format!("/proc/{pid}"));
+                p.update_service = needs_update(&link, pkg, &unit, Some(&peer));
+            }
             if p.live.is_none() && p.managed && cfg.local.is_none() {
                 p.startup_issue = auth_status::startup(&state);
             }
@@ -830,6 +872,10 @@ impl Paths {
                 }
             }
         }
+        let package = std::env::current_exe()
+            .ok()
+            .filter(|exe| exe == Path::new("/usr/bin/onedrive-fuse-tray"))
+            .map(|_| Path::new(PACKAGE));
         let profiles = names
             .into_iter()
             .map(|name| {
@@ -838,7 +884,7 @@ impl Paths {
                     ..Default::default()
                 };
                 // A bad profile must not prevent the rest of the menu updating.
-                if let Err(e) = self.read_profile(&mut p) {
+                if let Err(e) = self.read_profile(&mut p, package) {
                     // Only expose the short context, never raw configuration or SQL errors.
                     p.problem = Some(e.to_string());
                 }

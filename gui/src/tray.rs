@@ -73,6 +73,13 @@ pub fn profile_actions(
         items.push(("Unmount", "media-eject", Action::Unmount(path.clone())));
     }
     if p.managed {
+        if p.update_service {
+            items.push((
+                "Update service…",
+                "software-update-available",
+                Action::Service(p.name.clone(), "confirm-update"),
+            ));
+        }
         if p.live.is_some() {
             items.push((
                 "Restart service",
@@ -416,6 +423,9 @@ mod tests {
         );
         assert!(matches!(managed[0].2, Action::Service(_, "restart")));
         assert!(matches!(managed[1].2, Action::Service(_, "stop")));
+        profile.update_service = true;
+        assert!(matches!(&actions(&profile)[0].2,
+            Action::Service(Some(name), "confirm-update") if name == "work_team"));
         profile.stopping = true;
         assert!(matches!(
             actions(&profile).as_slice(),

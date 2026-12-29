@@ -173,10 +173,33 @@ pub fn run(action: Action) -> Result<()> {
                 "Close open files and try unmounting again."
             );
         }
-        Action::Service(name, verb @ ("start" | "stop" | "restart" | "uninstall")) => {
-            let result = cli(name.as_deref(), client()?)?
-                .args(["service", verb])
+        Action::Service(name, verb @ ("start" | "stop" | "restart" | "uninstall" | "update")) => {
+            let binary = if verb == "update" {
+                PathBuf::from(profiles::PACKAGE)
+            } else {
+                client()?
+            };
+            let command = if verb == "update" {
+                "update-linked"
+            } else {
+                verb
+            };
+            let result = cli(name.as_deref(), binary)?
+                .args(["service", command])
                 .output()?;
+            if verb == "update" && !result.status.success() {
+                let error = String::from_utf8_lossy(&result.stderr);
+                if error.contains("Mount is busy.") {
+                    bail!("Mount is busy. Close open files and leave mounted folders, then retry.");
+                }
+                if error.contains("Cannot safely update this mount") {
+                    bail!(
+                        "Check that the configured folder belongs to this service. Close open files, stop the service, update it, then start it again."
+                    );
+                }
+                let profile = name.map(|n| format!(" --profile={n}")).unwrap_or_default();
+                bail!("{}", update_status_message(&error, &profile));
+            }
             ensure!(
                 result.status.success(),
                 "Could not {verb} the service: {}",
@@ -188,9 +211,30 @@ pub fn run(action: Action) -> Result<()> {
     Ok(())
 }
 
+fn update_status_message(error: &str, profile: &str) -> String {
+    let reason = if error.contains("but the mount is not ready") {
+        "Service updated, but the mount is not ready. Check your sign-in."
+    } else {
+        "Could not confirm the service update. Check the profile settings."
+    };
+    format!(
+        "{reason} For details, run /usr/bin/onedrive-fuse{profile} service status in a terminal."
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn incomplete_restart_recommends_read_only_status() {
+        let message = update_status_message(
+            "Updated unit, but the mount is not ready.",
+            " --profile=work",
+        );
+        assert!(message.starts_with("Service updated,"));
+        assert!(message.contains("--profile=work service status"));
+    }
 
     #[test]
     fn cli_keeps_arguments_separate() {
