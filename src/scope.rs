@@ -206,8 +206,44 @@ fn upgrade(tx: &Transaction<'_>, prefix: &str) -> Result<()> {
     Ok(())
 }
 
+pub(crate) struct PendingSelection {
+    identity: String,
+    path: String,
+    url: Option<String>,
+}
+
 impl Cache {
-    pub(crate) fn bind_scope(&self, drive: &dyn Drive) -> Result<()> {
+    /// Validate the drive before saving credentials, but leave an existing
+    /// offline selection alone until setup has actually saved the profile.
+    /// Never hold a SQLite transaction across a keyring or profile write.
+    pub fn bind_for_setup<D: Drive>(
+        &self,
+        drive: &mut D,
+        save: impl FnOnce(&mut D) -> Result<()>,
+    ) -> Result<()> {
+        let pending = self.bind_scope(drive, true)?;
+        drive.save_login()?;
+        save(drive)?;
+        if let Some(PendingSelection {
+            identity,
+            path,
+            url,
+        }) = pending
+        {
+            let mut db = self.db.lock();
+            let tx = db.transaction()?;
+            Self::store_selection(&tx, &identity, &path, url.as_deref())?;
+            self.select(path)?;
+            tx.commit()?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn bind_scope(
+        &self,
+        drive: &dyn Drive,
+        setup: bool,
+    ) -> Result<Option<PendingSelection>> {
         let (stored, last) = {
             let db = self.db.lock();
             (stored_drive(&db)?, last_scope(&db)?)
@@ -216,7 +252,8 @@ impl Cache {
         let stable = drive.drive_identity();
         if drive.offline() {
             ensure!(stored.as_ref() == Some(&identity), "Offline drive mismatch");
-            return self.select(last.map_or_else(|| "/".into(), |(_, p)| p));
+            self.select(last.map_or_else(|| "/".into(), |(_, p)| p))?;
+            return Ok(None);
         }
         if last.is_some() {
             ensure!(
@@ -244,8 +281,9 @@ impl Cache {
         let mut db = self.db.lock();
         let tx = db.transaction()?;
         let previous = last.as_ref().map(|(id, _)| id).or(stored.as_ref());
-        if previous.is_some_and(|old| old != &identity) || last.is_some_and(|(_, old)| old != path)
-        {
+        let changing = previous.is_some_and(|old| old != &identity)
+            || last.as_ref().is_some_and(|(_, old)| old != &path);
+        if changing {
             let dirty: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM files WHERE state!='clean'
                    UNION ALL SELECT 1 FROM pending_dirs UNION ALL SELECT 1 FROM pending_moves
@@ -258,10 +296,14 @@ impl Cache {
                 "Sync or rescue outstanding edits in the previous folder before changing --folder"
             );
         }
-        if legacy.is_some() {
+        if let Some(legacy) = legacy {
             if let Some(old) = old_chain {
-                upgrade(&tx, &folder_path(&old)?)?;
+                let old_path = folder_path(&old)?;
+                upgrade(&tx, &old_path)?;
                 record_chain(&tx, &old)?;
+                if setup {
+                    Self::store_selection(&tx, legacy, &old_path, None)?;
+                }
             } else {
                 upgrade(&tx, &path)?;
             }
@@ -276,13 +318,37 @@ impl Cache {
             |r| r.get(0),
         )?;
         ensure!(!shadow, "A local-only directory covers this mount path");
+        if setup && changing {
+            ensure!(
+                self.scope.get().is_none(),
+                "Reopen the cache to change folders"
+            );
+            tx.commit()?;
+            return Ok(Some(PendingSelection {
+                identity,
+                path,
+                url: drive.web_url().map(str::to_owned),
+            }));
+        }
+        Self::store_selection(&tx, &identity, &path, drive.web_url())?;
+        self.select(path)?;
+        tx.commit()?;
+        Ok(None)
+    }
+
+    fn store_selection(
+        tx: &Transaction<'_>,
+        identity: &str,
+        path: &str,
+        url: Option<&str>,
+    ) -> Result<()> {
         tx.execute(
             "INSERT OR REPLACE INTO mount_scope VALUES(1,?,?)",
             params![identity, path],
         )?;
         // Keep mount_scope compatible with older clients. A reader can match
         // the identity even if an older mount subsequently changes folders.
-        if let Some(url) = drive.web_url() {
+        if let Some(url) = url {
             tx.execute(
                 "INSERT OR REPLACE INTO mount_web VALUES(1,?,?)",
                 params![identity, url],
@@ -290,8 +356,6 @@ impl Cache {
         } else {
             tx.execute("DELETE FROM mount_web", [])?;
         }
-        self.select(path)?;
-        tx.commit()?;
         Ok(())
     }
 

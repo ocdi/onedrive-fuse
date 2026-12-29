@@ -563,7 +563,7 @@ impl Cache {
     }
 
     pub fn bind(&self, drive: &dyn Drive) -> Result<()> {
-        self.bind_scope(drive)?;
+        self.bind_scope(drive, false)?;
         drive.save_login()
     }
 

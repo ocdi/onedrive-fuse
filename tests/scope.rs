@@ -425,6 +425,36 @@ fn browser_link_tracks_the_last_successfully_bound_folder() -> Result<()> {
 }
 
 #[test]
+fn refused_profile_save_preserves_offline_folder_and_web_url() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let state = tmp.path().join("state");
+    let open = || Cache::open(&state, LIMIT);
+    let first = View::new(tmp.path(), VIEW);
+    let mut second = View::new(tmp.path(), SIBLING);
+    open()?.bind(&first)?;
+    let selection = || -> Result<(String, String)> {
+        let db = Connection::open(state.join("index.sqlite"))?;
+        Ok(db.query_row(
+            "SELECT path,url FROM mount_scope JOIN mount_web USING(identity)",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?)
+    };
+    let before = selection()?;
+    let err = open()?
+        .bind_for_setup(&mut second, |_| anyhow::bail!("profile busy"))
+        .unwrap_err();
+    assert_eq!(err.to_string(), "profile busy");
+    assert_eq!(selection()?, before);
+    open()?.bind_for_setup(&mut second, |_| Ok(()))?;
+    assert_eq!(
+        selection()?,
+        (SIBLING.into(), second.web_url().unwrap().into())
+    );
+    Ok(())
+}
+
+#[test]
 fn sibling_mounts_keep_same_named_files_and_pins_separate() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let state = tmp.path().join("state");

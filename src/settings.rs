@@ -184,6 +184,13 @@ impl Settings {
     }
 
     pub(crate) fn save(&self, path: &Path, original: Option<&Self>) -> Result<()> {
+        self.publish(path, original)?.sync_all()?;
+        Ok(())
+    }
+
+    // Return the locked directory so setup can distinguish a refused
+    // replacement from a durability error after the rename succeeded.
+    pub(crate) fn publish(&self, path: &Path, original: Option<&Self>) -> Result<File> {
         let parent = path.parent().context("Missing configuration directory")?;
         fs::DirBuilder::new()
             .recursive(true)
@@ -206,8 +213,7 @@ impl Settings {
         } else {
             tmp.persist_noclobber(path)?;
         }
-        directory.sync_all()?;
-        Ok(())
+        Ok(directory)
     }
 
     pub fn setup_client_id(&self) -> String {

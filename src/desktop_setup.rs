@@ -287,19 +287,29 @@ fn session(profile: Option<&str>, create: bool, override_state: Option<PathBuf>)
         .with_free_percent(settings.cache_free_percent)?;
     let state = state.canonicalize()?;
     separate(&mount, &state)?;
+    let mut published = None;
+    let mut save_profile = || -> Result<()> {
+        if save && (!exists || settings != original) {
+            unchanged()?;
+            published = Some(settings.publish(&path, exists.then_some(&original))?);
+        }
+        Ok(())
+    };
     let drive: Box<dyn Drive> = match graph {
         Some(mut graph) => {
-            cache.bind(&graph)?;
-            unchanged()?;
-            if settings.remember {
-                graph.remember_after_bind(&state, write).with_context(|| {
-                    if !exists {
-                        "Could not save sign-in. Keep the cache. In Activity choose Set up profile for this account, unlock the keyring or clear Remember sign-in, and use the same drive and folder."
-                    } else {
-                        "Could not save sign-in. Unlock the keyring and configure this profile again."
-                    }
-                })?;
-            }
+            cache.bind_for_setup(&mut graph, |graph| {
+                unchanged()?;
+                if settings.remember {
+                    graph.remember_after_bind(&state, write).with_context(|| {
+                        if !exists {
+                            "Could not save sign-in. Keep the cache. In Activity choose Set up profile for this account, unlock the keyring or clear Remember sign-in, and use the same drive and folder."
+                        } else {
+                            "Could not save sign-in. Unlock the keyring and configure this profile again."
+                        }
+                    })?;
+                }
+                save_profile()
+            })?;
             Box::new(graph)
         }
         None => {
@@ -311,12 +321,12 @@ fn session(profile: Option<&str>, create: bool, override_state: Option<PathBuf>)
             separate(&local, &state)?;
             let drive = Local(local);
             cache.bind(&drive)?;
+            save_profile()?;
             Box::new(drive)
         }
     };
-    if save && (!exists || settings != original) {
-        unchanged()?;
-        settings.save(&path, exists.then_some(&original))?;
+    if let Some(directory) = published {
+        directory.sync_all()?;
     }
     super::startup_issue(&state, None);
     if options.pin {
