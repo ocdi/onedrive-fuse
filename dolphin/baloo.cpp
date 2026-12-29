@@ -98,7 +98,9 @@ static bool update(const QSet<QString> &wanted, Leases &owned, bool &reload)
             if (!file->open(QIODevice::ReadWrite))
                 return false;
             if (flock(file->handle(), LOCK_EX | LOCK_NB) == 0) {
-                if (excluded.contains(clean)) {
+                // Adopt a crashed helper's exact /./ entry, never a user
+                // exclusion that merely resolves to the same folder.
+                if (excluded.contains(clean) && !entries.contains(path)) {
                     file->remove(); // Existing user exclusion, no other owner.
                     continue;
                 }

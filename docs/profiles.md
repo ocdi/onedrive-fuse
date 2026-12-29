@@ -106,9 +106,10 @@ TOML. The systemd unit clears those three environment overrides and runs
 
 Search indexers can read documents to extract text even when you haven't
 opened them. This can cause **Partial read** entries in Activity. To reduce
-these reads, choose **Background search indexing** in the profile's
-storage settings and remount. Upgrade older service executables before adding
-`indexing` to a profile.
+these reads, first unmount the drive or stop its service. Choose
+**Configure profile…**, then go to **Storage and startup** and set
+**Background search indexing**. Save the profile and remount. Upgrade older
+service executables before adding `indexing` to a profile.
 
 | Choice | Profile value | One-session mount flag |
 | --- | --- | --- |
@@ -154,9 +155,11 @@ folder created at the old path inherits that path's rule.
   mounts. If the helper reaches its limit, it keeps the last successful
   selection. Prefer a parent exclusion for large collections of folders.
   Normal shutdown removes exclusions added by the mount. After a crash,
-  forced termination or cleanup warning, check File Search for leftover
-  exclusions. Adding a custom variable to the list while mounted can
-  prevent cleanup even on a normal unmount.
+  the next session that excludes the same path takes over its temporary
+  entry and removes it on shutdown. **Allow indexing everywhere** skips
+  the helper, so check File Search for leftover exclusions if you switch
+  to that mode after a crash. Adding a custom variable to the list while
+  mounted can prevent cleanup even on a normal unmount.
 
 Changes take effect when the indexer next checks a folder. Allowing
 indexing leaves your own desktop exclusions intact. These settings don't

@@ -80,7 +80,30 @@ with tempfile.TemporaryDirectory() as tmp:
         lock.unlink()
         assert helper.wait(timeout=4) == 0
     assert config.read_text() == original.replace("unrelated/", "new/")
+    # Kill the owner without cleanup. The next session must adopt the exact
+    # managed entry, even if KDE also has a user rule for the same folder.
+    request = (json.dumps([str(home / "Drive")]) + "\n").encode()
+    for user_rule in ("", ",$HOME/Drive/"):
+        config.write_text(original)
+        with subprocess.Popen([sys.argv[1]], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              env=env) as helper:
+            helper.stdin.write(request)
+            helper.stdin.flush()
+            assert helper.stdout.read(1) == b"+"
+            helper.kill()
+        stale = config.read_text()
+        assert stale.count("$HOME/Drive/./") == 1
+        config.write_text(stale.replace("$HOME/unrelated/", "$HOME/unrelated/" + user_rule))
+        with subprocess.Popen([sys.argv[1]], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              env=env) as successor:
+            successor.stdin.write(request)
+            successor.stdin.flush()
+            assert successor.stdout.read(1) == b"+"
+            assert config.read_text().count("$HOME/Drive/./") == 1
+        assert successor.returncode == 0
+        assert config.read_text() == original.replace("$HOME/unrelated/", "$HOME/unrelated/" + user_rule)
     # A replacement selected in KDE has the same clean path, but belongs to the user.
+    config.write_text(original)
     with subprocess.Popen([sys.argv[1]], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           env=env) as helper:
         helper.stdin.write(b'["/Drive"]\n')
