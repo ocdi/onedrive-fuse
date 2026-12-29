@@ -74,6 +74,155 @@ fn run_upload(
 }
 
 #[test]
+fn foreground_lock_check_requires_confirmed_absence_and_skips_throttle_retries() -> Result<()> {
+    let (server, graph, _) = upload_fixture()?;
+    let addr = server.local_addr()?;
+    for (code, body, absent) in [
+        (429, "{}", false),
+        (404, "invalid", false),
+        (404, r#"{"error":{"code":"other"}}"#, false),
+        (404, r#"{"error":{"code":"itemNotFound"}}"#, true),
+    ] {
+        std::thread::scope(|scope| -> Result<()> {
+            let worker = scope.spawn(|| {
+                LOOPBACK.set(Some(addr));
+                graph.lock_exists("/file")
+            });
+            let get = receive(&server, "GET /v1.0/drives/test/root:/file", Some("old"))?;
+            reply(get, code, body)?;
+            let result = worker.join().unwrap();
+            if absent {
+                assert!(!result?);
+            } else {
+                assert!(result.is_err());
+            }
+            server.set_nonblocking(true)?;
+            assert_eq!(
+                server.accept().unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+            server.set_nonblocking(false)?;
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn final_upload_check_accepts_only_unchanged_content_on_the_same_file() -> Result<()> {
+    let (server, graph, mut row) = upload_fixture()?;
+    row["name"] = json!("file");
+    row["cTag"] = json!("\"c:abc,1\"");
+    let version = item(&row)?.version.unwrap();
+    let content = UploadContent::from_row(&row).unwrap();
+    let addr = server.local_addr()?;
+    for (field, value, accepted) in [
+        ("cTag", row["cTag"].clone(), true),
+        ("cTag", json!("\"c:abc,2\""), false),
+        ("cTag", Value::Null, false),
+        ("cTag", json!("*"), false),
+        ("id", json!("other"), false),
+        ("name", json!("File"), false),
+        ("name", Value::Null, false),
+        ("size", json!(4), false),
+        ("folder", json!({}), false),
+        ("remoteItem", json!({}), false),
+        ("deleted", json!({}), false),
+    ] {
+        let mut next = row.clone();
+        next["eTag"] = json!("new");
+        next[field] = value;
+        let result = std::thread::scope(|s| -> Result<_> {
+            let worker = s.spawn(|| {
+                LOOPBACK.set(Some(addr));
+                graph.check_commit("/file", Some(&version), None, Some(&content))
+            });
+            destination(&server, &next)?;
+            Ok(worker.join().unwrap())
+        })?;
+        if accepted {
+            result?;
+        } else {
+            assert_eq!(
+                result
+                    .unwrap_err()
+                    .downcast_ref::<io::Error>()
+                    .and_then(io::Error::raw_os_error),
+                Some(libc::ESTALE),
+                "{field}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn empty_put_does_not_replay_stale_if_match_after_metadata_change() -> Result<()> {
+    let (server, graph, mut row) = upload_fixture()?;
+    row["name"] = json!("file");
+    row["cTag"] = json!("\"c:abc,1\"");
+    let tmp = tempfile::tempdir()?;
+    let cache = Cache::open(&tmp.path().join("state"), 0)?;
+    cache.bind(&graph)?;
+    let file = cache.acquire(&graph, "/file", Some(&item(&row)?), true, true)?;
+    cache.enqueue("/file", &file, None)?;
+    cache.release("/file")?;
+    let err = run_upload(&cache, &graph, &server, || {
+        destination(&server, &row)?;
+        let (mut put, headers, bytes) = read_request(
+            &server, "PUT /v1.0/drives/test/items/abc/content", Some("old"),
+        )?;
+        assert!(headers.contains("\r\nif-match: original\r\n"));
+        assert!(bytes.is_empty());
+        put.write_all(b"HTTP/1.1 429 Busy\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?;
+        drop(put);
+        row["eTag"] = json!("metadata");
+        destination(&server, &row)
+    })?.unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<io::Error>()
+            .and_then(io::Error::raw_os_error),
+        Some(libc::ESTALE)
+    );
+    assert_eq!(cache.pending()?[0].state, "conflict");
+    Ok(())
+}
+
+#[test]
+fn multipart_upload_keeps_initial_if_match_across_metadata_change() -> Result<()> {
+    let (server, graph, mut row) = upload_fixture()?;
+    row["name"] = json!("file");
+    row["cTag"] = json!("\"c:abc,1\"");
+    let tmp = tempfile::tempdir()?;
+    let cache = Cache::open(&tmp.path().join("state"), 0)?;
+    cache.bind(&graph)?;
+    let bytes = vec![42; CHUNK + 1];
+    cache
+        .acquire(&graph, "/file", Some(&item(&row)?), true, true)?
+        .write_all(&bytes)?;
+    let mut next = row.clone();
+    next["eTag"] = json!("metadata");
+    let saved = run_upload(&cache, &graph, &server, || {
+        destination(&server, &row)?;
+        session(&server, "parts")?;
+        let mut uploaded = Vec::new();
+        let first = chunk(&server, "parts", &mut uploaded, bytes.len())?;
+        reply(
+            first,
+            202,
+            &json!({"nextExpectedRanges":[format!("{CHUNK}-")]}).to_string(),
+        )?;
+        destination(&server, &next)?;
+        let last = chunk(&server, "parts", &mut uploaded, bytes.len())?;
+        assert!(uploaded == bytes);
+        reply(last, 200, &committed(&next, &uploaded).to_string())
+    })??;
+    assert_eq!(saved.version.unwrap().etag, "saved");
+    assert!(cache.pending()?.is_empty());
+    Ok(())
+}
+
+#[test]
 fn reconnect_uses_authenticated_metadata_and_honors_throttling() -> Result<()> {
     let (server, mut graph, _) = upload_fixture()?;
     graph.root = graph.by_id("restricted");
@@ -407,7 +556,76 @@ fn temporary_authorization_failure_defers_only_unsent_puts() -> Result<()> {
 }
 
 #[test]
+fn queued_creation_survives_remote_parent_deletion_before_upload() -> Result<()> {
+    let (server, graph, _) = upload_fixture()?;
+    let addr = server.local_addr()?;
+    let tmp = tempfile::tempdir()?;
+    let state = tmp.path().join("state");
+    let cache = Cache::open(&state, 0)?;
+    cache.bind(&graph)?;
+    cache
+        .db
+        .lock()
+        .execute("INSERT INTO members VALUES('/','nested','original',1)", [])?;
+    let path = "/nested/file";
+    let mut file = cache.acquire(&graph, path, None, true, true)?;
+    file.write_all(b"local draft")?;
+    cache.enqueue(path, &file, None)?;
+    drop(file);
+    cache.release(path)?;
+
+    // A refresh has already removed the folder from the visible tree.
+    cache.store_directory("/", &Listing::new())?;
+    std::thread::scope(|scope| -> Result<()> {
+        let worker = scope.spawn(|| {
+            LOOPBACK.set(Some(addr));
+            crate::writeback::with_queue_retry(|| cache.upload(&graph, path))
+        });
+        for target in ["nested/file", "nested"] {
+            let request = format!("GET /v1.0/drives/test/root:/{target}");
+            reply(receive(&server, &request, Some("old"))?, 404, "{}")?;
+        }
+        assert!(worker.join().unwrap().is_err());
+        server.set_nonblocking(true)?;
+        assert_eq!(
+            server.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        Ok(())
+    })?;
+    drop(cache);
+
+    let cache = Cache::open(&state, 0)?;
+    cache.bind(&graph)?;
+    let pending = cache.pending()?;
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].path, path);
+    assert_eq!(pending[0].state, "conflict");
+    let flagged = || {
+        cache.db.lock().query_row(
+            "SELECT EXISTS(SELECT 1 FROM upload_parent_conflicts WHERE path=?)",
+            [path],
+            |row| row.get::<_, bool>(0),
+        )
+    };
+    assert!(flagged()?);
+    let rescued = tmp.path().join("rescued");
+    cache.rescue(path, &rescued)?;
+    assert!(!flagged()?);
+    assert_eq!(std::fs::read(rescued)?, b"local draft");
+    assert!(cache.pending()?.is_empty());
+    Ok(())
+}
+
+#[test]
 fn queued_creation_rejects_replaced_parent_after_reopen() -> Result<()> {
+    for (collision, folder) in [(false, "nested"), (true, "nested"), (true, "Nested")] {
+        replaced_parent_after_reopen(collision, folder)?;
+    }
+    Ok(())
+}
+
+fn replaced_parent_after_reopen(collision: bool, folder: &str) -> Result<()> {
     let (server, graph, _) = upload_fixture()?;
     let addr = server.local_addr()?;
     let tmp = tempfile::tempdir()?;
@@ -468,17 +686,28 @@ fn queued_creation_rejects_replaced_parent_after_reopen() -> Result<()> {
                 "GET /v1.0/drives/test/root:/nested/file",
                 Some("old"),
             )?,
-            404,
-            "{}",
+            if collision { 200 } else { 404 },
+            if collision {
+                r#"{"id":"other","name":"file","file":{},"eTag":"v1","size":4}"#
+            } else {
+                "{}"
+            },
         )?;
         reply(
             receive(&server, "GET /v1.0/drives/test/root:/nested", Some("old"))?,
             200,
-            r#"{"id":"replacement","name":"nested","folder":{}}"#,
+            &json!({"id":"replacement","name":folder,"folder":{}}).to_string(),
         )?;
         assert!(worker.join().unwrap().is_err());
         let pending = cache.pending()?;
         assert_eq!(pending[0].state, "conflict");
+        assert!(
+            cache
+                .db
+                .lock()
+                .prepare("SELECT 1 FROM upload_parent_conflicts WHERE path=?")?
+                .exists([path])?
+        );
         assert_eq!(
             std::fs::read(cache.blobs.join(&pending[0].blob))?,
             b"private"

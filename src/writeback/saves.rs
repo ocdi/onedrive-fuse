@@ -9,10 +9,18 @@ use std::{
 const QUIET: Duration = Duration::from_secs(15);
 const LIMIT: Duration = Duration::from_secs(60);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OfficeLock {
+    Created,
+    Recreated,
+    Removed,
+}
+
 #[derive(Default)]
 struct Office {
     last_save: Option<Instant>,
     closing: Option<Instant>,
+    refresh_limit: Option<Instant>,
 }
 
 #[derive(Clone, Copy)]
@@ -29,10 +37,22 @@ pub(super) struct Saves {
 }
 
 impl Saves {
+    // A reservation can be superseded while waiting for the namespace.
+    // Only publication starts a new replacement window for the same lock.
+    pub(super) fn uploaded(&mut self, path: &str) {
+        if let Some(doc) = document(path)
+            && let Some(office) = self.office.get_mut(&doc)
+        {
+            office.refresh_limit = None;
+        }
+    }
+
     // Keep a due save eligible while its worker waits for the inode. A
     // cancelled or retargeted creation explicitly discards this hint.
     pub(super) fn reserved(&mut self, path: &str, when: Instant) {
-        if let Some(save) = self.pending.get_mut(path) {
+        if let Some(save) = self.pending.get_mut(path)
+            && !office_temp(path)
+        {
             save.limit = when;
             save.due = when;
             save.adaptive = false;
@@ -44,6 +64,19 @@ fn document(lock: &str) -> Option<String> {
     let (dir, name) = lock.rsplit_once('/')?;
     let name = name.strip_prefix(".~lock.")?.strip_suffix('#')?;
     crate::drive::valid_name(name).then(|| format!("{dir}/{name}"))
+}
+
+// LibreOffice can close an empty placeholder, reopen it for writing and
+// finally rename it over the document. This is a timer hint, never an exclusion.
+fn office_temp(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or_default();
+    name.strip_prefix("lu")
+        .and_then(|s| s.strip_suffix(".tmp"))
+        .is_some_and(|s| {
+            s.len() >= 6
+                && s.as_bytes()[0].is_ascii_digit()
+                && s.bytes().all(|b| b.is_ascii_alphanumeric())
+        })
 }
 
 impl State {
@@ -65,9 +98,9 @@ impl State {
         }
     }
 
-    fn office_changed(&mut self, path: &str, open: bool, now: Instant) {
+    fn office_changed(&mut self, path: &str, change: OfficeLock, now: Instant) {
         let Some(doc) = document(path) else { return };
-        if open {
+        if change != OfficeLock::Removed {
             // Bound stale hints from crashes or locks renamed out of view.
             if self.saves.office.len() >= 4096 {
                 self.saves
@@ -78,6 +111,13 @@ impl State {
                 }
             }
             let office = self.saves.office.entry(doc.clone()).or_default();
+            // Only batch replacements of a remote lock during a local save.
+            // A new lock must still warn other editors promptly.
+            if change == OfficeLock::Recreated && office.closing.is_some_and(|until| until > now) {
+                office.refresh_limit.get_or_insert(now + LIMIT);
+            } else {
+                office.refresh_limit = None;
+            }
             if let Some(until) = office.closing.take() {
                 if until <= now {
                     office.last_save = None;
@@ -103,6 +143,17 @@ impl State {
     }
 
     fn save_at(&mut self, path: &str, previous: Option<Instant>, now: Instant) {
+        if let Some(doc) = document(path) {
+            // Unlink schedules the normal short delete timer. Only a durable
+            // replacement can supersede it, without changing a 423 retry.
+            let refresh = self.saves.office.get(&doc).and_then(|o| o.refresh_limit);
+            let when = match refresh {
+                Some(limit) if !self.locks.contains_key(path) => limit.min(now + QUIET),
+                _ => now + DELAY,
+            };
+            self.schedule(path.into(), when);
+            return;
+        }
         // An existing lock timer already schedules the latest journal
         // revision. Neither extend nor shorten the server's delay.
         if self.locks.contains_key(path) {
@@ -121,17 +172,20 @@ impl State {
         let last = office.and_then(|o| o.last_save.replace(now)).max(previous);
         let repeated = last.is_some_and(|last| now.saturating_duration_since(last) < LIMIT);
         let old = self.saves.pending.get(path).copied();
-        let adaptive = repeated && old.is_none_or(|s| s.adaptive);
-        // Never postpone the first save to start batching. Subsequent saves
-        // share a fixed upper bound even under continuous fsync.
+        // A temporary file needs the quiet period even on its first close.
+        // Keep it out of writer_closed's early flush until the rename.
+        let temporary = office_temp(path);
+        let adaptive = !temporary && repeated && old.is_none_or(|s| s.adaptive);
+        let batch = temporary || adaptive;
+        // Subsequent saves share a fixed upper bound even under continuous fsync.
         let limit = old.map_or_else(
             || last.filter(|_| adaptive).unwrap_or(now) + LIMIT,
             |s| s.limit,
         );
-        let mut when = limit.min(now + if adaptive { QUIET } else { DELAY });
+        let mut when = limit.min(now + if batch { QUIET } else { DELAY });
         if old.is_some()
             && let Some(existing) = self.deadlines.get(path)
-            && (!adaptive || *existing <= now)
+            && (!batch || *existing <= now)
         {
             when = when.min(*existing);
         }
@@ -166,6 +220,30 @@ impl State {
     }
 }
 
+impl super::Reservation<'_> {
+    // An empty placeholder's timer can fire while the editor is filling it.
+    // Preserve the original cap so the next close can still precede a rename.
+    pub fn defer_writing_temp(&self) -> bool {
+        if !office_temp(&self.path) {
+            return false;
+        }
+        let mut state = self.queue.state.lock();
+        let now = Instant::now();
+        if state.stopping
+            || state.locks.contains_key(&self.path)
+            || !state
+                .saves
+                .pending
+                .get(&self.path)
+                .is_some_and(|s| s.limit > now)
+        {
+            return false;
+        }
+        state.save_at(&self.path, None, now);
+        true
+    }
+}
+
 impl WriteBack {
     pub fn renamed(&self, from: &str, to: &str) {
         if from == to {
@@ -178,22 +256,18 @@ impl WriteBack {
         self.queue.changed.notify_one();
     }
 
-    pub fn office_changed(&self, path: &str, open: bool) {
+    pub fn office_changed(&self, path: &str, change: OfficeLock) {
         if !self.workers.is_empty() {
             self.queue
                 .state
                 .lock()
-                .office_changed(path, open, Instant::now());
+                .office_changed(path, change, Instant::now());
             self.queue.changed.notify_one();
         }
     }
 
     pub fn save(&self, path: &str, previous: Option<Instant>, deferred: bool) {
         if self.workers.is_empty() {
-            return;
-        }
-        if document(path).is_some() {
-            self.schedule(path);
             return;
         }
         let mut state = self.queue.state.lock();
@@ -367,7 +441,7 @@ mod tests {
         state.save_at("/tmp", None, now);
         assert_eq!(state.deadlines["/tmp"], now + DELAY);
         for path in ["/dir", "/dir/.~lock.doc#"] {
-            state.office_changed("/dir/.~lock.doc#", true, now);
+            state.office_changed("/dir/.~lock.doc#", OfficeLock::Created, now);
             state.forget_office(path, now);
             assert!(state.saves.office.is_empty());
         }
@@ -398,28 +472,147 @@ mod tests {
     }
 
     #[test]
+    fn dirty_temp_expiry_preserves_rename_window_and_original_limit() {
+        let uploads = WriteBack::default();
+        let path = "/lu12345678abc12.tmp";
+        let start = Instant::now() - QUIET;
+        uploads.queue.state.lock().save_at(path, None, start);
+        let job = uploads.queue.next(&|| unreachable!()).unwrap();
+        assert!(job.defer_writing_temp());
+        drop(job);
+        let close = Instant::now();
+        uploads.queue.state.lock().save_at(path, None, close);
+        uploads.writer_closed(path);
+        assert_eq!(uploads.deadline(path), close + QUIET);
+        assert_eq!(
+            uploads.queue.state.lock().saves.pending[path].limit,
+            start + LIMIT
+        );
+        assert_eq!(uploads.sync_now()(), 1);
+        let job = uploads.queue.next(&|| unreachable!()).unwrap();
+        assert!(!job.defer_writing_temp());
+    }
+
+    #[test]
+    fn office_temp_waits_across_close_and_reopen_but_can_be_flushed() {
+        let uploads = WriteBack::default();
+        let path = "/dir/lu12345678abc12.tmp";
+        let now = Instant::now();
+        for sec in (0..60).step_by(5) {
+            let at = now + Duration::from_secs(sec);
+            uploads.queue.state.lock().save_at(path, None, at);
+            uploads.writer_closed(path);
+            assert_eq!(uploads.deadline(path), (at + QUIET).min(now + LIMIT));
+        }
+        assert_eq!(uploads.sync_now()(), 1);
+        assert!(uploads.deadline(path) <= Instant::now());
+        let mut state = uploads.queue.state.lock();
+        for ordinary in [
+            "/dir/temp.tmp",
+            "/lunchbox.tmp",
+            "/lu123456.odt",
+            "/lu123456.tmp/doc",
+        ] {
+            state.save_at(ordinary, None, now);
+            assert_eq!(state.deadlines[ordinary], now + DELAY);
+        }
+    }
+
+    #[test]
+    fn superseded_lock_reservation_keeps_the_original_refresh_limit() {
+        let uploads = WriteBack::default();
+        let lock = "/.~lock.report.xlsx#";
+        let now = Instant::now();
+        let start = now - LIMIT;
+        let replace = |at| {
+            let mut state = uploads.queue.state.lock();
+            state.schedule(lock.into(), at + DELAY);
+            state.office_changed(lock, OfficeLock::Removed, at);
+            state.office_changed(lock, OfficeLock::Recreated, at);
+            state.save_at(lock, None, at);
+        };
+        uploads
+            .queue
+            .state
+            .lock()
+            .office_changed(lock, OfficeLock::Created, start);
+        replace(start);
+        replace(now - DELAY);
+        assert_eq!(uploads.deadline(lock), now);
+        let job = uploads.queue.next(&|| unreachable!()).unwrap();
+        replace(now);
+        assert!(job.superseded());
+        drop(job);
+        assert_eq!(uploads.deadline(lock), now);
+        let job = uploads.queue.next(&|| unreachable!()).unwrap();
+        job.uploaded();
+        drop(job);
+        replace(now);
+        assert_eq!(uploads.deadline(lock), now + QUIET);
+    }
+
+    #[test]
+    fn ten_lock_replacements_share_a_bounded_timer_and_close_stays_prompt() {
+        let mut state = State::default();
+        let lock = "/dir/.~lock.report.xlsx#";
+        let start = Instant::now();
+        state.office_changed(lock, OfficeLock::Created, start);
+        state.save_at(lock, None, start);
+        assert_eq!(state.deadlines[lock], start + DELAY);
+
+        let first = start + Duration::from_secs(5);
+        for i in 0..10 {
+            let at = first + Duration::from_secs(6 * i);
+            state.schedule(lock.into(), at + DELAY);
+            state.office_changed(lock, OfficeLock::Removed, at);
+            state.office_changed(lock, OfficeLock::Recreated, at);
+            state.save_at(lock, None, at);
+            assert_eq!(state.deadlines[lock], (at + QUIET).min(first + LIMIT));
+            assert_eq!(state.timers.len(), 1);
+            assert!(!state.saves.pending.contains_key(lock));
+        }
+
+        let close = first + Duration::from_secs(55);
+        state.schedule(lock.into(), close + DELAY);
+        state.office_changed(lock, OfficeLock::Removed, close);
+        assert_eq!(state.deadlines[lock], close + DELAY);
+        // A fresh creation during the grace period has no online lock.
+        state.office_changed(lock, OfficeLock::Created, close);
+        state.save_at(lock, None, close);
+        assert_eq!(state.deadlines[lock], close + DELAY);
+
+        let retry = close + Duration::from_secs(10);
+        state.locks.insert(lock.into(), Duration::from_secs(10));
+        state.schedule(lock.into(), retry);
+        state.office_changed(lock, OfficeLock::Removed, close);
+        state.office_changed(lock, OfficeLock::Recreated, close);
+        state.save_at(lock, None, close);
+        assert_eq!(state.deadlines[lock], retry);
+    }
+
+    #[test]
     fn office_lock_grace_distinguishes_atomic_save_and_close() {
         let mut state = State::default();
         let path = "/dir/report.xlsx";
         let lock = "/dir/.~lock.report.xlsx#";
         let now = Instant::now();
-        state.office_changed(lock, true, now);
+        state.office_changed(lock, OfficeLock::Created, now);
         state.save_at(path, None, now - DELAY);
         assert_eq!(state.take_due().as_deref(), Some(path));
         state.finish(path);
         state.save_at(path, None, now);
         assert_eq!(state.deadlines[path], now + QUIET);
-        state.office_changed(lock, false, now);
+        state.office_changed(lock, OfficeLock::Removed, now);
         assert_eq!(state.deadlines[path], now + DELAY);
         state.save_at(path, None, now + Duration::from_millis(500));
         assert_eq!(state.deadlines[path], now + DELAY);
-        state.office_changed(lock, true, now + Duration::from_secs(1));
+        state.office_changed(lock, OfficeLock::Recreated, now + Duration::from_secs(1));
         assert_eq!(
             state.deadlines[path],
             now + QUIET + Duration::from_millis(500)
         );
-        state.office_changed(lock, false, now);
-        state.office_changed(lock, true, now + DELAY);
+        state.office_changed(lock, OfficeLock::Removed, now);
+        state.office_changed(lock, OfficeLock::Created, now + DELAY);
         state.save_at(path, None, now + DELAY);
         assert!(state.deadlines[path] <= now + DELAY);
         state.save_at("/other/report.xlsx", None, now);

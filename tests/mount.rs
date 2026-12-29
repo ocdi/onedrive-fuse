@@ -83,6 +83,118 @@ fn start_cached(root: &Path) -> Result<Session> {
     start_config(root, true, "60", true)
 }
 
+#[test]
+#[ignore = "requires FUSE"]
+fn completion_history_survives_open_handles_and_reordered_reads() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let mount = root.join("mnt");
+    let remote = root.join("remote");
+    fs::create_dir(&mount)?;
+    fs::create_dir(&remote)?;
+    for name in ["notes", "reordered", "writable"] {
+        fs::write(remote.join(name), vec![42; 128 * 1024])?;
+    }
+    let _session = start_with_ttl(root, true, "60")?;
+    let db = rusqlite::Connection::open(root.join("state/index.sqlite"))?;
+    let count = |path: &str| -> rusqlite::Result<i64> {
+        db.query_row(
+            "SELECT count(*) FROM sync_history WHERE operation='download' AND path=?",
+            [path],
+            |row| row.get(0),
+        )
+    };
+    let wait_for_history = |path: &str| -> Result<()> {
+        let start = Instant::now();
+        while count(path)? == 0 {
+            ensure!(
+                start.elapsed() < Duration::from_secs(3),
+                "missing completion while reader is open"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(count(path)?, 1);
+        Ok(())
+    };
+    let mut buf = vec![0; 64 * 1024];
+    let open = File::open(mount.join("notes"))?;
+    open.read_exact_at(&mut buf, 0)?;
+    wait_for_history("/notes")?;
+    open.read_exact_at(&mut buf, 65536)?;
+    wait_for_history("/notes")?;
+    open.read_exact_at(&mut buf, 0)?;
+    drop(open);
+    let reordered = File::open(mount.join("reordered"))?;
+    reordered.read_exact_at(&mut buf, 65536)?;
+    reordered.read_exact_at(&mut buf, 0)?;
+    wait_for_history("/reordered")?;
+    let _editor = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(mount.join("writable"))?;
+    assert_eq!(count("/writable")?, 1);
+    assert_eq!(count("/notes")?, 1);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires FUSE"]
+fn completion_history_counts_full_read_ahead_without_duplicate_downloads() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let mount = root.join("mnt");
+    let remote = root.join("remote");
+    fs::create_dir(&mount)?;
+    fs::create_dir(&remote)?;
+    let contents = vec![42; 320 * 1024];
+    fs::write(remote.join("notes"), &contents)?;
+    fs::write(remote.join("preview"), &contents)?;
+    {
+        let _session = start_with_ttl(root, true, "60")?;
+        File::open(mount.join("preview"))?.read_exact_at(&mut [0; 512], 0)?;
+        assert_eq!(fs::read(mount.join("notes"))?, contents);
+        fs::write(mount.join("created"), b"saved")?;
+    }
+    let db = rusqlite::Connection::open(root.join("state/index.sqlite"))?;
+    let preview = || {
+        db.query_row(
+            "SELECT operation,size FROM sync_history WHERE path='/preview'",
+            [],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+        )
+    };
+    assert_eq!(preview()?, ("download".into(), contents.len() as i64));
+    assert_eq!(
+        db.query_row(
+            "SELECT read_bytes,retrieved FROM sync_history WHERE path='/preview'",
+            [],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+        )?,
+        (512, contents.len() as i64)
+    );
+    {
+        let _session = start_with_ttl(root, true, "60")?;
+        assert_eq!(fs::read(mount.join("notes"))?, contents);
+        assert_eq!(fs::read(mount.join("preview"))?, contents);
+    }
+    assert_eq!(preview()?, ("download".into(), contents.len() as i64));
+    let rows = db
+        .prepare("SELECT operation,path FROM sync_history WHERE at>0 ORDER BY operation,path")?
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    assert_eq!(
+        rows,
+        [
+            ("download".into(), "/notes".into()),
+            ("download".into(), "/preview".into()),
+            ("upload".into(), "/created".into())
+        ]
+    );
+    Ok(())
+}
+
 fn start_config(root: &Path, write: bool, ttl: &str, write_back: bool) -> Result<Session> {
     let mount = root.join("mnt");
     let mut cmd = client(root);
@@ -124,6 +236,11 @@ fn start_command(mut cmd: Command, mount: PathBuf) -> Result<Session> {
             Ok(true) => break,
             Ok(false) => {}
             Err(e) if e.raw_os_error() == Some(libc::ENOTCONN) => {}
+            // The mount can become visible before the new FUSE session is
+            // ready. Keep this grace period short so real denials still fail.
+            Err(e)
+                if e.raw_os_error() == Some(libc::EACCES)
+                    && start.elapsed() < Duration::from_millis(500) => {}
             Err(e) => return Err(e.into()),
         }
         ensure!(
@@ -483,6 +600,33 @@ fn adaptive_editor_saves_flush_on_request_and_lock_removal() -> Result<()> {
 
 #[test]
 #[ignore = "requires /dev/fuse and fusermount3"]
+fn writer_temp_stays_local_across_slow_save_and_rename() -> Result<()> {
+    let tmp = write_back_fixture()?;
+    let root = tmp.path();
+    let temp = "lu12345678abc12.tmp";
+    let local = root.join("mnt").join(temp);
+    let remote = root.join("remote").join(temp);
+    {
+        let _session = start_cached(root)?;
+        File::create_new(&local)?;
+        std::thread::sleep(Duration::from_secs(3));
+        assert!(!remote.try_exists()?);
+        fs::write(&local, b"latest edit")?;
+        std::thread::sleep(Duration::from_secs(3));
+        assert!(!remote.try_exists()?);
+        fs::rename(&local, root.join("mnt/notes"))?;
+        assert_eq!(fs::read(root.join("mnt/notes"))?, b"latest edit");
+    }
+    assert!(!remote.try_exists()?);
+    assert_eq!(fs::read(root.join("remote/notes"))?, b"latest edit");
+    let events = fs::read_to_string(root.join("events.log"))?;
+    assert!(events.contains("write-back retargeted"));
+    assert_eq!(events.matches("upload committed").count(), 1);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires /dev/fuse and fusermount3"]
 fn calc_lock_recreation_syncs_then_releases_with_workers_running() -> Result<()> {
     let tmp = write_back_fixture()?;
     let root = tmp.path();
@@ -501,10 +645,15 @@ fn calc_lock_recreation_syncs_then_releases_with_workers_running() -> Result<()>
         );
         std::thread::sleep(Duration::from_millis(30));
     }
-    // Save again and close before the next upload. Only the original
-    // replacement should have reached the remote.
-    fs::remove_file(&lock)?;
-    File::create_new(&lock)?.write_all(b"short lived")?;
+    // Calc saves repeatedly. The existing lock stays visible even after
+    // the normal upload delay, and closing cancels the whole batch.
+    for i in 0..10 {
+        fs::remove_file(&lock)?;
+        File::create_new(&lock)?.write_all(&[i])?;
+        assert_eq!(fs::read(&lock)?, [i]);
+    }
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(fs::read(&remote)?, b"replacement");
     fs::remove_file(&lock)?;
     let start = Instant::now();
     while remote.try_exists()? {
@@ -1876,6 +2025,21 @@ fn write_back_recovers_the_last_fsync_after_a_crash() -> Result<()> {
 
 #[test]
 #[ignore = "requires /dev/fuse and fusermount3"]
+fn shutdown_reports_conflict_during_drain() -> Result<()> {
+    let tmp = write_back_fixture()?;
+    let root = tmp.path();
+    {
+        let _session = start_cached(root)?;
+        fs::write(root.join("mnt/notes"), b"local")?;
+        fs::write(root.join("remote/notes"), b"remote change")?;
+    }
+    let log = fs::read_to_string(root.join("events.log"))?;
+    assert!(log.contains("OneDrive stopped: 1 unsynced file(s) remain (1 in conflict)"));
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires /dev/fuse and fusermount3"]
 fn write_back_preserves_remote_and_local_versions_on_conflict() -> Result<()> {
     let tmp = write_back_fixture()?;
     let root = tmp.path();
@@ -1900,6 +2064,7 @@ fn write_back_preserves_remote_and_local_versions_on_conflict() -> Result<()> {
     assert!(status(root)?.contains("conflict"));
     assert_eq!(fs::read(&remote)?, b"remote change");
     let log = fs::read_to_string(root.join("events.log"))?;
+    assert!(log.contains("1 in conflict, 0 other"));
     assert!(log.contains("OneDrive stopped: 1 unsynced file(s) remain"));
     Ok(())
 }

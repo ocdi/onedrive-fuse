@@ -191,8 +191,15 @@ This pauses search indexing across your desktop. For future mounts, see
   every ten seconds the client reports progress. When possible it uses
   `/proc` to name your processes holding the mount. Release those handles;
   the client will finish automatically. Ctrl+C again requests an update.
-- **Still finishing saves and uploads:** wait for the final counts on stderr
-  or in the log, then check `onedrive-fuse status`. Follow the
+- **Still shutting down:** the client is finishing saves and stopping background
+  tasks. Ordinary background directory refreshes stop between pages.
+  Requests already in progress, including retries, and refreshes of shared
+  folders can still take time to finish.
+  Conflicts stay saved locally and do not require a decision before exit.
+  The log shows `directory listing continuing request=…` for additional
+  requests in a listing and reports when an active background refresh stops.
+  Wait for the final counts on stderr or in the log, then check
+  `onedrive-fuse status`. Follow the
   [recovery guide](recovery.md) if any files or folders remain.
 - **Transport endpoint is not connected (107):** after a crash or `SIGKILL`,
   start the same mount at the same directory. The client checks

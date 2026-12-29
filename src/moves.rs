@@ -278,6 +278,13 @@ impl Cache {
         Self::remove_member(&tx, &from, &old)?;
         Self::store_member(&tx, path, moved)?;
         tx.commit()?;
+        Self::completed_size(
+            &db,
+            "move",
+            path,
+            Some(&from),
+            (!moved.folder).then_some(moved.size),
+        );
         event!("write-back move committed");
         Ok(())
     }

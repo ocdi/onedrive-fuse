@@ -304,6 +304,29 @@ fn range_cache_evicts_the_least_recently_read_extent() -> Result<()> {
 }
 
 #[test]
+fn reopening_a_changed_file_replaces_all_cached_bytes() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let drive = Local(tmp.path().join("remote"));
+    fs::create_dir(&drive.0)?;
+    let state = tmp.path().join("state");
+    let cache = Cache::open(&state, 1024 * 1024)?;
+    cache.bind(&drive)?;
+    for bytes in [b"original contents".as_slice(), b"new"] {
+        fs::write(drive.0.join("a"), bytes)?;
+        let listing = drive.list("/")?;
+        let file = cache.acquire(&drive, "/a", listing.get("a"), false, false)?;
+        assert_eq!(file.metadata()?.len(), bytes.len() as u64);
+        let mut actual = vec![0; bytes.len()];
+        file.read_exact_at(&mut actual, 0)?;
+        assert_eq!(actual, bytes);
+        drop(file);
+        cache.release("/a")?;
+        assert_eq!(fs::read_dir(state.join("files"))?.count(), 1);
+    }
+    Ok(())
+}
+
+#[test]
 fn eviction_only_removes_closed_clean_files() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let root = tmp.path().join("remote");

@@ -55,6 +55,9 @@ target/debug/onedrive-fuse --state "$demo/state" status
 
 ## Run tests
 
+See the [upstream regression audit](upstream-audit.md) for the reports behind
+specific checks and scenarios that still need a reproduction.
+
 ```sh
 cargo test --locked
 cargo fmt --check

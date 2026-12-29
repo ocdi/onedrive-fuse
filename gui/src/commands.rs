@@ -149,7 +149,7 @@ pub fn run(action: Action) -> Result<()> {
                 }
             }
             bail!(
-                "The profile is saved, but its mount could not be verified. Check OneDrive Activity."
+                "The profile is saved, but its mount could not be verified. Check Manage profiles."
             )
         }
         Action::Open(path) => {

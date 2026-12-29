@@ -134,6 +134,25 @@ pub(crate) fn expand(p: &Path) -> Result<PathBuf> {
     Ok(p.to_owned())
 }
 
+#[test]
+fn setup_refuses_to_overwrite_new_storage_settings() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("profile.toml");
+    let mut setup = Settings {
+        cloud_thumbnails: true,
+        ..Default::default()
+    };
+    setup.save(&path, None)?;
+    let original = Settings::load(&path)?;
+    let mut storage = original.clone();
+    storage.cloud_thumbnails = false;
+    storage.save(&path, Some(&original))?;
+    setup.folder = "/new-folder".into();
+    assert!(setup.save(&path, Some(&original)).is_err());
+    assert!(Settings::load(&path)? == storage);
+    Ok(())
+}
+
 impl Settings {
     pub fn load(path: &Path) -> Result<Self> {
         let file = match File::options()
@@ -189,7 +208,7 @@ impl Settings {
         onedrive_fuse::local_only::Rules::new(self.local_only.clone(), self.ignore_file.as_deref())
     }
 
-    pub(crate) fn save(&self, path: &Path, create_only: bool) -> Result<()> {
+    pub(crate) fn save(&self, path: &Path, original: Option<&Self>) -> Result<()> {
         let parent = path.parent().context("Missing configuration directory")?;
         fs::DirBuilder::new()
             .recursive(true)
@@ -198,12 +217,21 @@ impl Settings {
         let mut tmp = NamedTempFile::new_in(parent)?;
         tmp.write_all(toml::to_string_pretty(self)?.as_bytes())?;
         tmp.as_file().sync_all()?;
-        if create_only {
-            tmp.persist_noclobber(path)?;
-        } else {
+        // Lock the stable directory across replacement, like Storage settings.
+        let directory = File::open(parent)?;
+        directory
+            .try_lock()
+            .context("Configuration busy; retry saving")?;
+        if let Some(original) = original {
+            ensure!(
+                path.try_exists()? && Self::load(path)? == *original,
+                "The profile changed during setup. Reopen it before saving."
+            );
             tmp.persist(path)?;
+        } else {
+            tmp.persist_noclobber(path)?;
         }
-        File::open(parent)?.sync_all()?;
+        directory.sync_all()?;
         Ok(())
     }
 
@@ -221,6 +249,7 @@ impl Settings {
         profile: Option<&str>,
         site: Option<&str>,
         advanced: bool,
+        original: Option<&Self>,
     ) -> Result<bool> {
         ensure!(
             self.local.is_none(),
@@ -233,7 +262,7 @@ impl Settings {
             "{provider} setup: {}\nPress Enter to keep each default.",
             path.display()
         );
-        let existing = path.try_exists()?;
+        let existing = original.is_some();
         if !existing {
             self.indexing = Indexing::ExcludeAll;
         }
@@ -390,7 +419,7 @@ impl Settings {
             self.drive_id = Some(graph.drive_id().to_owned());
         }
         self.mountpoint = Some(mount);
-        self.save(path, !existing)?;
+        self.save(path, original)?;
         println!("Saved {}", path.display());
         Ok(install)
     }

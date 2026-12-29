@@ -19,7 +19,13 @@ Both writable modes allow one writer per file. Opening an existing file
 for editing generally needs a [full download](cache.md#how-reads-use-the-cache).
 Nonempty uploads use a Graph session with sequential 3.125 MiB fragments.
 Empty files use a single PUT. The client checks the remote version before
-uploading and sends conditional headers.
+uploading and sends conditional headers. An empty replacement and its retries
+require the original eTag (`If-Match`). A metadata change can therefore cause
+a conflict even if the content is unchanged. Write-back keeps the local edit.
+
+If the eTag changes during a nonempty upload session, the final check can
+still pass when the file ID, path and size are unchanged and both valid
+content tags (`cTag`) match. Missing tags leave the original eTag check in force.
 
 ## Background uploads
 
@@ -42,6 +48,10 @@ for unsynced files and a working copy when editing an already queued file.
   to recreate it during a save. Without a clear editing signal, the normal
   two-second delay applies. Only versions uploaded to OneDrive can appear
   in its history.
+- The first LibreOffice lock and its final removal keep the normal two-second
+  delay. When Calc replaces a synced lock during a save, repeated updates
+  to that lock wait for 15 seconds of quiet, up to one minute. The existing
+  lock stays visible online while the replacement waits.
 - Run `onedrive-fuse sync-now` to skip save delays on a running online
   write-back mount. It returns immediately after scheduling. Check `status`
   for completion. LibreOffice lock files keep their separate timers.
@@ -57,6 +67,9 @@ for unsynced files and a working copy when editing an already queued file.
   starts, the journal switches to the final name and keeps the document's
   original ID and eTag. Only the final contents need uploading. Removing
   a new file before upload cancels it.
+  LibreOffice-style temporary names such as `lu12345678abc12.tmp` get
+  15 seconds of quiet after creation or a save, up to one minute, to allow
+  a slow save to finish the rename. Files left under those names still sync.
 - `rmdir` cancels an empty queued folder locally. It returns “Device or
   resource busy” while the request is in flight. Wait for the folder and
   its contents to sync before renaming it.
@@ -134,8 +147,9 @@ Directory replacement and rename exchange are unsupported.
   Workers wait for those deletes before trying their parent.
 - LibreOffice recreates `.~lock.…#` files during saves. While a file deletion
   is still queued, write-back can replace it locally with an edit bound to
-  the original lock's ID and version. Once deletion is in flight, the name
-  stays busy until the result is known. Synced locks can warn other LibreOffice
+  the original lock's ID and version. If deletion is already in flight,
+  creation waits up to 30 seconds for the worker and checks the name again.
+  An unresolved deletion still keeps the name busy. Synced locks can warn other LibreOffice
   users, but sync delays mean they cannot guarantee exclusive access.
 - If a file changed or someone added a child, the client cancels that delete
   and any queued parent deletes. Refresh Files to see the current contents.

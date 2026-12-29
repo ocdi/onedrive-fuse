@@ -571,15 +571,20 @@ impl Actions {
                 .send(page.map(|(items, links)| (items, links, member.map(|(id, _)| id))))
                 .map_err(|_| anyhow::anyhow!("Listing abandoned"))?;
             None
-        } else if let Fetch::PinFolder(id) = source {
-            let (items, links) = self.drive.list_folder_id(relative, id)?;
-            self.drive.verify_folder_id(relative, id)?;
-            Some((items, self.shared.is_some().then_some(links), None))
-        } else if self.shared.is_some() {
-            let (items, links) = self.drive.list_with_shortcuts(relative)?;
-            Some((items, Some(links), None))
         } else {
-            Some((self.drive.list(relative)?, None, None))
+            // A refresh may span hundreds of Graph pages. Once disconnected,
+            // finish the current request without fetching the remaining pages.
+            let folder_id = match source {
+                Fetch::PinFolder(id) => Some(id),
+                _ => None,
+            };
+            let allow = || !stop.load(Ordering::Acquire);
+            let (items, links) = self.drive.prefetch_listing(relative, folder_id, &allow)?;
+            if let Some(id) = folder_id {
+                ensure!(allow(), "Stopping");
+                self.drive.verify_folder_id(relative, id)?;
+            }
+            Some((items, self.shared.is_some().then_some(links), None))
         };
         ensure!(!stop.load(Ordering::Acquire), "Stopping");
         let names = self.namespace.read();

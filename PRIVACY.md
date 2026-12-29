@@ -46,7 +46,19 @@ Work and school accounts may also be subject to your organization's policies.
   may be able to read them.
 - **Local files:** The client keeps directory listings, file names, identifiers,
   cached file contents, pending changes and recovery information across
-  sessions. **The client does not encrypt the cache or write journal.**
+  sessions. Sync status stores operation times and up to 100 recent
+  entries per profile, including paths of files downloaded on demand
+  and both names for moves. For shared downloads this includes the shortcut
+  name and the path below it. These names can remain in recent history
+  after access is removed. Partial reads, including previews, can appear
+  in history along with byte counts for reads and transfers. File sizes
+  and a fingerprint of the file ID and version
+  let the client match a partial download with its completion.
+  While Sync status is open, the tray requests active file names and byte
+  counts over a local socket restricted to your user. Live progress stays in memory.
+  Entries older than 24 hours are hidden and removed the next time the
+  client opens the cache or records a completion.
+  **The client does not encrypt the cache or write journal.**
   Keep the [profile and state directories](docs/profiles.md#find-your-profile)
   private. Consider disk encryption on shared or portable computers.
 - **Other applications** with access to the mount can read files and trigger

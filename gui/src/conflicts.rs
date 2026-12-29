@@ -16,7 +16,7 @@ pub fn register(app: &gtk::Application, events: &Sender) {
     action.connect_activate(move |_, target| {
         if let Some(name) = target.and_then(|t| t.str()) {
             let profile = (!name.is_empty()).then(|| name.to_owned());
-            let _ = events.try_send(Event::Action(Action::Conflicts(profile)));
+            let _ = events.try_send(Event::Action(Action::ProfileStatus(profile)));
         }
     });
     app.add_action(&action);
@@ -194,10 +194,17 @@ async fn confirm(parent: &Dialog, files: &[Conflict], local: bool) -> bool {
     accepted
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct FileSelection {
+    pub path: String,
+    pub source: Option<String>,
+}
+
 async fn review(
     dialog: &Dialog,
     state: Option<Target>,
     initial: Request,
+    exact: Option<FileSelection>,
     events: Option<&Sender>,
 ) -> Result<()> {
     let state =
@@ -219,9 +226,18 @@ async fn review(
                 reply
             }
         };
-    let Reply::Review { files, manual } = reply? else {
+    let Reply::Review { mut files, manual } = reply? else {
         bail!("Could not read current OneDrive versions. Check the connection and try again.");
     };
+    // ReviewSelection also matches descendants and move sources. A row
+    // must never offer decisions for those or for a different kind of edit.
+    if let Some(selected) = &exact {
+        files.retain(|f| f.path == selected.path && f.source == selected.source);
+        ensure!(
+            files.len() <= 1,
+            "The conflict changed. Refresh Sync status and try again."
+        );
+    }
     if manual > 0 {
         text(
             &body,
@@ -234,6 +250,8 @@ async fn review(
     if files.is_empty() {
         heading.set_text(if manual > 0 {
             "Manual recovery required"
+        } else if exact.is_some() {
+            "This conflict is no longer available for review."
         } else {
             "No file conflicts remain"
         });
@@ -415,6 +433,7 @@ pub fn selection() -> Result<()> {
             Some(Target::Device(device)),
             Request::ReviewSelection(paths),
             None,
+            None,
         )
         .await;
         if let Err(err) = result {
@@ -433,7 +452,12 @@ pub fn selection() -> Result<()> {
     Ok(())
 }
 
-pub fn open(parent: &gtk::ApplicationWindow, profile: &Profile, events: Sender) -> Dialog {
+pub fn open(
+    parent: &gtk::ApplicationWindow,
+    profile: &Profile,
+    events: Sender,
+    exact: Option<FileSelection>,
+) -> Dialog {
     let dialog = Dialog::builder()
         .title(format!("Resolve conflicts — {}", profile.label()))
         .transient_for(parent)
@@ -444,7 +468,11 @@ pub fn open(parent: &gtk::ApplicationWindow, profile: &Profile, events: Sender) 
     let state = profile.state.clone().map(Target::Profile);
     let window = dialog.clone();
     glib::spawn_future_local(async move {
-        if let Err(err) = review(&window, state, Request::Review, Some(&events)).await {
+        let initial = match &exact {
+            Some(file) => Request::ReviewSelection(vec![file.path.clone()]),
+            None => Request::Review,
+        };
+        if let Err(err) = review(&window, state, initial, exact, Some(&events)).await {
             let _ = events.try_send(Event::Error(format!("{err:#}")));
         }
         window.close();
@@ -518,7 +546,7 @@ mod tests {
         register(&app, &tx);
         app.activate_action("review-conflicts", Some(&"work".to_variant()));
         assert!(
-            matches!(rx.try_recv(), Ok(Event::Action(Action::Conflicts(Some(s)))) if s == "work")
+            matches!(rx.try_recv(), Ok(Event::Action(Action::ProfileStatus(Some(s)))) if s == "work")
         );
 
         let tmp = tempfile::tempdir().unwrap();
@@ -586,7 +614,7 @@ mod tests {
             ..Default::default()
         };
         let controls = || async {
-            let dialog = open(&parent, &profile, tx.clone());
+            let dialog = open(&parent, &profile, tx.clone(), None);
             until(|| dialog.widget_for_response(ResponseType::Accept).is_some()).await;
             let all = dialog
                 .content_area()

@@ -69,8 +69,8 @@ files first. Pins, open full copies, pending moves and unsynced edits are
 protected. Readers can keep the current range until the next read or close.
 When there is no room for more cache data, previews can use memory (up to
 32 MiB of retained windows per mount) and offline downloads pause. If an
-update to a pinned file no longer fits, Activity warns that offline copies
-may be out of date until refresh succeeds. Check **Activity**, the sync queue or
+update to a pinned file no longer fits, **Sync status** warns that offline copies
+may be out of date until refresh succeeds. Check **Sync status** or
 `onedrive-fuse status --details`. See [pin retries](#pin-files-for-offline-use).
 
 Saves can use space below the target. The client aims to leave **64 MiB**
@@ -105,7 +105,7 @@ onedrive-fuse cache stats
 
 Pinning a folder recursively downloads complete files and protects them from
 eviction. Pinning `/` can download the entire selection even if it exceeds
-a fixed cache limit. **Activity → Sync queue…** shows initial download progress
+a fixed cache limit. **Manage profiles → Sync status…** shows initial download progress
 and incomplete selections. The mounted client downloads up to two files at
 once, with one large file (1 MiB or more) at a time. It continues past busy
 files and protects each completed copy immediately.
@@ -148,7 +148,7 @@ eligible for eviction again.
 ### Connection lost during write-back
 
 On an online `--write --write-back` mount, a temporary connection failure
-before an upload can commit leaves the file queued. Activity shows
+before an upload can commit leaves the file queued. **Sync status** shows
 **Reconnecting**. The mount pauses new background writes and checks the
 connection with one authenticated read at a time. Checks back off from
 2 seconds to 1 minute, or longer when Microsoft requests it.

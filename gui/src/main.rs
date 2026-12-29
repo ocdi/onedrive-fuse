@@ -21,6 +21,7 @@ mod shared_edits;
 #[path = "../../src/sharing.rs"]
 mod sharing;
 mod stopping;
+mod storage;
 mod tray;
 mod window;
 mod wizard;
@@ -32,7 +33,8 @@ use std::path::PathBuf;
 enum Action {
     Show,
     Refresh,
-    Conflicts(Option<String>),
+    SyncStatus,
+    ProfileStatus(Option<String>),
     Open(PathBuf),
     OpenAfterSetup {
         path: PathBuf,
@@ -42,6 +44,7 @@ enum Action {
     ViewOnline(Option<String>),
     Add,
     Preferences,
+    Storage(Option<String>),
     Setup(Option<String>),
     Mount(Option<String>),
     Unmount(PathBuf),
@@ -65,7 +68,7 @@ type Sender = async_channel::Sender<Event>;
 
 fn main() -> gtk::glib::ExitCode {
     const USAGE: &str =
-        "Usage: onedrive-fuse-tray [--show]\n  --show    Open the activity window on launch";
+        "Usage: onedrive-fuse-tray [--show]\n  --show    Open Manage profiles on launch";
     let mut args = std::env::args().skip(1);
     let show = match (args.next().as_deref(), args.next()) {
         (None, _) => false,

@@ -120,7 +120,7 @@ enum Command {
         /// Enable shared shortcuts. Writable mounts request Files.ReadWrite.All and save shared edits synchronously.
         #[arg(long, conflicts_with_all = ["offline", "local"])]
         shared_folders: bool,
-        /// Experimental: use OneDrive previews for supported files in the desktop thumbnail cache.
+        /// Experimental: use OneDrive previews for supported files in GNOME Files and KDE Dolphin.
         #[arg(long, conflicts_with_all = ["offline", "local"])]
         cloud_thumbnails: bool,
         /// Maximum pending thumbnail links per mount when enabled (default 10000).
@@ -379,6 +379,7 @@ fn main() -> Result<()> {
         return action.run(profile);
     }
     let path = settings::path(profile)?;
+    let existing_setup = matches!(&cli.command, Command::Setup { .. }) && path.try_exists()?;
     // Explicit local test mounts must never inherit a real profile's write access.
     let mut settings = match &cli.command {
         Command::Mount { source, .. }
@@ -391,6 +392,7 @@ fn main() -> Result<()> {
         }
         _ => Settings::load(&path)?,
     };
+    let original_profile = existing_setup.then(|| settings.clone());
     if let Some(mib) = cli.cache_mib {
         settings.cache_mib = mib;
         settings.cache_free_percent = None;
@@ -440,7 +442,13 @@ fn main() -> Result<()> {
         if let Some(state) = cli.state {
             settings.state = Some(std::path::absolute(state)?);
         }
-        if settings.setup(&path, profile, sharepoint.as_deref(), advanced)? {
+        if settings.setup(
+            &path,
+            profile,
+            sharepoint.as_deref(),
+            advanced,
+            original_profile.as_ref(),
+        )? {
             return service::Action::Install.run(profile);
         }
         let arg = profile

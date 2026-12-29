@@ -334,7 +334,7 @@ def recycle_folder(mount, entry, key):
                     raise ValueError()
                 message = "Folder moved to the OneDrive Recycle Bin."
             except (ValueError, TypeError, KeyError, RecursionError):
-                message = "Could not confirm recycling. Check OneDrive and the sync queue before retrying."
+                message = "Could not confirm recycling. Check OneDrive and Sync status before retrying."
             if not reload_reviewed(directories):
                 message += " Press F5 to refresh."
             notify(key, message)
@@ -425,12 +425,14 @@ def activate(_item, action, mount, selection, snapshots=None):
                         else:
                             parts.append(f"Pinned {done} selected item(s) for offline use.")
                     if running:
-                        parts.append("Already downloading for offline use. See Activity → Sync queue.")
+                        parts.append("Already downloading for offline use.")
                     if busy:
                         parts.append(f"{busy} item(s) not started. Retry when the current download finishes.")
                     if skipped:
                         parts.append(f"{skipped} selected item(s) incomplete."
-                                     " A folder counts as one item. Check Activity → Sync queue.")
+                                     " A folder counts as one item.")
+                    if running or skipped:
+                        parts.append("See Manage profiles → Sync status…")
                     if not parts:
                         raise ValueError()
                     message = " ".join(parts)

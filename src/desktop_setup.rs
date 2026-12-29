@@ -324,7 +324,7 @@ fn session(profile: Option<&str>, create: bool, override_state: Option<PathBuf>)
     };
     if save && (!exists || settings != original) {
         unchanged()?;
-        settings.save(&path, !exists)?;
+        settings.save(&path, exists.then_some(&original))?;
     }
     super::startup_issue(&state, None);
     if options.pin {

@@ -181,7 +181,12 @@ conflict review leave these copies alone. See [ADR 0013](adr/0013-shared-writes.
   A file can use [verified read-ahead](adr/0011-shared-reads.md) for up to
   five seconds while the same handle continues reading in order. Set
   `ttl = 0` to disable this buffering and directory reuse. The owner's
-  file bytes stay out of the persistent drive cache. Applications can
+  file bytes stay out of the persistent drive cache. **Sync status** shows
+  active downloads and records partial and completed downloads under a verified
+  shortcut path. Read-ahead counts toward completion on that handle, even
+  though the bytes are only buffered in memory. Several shortcuts can lead
+  to the same destination, so this may
+  differ from the shortcut you used. Applications can
   still save copies or thumbnails. Offline mounts and recursive pins skip
   shortcuts. Availability summaries cover ordinary descendants only.
 - Each shortcut is a generated relative symlink into `.shared-dest`.

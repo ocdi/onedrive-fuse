@@ -289,6 +289,21 @@ fn delete_notices_follow_the_mounted_folder_without_inflating_pending_counts() -
 }
 
 #[test]
+fn empty_state_directory_does_not_offer_sync_status() {
+    let home = tempdir().unwrap();
+    let mut paths = paths(home.path());
+    write(
+        &paths.config.join("onedrive-fuse/config.toml"),
+        "mountpoint = '~/Drive'",
+    );
+    fs::create_dir_all(&paths.state).unwrap();
+    fs::set_permissions(&paths.state, fs::Permissions::from_mode(0o700)).unwrap();
+    let snapshot = paths.scan();
+    assert!(snapshot.profiles[0].problem.is_none());
+    assert!(snapshot.profiles[0].state.is_none());
+}
+
+#[test]
 fn existing_journal_reports_conflicts_without_running_recovery() {
     let home = tempdir().unwrap();
     let mut paths = paths(home.path());
