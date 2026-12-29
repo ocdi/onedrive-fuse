@@ -126,6 +126,9 @@ impl Editor {
         let original = self.original_options.as_ref().context("Reopen Settings.")?;
         ensure!(
             (original.indexing.is_some() || options.indexing == before.1.indexing)
+                && (original.fixed_cache
+                    || original.cache_free_percent.is_some()
+                    || options.cache_free_percent.is_none())
                 && (original.no_trash.is_some() || options.no_trash == before.1.no_trash)
                 && (original.cloud_thumbnails.is_some()
                     || options.cloud_thumbnails == before.1.cloud_thumbnails)
@@ -693,6 +696,14 @@ mod tests {
         assert!(editor.commit_edit(true).is_err());
         editor.form.indexing.set_selected(2);
         let mut unsupported = editor.form.values();
+        unsupported.cache_free_percent = Some(10);
+        assert!(
+            editor
+                .edit
+                .change(&editor.form.account(true).unwrap(), &unsupported)
+                .is_err()
+        );
+        unsupported.cache_free_percent = None;
         unsupported.no_trash = Some(true);
         assert!(
             editor

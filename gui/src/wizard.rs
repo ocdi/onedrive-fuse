@@ -750,6 +750,14 @@ impl Wizard {
                             .inspect_err(|_| tabs.set_visible_child_name("folders"))?;
                     }
                     self.form.review_values(None, &options);
+                    let yes = |value| if value { "Yes" } else { "No" };
+                    self.form.review.set_text(&format!(
+                        "{}\nSkip Trash: {}\nShared folder shortcuts: {}\nSign in again: {}",
+                        self.form.review.text(),
+                        yes(options.no_trash.unwrap_or_default()),
+                        yes(account.shared_folders.unwrap_or_default()),
+                        yes(account.fresh)
+                    ));
                     let previous = &self.edit.before.as_ref().unwrap().0;
                     if account.client_id != previous.client_id || account.tenant != previous.tenant
                     {
@@ -1073,6 +1081,15 @@ mod tests {
         editor.form.tenant.set_text("organizations");
         editor.handle(Input::Next).unwrap();
         assert!(editor.form.review.text().contains("Tenant: organizations"));
+        assert!(editor.form.review.text().contains("Skip Trash: No"));
+        assert!(
+            editor
+                .form
+                .review
+                .text()
+                .contains("Shared folder shortcuts: No")
+        );
+        assert!(editor.form.review.text().contains("Sign in again: No"));
         editor.back();
         editor.form.tenant.set_text("common");
         editor.form.mountpoint.set_text("~/Work");

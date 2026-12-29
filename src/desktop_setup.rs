@@ -163,6 +163,23 @@ fn prepare(
     Ok(mount)
 }
 
+fn same_application(original: &Settings, settings: &Settings) -> bool {
+    // Sign-in resolves an omitted ID before the profile is published.
+    original.setup_client_id() == settings.setup_client_id()
+}
+
+#[test]
+fn resolved_application_id_keeps_the_original_cache() {
+    let original = Settings::default();
+    assert!(original.client_id.is_none());
+    let mut resolved = original.clone();
+    resolved.client_id = Some(original.setup_client_id());
+    resolved.state = Some("temporary-cache".into());
+    assert!(same_application(&original, &resolved));
+    resolved.client_id.as_mut().unwrap().push_str("-other");
+    assert!(!same_application(&original, &resolved));
+}
+
 fn session(profile: Option<&str>, create: bool, override_state: Option<PathBuf>) -> Result<()> {
     let path = settings::path(profile)?;
     let exists = path.try_exists()?;
@@ -301,7 +318,7 @@ fn session(profile: Option<&str>, create: bool, override_state: Option<PathBuf>)
             == Some(&mount)
         && settings.drive_id == original.drive_id
         && settings.tenant == original.tenant
-        && settings.client_id == original.client_id
+        && same_application(&original, &settings)
         && settings.mode == original.mode
         && settings.shared_folders == original.shared_folders
         && settings.remember == original.remember
