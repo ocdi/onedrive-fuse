@@ -29,14 +29,17 @@ Use [OneDrive on the web](https://onedrive.live.com/) to unlock it.
 
 ## Install
 
-Choose the [latest release](https://github.com/ocdi/onedrive-fuse/releases/latest) or
-[Actions build](https://github.com/ocdi/onedrive-fuse/actions/workflows/build.yml)
+Choose the [latest release](https://github.com/ocdi/onedrive-fuse/releases/latest)
 for your architecture (`uname -m`). The `.deb`, `.rpm`, `.pkg.tar.zst` and
 `.tar.gz` packages include the CLI, **OneDrive Activity** and the optional
 [GNOME Files extension](docs/nautilus.md#enable-the-extension) for live
 status emblems and right-click actions. Follow the
 [package verification and installation instructions](https://onedrive-fuse.ocdi.au/download)
-for Ubuntu, Debian, Fedora or Arch Linux. On Ubuntu, from a directory containing just the desired build:
+for Ubuntu, Debian, Fedora or Arch Linux. For development builds, use the
+[Actions bundle](packaging/README.md#github-actions) and its
+`SHA256SUMS-<architecture>` file instead of `SHA256SUMS`.
+
+On Ubuntu, from a directory containing just the desired build:
 
 ```sh
 sudo apt install ./onedrive-fuse-*-linux-"$(uname -m)".deb
@@ -50,7 +53,8 @@ and choose **Quit tray** before reopening OneDrive Activity.
 ## Quick setup
 
 1. Open [**OneDrive Activity → Add profile**](gui/README.md#set-up-a-profile).
-   Check the empty mount folder and start with **Read only**. Choose whether
+   Choose an empty folder outside other sync folders and start with **Read only**.
+   If prompted, enter the [public application ID](docs/setup.md). Choose whether
    to remember sign-in and mount at login.
 2. For a subfolder, offline downloads, shared shortcuts or custom registration,
    expand **Advanced settings**. Otherwise keep the defaults for on-demand

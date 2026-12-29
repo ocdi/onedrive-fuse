@@ -28,6 +28,8 @@ The optional [KDE Dolphin plugins](docs/dolphin.md) require a separate build fro
 
 ## First mount
 
+**Asked for an Application (client) ID?** Use the [public ID in the Microsoft setup guide](docs/setup.md) or the ID supplied by your organization. Older releases place this field under **Sign-in options**.
+
 Open **OneDrive Activity → Add profile** or run `onedrive-fuse setup`. Follow the [setup guide](/docs) or [connect a SharePoint library](/sharepoint-linux).
 
 OneDrive Fuse is experimental. Start read-only and try writable mounts with disposable files first. Review the [privacy policy](/privacy) before signing in.

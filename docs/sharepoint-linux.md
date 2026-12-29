@@ -12,6 +12,9 @@ remove the library path and query string, and avoid sharing links.
 
 ## Choose a library
 
+If your release asks for an Application (client) ID under **Sign-in options**,
+use the [public ID in the setup guide](setup.md) or your organization's ID.
+
 1. [Install OneDrive Fuse](https://onedrive-fuse.ocdi.au/download) and open **OneDrive Activity → Add profile → SharePoint Online**.
 2. Enter the site address. Choose an empty local folder outside other sync folders and leave access **Read only**.
 3. Sign in with your work or school account. Select the document library when prompted.
