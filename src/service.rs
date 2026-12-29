@@ -1,4 +1,4 @@
-//! A systemd user unit and a stable copy of the client per profile.
+//! A systemd user unit and a stable client path per profile.
 use crate::{
     Source, mountpoint, separate,
     settings::{self, Mode, Settings},
@@ -21,7 +21,7 @@ const MARKER: &str = "# Managed by onedrive-fuse service install\n";
 pub enum Action {
     /// Check sign-in, install this binary, enable login startup and start now.
     Install,
-    /// Refresh an installed copy and restart it only if already running.
+    /// Refresh the installed client and restart it only if already running.
     Update,
     /// Stop and disable login startup, keeping the profile, keyring and cache.
     Uninstall,
@@ -60,12 +60,17 @@ fn systemctl(args: &[&str]) -> Result<()> {
     Ok(())
 }
 
-fn install_file(path: &Path, mode: u32, source: &mut impl io::Read) -> Result<()> {
+fn install_dir(path: &Path) -> Result<&Path> {
     let parent = path.parent().context("Missing installation directory")?;
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
         .create(parent)?;
+    Ok(parent)
+}
+
+fn install_file(path: &Path, mode: u32, source: &mut impl io::Read) -> Result<()> {
+    let parent = install_dir(path)?;
     let mut tmp = NamedTempFile::new_in(parent)?;
     io::copy(source, &mut tmp)?;
     tmp.flush()?;
@@ -75,6 +80,29 @@ fn install_file(path: &Path, mode: u32, source: &mut impl io::Read) -> Result<()
     tmp.persist(path)?;
     File::open(parent)?.sync_all()?;
     Ok(())
+}
+
+fn install_client(path: &Path, exe: &Path, packaged: &Path) -> Result<()> {
+    // Build trees and unpacked archives can disappear between logins.
+    if exe != packaged {
+        return install_file(path, 0o700, &mut File::open(exe)?);
+    }
+    let parent = install_dir(path)?;
+    let staging = tempfile::tempdir_in(parent)?;
+    let link = staging.path().join("client");
+    std::os::unix::fs::symlink(exe, &link)?;
+    fs::rename(link, path)?;
+    File::open(parent)?.sync_all()?;
+    Ok(())
+}
+
+fn entry_exists(path: &Path) -> io::Result<bool> {
+    // A package removal can leave a dangling service link.
+    match path.symlink_metadata() {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 impl Service {
@@ -152,7 +180,7 @@ WantedBy=default.target
     pub(crate) fn check_install(&self) -> Result<()> {
         let managed = self.managed()?;
         ensure!(
-            managed || !self.binary.try_exists()?,
+            managed || !entry_exists(&self.binary)?,
             "Refusing to replace an unmanaged executable: {}",
             self.binary.display()
         );
@@ -206,10 +234,10 @@ WantedBy=default.target
     fn install_files(&self, profile: Option<&str>) -> Result<()> {
         self.check_install()?;
         install_file(&self.file, 0o600, &mut self.definition(profile).as_bytes())?;
-        install_file(
+        install_client(
             &self.binary,
-            0o700,
-            &mut File::open(std::env::current_exe()?)?,
+            &std::env::current_exe()?,
+            Path::new("/usr/bin/onedrive-fuse"),
         )?;
         systemctl(&["daemon-reload"])
     }
@@ -314,7 +342,7 @@ impl Action {
             Self::Uninstall => {
                 systemctl(&["disable", "--now", &service.unit])?;
                 fs::remove_file(&service.file)?;
-                if service.binary.try_exists()? {
+                if entry_exists(&service.binary)? {
                     fs::remove_file(&service.binary)?;
                 }
                 systemctl(&["daemon-reload"])?;
@@ -331,4 +359,28 @@ impl Action {
         };
         systemctl(&[action, &service.unit])
     }
+}
+
+#[test]
+fn packaged_services_follow_replacements_and_source_builds_stay_independent() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let package = tmp.path().join("package");
+    let build = tmp.path().join("build");
+    let client = tmp.path().join("service/client");
+    fs::write(&build, "old")?;
+    fs::write(&package, "release")?;
+    install_client(&client, &build, &package)?;
+    install_client(&client, &package, &package)?;
+    assert_eq!(fs::read_link(&client)?, package);
+    fs::write(&build, "upgrade")?;
+    fs::rename(&build, &package)?;
+    assert_eq!(fs::read(&client)?, b"upgrade");
+    fs::remove_file(&package)?;
+    assert!(entry_exists(&client)?);
+    fs::write(&build, "source")?;
+    install_client(&client, &build, &package)?;
+    fs::remove_file(build)?;
+    assert_eq!(fs::read(client)?, b"source");
+    assert!(!package.exists());
+    Ok(())
 }

@@ -209,9 +209,19 @@ unlocked Secret Service keyring. It does not require `sudo`.
 
 ## Upgrade an installed service
 
-Package upgrades preserve your profile and keyring. Each service runs its
-own executable under `~/.local/lib/onedrive-fuse/`, so updating the system
-package or rebuilding from source leaves that copy in place.
+Services installed with `/usr/bin/onedrive-fuse` link to that executable
+under `~/.local/lib/onedrive-fuse/`. Each package upgrade takes effect on
+the next service start. Running mounts stay on the previous version until
+restarted. Removing the package prevents linked services from starting.
+
+To migrate a service that still has a private copy, run
+`/usr/bin/onedrive-fuse service update` once with a package that supports
+linking. Repeat for each named profile with
+`/usr/bin/onedrive-fuse --profile NAME service update`. You can also use
+these commands to apply an upgrade immediately after closing open files.
+
+Source builds and unpacked archives install a private copy per profile.
+Updating a service from a source build switches it back to a private copy.
 
 Close files and tabs on the mount and leave its directories in all shells.
 From a source checkout, run one of these commands as your regular user:
@@ -235,14 +245,11 @@ tray stays stopped. Files stays open: after transfers finish, run
 to all profiles. Use `--profile work --service-only` for just one service.
 
 The script leaves Git and system packages alone.
-After a package upgrade, use
-`/usr/bin/onedrive-fuse service update` instead. For a named service, add
-`--profile NAME` before `service`.
 
 Both methods update an **existing** service. If the mount is running, the
 client checks for open files and working directories. If it reports a
 process, leave the folder or close the file and retry. The client installs
-the new copy before requesting a normal restart and checks for the mount
+the new link or copy before requesting a normal restart and checks for the mount
 for up to 30 seconds after restart. A stopped service stays stopped. The
 login startup setting, profile, keyring and cache are preserved.
 
