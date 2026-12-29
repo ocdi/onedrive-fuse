@@ -213,13 +213,27 @@ fn monitor(rx: Receiver<Event>, mut unmount: SessionUnmounter, id: Option<u64>, 
 /// Call only after identifying the path as a OneDrive mount.
 pub fn check_service_idle(path: &Path, pid: i32) -> Result<()> {
     use crate::desktop;
-    use std::os::unix::net::UnixStream;
+    use rustix::net::{self, AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
+    use std::os::linux::net::SocketAddrExt;
 
     let id = holders::mount_id(path).ok_or_else(|| anyhow!("Cannot identify the mount"))?;
     let device = desktop::device(id)?;
-    let stream = UnixStream::connect_addr(&desktop::address("actions", &device)?)?;
+    // A busy actions listener may have a full backlog. Fail closed without
+    // waiting for the current desktop operation to finish.
+    let addr = desktop::address("actions", &device)?;
+    let addr = SocketAddrUnix::new_abstract_name(
+        addr.as_abstract_name()
+            .ok_or_else(|| anyhow!("Invalid actions socket"))?,
+    )?;
+    let socket = net::socket_with(
+        AddressFamily::UNIX,
+        SocketType::STREAM,
+        SocketFlags::NONBLOCK | SocketFlags::CLOEXEC,
+        None,
+    )?;
+    net::connect(&socket, &addr)?;
     anyhow::ensure!(
-        service_peer(stream, pid)? && holders::mount_id(path) == Some(id),
+        service_peer(socket.into(), pid)? && holders::mount_id(path) == Some(id),
         "The configured mount does not belong to this service."
     );
     check_idle_id(id)
