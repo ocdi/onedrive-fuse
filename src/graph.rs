@@ -1125,6 +1125,9 @@ fn send_checked(
             || (matches!(
                 operation,
                 "check_upload"
+                    | "check_path"
+                    | "check_folder"
+                    | "check_empty"
                     | MOVE_PARENT
                     | "check_commit"
                     | "upload_chunk"

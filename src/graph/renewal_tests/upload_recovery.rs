@@ -484,7 +484,7 @@ fn unsent_puts_and_short_preflight_throttles_return_to_queue() -> Result<()> {
 
 #[test]
 fn disconnected_delete_preserves_preflight_and_refusal_delays() -> Result<()> {
-    for preflight in [true, false] {
+    for (preflight, status) in [(true, 429), (false, 429), (true, 504)] {
         let (server, graph, row) = upload_fixture()?;
         let addr = server.local_addr()?;
         let version = item(&row)?.version.unwrap();
@@ -500,7 +500,10 @@ fn disconnected_delete_preserves_preflight_and_refusal_delays() -> Result<()> {
                 receive(&server, "DELETE /v1.0/drives/test/items/abc", Some("old"))?
             };
             graph.health.network.manager(Some(false));
-            request.write_all(b"HTTP/1.1 429 Busy\r\nRetry-After: 90\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?;
+            write!(
+                request,
+                "HTTP/1.1 {status} Busy\r\nRetry-After: 90\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )?;
             let err = work.join().unwrap().unwrap_err();
             assert_eq!(
                 err.downcast_ref::<crate::drive::NamespaceDeferred>()

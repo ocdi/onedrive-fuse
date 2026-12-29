@@ -907,8 +907,8 @@ impl Mount {
         dir: &Node,
         cached: &'a mut Option<(Option<Instant>, Listing)>,
     ) -> Result<&'a Listing> {
+        ensure!(!self.ttl.is_zero(), error(libc::ENETDOWN));
         if cached.is_none()
-            && !self.ttl.is_zero()
             && let Some(snapshot) = self.cache.browse_snapshot(&dir.path)?
         {
             *cached = Some((None, snapshot.items));
@@ -1370,6 +1370,9 @@ impl Mount {
         }
         let mut guard = n.live.lock();
         let native = self.local.path(&n.path)?;
+        if write && native.is_none() && self.uploads.is_none() {
+            ensure!(!self.drive.disconnected(), error(libc::ENETDOWN));
+        }
         // Hold admission through installation and truncation. A second
         // check after installing an empty edit could strand that edit.
         let _opening = (create || truncate)
@@ -1379,7 +1382,6 @@ impl Mount {
             bail!(error(libc::EBUSY));
         }
         if write && native.is_none() && self.uploads.is_none() {
-            ensure!(!self.drive.disconnected(), error(libc::ENETDOWN));
             self.cache.require_parent(&n.path)?;
         }
         if write

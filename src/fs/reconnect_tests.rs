@@ -490,6 +490,10 @@ fn link_loss_uses_cached_reads_and_holds_writes_until_the_probe_succeeds() -> Re
             Some((None, _))
         ));
         mount.finish(&node, reader, true)?;
+        if !writable {
+            mount.ttl = Duration::ZERO;
+            assert!(mount.item(&node, true).is_err());
+        }
         if writable {
             let writer = mount.begin(&node, OpenFlags(libc::O_WRONLY | libc::O_TRUNC), false)?;
             mount.finish(&node, writer, true)?;

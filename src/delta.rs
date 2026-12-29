@@ -384,6 +384,10 @@ impl State {
         let interval = if let Some(delay) = retry {
             self.phase = Phase::Retry(delay);
             delay
+        } else if self.restored {
+            // A healthy Graph root can accelerate a normal poll, but it
+            // doesn't prove the delta endpoint has recovered.
+            Duration::ZERO
         } else {
             let delay = if self.pending {
                 Duration::from_secs(1)
@@ -477,9 +481,8 @@ impl Wake {
                 continue;
             }
             if state.restored {
-                // Reconcile missed changes promptly, respecting Retry-After.
+                left = state.schedule(base, finished, retry, now());
                 state.restored = false;
-                left = state.throttled_until.saturating_sub(now());
             }
             if left.is_zero() {
                 state.phase = Phase::Checking;
@@ -725,6 +728,12 @@ mod tests {
             state.schedule(base, finished, Some(secs(180)), secs(150)),
             secs(130)
         );
+        state.restored = true;
+        assert_eq!(
+            state.schedule(base, finished, Some(secs(180)), secs(150)),
+            secs(130)
+        );
+        assert_eq!(state.schedule(base, secs(150), None, secs(150)), secs(0));
     }
 
     #[test]
