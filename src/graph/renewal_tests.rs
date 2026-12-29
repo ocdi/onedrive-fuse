@@ -1003,12 +1003,38 @@ fn second_unauthorized_forbidden_and_anonymous_denials_stop() -> Result<()> {
 }
 
 #[test]
+fn refresh_alert_requires_another_failure_after_the_grace_period() {
+    let health = SessionHealth::default();
+    let start = Instant::now();
+    let fail = |resource: &AuthHealth, seq, seconds| {
+        resource.latest.lock().record(
+            seq,
+            Some(Issue::Temporary),
+            start + Duration::from_secs(seconds),
+        );
+    };
+    fail(&health.graph, 0, 0);
+    fail(&health.graph, 1, 29);
+    fail(&health.sharepoint, 0, 0);
+    assert_eq!(health.issue(), Some(Issue::Retrying));
+    fail(&health.sharepoint, 1, 30);
+    assert_eq!(health.issue(), Some(Issue::Temporary));
+    health
+        .sharepoint
+        .latest
+        .lock()
+        .record(2, None, start + Duration::from_secs(31));
+    fail(&health.sharepoint, 3, 60);
+    assert_eq!(health.issue(), Some(Issue::Retrying));
+}
+
+#[test]
 fn refresh_reports_a_safe_reason_and_recovers_only_on_authenticated_success() -> Result<()> {
     let health = AuthHealth::default();
     for (code, reason, issue) in [
         (400, "invalid_grant", Issue::SignIn),
-        (400, "temporarily_unavailable", Issue::Temporary),
-        (503, "temporarily_unavailable", Issue::Temporary),
+        (400, "temporarily_unavailable", Issue::Retrying),
+        (503, "temporarily_unavailable", Issue::Retrying),
     ] {
         let (server, http, mut auth) = setup()?;
         auth.get_mut().tokens.expires_in = 1;

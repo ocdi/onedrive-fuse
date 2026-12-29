@@ -11,20 +11,26 @@ use std::time::Duration;
 pub enum Issue {
     SignIn,
     Keyring,
+    Retrying,
     Temporary,
 }
 
 impl Issue {
+    pub fn is_temporary(self) -> bool {
+        matches!(self, Self::Retrying | Self::Temporary)
+    }
+
     pub fn line(self) -> &'static str {
         match self {
             Self::SignIn => "Authentication: sign-in required",
             Self::Keyring => "Authentication: check keyring",
+            Self::Retrying => "Authentication: refresh retry pending",
             Self::Temporary => "Authentication: refresh unavailable",
         }
     }
 
     pub fn parse(line: &str) -> Option<Self> {
-        [Self::SignIn, Self::Keyring, Self::Temporary]
+        [Self::SignIn, Self::Keyring, Self::Retrying, Self::Temporary]
             .into_iter()
             .find(|i| i.line() == line)
     }

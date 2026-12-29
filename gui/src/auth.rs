@@ -12,7 +12,7 @@ impl Issue {
         match self {
             Self::SignIn => "Sign-in required",
             Self::Keyring => "Check keyring",
-            Self::Temporary => "Sign-in refresh delayed",
+            Self::Retrying | Self::Temporary => "Sign-in refresh delayed",
         }
     }
 
@@ -28,7 +28,7 @@ impl Issue {
             Self::Keyring => {
                 "Check that your desktop keyring is unlocked and can store the saved sign-in."
             }
-            Self::Temporary => {
+            Self::Retrying | Self::Temporary => {
                 "Could not refresh your Microsoft sign-in. Check your connection and try again when Microsoft is reachable."
             }
         }
@@ -44,9 +44,13 @@ pub fn register(app: &gtk::Application, events: &Sender) {
     app.add_action(&action);
 }
 
+fn alert(profile: &Profile) -> Option<Issue> {
+    profile.auth_issue().filter(|i| *i != Issue::Retrying)
+}
+
 fn changes(old: &Snapshot, new: &Snapshot, mut emit: impl FnMut(&Profile, Option<Issue>)) {
     for p in &old.profiles {
-        if p.auth_issue().is_some() && !new.profiles.iter().any(|n| n.name == p.name) {
+        if alert(p).is_some() && !new.profiles.iter().any(|n| n.name == p.name) {
             emit(p, None);
         }
     }
@@ -55,9 +59,9 @@ fn changes(old: &Snapshot, new: &Snapshot, mut emit: impl FnMut(&Profile, Option
             .profiles
             .iter()
             .find(|o| o.name == p.name)
-            .and_then(Profile::auth_issue);
-        if p.auth_issue() != previous {
-            emit(p, p.auth_issue());
+            .and_then(alert);
+        if alert(p) != previous {
+            emit(p, alert(p));
         }
     }
 }
@@ -100,9 +104,13 @@ mod tests {
         let work = Some("work".to_owned());
         warning.profiles.push(Profile {
             name: work.clone(),
-            startup_issue: Some(Issue::Temporary),
+            startup_issue: Some(Issue::Retrying),
             ..Default::default()
         });
+        assert!(update(warning.clone()).is_empty());
+        assert!(update(Snapshot::default()).is_empty());
+        assert!(update(warning.clone()).is_empty());
+        warning.profiles[0].startup_issue = Some(Issue::Temporary);
         assert_eq!(
             update(warning.clone()),
             [(work.clone(), Some(Issue::Temporary))]

@@ -30,6 +30,12 @@ it after 90 seconds, allowing for the service's 30-second retry interval.
 Live activity takes precedence. The tray uses one notification ID per
 profile and opens Activity for user-directed recovery.
 
+Show temporary refresh failures in Activity immediately. To allow Wi-Fi
+to reconnect after resume, notify only when the same resource fails again
+at least 30 seconds of awake time after the first failure without recovery.
+For unattended startup, notify on a second temporary failure while the
+previous marker is fresh. Sign-in and keyring alerts remain immediate.
+
 ## Alternatives and consequences
 
 Wall-clock changes can distort token age. A forced remount after every

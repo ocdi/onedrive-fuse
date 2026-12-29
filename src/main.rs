@@ -349,6 +349,15 @@ fn startup_issue(state: &Path, issue: Option<Issue>) {
     use std::io::Write;
     let path = state.join(auth_status::STARTUP);
     if let Some(issue) = issue {
+        // Each unattended retry runs in a fresh process. A recent marker
+        // is evidence of a previous failure, unlike repeated tray scans.
+        let issue = if issue == Issue::Temporary
+            && !auth_status::startup(state).is_some_and(Issue::is_temporary)
+        {
+            Issue::Retrying
+        } else {
+            issue
+        };
         if let Ok(mut file) = tempfile::NamedTempFile::new_in(state)
             && file.write_all(issue.line().as_bytes()).is_ok()
         {
@@ -357,6 +366,20 @@ fn startup_issue(state: &Path, issue: Option<Issue>) {
     } else {
         let _ = std::fs::remove_file(path);
     }
+}
+
+#[test]
+fn startup_refresh_alert_requires_a_recent_failure() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let state = dir.path();
+    startup_issue(state, Some(Issue::Temporary));
+    assert_eq!(auth_status::startup(state), Some(Issue::Retrying));
+    startup_issue(state, Some(Issue::Temporary));
+    assert_eq!(auth_status::startup(state), Some(Issue::Temporary));
+    startup_issue(state, None);
+    startup_issue(state, Some(Issue::Temporary));
+    assert_eq!(auth_status::startup(state), Some(Issue::Retrying));
+    Ok(())
 }
 
 fn main() -> Result<()> {
