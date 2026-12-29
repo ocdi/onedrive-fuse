@@ -401,6 +401,15 @@ fn browser_links_follow_the_cache_scope_and_reject_untrusted_links() -> Result<(
         link().as_deref(),
         Some("https://team-my.sharepoint.com/Work")
     );
+    db.execute_batch(
+        "CREATE TABLE setup_pending(singleton INTEGER); INSERT INTO setup_pending VALUES(1);",
+    )?;
+    assert_eq!(link().as_deref(), fallback);
+    db.execute("DELETE FROM setup_pending", [])?;
+    assert_eq!(
+        link().as_deref(),
+        Some("https://team-my.sharepoint.com/Work")
+    );
     db.execute("UPDATE mount_scope SET identity='other'", [])?;
     assert_eq!(link().as_deref(), fallback);
     db.execute(

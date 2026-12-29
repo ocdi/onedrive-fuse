@@ -9,7 +9,7 @@ use std::{fs::File, path::Path};
 
 impl Cache {
     pub fn unpin(&self, path: &str) -> Result<()> {
-        let absolute = scope::absolute(&scope::selected(&self.db.lock())?, path)?;
+        let absolute = scope::absolute(&scope::confirmed_selection(&self.db.lock())?, path)?;
         // An explicit unmounted cancellation names the request by path,
         // even when the original item is no longer listed.
         let count = self
@@ -244,7 +244,7 @@ impl Cache {
             .lock()
             .query_row("SELECT identity FROM drive", [], |r| r.get(0))
             .context("Open this profile online first")?;
-        let root = scope::selected(&self.db.lock())?;
+        let root = scope::confirmed_selection(&self.db.lock())?;
         self.directory(&root, std::time::Duration::MAX)?
             .context("Browse or pin the root online first")?;
         Ok(Box::new(Offline(id)))

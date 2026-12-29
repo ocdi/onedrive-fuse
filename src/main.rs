@@ -381,18 +381,18 @@ fn main() -> Result<()> {
     let path = settings::path(profile)?;
     let existing_setup = matches!(&cli.command, Command::Setup { .. }) && path.try_exists()?;
     // Explicit local test mounts must never inherit a real profile's write access.
-    let mut settings = match &cli.command {
+    let snapshot = match &cli.command {
         Command::Mount { source, .. }
         | Command::Verify { source, .. }
         | Command::Sync(source)
         | Command::Cache(CacheCommand::Pin { source, .. })
             if source.local.is_some() =>
         {
-            Settings::default()
+            None
         }
-        _ => Settings::load(&path)?,
+        _ => Some(Settings::load(&path)?),
     };
-    let original_profile = existing_setup.then(|| settings.clone());
+    let mut settings = snapshot.clone().unwrap_or_default();
     if let Some(mib) = cli.cache_mib {
         settings.cache_mib = mib;
         settings.cache_free_percent = None;
@@ -447,7 +447,7 @@ fn main() -> Result<()> {
             profile,
             sharepoint.as_deref(),
             advanced,
-            original_profile.as_ref(),
+            snapshot.as_ref().filter(|_| existing_setup),
         )? {
             return service::Action::Install.run(profile);
         }
@@ -641,6 +641,13 @@ fn main() -> Result<()> {
         return Ok(());
     }
     let cache = Cache::open(&state, limit)?.with_free_percent(settings.cache_free_percent)?;
+    // Setup may have published a new folder before we acquired the cache.
+    let cache = if let Some(snapshot) = snapshot {
+        snapshot.check_snapshot(&path)?;
+        cache.with_profile_path(&path)
+    } else {
+        cache
+    };
     let state = state.canonicalize()?;
     match cli.command {
         Command::Logout => {

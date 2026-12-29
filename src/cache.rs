@@ -320,6 +320,7 @@ pub struct Cache {
     pub(crate) downloads: std::sync::Arc<crate::badges::Downloads>,
     pub(crate) pin_publish: Mutex<()>,
     pub(crate) scope: std::sync::OnceLock<String>,
+    pub(crate) profile_path: Option<PathBuf>,
     pub(crate) db: Mutex<Connection>,
     pub(crate) lookup: Mutex<Connection>,
     pub(crate) blobs: PathBuf,
@@ -555,6 +556,7 @@ impl Cache {
             live: Default::default(),
             pin_publish: Mutex::default(),
             scope: Default::default(),
+            profile_path: None,
             use_listing_ids: true,
             fresh_folders: Default::default(),
             db: Mutex::new(db),
@@ -566,7 +568,7 @@ impl Cache {
     }
 
     pub fn bind(&self, drive: &dyn Drive) -> Result<()> {
-        self.bind_scope(drive)?;
+        self.bind_scope(drive, false)?;
         drive.save_login()
     }
 

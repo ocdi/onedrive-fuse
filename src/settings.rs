@@ -147,6 +147,8 @@ fn setup_refuses_to_overwrite_new_storage_settings() -> Result<()> {
     let mut storage = original.clone();
     storage.cloud_thumbnails = false;
     storage.save(&path, Some(&original))?;
+    assert!(original.check_snapshot(&path).is_err());
+    storage.check_snapshot(&path)?;
     setup.folder = "/new-folder".into();
     assert!(setup.save(&path, Some(&original)).is_err());
     assert!(Settings::load(&path)? == storage);
@@ -209,11 +211,31 @@ impl Settings {
     }
 
     pub(crate) fn save(&self, path: &Path, original: Option<&Self>) -> Result<()> {
+        self.publish(path, original)?.sync_all()?;
+        Ok(())
+    }
+
+    pub(crate) fn prepare_directory(path: &Path) -> Result<&Path> {
         let parent = path.parent().context("Missing configuration directory")?;
         fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
             .create(parent)?;
+        Ok(parent)
+    }
+
+    pub(crate) fn check_snapshot(&self, path: &Path) -> Result<()> {
+        ensure!(
+            Self::load(path)? == *self,
+            "Profile changed while opening the cache. Retry the command."
+        );
+        Ok(())
+    }
+
+    // Return the locked directory so setup can distinguish a refused
+    // replacement from a durability error after the rename succeeded.
+    pub(crate) fn publish(&self, path: &Path, original: Option<&Self>) -> Result<File> {
+        let parent = Self::prepare_directory(path)?;
         let mut tmp = NamedTempFile::new_in(parent)?;
         tmp.write_all(toml::to_string_pretty(self)?.as_bytes())?;
         tmp.as_file().sync_all()?;
@@ -231,8 +253,7 @@ impl Settings {
         } else {
             tmp.persist_noclobber(path)?;
         }
-        directory.sync_all()?;
-        Ok(())
+        Ok(directory)
     }
 
     pub fn setup_client_id(&self) -> String {

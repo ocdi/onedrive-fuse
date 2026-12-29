@@ -643,7 +643,11 @@ impl Paths {
             totals.1 += conflicts;
         }
         // An older client can switch folders without updating mount_web.
-        let web_url = if tx.table_exists(None, "mount_web")? {
+        let interrupted = tx.table_exists(None, "setup_pending")?
+            && tx.query_row("SELECT EXISTS(SELECT 1 FROM setup_pending)", [], |row| {
+                row.get::<_, bool>(0)
+            })?;
+        let web_url = if !interrupted && tx.table_exists(None, "mount_web")? {
             tx.query_row(
                 "SELECT url FROM mount_web JOIN mount_scope USING(singleton,identity)
                  WHERE length(url) <= 8192",

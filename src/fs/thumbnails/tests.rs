@@ -312,6 +312,78 @@ fn thumbnail_startup_failure_keeps_ordinary_listing_available() -> Result<()> {
 }
 
 #[test]
+fn thumbnail_directory_failures_are_isolated() -> Result<()> {
+    for (index, size) in ["large", "normal"].into_iter().enumerate() {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        fs::set_permissions(root, fs::Permissions::from_mode(0o700))?;
+        let prepare = || Provider::prepare_directories(&root.join("Drive"), root, root);
+        let desktop = root.join("thumbnails");
+        let dir = desktop.join(size);
+        assert!(prepare()?.iter().all(Option::is_some));
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o500))?;
+        assert!(prepare()?[index].is_none());
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+        fs::create_dir(dir.join(".onedrive-pin-0123456789abcdef0123456789abcdef.png"))?;
+        assert!(prepare()?[index].is_none());
+        let other = desktop.join(["normal", "large"][index]);
+        fs::remove_dir(&other)?;
+        symlink(root, other)?;
+        assert!(prepare().is_err());
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires /dev/fuse and fusermount3"]
+fn thumbnail_sizes_survive_independent_startup_failures() -> Result<()> {
+    for (broken, working) in [("normal", "large"), ("large", "normal")] {
+        for recovery_error in [false, true] {
+            let tmp = tempfile::tempdir()?;
+            let root = tmp.path();
+            fs::set_permissions(root, fs::Permissions::from_mode(0o700))?;
+            let mount = root.join("Drive");
+            let base = root.join("cache");
+            let desktop = base.join("thumbnails");
+            let local = Local(root.join("remote"));
+            fs::create_dir(&mount)?;
+            fs::create_dir(&local.0)?;
+            fs::write(local.0.join("a.jpg"), b"original")?;
+            let drive = Arc::new(Photos(local, Arc::default()));
+            let item = drive.list("/")?.remove("a.jpg").unwrap();
+            let cache = Arc::new(Cache::open(&root.join("state"), 0)?);
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&desktop)?;
+            let bad = desktop.join(broken);
+            if recovery_error {
+                fs::DirBuilder::new().mode(0o700).create(&bad)?;
+                fs::create_dir(bad.join(".onedrive-pin-0123456789abcdef0123456789abcdef.png"))?;
+            } else {
+                symlink(&mount, &bad)?;
+            }
+            let provider = Provider::start_in(&mount, drive, cache, root, &base, 1)?;
+            let entry = |name: &str| {
+                desktop.join(working).join(format!(
+                    "{:x}.png",
+                    Md5::digest(file_uri(&mount.join(name)).as_bytes())
+                ))
+            };
+            for name in ["first.jpg", "a.jpg"] {
+                let path = format!("/{name}");
+                provider.offer_at(&path, &path, &item, None, true);
+            }
+            assert!(!entry("first.jpg").is_symlink());
+            assert!(entry("a.jpg").is_symlink());
+            assert!(fs::read(entry("a.jpg"))?.starts_with(b"\x89PNG"));
+            assert_eq!(fs::read_dir(&mount)?.count(), 0);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires /dev/fuse and fusermount3"]
 fn dolphin_and_gnome_thumbnail_keys_share_one_budget() -> Result<()> {
     let tmp = tempfile::tempdir()?;

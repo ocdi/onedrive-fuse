@@ -4,12 +4,15 @@ use crate::{
     cache::Cache,
     drive::{Drive, Folder, Listing, error, split, valid_name},
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 pub(crate) fn init(db: &Connection) -> Result<()> {
     db.execute_batch(
         "
+        CREATE TABLE IF NOT EXISTS setup_pending (
+            singleton INTEGER PRIMARY KEY CHECK(singleton=1)
+        );
         CREATE TABLE IF NOT EXISTS mount_scope (
             singleton INTEGER PRIMARY KEY CHECK(singleton=1),
             identity TEXT NOT NULL, path TEXT NOT NULL
@@ -49,6 +52,22 @@ pub(crate) fn stored_drive(db: &Connection) -> Result<Option<String>> {
 /// the last successful selection. Older databases still use "/" as prefix.
 pub(crate) fn selected(db: &Connection) -> Result<String> {
     Ok(last_scope(db)?.map_or_else(|| "/".into(), |(_, path)| path))
+}
+
+fn interrupted(db: &Connection) -> Result<bool> {
+    Ok(
+        db.query_row("SELECT EXISTS(SELECT 1 FROM setup_pending)", [], |r| {
+            r.get(0)
+        })?,
+    )
+}
+
+pub(crate) fn confirmed_selection(db: &Connection) -> Result<String> {
+    ensure!(
+        !interrupted(db)?,
+        "Setup was interrupted. Mount this profile online before using the cached folder."
+    );
+    selected(db)
 }
 
 pub(crate) fn absolute(root: &str, path: &str) -> Result<String> {
@@ -206,8 +225,83 @@ fn upgrade(tx: &Transaction<'_>, prefix: &str) -> Result<()> {
     Ok(())
 }
 
+pub(crate) struct PendingSelection {
+    identity: String,
+    path: String,
+    chain: Vec<Folder>,
+    url: Option<String>,
+}
+
 impl Cache {
-    pub(crate) fn bind_scope(&self, drive: &dyn Drive) -> Result<()> {
+    pub fn with_profile_path(mut self, path: &std::path::Path) -> Self {
+        self.profile_path = Some(path.to_owned());
+        self
+    }
+
+    /// Validate the drive before saving credentials, but leave an existing
+    /// offline selection alone until setup has actually saved the profile.
+    /// Never hold a SQLite transaction across a keyring or profile write.
+    /// Return the locked configuration directory after a successful rename,
+    /// or None when mounting an unchanged profile.
+    pub fn bind_for_setup<D: Drive>(
+        &self,
+        drive: &mut D,
+        publishing: bool,
+        save: impl FnOnce(&mut D) -> Result<Option<std::fs::File>>,
+    ) -> Result<()> {
+        let pending = self.bind_scope(drive, true)?;
+        drive.save_login()?;
+        // A crash between the TOML rename and SQLite commit must not expose
+        // the old offline tree at the new mountpoint. Preserve any marker
+        // from an earlier interrupted attempt until an online bind succeeds.
+        let marked = publishing
+            && pending.is_some()
+            && self
+                .db
+                .lock()
+                .execute("INSERT OR IGNORE INTO setup_pending VALUES(1)", [])?
+                != 0;
+        let directory = save(drive).or_else(|error| {
+            if marked {
+                self.db.lock().execute("DELETE FROM setup_pending", [])?;
+            }
+            Err(error)
+        })?;
+        if let Some(dir) = &directory {
+            dir.sync_all().context("Profile replaced, but directory sync failed. Check the profile and mount online before using it offline.")?;
+        }
+        let result = self.finish_setup(pending);
+        if directory.is_some() {
+            result.context("Profile saved, but the offline folder could not be updated. Mount this profile online before using it offline.")
+        } else {
+            result
+        }
+    }
+
+    fn finish_setup(&self, pending: Option<PendingSelection>) -> Result<()> {
+        if let Some(PendingSelection {
+            identity,
+            path,
+            chain,
+            url,
+        }) = pending
+        {
+            let mut db = self.db.lock();
+            let tx = db.transaction()?;
+            record_chain(&tx, &chain)?;
+            Self::store_selection(&tx, &identity, &path, url.as_deref())?;
+            tx.execute("DELETE FROM setup_pending", [])?;
+            tx.commit()?;
+            self.select(path)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn bind_scope(
+        &self,
+        drive: &dyn Drive,
+        setup: bool,
+    ) -> Result<Option<PendingSelection>> {
         let (stored, last) = {
             let db = self.db.lock();
             (stored_drive(&db)?, last_scope(&db)?)
@@ -216,7 +310,20 @@ impl Cache {
         let stable = drive.drive_identity();
         if drive.offline() {
             ensure!(stored.as_ref() == Some(&identity), "Offline drive mismatch");
-            return self.select(last.map_or_else(|| "/".into(), |(_, p)| p));
+            self.select(confirmed_selection(&self.db.lock())?)?;
+            return Ok(None);
+        }
+        if interrupted(&self.db.lock())? {
+            // The previous rename may have succeeded without a durable
+            // directory entry. Retry that sync even on an unchanged mount.
+            let parent = self
+                .profile_path
+                .as_deref()
+                .and_then(std::path::Path::parent)
+                .context("Setup was interrupted. Mount this profile online to recover.")?;
+            std::fs::File::open(parent)?
+                .sync_all()
+                .context("Could not sync the profile directory during recovery")?;
         }
         if last.is_some() {
             ensure!(
@@ -244,8 +351,9 @@ impl Cache {
         let mut db = self.db.lock();
         let tx = db.transaction()?;
         let previous = last.as_ref().map(|(id, _)| id).or(stored.as_ref());
-        if previous.is_some_and(|old| old != &identity) || last.is_some_and(|(_, old)| old != path)
-        {
+        let changing = previous.is_some_and(|old| old != &identity)
+            || last.as_ref().is_some_and(|(_, old)| old != &path);
+        if changing {
             let dirty: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM files WHERE state!='clean'
                    UNION ALL SELECT 1 FROM pending_dirs UNION ALL SELECT 1 FROM pending_moves
@@ -258,31 +366,66 @@ impl Cache {
                 "Sync or rescue outstanding edits in the previous folder before changing --folder"
             );
         }
-        if legacy.is_some() {
+        if let Some(legacy) = legacy {
             if let Some(old) = old_chain {
-                upgrade(&tx, &folder_path(&old)?)?;
+                let old_path = folder_path(&old)?;
+                upgrade(&tx, &old_path)?;
                 record_chain(&tx, &old)?;
+                if setup {
+                    Self::store_selection(&tx, legacy, &old_path, None)?;
+                }
             } else {
                 upgrade(&tx, &path)?;
+                if setup {
+                    Self::store_selection(&tx, legacy, &path, None)?;
+                }
             }
             tx.execute("UPDATE drive SET identity=?", [&stable])?;
         } else if stored.is_none() {
             tx.execute("INSERT INTO drive VALUES(?)", [&stable])?;
         }
-        record_chain(&tx, &chain)?;
         let shadow: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM local_dirs WHERE path=?1 OR instr(?1,path||'/')=1)",
             [&path],
             |r| r.get(0),
         )?;
         ensure!(!shadow, "A local-only directory covers this mount path");
+        // Recording a replacement child can invalidate the previous root's
+        // offline listing. Even an unchanged folder can have a new web URL.
+        if setup && previous.is_some() {
+            ensure!(
+                self.scope.get().is_none(),
+                "Reopen the cache to change folders"
+            );
+            tx.commit()?;
+            return Ok(Some(PendingSelection {
+                identity,
+                path,
+                chain,
+                url: drive.web_url().map(str::to_owned),
+            }));
+        }
+        record_chain(&tx, &chain)?;
+        Self::store_selection(&tx, &identity, &path, drive.web_url())?;
+        tx.execute("DELETE FROM setup_pending", [])?;
+        self.select(path)?;
+        tx.commit()?;
+        Ok(None)
+    }
+
+    fn store_selection(
+        tx: &Transaction<'_>,
+        identity: &str,
+        path: &str,
+        url: Option<&str>,
+    ) -> Result<()> {
         tx.execute(
             "INSERT OR REPLACE INTO mount_scope VALUES(1,?,?)",
             params![identity, path],
         )?;
         // Keep mount_scope compatible with older clients. A reader can match
         // the identity even if an older mount subsequently changes folders.
-        if let Some(url) = drive.web_url() {
+        if let Some(url) = url {
             tx.execute(
                 "INSERT OR REPLACE INTO mount_web VALUES(1,?,?)",
                 params![identity, url],
@@ -290,8 +433,6 @@ impl Cache {
         } else {
             tx.execute("DELETE FROM mount_web", [])?;
         }
-        self.select(path)?;
-        tx.commit()?;
         Ok(())
     }
 

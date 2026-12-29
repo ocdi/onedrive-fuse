@@ -292,22 +292,38 @@ fn session(profile: Option<&str>, create: bool, override_state: Option<PathBuf>)
     let rules = settings.rules()?;
     onedrive_fuse::logging::init(settings.verbose, settings.log_file.as_deref())?;
     let cache = Cache::open(&state, u64::from(settings.cache_mib) * 1024 * 1024)?
-        .with_free_percent(settings.cache_free_percent)?;
+        .with_free_percent(settings.cache_free_percent)?
+        .with_profile_path(&path);
     let state = state.canonicalize()?;
     separate(&mount, &state)?;
+    let publishing = save && (!exists || settings != original);
+    if publishing {
+        Settings::prepare_directory(&path)?;
+    }
+    let save_profile = || -> Result<Option<std::fs::File>> {
+        if publishing {
+            unchanged()?;
+            return settings
+                .publish(&path, exists.then_some(&original))
+                .map(Some);
+        }
+        Ok(None)
+    };
     let drive: Box<dyn Drive> = match graph {
         Some(mut graph) => {
-            cache.bind(&graph)?;
-            unchanged()?;
-            if settings.remember {
-                graph.remember_after_bind(&state, write).with_context(|| {
-                    if !exists {
-                        "Could not save sign-in. Keep the cache. In Activity choose Set up profile for this account, unlock the keyring or clear Remember sign-in, and use the same drive and folder."
-                    } else {
-                        "Could not save sign-in. Unlock the keyring and configure this profile again."
-                    }
-                })?;
-            }
+            cache.bind_for_setup(&mut graph, publishing, |graph| {
+                unchanged()?;
+                if settings.remember {
+                    graph.remember_after_bind(&state, write).with_context(|| {
+                        if !exists {
+                            "Could not save sign-in. Keep the cache. In Activity choose Set up profile for this account, unlock the keyring or clear Remember sign-in, and use the same drive and folder."
+                        } else {
+                            "Could not save sign-in. Unlock the keyring and configure this profile again."
+                        }
+                    })?;
+                }
+                save_profile()
+            })?;
             Box::new(graph)
         }
         None => {
@@ -319,13 +335,12 @@ fn session(profile: Option<&str>, create: bool, override_state: Option<PathBuf>)
             separate(&local, &state)?;
             let drive = Local(local);
             cache.bind(&drive)?;
+            if let Some(directory) = save_profile()? {
+                directory.sync_all()?;
+            }
             Box::new(drive)
         }
     };
-    if save && (!exists || settings != original) {
-        unchanged()?;
-        settings.save(&path, exists.then_some(&original))?;
-    }
     super::startup_issue(&state, None);
     if options.pin {
         let _ = reply(Reply::Progress {

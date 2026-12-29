@@ -425,6 +425,153 @@ fn browser_link_tracks_the_last_successfully_bound_folder() -> Result<()> {
 }
 
 #[test]
+fn refused_profile_save_keeps_offline_root_listing() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let state = tmp.path().join("state");
+    let open = || Cache::open(&state, LIMIT);
+    let root = View::new(tmp.path(), "/");
+    fs::create_dir(tmp.path().join("Projects"))?;
+    let cache = open()?;
+    cache.bind(&root)?;
+    let mut listing = root.list("/")?;
+    listing
+        .get_mut("Projects")
+        .unwrap()
+        .version
+        .as_mut()
+        .unwrap()
+        .id = "previous".into();
+    drop(cache);
+    let db = Connection::open(state.join("index.sqlite"))?;
+    db.execute(
+        "INSERT INTO directories VALUES('/',1,?)",
+        [serde_json::to_vec(&listing)?],
+    )?;
+    db.execute(
+        "INSERT INTO members VALUES('/','Projects','previous',1)",
+        [],
+    )?;
+    let checked = || {
+        db.query_row("SELECT checked FROM directories WHERE path='/'", [], |r| {
+            r.get::<_, i64>(0)
+        })
+    };
+    let before = checked()?;
+    assert_ne!(before, -2);
+    let mut child = View::new(tmp.path(), VIEW);
+    let err = open()?
+        .bind_for_setup(&mut child, true, |_| anyhow::bail!("profile busy"))
+        .unwrap_err();
+    assert_eq!(err.to_string(), "profile busy");
+    assert_eq!(checked()?, before);
+    open()?.offline()?;
+    db.execute_batch(
+        "CREATE TRIGGER fail_selection BEFORE INSERT ON mount_scope
+        BEGIN SELECT RAISE(ABORT,'selection failed'); END;",
+    )?;
+    let failure = open()?
+        .bind_for_setup(&mut child, true, |_| Ok(Some(File::open(tmp.path())?)))
+        .unwrap_err();
+    assert!(failure.to_string().contains("Profile saved"));
+    assert!(format!("{failure:#}").contains("selection failed"));
+    assert!(
+        open()?
+            .offline()
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("interrupted")
+    );
+    db.execute_batch("DROP TRIGGER fail_selection")?;
+    let profile = tmp.path().join("profile.toml");
+    open()?.with_profile_path(&profile).bind(&root)?;
+    let retained = open()?.offline()?;
+    let failure = open()?
+        .bind_for_setup(&mut child, true, |_| Ok(Some(File::open("/dev/null")?)))
+        .unwrap_err();
+    assert!(failure.to_string().contains("directory sync failed"));
+    assert_eq!(checked()?, before);
+    assert!(open()?.offline().is_err());
+    assert!(open()?.bind(&*retained).is_err());
+    let rejected = open()?
+        .with_profile_path(&profile)
+        .bind_for_setup(&mut child, true, |_| anyhow::bail!("profile busy"))
+        .unwrap_err();
+    assert_eq!(rejected.to_string(), "profile busy");
+    assert!(open()?.offline().is_err());
+    assert!(open()?.bind(&child).is_err());
+    assert!(
+        open()?
+            .with_profile_path(Path::new("/dev/null/profile.toml"))
+            .bind_for_setup(&mut child, false, |_| Ok(None))
+            .is_err()
+    );
+    assert!(open()?.offline().is_err());
+    open()?
+        .with_profile_path(&profile)
+        .bind_for_setup(&mut child, false, |_| Ok(None))?;
+    assert_eq!(checked()?, -2);
+    Ok(())
+}
+
+#[test]
+fn refused_profile_save_preserves_offline_folder_and_web_url() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let state = tmp.path().join("state");
+    let open = || Cache::open(&state, LIMIT);
+    let mut first = View::new(tmp.path(), VIEW);
+    let mut second = View::new(tmp.path(), SIBLING);
+    open()?.bind(&first)?;
+    let selection = || -> Result<(String, String)> {
+        let db = Connection::open(state.join("index.sqlite"))?;
+        Ok(db.query_row(
+            "SELECT path,url FROM mount_scope JOIN mount_web USING(identity)",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?)
+    };
+    Connection::open(state.join("index.sqlite"))?.execute(
+        "UPDATE mount_web SET url='https://example.invalid/previous'",
+        [],
+    )?;
+    let before = selection()?;
+    assert!(
+        open()?
+            .bind_for_setup(&mut first, true, |_| anyhow::bail!("profile busy"))
+            .is_err()
+    );
+    assert_eq!(selection()?, before);
+    let err = open()?
+        .bind_for_setup(&mut second, true, |_| anyhow::bail!("profile busy"))
+        .unwrap_err();
+    assert_eq!(err.to_string(), "profile busy");
+    assert_eq!(selection()?, before);
+    let db = Connection::open(state.join("index.sqlite"))?;
+    open()?.bind_for_setup(&mut second, false, |_| {
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM setup_pending", [], |r| r
+                .get::<_, i64>(0))?,
+            0
+        );
+        Ok(None)
+    })?;
+    assert_eq!(
+        selection()?,
+        (SIBLING.into(), second.web_url().unwrap().into())
+    );
+    db.execute("INSERT INTO setup_pending VALUES(1)", [])?;
+    for folder in [VIEW, SIBLING] {
+        db.execute("INSERT INTO pins VALUES(?,1)", [format!("{folder}/file")])?;
+    }
+    assert!(open()?.unpin("/file").is_err());
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM pins", [], |r| r.get::<_, i64>(0))?,
+        2
+    );
+    Ok(())
+}
+
+#[test]
 fn sibling_mounts_keep_same_named_files_and_pins_separate() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let state = tmp.path().join("state");
