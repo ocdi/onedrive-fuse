@@ -581,6 +581,12 @@ mod tests {
         }
         Cache::completed_size(&db, "upload", "/note", None, Some(4));
         assert_eq!(uploads()?, (1, 4));
+        let upload_paths: i64 = db.query_row(
+            "SELECT count(DISTINCT path) FROM sync_history WHERE operation='upload'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(upload_paths, 99);
         assert!(
             db.prepare("SELECT 1 FROM sync_history WHERE operation='download' AND path='/note'")?
                 .exists([])?
