@@ -117,6 +117,9 @@ mod tests {
         );
         warning.profiles[0].unsynced += 1;
         assert!(update(warning.clone()).is_empty());
+        warning.profiles[0].startup_issue = Some(Issue::Retrying);
+        assert_eq!(update(warning.clone()), [(work.clone(), None)]);
+        assert!(update(warning.clone()).is_empty());
         warning.profiles[0].startup_issue = Some(Issue::SignIn);
         warning.profiles.push(Profile {
             startup_issue: Some(Issue::Keyring),
