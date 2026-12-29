@@ -21,6 +21,7 @@ pub(super) enum Update {
         saved: Options,
         options: Options,
         restart: bool,
+        service: Option<String>,
     },
     Stop(Options),
 }
@@ -28,7 +29,7 @@ pub(super) enum Update {
 pub(super) enum Outcome {
     Saved,
     Restarted,
-    Stopped(Options),
+    Stopped(Result<Options>),
 }
 
 #[derive(Default)]
@@ -51,6 +52,21 @@ impl Editor {
 
     pub fn mounted(&self) -> bool {
         self.active.is_some() && !self.stopped
+    }
+
+    fn restart_blocker(&self, managed: bool) -> Option<&'static str> {
+        let profile = self.active.as_ref()?;
+        if profile.managed != managed {
+            Some("Startup settings changed. Reopen Settings.")
+        } else if profile.live.as_ref().is_some_and(|a| a.offline) {
+            Some("This profile is mounted offline. Unmount it before applying changes.")
+        } else if profile.mount.is_none() || profile.state.is_none() || self.mount_id.is_none() {
+            Some(
+                "The current mount folder could not be identified. Unmount it before applying changes.",
+            )
+        } else {
+            None
+        }
     }
 
     pub async fn load(&mut self, name: Option<String>) -> Result<()> {
@@ -118,13 +134,15 @@ impl Wizard {
         if change == Change::Preferences {
             dialog.add_button("Save for next mount", ResponseType::Apply);
         }
-        if self.managed || self.form.check_mountpoint().is_ok() {
-            dialog.add_button(apply, ResponseType::Accept);
+        if let Some(reason) = self.edit.restart_blocker(self.managed) {
+            dialog.set_text(Some(if change == Change::Preferences {
+                "Save for the next mount?"
+            } else {
+                "Unmount before applying changes"
+            }));
+            dialog.set_secondary_text(Some(reason));
         } else {
-            dialog.set_text(Some("Save for the next mount?"));
-            dialog.set_secondary_text(Some(
-                "This profile has no saved mount folder. The current mount will keep its settings.",
-            ));
+            dialog.add_button(apply, ResponseType::Accept);
         }
         dialog_actions(&dialog, ResponseType::Cancel);
         let response = dialog.run_future().await;
@@ -145,15 +163,8 @@ impl Wizard {
             "These changes require setup."
         );
         let restart = self.edit.mounted() && !defer;
-        if restart && let Some(p) = &self.edit.active {
-            ensure!(
-                p.managed == self.managed,
-                "Startup settings changed. Reopen Settings."
-            );
-            ensure!(
-                !p.live.as_ref().is_some_and(|a| a.offline),
-                "This is an offline mount. Unmount it before switching to an online profile."
-            );
+        if restart && let Some(reason) = self.edit.restart_blocker(self.managed) {
+            anyhow::bail!(reason);
         }
         if change == Change::Preferences && (!restart || self.managed) {
             let saved = self.edit.before.as_ref().unwrap().1.clone();
@@ -161,6 +172,12 @@ impl Wizard {
                 saved,
                 options,
                 restart,
+                service: self.managed.then(|| {
+                    self.name.as_ref().map_or_else(
+                        || "onedrive-fuse".to_owned(),
+                        |name| format!("onedrive-fuse@{name}"),
+                    )
+                }),
             })
         } else {
             // A manual remount needs an authenticated helper to own the new mount.
@@ -210,7 +227,7 @@ impl Wizard {
         match outcome {
             Outcome::Stopped(options) => {
                 self.edit.stopped = true;
-                self.save(options)?;
+                self.save(options?)?;
             }
             Outcome::Saved | Outcome::Restarted => {
                 self.session = None;
@@ -233,9 +250,23 @@ fn apply(
     update: Update,
 ) -> Result<Outcome> {
     if let Update::Preferences {
+        service: Some(service),
+        saved,
+        options,
+        ..
+    } = &update
+    {
+        let binary = std::env::home_dir()
+            .context("Missing home directory")?
+            .join(".local/lib/onedrive-fuse")
+            .join(service);
+        storage::check_service(&binary, saved, options)?;
+    }
+    if let Update::Preferences {
         saved,
         options,
         restart: false,
+        ..
     } = &update
     {
         file.save(saved, options)?;
@@ -281,19 +312,23 @@ fn apply(
             } else {
                 commands::run(Action::Unmount(path.clone()))?;
             }
-            // fusermount returns before the old process finishes draining saves.
-            let lock = std::fs::File::open(state.join("lock"))?;
-            let deadline = Instant::now() + Duration::from_secs(30);
-            while let Err(err) = lock.try_lock() {
-                ensure!(
-                    matches!(err, std::fs::TryLockError::WouldBlock) && Instant::now() < deadline,
-                    "The mount has not finished stopping. Check Sync status before trying again."
-                );
-                std::thread::sleep(Duration::from_millis(100));
-            }
-            Ok(Outcome::Stopped(options))
+            Ok(Outcome::Stopped(wait_for_saves(state).map(|_| options)))
         }
     }
+}
+
+// fusermount returns before the old process finishes draining saves.
+fn wait_for_saves(state: &std::path::Path) -> Result<()> {
+    let lock = std::fs::File::open(state.join("lock")).context("Cannot check pending saves.")?;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while let Err(err) = lock.try_lock() {
+        ensure!(
+            matches!(err, std::fs::TryLockError::WouldBlock) && Instant::now() < deadline,
+            "The mount has not finished stopping. Check Sync status before trying again."
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -397,7 +432,7 @@ mod tests {
                 .is_err()
             );
             assert_eq!(fs::read_to_string(mount.join("example"))?, "fixture");
-            let Outcome::Stopped(options) =
+            let Outcome::Stopped(Ok(options)) =
                 apply(&file, Some(&profile), Some(id), Update::Stop(options))?
             else {
                 anyhow::bail!("expected stop");
@@ -420,7 +455,7 @@ mod tests {
         test()
     }
 
-    fn respond(response: ResponseType, can_defer: bool) {
+    fn respond(response: ResponseType, can_defer: bool, can_restart: bool) {
         glib::idle_add_local_once(move || {
             let dialog = gtk::Window::list_toplevels()
                 .into_iter()
@@ -429,6 +464,10 @@ mod tests {
             assert_eq!(
                 dialog.widget_for_response(ResponseType::Apply).is_some(),
                 can_defer
+            );
+            assert_eq!(
+                dialog.widget_for_response(ResponseType::Accept).is_some(),
+                can_restart
             );
             dialog.response(response);
         });
@@ -453,6 +492,10 @@ mod tests {
                 .unwrap(),
             )
             .unwrap();
+        editor.suggest_destination(&editor.form.account(false).unwrap());
+        editor.show(Step::SigningIn);
+        editor.back();
+        assert!(editor.form.mountpoint.text().is_empty());
         editor.form.indexing.set_selected(0);
         assert!(
             editor
@@ -470,6 +513,14 @@ mod tests {
         editor.back();
         editor.form.remote.set_text("/Other");
         assert!(editor.handle(Input::Next).is_err());
+        editor.show(Step::Saving);
+        let err = editor
+            .updated(Outcome::Stopped(Err(anyhow::anyhow!(
+                "Cannot check pending saves."
+            ))))
+            .unwrap_err();
+        editor.failure(&err.to_string());
+        assert!(editor.edit.stopped && editor.error.text().contains("Manage profiles"));
         editor.window.destroy();
         parent.destroy();
     }
@@ -487,21 +538,24 @@ mod tests {
         let mut state = Snapshot::default();
         state.profiles.push(Profile {
             configured: true,
-            managed: true,
+            managed: false,
+            mount: Some("/fixture".into()),
+            state: Some("/fixture-state".into()),
             live: Some(Default::default()),
             ..Default::default()
         });
         let mut editor = Wizard::new(&parent, Action::Setup(None), &state, tx, None);
         editor.edit.file = Some(Arc::new(ProfileFile::load(path.clone()).unwrap()));
+        editor.edit.mount_id = Some(1);
         editor.show(Step::Loading);
         editor
             .message(
                 serde_json::from_value::<Reply>(serde_json::json!({
-                    "event":"profile", "library":false, "managed":true, "local":false,
+                    "event":"profile", "library":false, "managed":false, "local":false,
                     "account":{"client_id":"00001111-aaaa-2222-bbbb-3333cccc4444","tenant":"common",
                         "mode":"write-back","remember":true,"fresh":false},
                     "options":{"folder":"/Docs","mountpoint":"~/Drive","cache_mib":256,
-                        "mount":true,"login":true,"pin":false}
+                        "mount":true,"login":false,"pin":false}
                 }))
                 .unwrap(),
             )
@@ -511,7 +565,18 @@ mod tests {
         editor.form.remote.set_text("/Other");
         editor.handle(Input::Next).unwrap();
         assert_eq!(editor.next.label().as_deref(), Some("Apply changes…"));
-        respond(ResponseType::Cancel, false);
+        respond(ResponseType::Cancel, false, true);
+        editor.confirm_edit().await.unwrap();
+        editor
+            .edit
+            .active
+            .as_mut()
+            .unwrap()
+            .live
+            .as_mut()
+            .unwrap()
+            .offline = true;
+        respond(ResponseType::Cancel, false, false);
         editor.confirm_edit().await.unwrap();
         assert!(editor.step == Step::Review && editor.session.is_none());
         assert_eq!(fs::read_to_string(&path).unwrap(), original);
@@ -535,7 +600,7 @@ mod tests {
         editor.edit.stopped = false;
         editor.form.cloud_thumbnails.set_active(true);
         editor.handle(Input::Next).unwrap();
-        respond(ResponseType::Apply, true);
+        respond(ResponseType::Apply, true, false);
         editor.confirm_edit().await.unwrap();
         let input = glib::future_with_timeout(Duration::from_secs(3), rx.recv())
             .await

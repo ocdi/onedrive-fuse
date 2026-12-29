@@ -386,13 +386,8 @@ impl Wizard {
             .send(request)
     }
 
-    fn connect(&mut self) -> Result<()> {
-        if self.create {
-            self.name = Some(self.form.profile_name(&self.existing)?);
-            self.form.check_mountpoint()?;
-        }
-        let account = self.form.account(self.local)?;
-        if self.form.mountpoint.text().is_empty() {
+    fn suggest_destination(&self, account: &Account) {
+        if self.settings.is_none() && self.form.mountpoint.text().is_empty() {
             let kind = if account.site.is_some() {
                 "SharePoint"
             } else {
@@ -403,6 +398,15 @@ impl Wizard {
                 self.name.as_deref().unwrap_or("Default")
             ));
         }
+    }
+
+    fn connect(&mut self) -> Result<()> {
+        if self.create {
+            self.name = Some(self.form.profile_name(&self.existing)?);
+            self.form.check_mountpoint()?;
+        }
+        let account = self.form.account(self.local)?;
+        self.suggest_destination(&account);
         if self.session.is_none() {
             self.start()?;
         }

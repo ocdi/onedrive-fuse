@@ -36,6 +36,54 @@ pub struct ProfileFile {
     original: String,
 }
 
+// The installed login service has its own copy of the CLI. Check that copy
+// before adding settings a previous release might reject on its next start.
+pub fn check_service(binary: &std::path::Path, saved: &Options, options: &Options) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let required = [
+        (saved.indexing != options.indexing, "--index-selected"),
+        (
+            saved.cloud_thumbnails != options.cloud_thumbnails,
+            "--cloud-thumbnails",
+        ),
+        (
+            saved.thumbnail_limit != options.thumbnail_limit,
+            "--thumbnail-limit",
+        ),
+        (saved.no_trash != options.no_trash, "--no-trash"),
+        (
+            saved.cache_free_percent != options.cache_free_percent
+                && options.cache_free_percent.is_some(),
+            "--cache-free-percent",
+        ),
+    ];
+    if !required.iter().any(|(changed, _)| *changed) {
+        return Ok(());
+    }
+    const UPDATE: &str =
+        "Update this profile’s installed login service before saving these settings.";
+    let meta = binary.symlink_metadata().context(UPDATE)?;
+    ensure!(
+        meta.is_file()
+            && meta.uid() == rustix::process::getuid().as_raw()
+            && meta.mode() & 0o022 == 0,
+        UPDATE
+    );
+    let output = std::process::Command::new(binary)
+        .args(["mount", "--help"])
+        .output()
+        .context(UPDATE)?;
+    let help = String::from_utf8_lossy(&output.stdout);
+    ensure!(
+        output.status.success()
+            && required
+                .iter()
+                .all(|(changed, flag)| !changed || help.split_whitespace().any(|arg| arg == *flag)),
+        UPDATE
+    );
+    Ok(())
+}
+
 impl ProfileFile {
     pub fn open(name: Option<&str>) -> Result<Self> {
         let root = config_home()?.join("onedrive-fuse");
@@ -148,6 +196,20 @@ mod tests {
         serde_json::from_str(r#"[{"client_id":"test","tenant":"common","mode":"write-back","remember":true,"fresh":false},
             {"folder":"/","mountpoint":"~/Drive","cache_mib":512,"cache_free_percent":17,"mount":true,"login":true,"pin":false,
             "indexing":"exclude-all","thumbnail_limit":321,"cloud_thumbnails":false,"no_trash":false}]"#).unwrap()
+    }
+
+    #[test]
+    fn installed_service_must_support_indexing_before_a_direct_save() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let binary = dir.path().join("service");
+        let (_, saved) = fixture();
+        let mut options = saved.clone();
+        options.indexing = Some(Indexing::Selected);
+        fs::write(&binary, "#!/bin/sh\necho --prevent-indexing\n")?;
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o700))?;
+        assert!(check_service(&binary, &saved, &options).is_err());
+        fs::write(&binary, "#!/bin/sh\necho --index-selected\n")?;
+        check_service(&binary, &saved, &options)
     }
 
     #[test]
