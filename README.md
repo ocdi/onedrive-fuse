@@ -1,14 +1,22 @@
-# onedrive-fuse
+# OneDrive Fuse — OneDrive and SharePoint for Linux
+
+[![Latest release](https://img.shields.io/github/v/release/ocdi/onedrive-fuse)](https://github.com/ocdi/onedrive-fuse/releases/latest)
+[![Release downloads](https://img.shields.io/github/downloads/ocdi/onedrive-fuse/total)](https://github.com/ocdi/onedrive-fuse/releases)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
 [Project website](https://onedrive-fuse.ocdi.au/) · [Download](https://onedrive-fuse.ocdi.au/download) · [Support](https://onedrive-fuse.ocdi.au/support)
 
-Mount OneDrive Personal, OneDrive for Business or a SharePoint Online
-document library as a folder on Linux. Browse in your file manager, open
-files in your usual apps and pin folders for offline use. The Rust FUSE
-client downloads the parts of a file you read and caches them across mounts.
-Revisit [cached folders](docs/cache.md#directory-refresh) while the client
-checks for changes in the background. To browse and edit folders added
-to **My files**, enable [shared folder shortcuts](docs/sharing.md).
+**Browse your drive without downloading it all.** `onedrive-fuse` mounts OneDrive Personal,
+OneDrive for Business or a SharePoint Online library as a Linux folder.
+Open files in your usual apps and pin folders for offline use. This Rust
+FUSE client fetches the parts your apps read and caches them across mounts.
+
+| Online only | Pinned for offline use |
+| --- | --- |
+| ![Dolphin menu showing Always keep on this device](docs/images/dolphin-online.png) | ![Dolphin menu showing Pinned offline and Unpin](docs/images/dolphin-pinned.png) |
+
+Shown in [KDE Dolphin](docs/dolphin.md) with separately built plugins.
+The [GNOME Files extension](docs/nautilus.md) ships with the Linux packages.
 
 **Experimental and read-only by default.** Try [writable mounts](docs/filesystem.md)
 with disposable files first. In write-back mode, saves on your own drive
@@ -21,12 +29,16 @@ Use [OneDrive on the web](https://onedrive.live.com/) to unlock it.
 
 ## Install
 
-Choose a [release](https://github.com/ocdi/onedrive-fuse/releases) or
-[Actions build](https://github.com/ocdi/onedrive-fuse/actions/workflows/build.yml)
+Choose the [latest release](https://github.com/ocdi/onedrive-fuse/releases/latest)
 for your architecture (`uname -m`). The `.deb`, `.rpm`, `.pkg.tar.zst` and
 `.tar.gz` packages include the CLI, **OneDrive Activity** and the optional
 [GNOME Files extension](docs/nautilus.md#enable-the-extension) for live
-status emblems and right-click actions.
+status emblems and right-click actions. Follow the
+[package verification and installation instructions](https://onedrive-fuse.ocdi.au/download)
+for Ubuntu, Debian, Fedora or Arch Linux. For development builds, use the
+[Actions bundle](packaging/README.md#github-actions) and its
+`SHA256SUMS-<architecture>` file instead of `SHA256SUMS`.
+
 On Ubuntu, from a directory containing just the desired build:
 
 ```sh
@@ -40,9 +52,13 @@ and choose **Quit tray** before reopening OneDrive Activity.
 
 ## Quick setup
 
+Starting with 0.6.0, OneDrive Fuse includes a public Microsoft application ID.
+Most users can sign in without registering an app. If your organization requires
+approval or an older release asks for a client ID, see [Microsoft setup](docs/setup.md).
+
 1. Open [**OneDrive Activity → Add profile**](gui/README.md#set-up-a-profile).
-   Check the empty mount folder and start with **Read only**. Choose whether
-   to remember sign-in and mount at login.
+   Choose an empty folder outside other sync folders and start with **Read only**.
+   Choose whether to remember sign-in and mount at login.
 2. For a subfolder, offline downloads, shared shortcuts or custom registration,
    expand **Advanced settings**. Otherwise keep the defaults for on-demand
    access to the whole drive.
@@ -62,6 +78,9 @@ name on every command, for example `onedrive-fuse --profile work status`.
 
 | I want to… | Read |
 | --- | --- |
+| Choose between a mount and a local sync folder | [Compare Linux clients](docs/compare.md) |
+| Try files on demand and prepare for a trip | [Offline walkthrough](docs/files-on-demand.md) |
+| Connect a SharePoint document library | [SharePoint on Linux](docs/sharepoint-linux.md) |
 | Connect personal, work or SharePoint accounts | [Microsoft setup and permissions](docs/setup.md) |
 | Understand what the client stores and sends | [Privacy policy](PRIVACY.md) |
 | Inspect access, invite people or create a link | [Sharing](docs/sharing.md#inspect-and-add-access) |

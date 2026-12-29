@@ -1,0 +1,43 @@
+# OneDrive files on demand on Linux
+
+Suppose your drive holds years of project files and you only need one folder
+on a flight. Here's how to prepare it without downloading the whole drive.
+
+## Open a file online
+
+OneDrive Fuse 0.6.0 includes a Microsoft application ID. If an older release
+asks for one, see the [setup guide](setup.md).
+
+1. [Install OneDrive Fuse](https://onedrive-fuse.ocdi.au/download). Open **OneDrive Activity → Add profile**. Choose an empty folder outside any existing sync folder and select **Read only**. Leave the full offline download option off.
+2. Choose **Sign in with Microsoft** and finish in your browser. Return to the wizard, select **Finish → Open folder** and browse to a small test document.
+3. Open it in your usual app. The client fetches the bytes the app reads. Some apps and previewers read the entire file.
+
+## Pin the folder before you travel
+
+In [GNOME Files](nautilus.md) or [KDE Dolphin](dolphin.md) with the appropriate
+extension, right-click the folder and choose **OneDrive → Always keep on this device**.
+This downloads everything inside it, including subfolders. Check available
+disk space first. Pins can exceed the normal cache limit.
+
+![Dolphin showing the option to keep a file on this device](images/dolphin-online.png)
+
+Check OneDrive Activity for unfinished downloads. A file you
+opened earlier may only be partly cached. Wait for pinning to finish and check
+for [pending updates](cache.md#pin-files-for-offline-use) before disconnecting.
+
+![Dolphin showing the pinned file and Unpin action](images/dolphin-pinned.png)
+
+## Test an offline start
+
+Close your files and stop the online mount. Run
+`onedrive-fuse --profile personal mount --offline`, replacing `personal`
+with the name shown in **Manage profiles**. If you used the default terminal
+profile, run `onedrive-fuse mount --offline` instead. Open the document again.
+An explicit offline mount stays offline until you unmount it.
+
+Close the document and press Ctrl+C in the terminal, then restart your
+usual online mount. When you no longer need the offline copy, **Unpin**
+allows the cache to reclaim space later. Deleting a file on a writable
+mount can delete it from OneDrive.
+
+See [cache management](cache.md) for terminal pinning and automatic reconnection.

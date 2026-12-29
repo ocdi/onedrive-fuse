@@ -47,6 +47,22 @@ article {margin:70px auto 100px;width:min(89%,740px);overflow-wrap:anywhere}
 article h1 {font-size:clamp(36px,5vw,54px)}
 article h2 {margin:42px 0 16px}
 article li {margin:10px 0}
+article img {display:block;max-width:100%;height:auto;margin:24px auto;border:1px solid #ccd8e5;border-radius:10px}
+.compare article {max-width:1060px;width:90%}
+.compare article p {max-width:74ch}
+.matrix {overflow-x:auto;border:1px solid #ccd8e5;border-radius:12px;margin:20px 0 30px}
+.matrix table {border-collapse:collapse;width:100%;min-width:690px;font-size:16px;line-height:1.45;overflow-wrap:normal}
+.matrix th,.matrix td {padding:14px 16px;text-align:left;vertical-align:top}
+.matrix th {background:#e5f1ff}
+.matrix td {border-top:1px solid #dce6f1}
+.matrix tr:nth-child(even) {background:#f6faff}
+.matrix :is(th,td):first-child {width:21%;font-weight:650}
+.matrix :is(th,td):nth-child(2) {width:26%}
+.matrix :is(th,td):nth-last-child(2):nth-child(2) {width:38%}
+@media(max-width:780px) {
+  .matrix :is(th,td):first-child {overflow-wrap:anywhere}
+  .matrix th,.matrix td {padding:10px}
+}
 code {background:#edf4fc;padding:2px 5px;border-radius:4px;font-size:.9em}
 footer {padding:24px 0 36px;border-top:1px solid #e7edf4}
 footer nav {width:100%}

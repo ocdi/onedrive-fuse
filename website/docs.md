@@ -1,16 +1,29 @@
 # Documentation
 
+## Getting started
+
+- [Compare OneDrive clients for Linux](/compare)
+- [Try files on demand and test offline access](/files-on-demand)
+- [Mount a SharePoint Online document library](/sharepoint-linux)
+
 ## Connect a drive
 
-1. [Install OneDrive Fuse](/download).
-2. [Check Microsoft permissions and registration options](docs/setup.md). Use your organization's application ID if required.
-3. Open **OneDrive Activity → Add profile**, choose an empty local folder and follow the sign-in prompts. For terminal setup, run `onedrive-fuse setup`.
+1. [Install OneDrive Fuse](/download) and open **OneDrive Activity → Add profile**.
+2. Choose an empty folder outside other sync folders. Select **Read only** to browse without changing cloud files.
+3. Choose **Sign in with Microsoft** and finish in your browser. Return to the wizard, review the profile and select **Finish → Open folder**.
+
+OneDrive Fuse 0.6.0 includes a public application ID. If your organization requires its own ID, enter it under **Advanced settings** before signing in. See [Microsoft permissions and registration](docs/setup.md) for approval requirements and older versions.
+
+For terminal setup, run `onedrive-fuse setup`.
 
 See the [desktop walkthrough](https://github.com/ocdi/onedrive-fuse/blob/main/gui/README.md) or [profiles and startup guide](docs/profiles.md) for multiple accounts and mounting at login.
 
 ## Work with files
 
 - [Enable status icons and right-click actions in GNOME Files](docs/nautilus.md)
+- [Build and enable the optional KDE Dolphin plugins](docs/dolphin.md)
+- [Limit background downloads from desktop search](docs/profiles.md#background-search-indexing)
+- [Use OneDrive thumbnails in GNOME Files and Dolphin](docs/nautilus.md#experimental-onedrive-thumbnails)
 - [Pin files, work offline and manage disk space](docs/cache.md)
 - [Choose how writes, moves and deletes work](docs/filesystem.md)
 - [Share files and manage access](docs/sharing.md)
