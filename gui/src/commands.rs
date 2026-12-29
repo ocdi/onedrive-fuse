@@ -187,8 +187,14 @@ pub fn run(action: Action) -> Result<()> {
                 if error.contains("Mount is busy.") {
                     bail!("Mount is busy. Close open files and leave mounted folders, then retry.");
                 }
+                if error.contains("Cannot safely update this mount") {
+                    bail!(
+                        "Check that the configured folder belongs to this service. Close open files, stop the service, update it, then start it again."
+                    );
+                }
+                let profile = name.map(|n| format!(" --profile={n}")).unwrap_or_default();
                 bail!(
-                    "Could not update the service. Check the profile settings and service status. Run the service update command in a terminal for details."
+                    "Could not update the service. Check the profile settings and service status. For details, run /usr/bin/onedrive-fuse{profile} service update in a terminal."
                 );
             }
             ensure!(
