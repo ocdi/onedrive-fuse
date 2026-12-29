@@ -599,12 +599,11 @@ impl Mount {
                 drop(names);
                 let result = delete.send(&*drive, relative);
                 let guard = namespace.write();
-                if result
-                    .as_ref()
-                    .is_err_and(|e| e.is::<crate::drive::NamespaceDeferred>())
+                if let Err(e) = &result
+                    && let Some(delay) = e.downcast_ref::<crate::drive::NamespaceDeferred>()
                 {
                     cache.defer_delete(path)?;
-                    job.reconnect(Duration::ZERO);
+                    job.reconnect(delay.0);
                     return Ok(());
                 }
                 let restored = cache.finish_delete(path, &delete, &result)?;
@@ -674,11 +673,10 @@ impl Mount {
                         *contents = Some((Some(Instant::now()), children));
                         Ok(())
                     });
-                if result
-                    .as_ref()
-                    .is_err_and(|e| e.is::<crate::drive::NamespaceDeferred>())
+                if let Err(e) = &result
+                    && let Some(delay) = e.downcast_ref::<crate::drive::NamespaceDeferred>()
                 {
-                    job.reconnect(Duration::ZERO);
+                    job.reconnect(delay.0);
                     return Ok(());
                 }
                 return result;
@@ -689,11 +687,15 @@ impl Mount {
                 drop(names);
                 let (source, old, moved, confirmed) =
                     match cache.transfer_move(&*drive, path, false) {
-                        Err(e) if e.is::<crate::drive::NamespaceDeferred>() => {
-                            job.reconnect(Duration::ZERO);
+                        Err(e) => {
+                            let Some(delay) = e.downcast_ref::<crate::drive::NamespaceDeferred>()
+                            else {
+                                return Err(e);
+                            };
+                            job.reconnect(delay.0);
                             return Ok(());
                         }
-                        result => result?,
+                        Ok(moved) => moved,
                     };
                 let (src_dir, src_name) = split(&source);
                 let (src, dst, node) = {

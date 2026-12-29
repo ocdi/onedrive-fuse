@@ -75,6 +75,29 @@ struct State {
 }
 
 impl State {
+    fn retain_interrupted(&mut self, mut job: Job, priority: Priority) {
+        if self.cancelled
+            || self.superseded
+            || self.rerun.is_some()
+            || job.node.invalidations.load(Ordering::Relaxed) != job.generation
+            || self
+                .pending
+                .iter()
+                .any(|other| other.node.ino == job.node.ino)
+        {
+            return;
+        }
+        job.priority = priority;
+        if self.pending.len() == CAPACITY {
+            self.rerun = Some(job);
+        } else {
+            let i = self
+                .pending
+                .partition_point(|other| other.priority > priority);
+            self.pending.insert(i, job);
+        }
+    }
+
     fn reconnecting(&self) -> bool {
         self.uploads
             .as_ref()
@@ -511,9 +534,8 @@ impl Refresh {
                         }
                     }
                     let mut state = jobs.state.lock();
-                    let still_speculative =
-                        state.active.is_some_and(|(_, _, p)| p < Priority::Delta);
-                    state.active = None;
+                    let active = state.active.take().map(|(_, _, p)| p);
+                    let still_speculative = active.is_some_and(|p| p < Priority::Delta);
                     if jobs.stop.load(Ordering::Acquire) {
                         progress!("Background directory refresh stopped.");
                         break;
@@ -544,6 +566,13 @@ impl Refresh {
                         }
                         let now = Instant::now();
                         state.backoff(&err, now, still_speculative);
+                        if state.disconnected
+                            && crate::drive::interrupted(&err)
+                            && let Some(priority) = active
+                        {
+                            state.retain_interrupted(job, priority);
+                            continue;
+                        }
                         if !speculative
                             && job.node.invalidations.load(Ordering::Relaxed) == job.generation
                         {
@@ -1278,6 +1307,27 @@ mod tests {
             assert!(items.contains_key("unrelated"));
         }
         Ok(())
+    }
+
+    #[test]
+    fn interrupted_delta_refresh_survives_reconnect_without_a_browse() {
+        let queue = Queue::default();
+        let node = Index::default().register("/dir".into());
+        queue.schedule(&node);
+        let job = queue.next().unwrap();
+        let mut state = queue.state.lock();
+        let (_, _, priority) = state.active.take().unwrap();
+        state.disconnected = true;
+        let deadline = Instant::now() + Duration::from_secs(90);
+        state.paused = Some(deadline);
+        state.retain_interrupted(job, priority);
+        assert_eq!(state.paused, Some(deadline));
+        assert_eq!(state.pending.len(), 1);
+        state.paused = None;
+        state.disconnected = false;
+        drop(state);
+        let retry = queue.next().unwrap();
+        assert!(retry.priority == Priority::Delta && retry.node.ino == node.ino);
     }
 
     #[test]

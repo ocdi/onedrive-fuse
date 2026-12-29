@@ -293,6 +293,9 @@ impl Cache {
                 [state, path],
             )?;
             event!("write-back folder {state}; children retained");
+            if state != "queued" && e.is::<crate::drive::NamespaceDeferred>() {
+                return Err(error(libc::ENETDOWN).context("Folder creation needs verification"));
+            }
         }
         result
     }

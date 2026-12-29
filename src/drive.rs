@@ -20,7 +20,7 @@ pub(crate) struct RetryAfter(pub Duration);
 /// The connection failed before the namespace mutation could be sent.
 /// Never attach this to an ambiguous PATCH, POST or DELETE response.
 #[derive(Debug)]
-pub(crate) struct NamespaceDeferred;
+pub(crate) struct NamespaceDeferred(pub Duration);
 
 impl std::fmt::Display for NamespaceDeferred {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -38,8 +38,11 @@ pub(crate) fn interrupted(err: &anyhow::Error) -> bool {
 }
 
 pub(crate) fn before_mutation(err: anyhow::Error) -> anyhow::Error {
-    if interrupted(&err) {
-        err.context(NamespaceDeferred)
+    if let Some(delay) = err.downcast_ref::<RetryAfter>() {
+        let delay = delay.0;
+        err.context(NamespaceDeferred(delay))
+    } else if interrupted(&err) {
+        err.context(NamespaceDeferred(Duration::ZERO))
     } else {
         err
     }

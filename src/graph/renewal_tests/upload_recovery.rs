@@ -409,6 +409,15 @@ fn mounted_session_resume_and_token_refresh_preserve_delays() -> Result<()> {
             let err = worker.join().unwrap().unwrap_err();
             if stage == "refresh" {
                 assert_eq!(err.downcast_ref::<Issue>(), Some(&Issue::Temporary));
+                cache.queue_delete("/old", false, item(&row)?.version.as_ref().unwrap())?;
+                let delete = cache.claim_delete("/old")?.unwrap();
+                let blocked = delete.send(&graph, "/old").unwrap_err();
+                let delay = blocked
+                    .downcast_ref::<crate::drive::NamespaceDeferred>()
+                    .unwrap();
+                assert!(!delay.0.is_zero() && delay.0 <= Duration::from_secs(2));
+                cache.defer_delete("/old")?;
+                assert!(cache.delete_ready("/old")?);
                 graph.health.network.manager(Some(false));
                 graph.health.network.manager(Some(true));
                 let blocked = graph.probe_connection().unwrap_err();
@@ -528,7 +537,10 @@ fn unsent_namespace_changes_remain_queued() -> Result<()> {
         let err = cache
             .reconcile_folder(&graph, "/new", Some(claim), |_, _| unreachable!())
             .unwrap_err();
-        assert!(err.is::<crate::drive::NamespaceDeferred>());
+        assert_eq!(
+            err.is::<crate::drive::NamespaceDeferred>(),
+            prior == "queued"
+        );
         assert_eq!(cache.pending_folders()?[0].1, prior);
     }
     cache.queue_delete("/old", false, original.version.as_ref().unwrap())?;

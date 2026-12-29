@@ -677,6 +677,13 @@ impl Shared {
         let mut cached = entry.children.lock();
         let revision = self.registry.read().revision(&entry.key);
         let ttl = mount.ttl.min(Duration::from_secs(15));
+        if mount.drive.disconnected()
+            && cached.as_ref().is_none_or(|snapshot| {
+                snapshot.revision != revision || snapshot.restored || snapshot.age() >= ttl
+            })
+        {
+            bail!(error(libc::ENETDOWN));
+        }
         if browse && mount.shared_refresh.is_some() {
             if self
                 .registry
