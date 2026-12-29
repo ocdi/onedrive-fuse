@@ -24,7 +24,7 @@ pub fn run_with_ready(
     mut fs: Mount,
     path: &Path,
     config: &Config,
-    ready: impl FnOnce(),
+    ready: impl FnOnce() + Send,
 ) -> Result<()> {
     let (tx, rx) = mpsc::channel();
     fs.shutdown = Some(tx.clone());
@@ -75,30 +75,47 @@ pub fn run_with_ready(
     let monitor = std::thread::Builder::new()
         .name("onedrive-stop".into())
         .spawn(move || monitor(rx, unmount, id, &cache))?;
-    let result = (|| -> std::io::Result<()> {
-        // The FUSE handshake alone doesn't establish that the kernel has
-        // the root's owner and search permissions. Complete a root getattr
-        // before the wizard can send a client straight into a child lookup.
-        // Root attributes are local and don't require a directory listing.
-        let session = session.spawn()?;
-        let root = std::fs::symlink_metadata(path)?;
-        if !root.is_dir()
-            || root.ino() != fuser::INodeNo::ROOT.0
-            || id.is_some() && holders::mount_id(path) != id
-        {
-            return Err(std::io::Error::other("Mount changed during startup"));
-        }
-        ready();
-        // Joining includes dropping the filesystem and its upload worker.
-        session.join()
-    })();
-    drop(sharing);
-    drop(actions);
+    let result = std::thread::scope(|scope| -> Result<()> {
+        // Keep session ownership in run(): if worker startup fails it must
+        // release the device before we wait for the blocking root getattr.
+        let probe = std::thread::Builder::new()
+            .name("onedrive-ready".into())
+            .spawn_scoped(scope, || {
+                let result = check_root(path, id);
+                if result.is_ok() {
+                    ready();
+                } else {
+                    let _ = tx.send(Event::Stop);
+                }
+                result
+            })?;
+        let result = session.run();
+        drop(sharing);
+        drop(actions);
+        let checked = probe
+            .join()
+            .map_err(|_| anyhow!("Mount readiness check failed"))?;
+        result?;
+        Ok(checked?)
+    });
     let _ = tx.send(Event::Finished(result.is_ok()));
     monitor
         .join()
         .map_err(|_| anyhow!("Shutdown monitor failed"))?;
-    Ok(result?)
+    result
+}
+
+// Complete a local root getattr before the wizard can send a client straight
+// into a child lookup. This does not require a remote directory listing.
+fn check_root(path: &Path, id: Option<u64>) -> std::io::Result<()> {
+    let root = std::fs::symlink_metadata(path)?;
+    if !root.is_dir()
+        || root.ino() != fuser::INodeNo::ROOT.0
+        || id.is_some() && holders::mount_id(path) != id
+    {
+        return Err(std::io::Error::other("Mount changed during startup"));
+    }
+    Ok(())
 }
 
 fn summary(cache: &Cache) -> String {

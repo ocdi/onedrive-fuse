@@ -837,7 +837,7 @@ fn serve(
     state: &Path,
     write: bool,
     indexing: Indexing,
-    ready: impl FnOnce(),
+    ready: impl FnOnce() + Send,
 ) -> Result<()> {
     let mut fs = fs.with_tracker_ignore(indexing == Indexing::ExcludeAll);
     let mut updates = None;
