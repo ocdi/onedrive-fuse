@@ -327,7 +327,7 @@ impl DiskSpace {
 
 #[derive(Clone, Default, PartialEq)]
 pub struct Activity {
-    executable: Option<(u64, u64)>,
+    peer_pid: Option<i32>,
     pub thumbnail_bytes: u64,
     pub space: Option<DiskSpace>,
     auth: Option<Issue>,
@@ -429,7 +429,7 @@ impl Activity {
         let (uploads, sent) = transfers(lines.next(), "Uploads: ")?;
         let (downloads, received) = transfers(lines.next(), "Downloads: ")?;
         Ok(Self {
-            executable: None,
+            peer_pid: None,
             thumbnail_bytes: lines
                 .clone()
                 .find_map(|line| line.strip_prefix("Thumbnail bytes: ")?.parse().ok())
@@ -489,7 +489,7 @@ impl Activity {
         let mut text = String::new();
         stream.take(4096).read_to_string(&mut text)?;
         let mut live = Self::parse(&text)?;
-        live.executable = identity(Path::new(&format!("/proc/{}/exe", peer.pid.as_raw_pid())));
+        live.peer_pid = Some(peer.pid.as_raw_pid());
         // The socket's "no requests" also occurs before the first online read.
         // Only report explicit offline mode if the serving process requested it.
         if let Ok(args) = fs::read(format!("/proc/{}/cmdline", peer.pid.as_raw_pid())) {
@@ -507,14 +507,24 @@ fn identity(path: &Path) -> Option<(u64, u64)> {
 
 // A private copy needs migration even if it currently matches. A linked
 // service can still be running the old inode after a package upgrade.
-fn needs_update(link: &Path, package: &Path, live: Option<&Activity>) -> bool {
+fn needs_update(link: &Path, package: &Path, unit: &str, peer: Option<&Path>) -> bool {
     let Some(installed) = identity(package) else {
         return false;
     };
-    fs::read_link(link).as_deref().ok() != Some(package)
-        || live
-            .and_then(|a| a.executable)
-            .is_some_and(|id| id != installed)
+    if fs::read_link(link).as_deref().ok() != Some(package) {
+        return true;
+    }
+    // The same profile can be mounted manually while its service is stopped.
+    // Check the peer's systemd cgroup without launching systemctl on each scan.
+    peer.is_some_and(|proc| {
+        identity(&proc.join("exe")).is_some_and(|id| id != installed)
+            && fs::read_to_string(proc.join("cgroup")).is_ok_and(|groups| {
+                groups.lines().any(|line| {
+                    (line.starts_with("0::") || line.contains(":name=systemd:"))
+                        && line.rsplit('/').next() == Some(unit)
+                })
+            })
+    })
 }
 
 #[derive(Default, Deserialize)]
@@ -777,7 +787,6 @@ impl Paths {
             .home
             .join(".local/lib/onedrive-fuse")
             .join(unit.trim_end_matches(".service"));
-        p.update_service = packaged && needs_update(&link, Path::new(PACKAGE), None);
         p.mount = cfg
             .mountpoint
             .map(|path| self.expand(path))
@@ -811,9 +820,6 @@ impl Paths {
                 "Unsafe state directory"
             );
             p.live = Activity::read(&dir).context("Activity unavailable")?;
-            if packaged && !p.update_service {
-                p.update_service = needs_update(&link, Path::new(PACKAGE), p.live.as_ref());
-            }
             if p.live.is_none() && p.managed && cfg.local.is_none() {
                 p.startup_issue = auth_status::startup(&state);
             }
@@ -829,6 +835,14 @@ impl Paths {
                 p.web_url = journal.web_url;
             }
             p.state = journal.available.then_some(state);
+        }
+        if packaged {
+            let peer = p
+                .live
+                .as_ref()
+                .and_then(|a| a.peer_pid)
+                .map(|pid| PathBuf::from(format!("/proc/{pid}")));
+            p.update_service = needs_update(&link, Path::new(PACKAGE), &unit, peer.as_deref());
         }
         Ok(())
     }
