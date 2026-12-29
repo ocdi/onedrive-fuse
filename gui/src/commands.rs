@@ -193,9 +193,7 @@ pub fn run(action: Action) -> Result<()> {
                     );
                 }
                 let profile = name.map(|n| format!(" --profile={n}")).unwrap_or_default();
-                bail!(
-                    "Could not update the service. Check the profile settings and service status. For details, run /usr/bin/onedrive-fuse{profile} service update in a terminal."
-                );
+                bail!("{}", update_status_message(&error, &profile));
             }
             ensure!(
                 result.status.success(),
@@ -208,9 +206,30 @@ pub fn run(action: Action) -> Result<()> {
     Ok(())
 }
 
+fn update_status_message(error: &str, profile: &str) -> String {
+    let reason = if error.contains("but the mount is not ready") {
+        "Service updated, but the mount is not ready. Check your sign-in."
+    } else {
+        "Could not confirm the service update. Check the profile settings."
+    };
+    format!(
+        "{reason} For details, run /usr/bin/onedrive-fuse{profile} service status in a terminal."
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn incomplete_restart_recommends_read_only_status() {
+        let message = update_status_message(
+            "Updated unit, but the mount is not ready.",
+            " --profile=work",
+        );
+        assert!(message.starts_with("Service updated,"));
+        assert!(message.contains("--profile=work service status"));
+    }
 
     #[test]
     fn cli_keeps_arguments_separate() {

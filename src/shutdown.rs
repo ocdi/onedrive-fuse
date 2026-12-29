@@ -218,6 +218,17 @@ pub fn check_service_idle(path: &Path, pid: i32) -> Result<()> {
 
     let id = holders::mount_id(path).ok_or_else(|| anyhow!("Cannot identify the mount"))?;
     let device = desktop::device(id)?;
+    // Holder scans use mount IDs. Bind aliases have independent IDs and
+    // would hide open handles on the other paths to this device.
+    let table = std::fs::read("/proc/self/mountinfo")?;
+    anyhow::ensure!(
+        table
+            .split(|&b| b == b'\n')
+            .filter(|line| line.split(|&b| b == b' ').nth(2) == Some(device.as_bytes()))
+            .count()
+            == 1,
+        "Cannot verify a unique mount for this device. Check for bind mounts."
+    );
     // A busy actions listener may have a full backlog. Fail closed without
     // waiting for the current desktop operation to finish.
     let addr = desktop::address("actions", &device)?;
