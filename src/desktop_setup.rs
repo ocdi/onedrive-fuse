@@ -289,6 +289,9 @@ fn session(profile: Option<&str>, create: bool, override_state: Option<PathBuf>)
     let state = state.canonicalize()?;
     separate(&mount, &state)?;
     let publishing = save && (!exists || settings != original);
+    if publishing {
+        Settings::prepare_directory(&path)?;
+    }
     let save_profile = || -> Result<Option<std::fs::File>> {
         if publishing {
             unchanged()?;

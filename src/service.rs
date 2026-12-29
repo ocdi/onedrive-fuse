@@ -161,7 +161,8 @@ WantedBy=default.target
 
     fn install(&self, profile: Option<&str>) -> Result<()> {
         self.check_install()?;
-        let settings = Settings::load(&settings::path(profile)?)?;
+        let profile_path = settings::path(profile)?;
+        let settings = Settings::load(&profile_path)?;
         let path = settings.mountpoint.as_deref().with_context(|| {
             format!(
                 "{} has no saved mountpoint. {}",
@@ -181,7 +182,9 @@ WantedBy=default.target
         // the drive matches the cache before systemd runs unattended.
         {
             let cache = Cache::open(&state, u64::from(settings.cache_mib) * 1024 * 1024)?
-                .with_free_percent(settings.cache_free_percent)?;
+                .with_free_percent(settings.cache_free_percent)?
+                .with_profile_path(&profile_path);
+            settings.check_snapshot(&profile_path)?;
             let state = state.canonicalize()?;
             separate(&mount, &state)?;
             let drive = Source::default().connect(
