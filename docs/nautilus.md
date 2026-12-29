@@ -210,7 +210,9 @@ use `onedrive-fuse mount --cloud-thumbnails`. The option is off by default.
 It requires a private `XDG_RUNTIME_DIR` and permission to mount a second
 read-only FUSE filesystem there. No Nautilus extension is required.
 
-If preview setup fails, the main mount continues without OneDrive
+If only one thumbnail size fails its directory or recovery checks, the
+other size remains available. If preview setup fails entirely, the
+main mount continues without OneDrive
 thumbnails and prints a warning to standard error (the journal for a
 login service). Files and Dolphin can then download originals for previews. Check
 the runtime and thumbnail cache permissions and FUSE availability,
@@ -269,6 +271,13 @@ PNGs unless a newer desktop entry has appeared. This requires hard links
 and file locking in the thumbnail cache. Recovery skips busy entries
 until a later mount. Clearing the cache also removes
 the recovery files.
+
+Before downgrading to a client that only supports `large` after an
+interrupted mount, remount once with the current client and thumbnails
+enabled. Check for cache warnings, then unmount normally. Older clients
+cannot recover displaced `normal` previews. If recovery fails, you can
+discard the affected previews using desktop cache cleanup; this may
+also remove unrelated thumbnails and cause fresh downloads.
 
 This also works inside shared folder shortcuts. The client checks the
 shortcut before and after fetching a preview, obtains a fresh preview URL

@@ -470,7 +470,7 @@ pub(super) struct Provider {
     // Stop the private filesystem before dropping the pinned cache directory.
     _session: BackgroundSession,
     runtime: TempDir,
-    directories: [File; 2],
+    directories: [Option<File>; 2],
     limit: usize,
     mount: PathBuf,
     registry: Arc<Mutex<Registry>>,
@@ -499,7 +499,9 @@ impl Provider {
             .is_ok_and(|v| v.split(':').any(|s| s.eq_ignore_ascii_case("KDE")))
         {
             let mut registry = provider.registry.lock();
-            registry.preferred = Size::Normal;
+            if provider.directories[Size::Normal as usize].is_some() {
+                registry.preferred = Size::Normal;
+            }
             registry.prefer_kde_uri = true;
         }
         Ok(provider)
@@ -532,21 +534,7 @@ impl Provider {
             .mode(0o700)
             .create(&desktop)?;
         let sizes = desktop.canonicalize()?;
-        for size in ["normal", "large", "x-large", "xx-large"] {
-            ensure!(
-                !sizes.join(size).starts_with(mount),
-                "Overlapping thumbnail directories"
-            );
-        }
-        let large = desktop.join("large");
-        let normal = desktop.join("normal");
-        for dir in [&large, &normal] {
-            fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(dir)?;
-        }
-        for dir in [runtime, &desktop, &large, &normal] {
+        for dir in [runtime, &desktop] {
             let meta = dir.metadata()?;
             ensure!(
                 meta.is_dir()
@@ -557,21 +545,51 @@ impl Provider {
             );
         }
         use std::os::unix::fs::OpenOptionsExt;
-        let pin = |dir| {
-            File::options()
+        let pin = |size: &str| -> Result<File> {
+            ensure!(
+                !sizes.join(size).starts_with(mount),
+                "Overlapping thumbnail directories"
+            );
+            if size == "large" {
+                // Large offers also check the two higher-resolution caches.
+                ensure!(
+                    !sizes.join("x-large").starts_with(mount)
+                        && !sizes.join("xx-large").starts_with(mount),
+                    "Overlapping thumbnail directories"
+                );
+            }
+            let dir = sizes.join(size);
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&dir)?;
+            let directory = File::options()
                 .read(true)
                 .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
-                .open(dir)
+                .open(dir)?;
+            let meta = directory.metadata()?;
+            ensure!(
+                meta.uid() == unsafe { libc::getuid() } && meta.mode() & 0o022 == 0,
+                "Expected a private thumbnail directory"
+            );
+            CacheExchange::recover_directory(&directory)?;
+            Ok(directory)
         };
-        let directories = [pin(large)?, pin(normal)?];
-        for directory in &directories {
-            CacheExchange::recover_directory(directory)?;
-        }
+        let directories = ["large", "normal"].map(|size| {
+            pin(size).inspect_err(|e| eprintln!("Warning: {size} OneDrive thumbnails unavailable: {e:#}. Desktop previews may download originals.")).ok()
+        });
+        ensure!(
+            directories.iter().any(Option::is_some),
+            "No usable thumbnail cache size"
+        );
         let runtime = tempfile::Builder::new()
             .permissions(fs::Permissions::from_mode(0o700))
             .prefix(".onedrive-previews-")
             .tempdir_in(runtime)?;
         let registry = Arc::new(Mutex::new(Registry::default()));
+        if directories[Size::Large as usize].is_none() {
+            registry.lock().preferred = Size::Normal;
+        }
         let fs = Targets {
             drive: drive.clone(),
             cache,
@@ -645,12 +663,12 @@ impl Provider {
         class: Size,
         primary: bool,
     ) {
+        let Some(directory) = &self.directories[class as usize] else {
+            return;
+        };
         let filename = format!("{:x}.png", Md5::digest(uri.as_bytes()));
         // Pin the directory even if a cache cleaner moves it during this mount.
-        let dir = PathBuf::from(format!(
-            "/proc/self/fd/{}",
-            self.directories[class as usize].as_raw_fd()
-        ));
+        let dir = PathBuf::from(format!("/proc/self/fd/{}", directory.as_raw_fd()));
         let link = dir.join(&filename);
         if let Ok(meta) = link.symlink_metadata() {
             // Refresh the target in place, without disturbing open handles
