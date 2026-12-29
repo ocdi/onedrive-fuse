@@ -252,6 +252,7 @@ fn changes(db: &Connection, dir: &str) -> Result<Badges> {
 }
 
 pub(crate) struct Source {
+    pub(crate) folder_indexing: bool,
     pub(crate) sharing: bool,
     downloads: std::sync::Arc<Downloads>,
     pub(crate) shortcuts: Option<std::sync::Arc<crate::fs::shared::Shared>>,
@@ -292,6 +293,7 @@ impl Source {
     pub(crate) fn new(cache: &Cache, offline: bool, snapshots: bool) -> Self {
         Self {
             downloads: cache.downloads.clone(),
+            folder_indexing: false,
             sharing: false,
             shortcuts: None,
             recycle_tree: false,
@@ -437,6 +439,30 @@ impl Source {
             "retry_pins": retry, "replacements": replacements, "protected_by_pin": protected,
             "shortcuts": self.shortcuts.as_ref().map(|s| s.hints(&path)),
         });
+        if self.folder_indexing && !local {
+            let mut excluded = Vec::new();
+            let mut inherited = false;
+            let mut query = tx.prepare_cached("SELECT path FROM search_exclusions WHERE root=?")?;
+            for row in query.query_map([&self.root], |r| r.get::<_, String>(0))? {
+                let rule = row?;
+                let (parent, name) = split(&rule);
+                inherited |= Path::new(&dir).starts_with(&rule);
+                if parent == dir {
+                    excluded.push(name.to_owned());
+                }
+            }
+            hints["search_exclusions"] = serde_json::json!(excluded);
+            hints["search_inherited"] = inherited.into();
+            let mut folders = tx.prepare_cached(
+                "SELECT m.name FROM members m JOIN directories d ON d.path=m.parent
+                 WHERE m.parent=? AND m.folder=1 AND (d.checked>=0 OR (d.checked=-1 AND ?))",
+            )?;
+            hints["search_folders"] = serde_json::json!(
+                folders
+                    .query_map(params![dir, self.offline], |row| row.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?
+            );
+        }
         // Only a context menu needs item identities. Keep the frequent
         // overlay requests and older clients on their original wire format.
         if !targets.is_empty() {
@@ -456,7 +482,15 @@ impl Source {
             }
             hints["targets"] = serde_json::to_value(entries)?;
         }
-        Ok(serde_json::to_vec(&(version, statuses, hints))?)
+        let bytes = serde_json::to_vec(&(&version, &statuses, &hints))?;
+        if bytes.len() > 8 * 1024 * 1024 && hints.get("search_folders").is_some() {
+            // Preserve badges and existing actions for unusually large directories.
+            for key in ["search_folders", "search_exclusions", "search_inherited"] {
+                hints.as_object_mut().unwrap().remove(key);
+            }
+            return Ok(serde_json::to_vec(&(version, statuses, hints))?);
+        }
+        Ok(bytes)
     }
 
     pub(crate) fn listen(self, device: &str) -> Result<desktop::Server> {

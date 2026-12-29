@@ -85,6 +85,12 @@ void report(const QString &action, const QByteArray &data)
         return;
     }
     QString text;
+    if (action == "excludeindex" || action == "removeexclusion") {
+        if (done != 1 || skipped)
+            return inform("Search setting unchanged. Refresh the folder and try again.");
+        return inform(action == "excludeindex" ? "Search exclusion saved for this folder."
+                                              : "Search exclusion removed. Parent exclusions still apply.");
+    }
     if (action == "free")
         text = QString("Freed %1 from %2 file(s).").arg(QLocale().formattedDataSize(bytes)).arg(done);
     else if (action == "unpin")
@@ -159,6 +165,9 @@ void populate(QMenu *menu, const Selection &selection, const Status &current)
         : QString("Show status for %1 items…").arg(lines.size());
     menu->addAction(caption, [lines] { showStatus(lines); });
     const auto available = commands(selection, current);
+    if (selection.paths.size() == 1 && selection.folders.contains(selection.paths.first()) &&
+        current.hints.value("search_inherited").toBool())
+        menu->addAction("Excluded from search by parent folder")->setEnabled(false);
     if (!available.isEmpty())
         menu->addSeparator();
     if (!available.isEmpty() && !current.hints.contains("targets"))
@@ -175,6 +184,8 @@ void populate(QMenu *menu, const Selection &selection, const Status &current)
     add("refresh", "Refresh offline copy");
     add("separate", "Pin separately");
     add("free", "Free up space");
+    add("excludeindex", "Exclude from search indexing");
+    add("removeexclusion", "Remove search exclusion");
     add("view", "View online");
 }
 }

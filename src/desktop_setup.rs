@@ -189,6 +189,11 @@ fn session(profile: Option<&str>, create: bool, override_state: Option<PathBuf>)
         cache_free_percent: settings.cache_free_percent,
         fixed_cache: settings.cache_free_percent.is_none(),
         no_trash: Some(settings.no_trash),
+        indexing: Some(if exists {
+            settings.indexing
+        } else {
+            settings::Indexing::ExcludeAll
+        }),
         cloud_thumbnails: Some(settings.cloud_thumbnails),
         thumbnail_limit: Some(settings.thumbnail_limit),
         pin: false,
@@ -225,7 +230,9 @@ fn session(profile: Option<&str>, create: bool, override_state: Option<PathBuf>)
         "Use a new profile for a different SharePoint library"
     );
     let mut graph = sign_in(&mut settings, &state, account)?;
-    reply(Reply::Connected)?;
+    reply(Reply::Connected {
+        supports_indexing: true,
+    })?;
     let unchanged = || -> Result<()> {
         ensure!(
             path.try_exists()? == exists
@@ -276,6 +283,7 @@ fn session(profile: Option<&str>, create: bool, override_state: Option<PathBuf>)
         settings.cache_free_percent = options.cache_free_percent;
     }
     settings.no_trash = options.no_trash.unwrap_or(settings.no_trash);
+    settings.indexing = options.indexing.or(saved.indexing).unwrap_or_default();
     settings.cloud_thumbnails = options
         .cloud_thumbnails
         .unwrap_or(settings.cloud_thumbnails);
@@ -355,7 +363,7 @@ fn session(profile: Option<&str>, create: bool, override_state: Option<PathBuf>)
         if settings.mode == Mode::WriteBack {
             fs = fs.with_write_back()?;
         }
-        return serve(fs, &mount, &state, write, || {
+        return serve(fs, &mount, &state, write, settings.indexing, || {
             let _ = reply(Reply::Done {
                 mountpoint: Some(mount.clone()),
                 state: Some(state.clone()),

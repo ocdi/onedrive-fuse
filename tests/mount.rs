@@ -287,6 +287,107 @@ fn saved_profile_mount_and_read_only_override() -> Result<()> {
     Ok(())
 }
 
+fn fake_search_helper(root: &Path) -> Result<()> {
+    let tool = root.join("onedrive-fuse-baloo");
+    fs::write(
+        &tool,
+        r#"#!/usr/bin/python3
+import json, os, pathlib, sys
+root = pathlib.Path.home()
+entries = {'mnt':'exclusion', 'mnt/docs':'parent', 'mnt/docs/sub':'child'}
+owned = set()
+for line in sys.stdin:
+    paths = json.loads(line)
+    if isinstance(paths, dict):
+        assert paths['wanted'] == [] and paths['removed'] == [str(root / 'mnt/docs/sub')]
+        owned.add(root / 'child')
+        paths = paths['wanted']
+    if (root / 'check-replay').exists():
+        assert not os.path.ismount(root / 'mnt')
+        (root / 'check-replay').unlink()
+    if (root / 'busy').exists():
+        (root / 'busy').unlink()
+        print('-', end='', flush=True)
+        continue
+    for folder, entry in entries.items():
+        flag = root / entry
+        if str(root / folder) in paths:
+            if not flag.exists():
+                flag.touch()
+                owned.add(flag)
+        elif flag in owned:
+            flag.unlink()
+            owned.remove(flag)
+    print('+', end='', flush=True)
+    if (root / 'crash').exists():
+        (root / 'crash').unlink()
+        os._exit(1)
+for flag in owned:
+    flag.unlink()
+"#,
+    )?;
+    fs::set_permissions(&tool, fs::Permissions::from_mode(0o700))?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires /dev/fuse, fusermount3 and python3"]
+fn search_exclusions_are_scoped_to_the_mount() -> Result<()> {
+    let tmp = write_back_fixture()?;
+    let root = tmp.path();
+    let m = root.join("mnt");
+    let remote = root.join("remote");
+    fs::create_dir(remote.join("nested"))?;
+    let marker = m.join(".trackerignore");
+    let config = root.join("config/onedrive-fuse/config.toml");
+    fs::create_dir_all(config.parent().unwrap())?;
+    fs::write(&config, "local = '~/remote'\nprevent_indexing = true\n")?;
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o600))?;
+    fake_search_helper(root)?;
+    let exclusion = root.join("exclusion");
+    let mount = |flags: &[&str]| {
+        let mut cmd = client(root);
+        cmd.env("PATH", format!("{}:/usr/bin:/bin", root.display()))
+            .arg("mount")
+            .arg(&m)
+            .args(["--ttl", "0"])
+            .args(flags);
+        start_command(cmd, m.clone())
+    };
+    {
+        let _session = mount(&["--allow-indexing"])?;
+        assert!(!marker.try_exists()? && !exclusion.try_exists()?);
+    }
+    {
+        let _session = mount(&["--write", "--write-back"])?;
+        assert!(exclusion.is_file());
+        assert!(!fs::read_dir(&m)?.any(|e| e.unwrap().path() == marker));
+        assert_eq!(fs::read(&marker)?, b"");
+        assert!(!m.join("nested/.trackerignore").try_exists()?);
+        assert!(fs::write(&marker, "blocked").is_err());
+        assert!(fs::remove_file(&marker).is_err());
+        assert!(fs::rename(&marker, m.join("copy")).is_err());
+        assert!(fs::rename(m.join("notes"), &marker).is_err());
+        assert_eq!(fs::read(m.join("notes"))?, b"before");
+    }
+    assert!(!exclusion.try_exists()?);
+    assert!(!remote.join(".trackerignore").try_exists()?);
+    fs::write(&exclusion, "existing")?;
+    fs::write(remote.join(".trackerignore"), "real")?;
+    {
+        let _session = mount(&["--read-only"])?;
+        assert_eq!(fs::read(&marker)?, b"real");
+        assert_eq!(
+            fs::read_dir(&m)?
+                .filter(|e| e.as_ref().unwrap().path() == marker)
+                .count(),
+            1
+        );
+    }
+    assert_eq!(fs::read(&exclusion)?, b"existing");
+    Ok(())
+}
+
 #[test]
 #[ignore = "requires /dev/fuse, fusermount3 and gio"]
 fn no_trash_is_opt_in_and_never_uploads_a_marker() -> Result<()> {
@@ -937,6 +1038,147 @@ fn desktop(mount: &Path, purpose: &str, request: serde_json::Value) -> Result<se
     serde_json::to_writer(&mut stream, &request)?;
     stream.shutdown(std::net::Shutdown::Write)?;
     Ok(serde_json::from_reader(stream)?)
+}
+
+#[test]
+#[ignore = "requires /dev/fuse, fusermount3 and python3"]
+fn selected_search_exclusions_survive_remount_without_pinning() -> Result<()> {
+    use serde_json::json;
+    let tmp = write_back_fixture()?;
+    let root = tmp.path();
+    let m = root.join("mnt");
+    let remote = root.join("remote");
+    fs::create_dir_all(remote.join("docs/sub"))?;
+    fs::create_dir(remote.join("docs2"))?;
+    fs::write(remote.join("docs/sub/file"), "not pinned")?;
+    fs::write(remote.join("docs/keep"), "pinned content")?;
+    fake_search_helper(root)?;
+    let mount = |flag| {
+        let mut cmd = client(root);
+        cmd.env("PATH", format!("{}:/usr/bin:/bin", root.display()))
+            .arg("--state")
+            .arg(root.join("state"))
+            .arg("mount")
+            .arg(&m)
+            .arg("--local")
+            .arg(&remote)
+            .arg(flag);
+        start_command(cmd, m.clone())
+    };
+    let wait = |entry: &str, present| -> Result<()> {
+        let start = Instant::now();
+        while root.join(entry).try_exists()? != present {
+            ensure!(
+                start.elapsed() < Duration::from_secs(3),
+                "Baloo update timed out"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        Ok(())
+    };
+    let action = |op: &str, path: &str| desktop(&m, "actions", json!([op, [path]]));
+    let status = |path: &str| desktop(&m, "status", json!([path, null, true]));
+    {
+        let _session = mount("--index-selected")?;
+        assert!(!m.join(".trackerignore").try_exists()?);
+        assert!(m.join("docs/sub").is_dir());
+        assert_eq!(action("pin", "/docs/keep")?["done"], 1);
+        assert_eq!(action("excludeindex", "/notes")?["done"], 0);
+        assert!(action("excludeindex", "/../outside").is_err());
+        assert_eq!(action("excludeindex", "/docs/sub")?["done"], 1);
+        wait("child", true)?;
+        assert!(m.join("docs/sub/.trackerignore").is_file());
+        let view = desktop(&m, "status", json!(["/", null, true, ["docs"]]))?;
+        assert!(
+            view[2]["search_folders"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("docs"))
+        );
+        assert!(
+            !view[2]["search_folders"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("notes"))
+        );
+        let target = &view[2]["targets"]["docs"];
+        fs::write(root.join("busy"), "reject next update")?;
+        assert_eq!(
+            desktop(&m, "actions", json!(["excludeindex", ["/docs"], [target]]))?["done"],
+            1
+        );
+        wait("parent", true)?;
+        assert!(root.join("child").exists());
+        assert_eq!(status("/")?[2]["search_exclusions"], json!(["docs"]));
+        assert_eq!(status("/docs")?[2]["search_inherited"], true);
+        assert_eq!(status("/docs2")?[2]["search_inherited"], false);
+        assert_eq!(status("/docs")?[2]["pins"], json!(["keep"]));
+        assert!(m.join("docs/.trackerignore").is_file());
+        assert!(!m.join("docs2/.trackerignore").try_exists()?);
+    }
+    assert!(!root.join("parent").exists() && !root.join("child").exists());
+    {
+        let _session = mount("--allow-indexing")?;
+        assert!(status("/")?[2].get("search_exclusions").is_none());
+        assert!(!m.join("docs/.trackerignore").try_exists()?);
+        assert_eq!(action("removeexclusion", "/docs")?["done"], 0);
+    }
+    {
+        fs::write(root.join("check-replay"), "")?;
+        let _session = mount("--index-selected")?;
+        assert!(!root.join("check-replay").exists());
+        wait("child", true)?;
+        wait("parent", true)?;
+        fs::write(root.join("crash"), "")?;
+        assert_eq!(action("removeexclusion", "/docs")?["done"], 1);
+        wait("parent", false)?;
+        wait("crash", false)?;
+        assert!(!m.join("docs/.trackerignore").try_exists()?);
+        assert!(m.join("docs/sub/.trackerignore").is_file());
+        assert_eq!(action("removeexclusion", "/docs/sub")?["done"], 1);
+        wait("child", false)?;
+        let hints = &status("/docs")?[2];
+        assert_eq!(hints["pins"], json!(["keep"]));
+        assert_eq!(hints["retry_pins"], json!([]));
+        assert_eq!(fs::read_to_string(m.join("docs/keep"))?, "pinned content");
+    }
+    assert!(!remote.join("docs/.trackerignore").exists());
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires /dev/fuse, fusermount3 and python3"]
+fn search_shutdown_does_not_wait_per_folder_for_a_stuck_helper() -> Result<()> {
+    use serde_json::json;
+    let tmp = write_back_fixture()?;
+    let root = tmp.path();
+    let m = root.join("mnt");
+    let remote = root.join("remote");
+    let tool = root.join("onedrive-fuse-baloo");
+    fs::write(
+        &tool,
+        "#!/usr/bin/python3\nimport sys,time\nsys.stdin.readline()\ntime.sleep(30)\n",
+    )?;
+    fs::set_permissions(&tool, fs::Permissions::from_mode(0o700))?;
+    for i in 0..12 {
+        fs::create_dir(remote.join(format!("folder{i}")))?;
+    }
+    let mut cmd = client(root);
+    cmd.env("PATH", format!("{}:/usr/bin:/bin", root.display()))
+        .arg("mount")
+        .arg(&m)
+        .arg("--local")
+        .arg(&remote)
+        .arg("--index-selected");
+    let session = start_command(cmd, m.clone())?;
+    for i in 0..12 {
+        let request = json!(["excludeindex", [format!("/folder{i}")]]);
+        assert_eq!(desktop(&m, "actions", request)?["done"], 1);
+    }
+    let start = Instant::now();
+    drop(session);
+    assert!(start.elapsed() < Duration::from_secs(7));
+    Ok(())
 }
 
 #[test]

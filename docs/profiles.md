@@ -45,6 +45,7 @@ mountpoint = "~/OneDriveMount"
 remember = true
 mode = "read-only"
 cache_free_percent = 10
+indexing = "exclude-all"
 ttl = 15
 delta_interval = 30
 verbose = false
@@ -64,6 +65,9 @@ again; it rewrites the file after confirmation.
 - `no_trash = true` asks [GNOME Files to skip Trash](filesystem.md#skip-gnome-trash)
   on writable mounts. The default is `false`. An existing Trash directory
   takes precedence. Upgrade older service executables before adding this key.
+- `indexing` controls [background search indexing](#background-search-indexing).
+  Setup defaults to `"exclude-all"` for new profiles. Existing profiles
+  without the key keep their desktop settings.
 - `shared_folders = true` enables experimental [shared folder shortcuts](sharing.md)
   on online mounts. OneDrive requests delegated `Files.Read.All` for reading
   or `Files.ReadWrite.All` for editing. Shared saves always wait for Microsoft.
@@ -97,6 +101,72 @@ For foreground commands, explicit flags take precedence over
 override saved settings. An explicit `--local` test mount ignores profile
 TOML. The systemd unit clears those three environment overrides and runs
 `mount --non-interactive` using the saved profile.
+
+## Background search indexing
+
+Search indexers can read documents to extract text even when you haven't
+opened them. This can cause **Partial read** entries in Activity. To reduce
+these reads, first unmount the drive or stop its service. Choose
+**Configure profile…**, then go to **Storage and startup** and set
+**Background search indexing**. Save the profile and remount. Upgrade older
+service executables before adding `indexing` to a profile.
+
+| Choice | Profile value | One-session mount flag |
+| --- | --- | --- |
+| Exclude entire drive | `"exclude-all"` | `--prevent-indexing` |
+| Exclude selected folders | `"selected"` | `--index-selected` |
+| Allow indexing everywhere | `"allow"` | `--allow-indexing` |
+
+In **Exclude selected folders** mode, right-click one ordinary folder in
+GNOME Files or Dolphin and choose **OneDrive → Exclude from search indexing**.
+Use **Remove search exclusion** on the same folder to undo it. Children
+inherit the exclusion. Removing a parent rule preserves any separate child
+rules. These actions require cached directory listings (`ttl` above zero).
+
+Rules are independent of pins. They stay in the profile's local state when
+you switch modes. They apply to paths within the configured remote root:
+after moving or renaming a folder, exclude its new path separately. A new
+folder created at the old path inherits that path's rule.
+
+- **GNOME:** When LocalSearch checks for `.trackerignore` in an excluded folder,
+  it sees an empty read-only file. The virtual marker stays out of directory
+  listings and OneDrive. A real entry with that name takes precedence.
+  LocalSearch ignores markers on explicitly configured search roots. Check
+  `localsearch index` and remove any explicit inclusion of the mount or
+  its subfolders in GNOME Search Locations if necessary.
+- **KDE:** Install the [Dolphin integration](dolphin.md#install-from-source)
+  and ensure `onedrive-fuse-baloo` is on the mount process's `PATH`. The
+  helper uses KDE's configuration library to add paths to Baloo's excluded
+  folders without removing existing rules. Explicit inclusions take precedence.
+  The helper sets `baloofilerc` to owner-only access when writing folder paths.
+  Temporary entries end in `/./`. Baloo treats this spelling like `/`.
+  The helper records a hash for each temporary entry in the same file so
+  it can distinguish its rules from your own after a crash. Entries without
+  that ownership record are left alone, even if they end in `/./`.
+  If Baloo cannot confirm a reload, the mount logs a warning. Selected-folder
+  mode retries automatically; for a whole-drive exclusion, remount after
+  restoring the desktop session bus.
+  If the home path contains a comma or backslash, a path contains a dollar
+  sign, or the exclusion list is inherited or uses
+  variables other than `$HOME/`, the helper can skip the update to avoid
+  rewriting those settings. Use KDE File Search settings in that case.
+  Whole-drive and saved folder exclusions run before mounting to cover the first scan. A
+  stalled helper can delay startup by about four seconds. If KDE settings
+  are busy, check **System Settings → File Search** and retry by remounting.
+  Each managed folder needs an open file descriptor to coordinate overlapping
+  mounts. If the helper reaches its limit, it keeps the last successful
+  selection. Prefer a parent exclusion for large collections of folders.
+  Normal shutdown removes exclusions added by the mount. After a crash,
+  the next session that excludes the same path takes over its temporary
+  entry and removes it on shutdown. **Allow indexing everywhere** skips
+  the helper, so check File Search for leftover exclusions if you switch
+  to that mode after a crash. Adding a custom variable to the list while
+  mounted can prevent cleanup even on a normal unmount.
+
+Changes take effect when the indexer next checks a folder. Allowing
+indexing leaves your own desktop exclusions intact. These settings don't
+clear existing search results, block file previews or prevent reads by
+other applications.
 
 ## Remembered sign-in
 

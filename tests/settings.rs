@@ -38,6 +38,7 @@ fn setup_creates_private_named_profile_and_keeps_existing_settings_on_cancel() -
         Some("00001111-aaaa-2222-bbbb-3333cccc4444")
     );
     assert_eq!(config["mode"].as_str(), Some("write-back"));
+    assert_eq!(config["indexing"].as_str(), Some("exclude-all"));
     assert_eq!(config["tenant"].as_str(), Some("common"));
     assert_eq!(config["cache_mib"].as_integer(), Some(256));
     assert!(config.get("cache_free_percent").is_none());

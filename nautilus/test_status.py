@@ -297,6 +297,40 @@ class StatusTests(unittest.TestCase):
         hints["offline"] = True
         self.assertEqual(list(menu("direct", "child")), ["Unpin"])
 
+    def test_search_rules_only_apply_to_one_folder_in_selected_mode(self):
+        provider = status.OneDriveStatus()
+        mount = ("1", "0:1")
+        hints = dict(directory="/", local=False, offline=True)
+        provider.cache["/Work"] = (mount, 1, {"docs": "online", "file": "cached"}, hints)
+        folder = File("/Work/docs")
+        folder.is_directory = lambda: True
+
+        def menu(*files):
+            return {item.props.label: item for root in provider.get_file_items(files)
+                    for item in root.props.menu.get_items()}
+
+        self.assertFalse(menu(folder))
+        hints["search_exclusions"] = []
+        provider.cache["/Work"][2]["docs"] = "pending"
+        hints["search_folders"] = []
+        self.assertFalse(menu(folder))
+        hints["search_folders"] = ["docs"]  # confirmed folder with pending children
+        self.assertFalse(menu(File("/Work/file")))
+        self.assertFalse(menu(folder, File("/Work/file")))
+        with patch.object(status, "read_mounts", side_effect=lambda done: done({"/Work": mount})), \
+                patch.object(status, "exchange") as send, patch.object(status, "notify") as note:
+            for name, action in [("Exclude from search indexing", "excludeindex"),
+                                 ("Remove search exclusion", "removeexclusion")]:
+                menu(folder)[name].activate()
+                self.assertEqual(send.call_args.args[:3], ("actions", mount, [action, ["/docs"]]))
+                send.call_args.args[3](b'{"done":1,"skipped":0,"bytes":0}')
+                self.assertIn("Search exclusion", note.call_args.args[1])
+                hints["search_exclusions"] = ["docs"]
+        hints.update(search_exclusions=[], search_inherited=True)
+        items = menu(folder)
+        self.assertEqual(list(items), ["Excluded from search by parent folder"])
+        self.assertFalse(next(iter(items.values())).props.sensitive)
+
     def test_action_rechecks_mount_and_only_passes_relative_names(self):
         mount = ("1", "0:1")
         table = {"/Work": ("2", "0:1")}

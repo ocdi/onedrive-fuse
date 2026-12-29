@@ -2,7 +2,9 @@ use super::{Input, Tx};
 use crate::{
     preferences::{CacheControls, Defaults, valid_id},
     profiles::valid_name,
-    setup_protocol::{Account, DEFAULT_CLIENT_ID, DEFAULT_THUMBNAIL_LIMIT, Mode, Options},
+    setup_protocol::{
+        Account, DEFAULT_CLIENT_ID, DEFAULT_THUMBNAIL_LIMIT, Indexing, Mode, Options,
+    },
     window::label,
 };
 use anyhow::{Result, ensure};
@@ -63,11 +65,18 @@ pub struct Form {
     no_trash: CheckButton,
     cloud_thumbnails: CheckButton,
     thumbnail_limit: gtk::SpinButton,
+    indexing: DropDown,
     pub login: CheckButton,
     mount: CheckButton,
     pub review: Label,
     pub warning: Label,
 }
+
+const INDEXING: [&str; 3] = [
+    "Exclude entire drive",
+    "Exclude selected folders",
+    "Allow indexing everywhere",
+];
 
 const ACCESS: [&str; 3] = [
     "Read only",
@@ -306,6 +315,16 @@ impl Form {
         preferences.append(&note(
             "Browsing can fetch previews for photos, documents, videos and other supported files. The desktop keeps them after unmounting. Files and Dolphin may still download originals.",
         ));
+        let indexing = DropDown::from_strings(&INDEXING);
+        indexing.set_selected(if create {
+            Indexing::ExcludeAll
+        } else {
+            Indexing::Allow
+        } as u32);
+        preferences.append(&field("Background search indexing", &indexing));
+        preferences.append(&note(
+            "Exclusions ask GNOME LocalSearch and KDE Baloo to skip files. Baloo requires the optional Dolphin integration. To select folders, right-click a folder in Files or Dolphin and open OneDrive.",
+        ));
         let no_trash = CheckButton::with_label("Skip Trash in GNOME Files");
         no_trash.set_active(defaults.no_trash);
         preferences.append(&no_trash);
@@ -329,6 +348,7 @@ impl Form {
             let reset_trash = no_trash.clone();
             let reset_thumbnails = cloud_thumbnails.clone();
             let reset_limit = thumbnail_limit.clone();
+            let reset_indexing = indexing.clone();
             let reset_remote = remote.clone();
             customize.connect_toggled(move |choice| {
                 if !choice.is_active() {
@@ -338,6 +358,7 @@ impl Form {
                     reset_trash.set_active(defaults.no_trash);
                     reset_thumbnails.set_active(false);
                     reset_limit.set_value(f64::from(DEFAULT_THUMBNAIL_LIMIT.get()));
+                    reset_indexing.set_selected(Indexing::ExcludeAll as u32);
                     reset_cache.load(defaults.cache_mib, defaults.cache_free_percent);
                 }
             });
@@ -392,6 +413,7 @@ impl Form {
             no_trash,
             cloud_thumbnails,
             thumbnail_limit,
+            indexing,
             login,
             mount,
             review,
@@ -517,6 +539,8 @@ impl Form {
         self.thumbnail_limit.set_value(f64::from(
             o.thumbnail_limit.unwrap_or(DEFAULT_THUMBNAIL_LIMIT).get(),
         ));
+        self.indexing
+            .set_selected(o.indexing.unwrap_or_default() as u32);
         self.remember.set_sensitive(!managed);
         self.remote.set_text(&o.folder);
         self.mountpoint
@@ -587,6 +611,11 @@ impl Form {
             no_trash: Some(self.no_trash.is_active()),
             cloud_thumbnails: Some(self.cloud_thumbnails.is_active()),
             thumbnail_limit: std::num::NonZeroU16::new(self.thumbnail_limit.value_as_int() as u16),
+            indexing: Some(match self.indexing.selected() {
+                0 => Indexing::ExcludeAll,
+                1 => Indexing::Selected,
+                _ => Indexing::Allow,
+            }),
             pin: self.pin.is_active(),
             login: self.login.is_active(),
             mount: self.mount.is_active(),
@@ -606,7 +635,7 @@ impl Form {
         let o = self.options()?;
         let yes = |v| if v { "Yes" } else { "No" };
         let text = format!(
-            "Profile: {}\n\nRemote: {}\nLocal: {}\n\nAccess: {}\nCache: {}\nDownload for offline use: {}\n\nRemember sign-in: {}\nMount now: {}\nStart at login: {}",
+            "Profile: {}\n\nRemote: {}\nLocal: {}\n\nAccess: {}\nCache: {}\nDownload for offline use: {}\nSearch: {}\n\nRemember sign-in: {}\nMount now: {}\nStart at login: {}",
             self.name.text(),
             o.folder,
             o.mountpoint.display(),
@@ -616,6 +645,7 @@ impl Form {
                 |p| format!("keep {p}% free")
             ),
             yes(o.pin),
+            INDEXING[self.indexing.selected() as usize],
             yes(self.remember.is_active()),
             yes(o.mount),
             yes(o.login)
@@ -804,6 +834,8 @@ mod tests {
         form.thumbnail_limit.set_value(2345.);
         assert_eq!(form.options().unwrap().thumbnail_limit.unwrap().get(), 2345);
         assert_eq!(form.options().unwrap().cloud_thumbnails, Some(true));
+        form.indexing.set_selected(1);
+        assert!(form.options().unwrap().indexing == Some(Indexing::Selected));
         form.customize.set_active(false);
         let reset = form.options().unwrap();
         assert_eq!(reset.folder, "/");
@@ -811,6 +843,7 @@ mod tests {
         assert_eq!(reset.no_trash, Some(true));
         assert_eq!(reset.cloud_thumbnails, Some(false));
         assert_eq!(reset.thumbnail_limit.unwrap().get(), 10_000);
+        assert!(reset.indexing == Some(Indexing::ExcludeAll));
         assert_eq!(form.cache.values(), (384, None));
         assert!(form.account(false).unwrap().mode == Mode::ReadOnly);
         assert_eq!(form.account(false).unwrap().shared_folders, Some(false));

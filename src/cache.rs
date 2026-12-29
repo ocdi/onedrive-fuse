@@ -426,6 +426,9 @@ impl Cache {
             );
             CREATE INDEX IF NOT EXISTS range_age ON ranges(touched);
             CREATE TABLE IF NOT EXISTS pins(path TEXT PRIMARY KEY, complete INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS search_exclusions(
+                root TEXT NOT NULL, path TEXT NOT NULL, PRIMARY KEY(root,path)
+            );
             CREATE TABLE IF NOT EXISTS pin_targets(path TEXT PRIMARY KEY, id TEXT NOT NULL, folder INTEGER NOT NULL);
             -- 0: path-only pending, 1: complete, 2: pending with identity.
             -- Older workers only resume state 0. Keep their invalidations

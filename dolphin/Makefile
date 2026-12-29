@@ -12,9 +12,14 @@ FLAGS := -std=c++20 -fPIC -Wall -Wextra $(QT_CFLAGS) $(addprefix -isystem,$(KDE_
 LIBS := -lKF6KIOWidgets -lKF6KIOCore -lKF6CoreAddons $(QT_LIBS)
 OVERLAY := onedrivefuseoverlay.so
 ACTIONS := onedrivefuseactions.so
+BALOO := onedrive-fuse-baloo
+BINDIR ?= /usr/bin
 
 .PHONY: all check check-mount install uninstall clean
-all: $(BUILD)/$(OVERLAY) $(BUILD)/$(ACTIONS)
+all: $(BUILD)/$(OVERLAY) $(BUILD)/$(ACTIONS) $(BUILD)/$(BALOO)
+
+$(BUILD)/$(BALOO): baloo.cpp | $(BUILD)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(FLAGS) $$(pkg-config --cflags Qt6DBus) $< $(LDFLAGS) -lKF6ConfigCore $$(pkg-config --libs Qt6DBus) -o $@
 
 $(BUILD):
 	mkdir -p $@
@@ -36,11 +41,13 @@ $(BUILD)/test: test.cpp $(BUILD)/client.o overlay.h
 
 check: all $(BUILD)/test
 	QT_QPA_PLATFORM=offscreen $(BUILD)/test
+	python3 test_baloo.py $(BUILD)/$(BALOO)
 
 check-mount: all $(BUILD)/test
 	python3 test_mount.py $(BUILD)/test
 
 install: all
+	install -Dm755 $(BUILD)/$(BALOO) "$(DESTDIR)$(BINDIR)/$(BALOO)"
 	install -Dm755 $(BUILD)/$(OVERLAY) "$(DESTDIR)$(PLUGINS)/overlayicon/$(OVERLAY)"
 	install -Dm755 $(BUILD)/$(ACTIONS) "$(DESTDIR)$(PLUGINS)/kfileitemaction/$(ACTIONS)"
 	for f in ../nautilus/icons/onedrive-fuse-*.svg; do \
@@ -48,8 +55,9 @@ install: all
 	done
 
 uninstall:
+	rm -f "$(DESTDIR)$(BINDIR)/$(BALOO)"
 	rm -f "$(DESTDIR)$(PLUGINS)/overlayicon/$(OVERLAY)" "$(DESTDIR)$(PLUGINS)/kfileitemaction/$(ACTIONS)"
 	rm -f "$(DESTDIR)$(ICONS)"/onedrive-dolphin-*.svg
 
 clean:
-	rm -f $(addprefix $(BUILD)/,client.o overlay.moc actions.moc $(OVERLAY) $(ACTIONS) test)
+	rm -f $(addprefix $(BUILD)/,client.o overlay.moc actions.moc $(OVERLAY) $(ACTIONS) $(BALOO) test)
