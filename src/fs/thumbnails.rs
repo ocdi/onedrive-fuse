@@ -507,14 +507,7 @@ impl Provider {
         Ok(provider)
     }
 
-    fn start_in(
-        mount: &Path,
-        drive: Arc<dyn Drive>,
-        cache: Arc<Cache>,
-        runtime: &Path,
-        base: &Path,
-        limit: usize,
-    ) -> Result<Self> {
+    fn prepare_directories(mount: &Path, runtime: &Path, base: &Path) -> Result<[Option<File>; 2]> {
         let desktop = base.join("thumbnails");
         ensure!(
             runtime.is_absolute() && !desktop.starts_with(mount) && !runtime.starts_with(mount),
@@ -569,8 +562,8 @@ impl Provider {
                 .open(dir)?;
             let meta = directory.metadata()?;
             ensure!(
-                meta.uid() == unsafe { libc::getuid() } && meta.mode() & 0o022 == 0,
-                "Expected a private thumbnail directory"
+                meta.uid() == unsafe { libc::getuid() } && meta.mode() & 0o722 == 0o700,
+                "Expected a writable private thumbnail directory"
             );
             CacheExchange::recover_directory(&directory)?;
             Ok(directory)
@@ -582,6 +575,18 @@ impl Provider {
             directories.iter().any(Option::is_some),
             "No usable thumbnail cache size"
         );
+        Ok(directories)
+    }
+
+    fn start_in(
+        mount: &Path,
+        drive: Arc<dyn Drive>,
+        cache: Arc<Cache>,
+        runtime: &Path,
+        base: &Path,
+        limit: usize,
+    ) -> Result<Self> {
+        let directories = Self::prepare_directories(mount, runtime, base)?;
         let runtime = tempfile::Builder::new()
             .permissions(fs::Permissions::from_mode(0o700))
             .prefix(".onedrive-previews-")

@@ -312,6 +312,29 @@ fn thumbnail_startup_failure_keeps_ordinary_listing_available() -> Result<()> {
 }
 
 #[test]
+fn thumbnail_directory_failures_are_isolated() -> Result<()> {
+    for (index, size) in ["large", "normal"].into_iter().enumerate() {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        fs::set_permissions(root, fs::Permissions::from_mode(0o700))?;
+        let prepare = || Provider::prepare_directories(&root.join("Drive"), root, root);
+        let desktop = root.join("thumbnails");
+        let dir = desktop.join(size);
+        assert!(prepare()?.iter().all(Option::is_some));
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o500))?;
+        assert!(prepare()?[index].is_none());
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+        fs::create_dir(dir.join(".onedrive-pin-0123456789abcdef0123456789abcdef.png"))?;
+        assert!(prepare()?[index].is_none());
+        let other = desktop.join(["normal", "large"][index]);
+        fs::remove_dir(&other)?;
+        symlink(root, other)?;
+        assert!(prepare().is_err());
+    }
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires /dev/fuse and fusermount3"]
 fn thumbnail_sizes_survive_independent_startup_failures() -> Result<()> {
     for (broken, working) in [("normal", "large"), ("large", "normal")] {
