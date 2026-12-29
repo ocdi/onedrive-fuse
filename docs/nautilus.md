@@ -273,8 +273,9 @@ until a later mount. Clearing the cache also removes
 the recovery files.
 
 Before downgrading to a client that only supports `large` after an
-interrupted mount, remount once with the current client and thumbnails
-enabled. Check for cache warnings, then unmount normally. Older clients
+interrupted mount, stop other thumbnail-enabled OneDrive mounts so
+recovery can lock the cache. Remount once with the current client and
+thumbnails enabled. Check for cache warnings, then unmount normally. Older clients
 cannot recover displaced `normal` previews. If recovery fails, you can
 discard the affected previews using desktop cache cleanup; this may
 also remove unrelated thumbnails and cause fresh downloads.
