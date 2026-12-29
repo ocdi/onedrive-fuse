@@ -106,9 +106,9 @@ pub fn profile_actions(
     }
     if p.configured && p.problem.is_none() && p.kind != "Local" {
         items.push((
-            "Storage settings…",
+            "Configure profile…",
             "preferences-system",
-            Action::Storage(p.name.clone()),
+            Action::Setup(p.name.clone()),
         ));
     }
     if p.live.is_none() && p.problem.is_none() {
@@ -126,13 +126,9 @@ pub fn profile_actions(
                 Action::Service(p.name.clone(), "install"),
             ));
         }
-        if p.kind != "Local" {
+        if !p.configured && p.kind != "Local" {
             items.push((
-                if p.configured {
-                    "Configure profile…"
-                } else {
-                    "Set up profile…"
-                },
+                "Set up profile…",
                 "preferences-system",
                 Action::Setup(p.name.clone()),
             ));
@@ -353,7 +349,7 @@ mod tests {
     }
 
     #[test]
-    fn storage_is_available_for_mounted_and_stopped_cloud_profiles() {
+    fn settings_are_available_for_mounted_and_stopped_cloud_profiles() {
         let mut profile = Profile {
             configured: true,
             kind: "OneDrive",
@@ -362,7 +358,10 @@ mod tests {
         let available = |p: &Profile| {
             profile_actions(p, &Snapshot::default())
                 .iter()
-                .any(|(_, _, a)| matches!(a, Action::Storage(name) if *name == p.name))
+                .any(|(label, _, a)| {
+                    *label == "Configure profile…"
+                        && matches!(a, Action::Setup(name) if *name == p.name)
+                })
         };
         assert!(available(&profile));
         profile.name = Some("work".into());

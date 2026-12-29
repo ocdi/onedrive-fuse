@@ -45,7 +45,6 @@ enum Action {
     Add,
     Preferences,
     Defaults,
-    Storage(Option<String>),
     Setup(Option<String>),
     Mount(Option<String>),
     Unmount(PathBuf),

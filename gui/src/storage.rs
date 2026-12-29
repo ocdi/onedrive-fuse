@@ -1,63 +1,68 @@
-//! Edit storage policy without connecting to OneDrive or changing a live mount.
-use crate::preferences::{CacheControls, Defaults};
+//! Profile preferences that can be saved without signing in or opening the cache.
 use crate::profiles::{config_home, private_file, valid_name};
-use crate::setup_protocol::DEFAULT_THUMBNAIL_LIMIT;
-use crate::window::{dialog_actions, label, padded};
+use crate::setup_protocol::{Account, Indexing, Options};
 use anyhow::{Context, Result, ensure};
-use gtk::prelude::*;
-use gtk::{Orientation, ResponseType, gio, glib};
 use std::io::Write;
 use std::path::PathBuf;
 use tempfile::NamedTempFile;
 use toml_edit::{DocumentMut, Item, Value};
 
-#[derive(serde::Deserialize, Clone, PartialEq)]
-struct Policy {
-    #[serde(default = "default_mib")]
-    cache_mib: u32,
-    cache_free_percent: Option<u8>,
-    #[serde(default)]
-    cloud_thumbnails: bool,
-    #[serde(default = "default_limit")]
-    thumbnail_limit: std::num::NonZeroU16,
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Change {
+    None,
+    Preferences,
+    Setup,
 }
 
-fn default_mib() -> u32 {
-    Defaults::default().cache_mib
+pub fn changes(before: &(Account, Options), account: &Account, options: &Options) -> Change {
+    let (original, saved) = before;
+    if account != original
+        || options.folder != saved.folder
+        || options.mountpoint != saved.mountpoint
+        || options.pin
+        || options.login != saved.login
+        || options.mount != saved.mount
+    {
+        Change::Setup
+    } else if options != saved {
+        Change::Preferences
+    } else {
+        Change::None
+    }
 }
 
-fn default_limit() -> std::num::NonZeroU16 {
-    DEFAULT_THUMBNAIL_LIMIT
-}
-
-struct ProfileFile {
+pub struct ProfileFile {
     path: PathBuf,
     original: String,
-    saved: Policy,
 }
 
 impl ProfileFile {
-    fn load(path: PathBuf) -> Result<Self> {
-        let original = private_file(&path)?;
-        let saved: Policy = toml::from_str(&original)
-            .map_err(|_| anyhow::anyhow!("Cannot read storage settings for this profile."))?;
-        ensure!(
-            saved
-                .cache_free_percent
-                .is_none_or(|v| (1..=99).contains(&v)),
-            "Invalid free space percentage"
-        );
-        Ok(Self {
-            path,
-            original,
-            saved,
-        })
+    pub fn open(name: Option<&str>) -> Result<Self> {
+        let root = config_home()?.join("onedrive-fuse");
+        let path = match name {
+            Some(name) => {
+                ensure!(valid_name(name), "Invalid profile name");
+                root.join(format!("profiles/{name}.toml"))
+            }
+            None => root.join("config.toml"),
+        };
+        Self::load(path)
     }
 
-    fn save(&self, policy: Policy) -> Result<()> {
-        if self.saved == policy {
-            return Ok(());
-        }
+    pub(crate) fn load(path: PathBuf) -> Result<Self> {
+        let original = private_file(&path)?;
+        Ok(Self { path, original })
+    }
+
+    pub fn check(&self) -> Result<()> {
+        ensure!(
+            private_file(&self.path)? == self.original,
+            "Profile changed. Reopen Settings before saving."
+        );
+        Ok(())
+    }
+
+    pub fn save(&self, saved: &Options, options: &Options) -> Result<()> {
         let mut doc = self
             .original
             .parse::<DocumentMut>()
@@ -68,144 +73,69 @@ impl ProfileFile {
             }
             doc[key] = Item::Value(value);
         };
-        if self.saved.cache_mib != policy.cache_mib {
-            set("cache_mib", i64::from(policy.cache_mib).into());
+        if saved.cache_mib != options.cache_mib {
+            set("cache_mib", i64::from(options.cache_mib).into());
         }
-        if self.saved.cloud_thumbnails != policy.cloud_thumbnails {
-            set("cloud_thumbnails", policy.cloud_thumbnails.into());
-        }
-        if self.saved.thumbnail_limit != policy.thumbnail_limit {
+        if saved.cloud_thumbnails != options.cloud_thumbnails {
             set(
-                "thumbnail_limit",
-                i64::from(policy.thumbnail_limit.get()).into(),
+                "cloud_thumbnails",
+                options
+                    .cloud_thumbnails
+                    .context("Missing thumbnail setting")?
+                    .into(),
             );
         }
-        if self.saved.cache_free_percent != policy.cache_free_percent {
-            if let Some(percent) = policy.cache_free_percent {
-                set("cache_free_percent", i64::from(percent).into());
-            } else {
-                doc.remove("cache_free_percent");
-            }
+        if saved.thumbnail_limit != options.thumbnail_limit {
+            set(
+                "thumbnail_limit",
+                i64::from(
+                    options
+                        .thumbnail_limit
+                        .context("Missing thumbnail limit")?
+                        .get(),
+                )
+                .into(),
+            );
+        }
+        if saved.no_trash != options.no_trash {
+            set(
+                "no_trash",
+                options.no_trash.context("Missing Trash setting")?.into(),
+            );
+        }
+        if saved.indexing != options.indexing {
+            let choice = match options.indexing.context("Missing indexing setting")? {
+                Indexing::ExcludeAll => "exclude-all",
+                Indexing::Selected => "selected",
+                Indexing::Allow => "allow",
+            };
+            set("indexing", choice.into());
+        }
+        if saved.cache_free_percent != options.cache_free_percent
+            && let Some(percent) = options.cache_free_percent
+        {
+            set("cache_free_percent", i64::from(percent).into());
+        }
+        if saved.indexing != options.indexing {
+            doc.remove("prevent_indexing");
+        }
+        if saved.cache_free_percent.is_some() && options.cache_free_percent.is_none() {
+            doc.remove("cache_free_percent");
         }
         let dir = self.path.parent().context("Missing profile directory")?;
         let mut file = NamedTempFile::new_in(dir)?;
         file.write_all(doc.to_string().as_bytes())?;
         file.as_file().sync_all()?;
-        // Setup uses this same directory lock: a rename changes the
-        // profile inode, so locking the profile itself would not suffice.
+        // Setup locks the same directory across profile replacement.
         let directory = std::fs::File::open(dir)?;
         directory
             .try_lock()
             .context("Configuration busy; retry saving")?;
-        ensure!(
-            private_file(&self.path)? == self.original,
-            "Profile changed. Reopen storage settings before saving."
-        );
+        self.check()?;
         file.persist(&self.path)?;
         directory.sync_all()?;
         Ok(())
     }
-}
-
-pub async fn open(parent: &gtk::ApplicationWindow, name: Option<String>) -> Result<gtk::Window> {
-    let title = format!(
-        "Storage settings — {}",
-        name.as_deref().unwrap_or("Default")
-    );
-    let profile = gio::spawn_blocking(move || {
-        let root = config_home()?.join("onedrive-fuse");
-        let path = match name {
-            Some(name) => {
-                ensure!(valid_name(&name), "Invalid profile name");
-                root.join(format!("profiles/{name}.toml"))
-            }
-            None => root.join("config.toml"),
-        };
-        ProfileFile::load(path)
-    })
-    .await
-    .map_err(|_| anyhow::anyhow!("Could not load storage settings"))??;
-    Ok(show(parent.upcast_ref(), &title, profile))
-}
-
-fn show(parent: &gtk::Window, title: &str, profile: ProfileFile) -> gtk::Window {
-    let dialog = gtk::Dialog::builder()
-        .title(title)
-        .transient_for(parent)
-        .modal(true)
-        .destroy_with_parent(true)
-        .default_width(460)
-        .build();
-    dialog.add_button("Cancel", ResponseType::Cancel);
-    dialog
-        .add_button("Save", ResponseType::Accept)
-        .add_css_class("suggested-action");
-    dialog_actions(&dialog, ResponseType::Accept);
-    let body = padded(Orientation::Vertical, 12, 20);
-    dialog.content_area().append(&body);
-    body.append(&label("Local cache", "heading"));
-    let cache = CacheControls::new(&Defaults::default());
-    cache.load(profile.saved.cache_mib, profile.saved.cache_free_percent);
-    body.append(&cache.row);
-    let note = |text: &str| {
-        let hint = label(text, "dim-label");
-        hint.set_wrap(true);
-        hint.set_max_width_chars(48);
-        body.append(&hint);
-    };
-    note("Pinned files and unsynced edits are protected and can exceed the cache limit.");
-    let enabled =
-        gtk::CheckButton::with_label("OneDrive thumbnails in Files and Dolphin (experimental)");
-    enabled.set_active(profile.saved.cloud_thumbnails);
-    body.append(&enabled);
-    let row = gtk::Box::new(Orientation::Horizontal, 12);
-    row.append(&gtk::Label::new(Some("Maximum pending thumbnails")));
-    let limit = gtk::SpinButton::with_range(1., f64::from(u16::MAX), 1.);
-    limit.set_numeric(true);
-    limit.set_value(profile.saved.thumbnail_limit.get().into());
-    row.append(&limit);
-    enabled
-        .bind_property("active", &row, "sensitive")
-        .sync_create()
-        .build();
-    body.append(&row);
-    note(
-        "Desktop previews are separate from the local cache and can remain after unmount or loss of shared access.",
-    );
-    note("Changes take effect the next time you mount this profile or restart its service.");
-    let error = label("", "error");
-    error.set_wrap(true);
-    error.set_max_width_chars(48);
-    error.set_visible(false);
-    body.append(&error);
-    let window = dialog.clone().upcast();
-    let profile = std::sync::Arc::new(profile);
-    dialog.present();
-    glib::spawn_future_local(async move {
-        while dialog.run_future().await == ResponseType::Accept {
-            limit.update();
-            let (cache_mib, cache_free_percent) = cache.values();
-            let policy = Policy {
-                cache_mib,
-                cache_free_percent,
-                cloud_thumbnails: enabled.is_active(),
-                thumbnail_limit: std::num::NonZeroU16::new(limit.value_as_int() as u16).unwrap(),
-            };
-            dialog.set_sensitive(false);
-            dialog.set_deletable(false);
-            let store = profile.clone();
-            let result = gio::spawn_blocking(move || store.save(policy))
-                .await
-                .unwrap_or_else(|_| Err(anyhow::anyhow!("Could not save storage settings")));
-            let Err(e) = result else { break };
-            dialog.set_sensitive(true);
-            dialog.set_deletable(true);
-            error.set_text(&format!("{e:#}"));
-            error.set_visible(true);
-        }
-        dialog.destroy();
-    });
-    window
 }
 
 #[cfg(test)]
@@ -214,75 +144,59 @@ mod tests {
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
 
-    #[gtk::test]
-    #[ignore = "needs a GTK display"]
-    fn dialog_loads_and_saves_without_connecting() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("profile.toml");
-        fs::write(&path, "cache_free_percent = 17\nthumbnail_limit = 321\n").unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
-        let parent = gtk::Window::new();
-        let window = show(
-            &parent,
-            "Storage settings",
-            ProfileFile::load(path.clone()).unwrap(),
-        );
-        let dialog = window.downcast::<gtk::Dialog>().unwrap();
-        let body = dialog.content_area().first_child().unwrap();
-        let mut child = body.first_child();
-        while let Some(widget) = child {
-            child = widget.next_sibling();
-            if let Some(check) = widget.downcast_ref::<gtk::CheckButton>() {
-                check.set_active(true);
-            }
-        }
-        let context = glib::MainContext::default();
-        while context.pending() {
-            context.iteration(false);
-        }
-        dialog.response(ResponseType::Accept);
-        let start = std::time::Instant::now();
-        while dialog.is_visible() && start.elapsed().as_secs() < 3 {
-            context.iteration(false);
-            std::thread::yield_now();
-        }
-        let saved = ProfileFile::load(path).unwrap().saved;
-        assert!(saved.cloud_thumbnails);
-        assert_eq!(saved.cache_free_percent, Some(17));
-        assert_eq!(saved.thumbnail_limit.get(), 321);
-        parent.destroy();
+    fn fixture() -> (Account, Options) {
+        serde_json::from_str(r#"[{"client_id":"test","tenant":"common","mode":"write-back","remember":true,"fresh":false},
+            {"folder":"/","mountpoint":"~/Drive","cache_mib":512,"cache_free_percent":17,"mount":true,"login":true,"pin":false,
+            "indexing":"exclude-all","thumbnail_limit":321,"cloud_thumbnails":false,"no_trash":false}]"#).unwrap()
+    }
+
+    #[test]
+    fn only_preferences_can_be_deferred() {
+        let before = fixture();
+        let (mut account, mut options) = before.clone();
+        assert_eq!(changes(&before, &account, &options), Change::None);
+        options.no_trash = Some(true);
+        assert_eq!(changes(&before, &account, &options), Change::Preferences);
+        account.fresh = true;
+        assert_eq!(changes(&before, &account, &options), Change::Setup);
+        account.fresh = false;
+        options.folder = "/Other".into();
+        assert_eq!(changes(&before, &account, &options), Change::Setup);
     }
 
     #[test]
     fn storage_preserves_profile_and_detects_external_edits() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("profile.toml");
-        let original = "# account\nfolder = '/test'\ncache_mib = 512 # fixed\n";
+        let original = "# account\nfolder = '/test'\ncache_mib = 512 # fixed\ncache_free_percent = 17\nprevent_indexing = true\n";
         fs::write(&path, original)?;
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
         let profile = ProfileFile::load(path.clone())?;
-        assert_eq!(profile.saved.cache_free_percent, None);
-        assert_eq!(profile.saved.thumbnail_limit, DEFAULT_THUMBNAIL_LIMIT);
-        let mut policy = profile.saved.clone();
-        policy.cache_free_percent = Some(15);
-        policy.cloud_thumbnails = true;
-        policy.thumbnail_limit = 1234u16.try_into()?;
+        let (_, before) = fixture();
+        let mut after = before.clone();
+        after.cache_free_percent = None;
+        after.cache_mib = 2048;
+        after.indexing = Some(Indexing::Selected);
+        after.no_trash = Some(true);
+        after.cloud_thumbnails = Some(true);
+        after.thumbnail_limit = 1234u16.try_into().ok();
         let writer = fs::File::open(dir.path())?;
         writer.try_lock()?;
-        assert!(profile.save(policy.clone()).is_err());
+        assert!(profile.save(&before, &after).is_err());
         assert_eq!(fs::read_to_string(&path)?, original);
         drop(writer);
-        profile.save(policy.clone())?;
-        assert!(fs::read_to_string(&path)?.starts_with(original));
+        profile.save(&before, &after)?;
+        let text = fs::read_to_string(&path)?;
+        assert!(text.starts_with("# account\nfolder = '/test'\ncache_mib = 2048 # fixed"));
+        let doc = text.parse::<DocumentMut>()?;
+        assert!(!doc.contains_key("prevent_indexing") && !doc.contains_key("cache_free_percent"));
+        assert_eq!(doc["indexing"].as_str(), Some("selected"));
+        assert_eq!(doc["no_trash"].as_bool(), Some(true));
+        assert_eq!(doc["cloud_thumbnails"].as_bool(), Some(true));
+        assert_eq!(doc["thumbnail_limit"].as_integer(), Some(1234));
         let profile = ProfileFile::load(path.clone())?;
-        assert!(profile.saved == policy);
-        policy.cache_free_percent = None;
-        policy.cache_mib = 2048;
-        profile.save(policy.clone())?;
-        assert!(fs::read_to_string(&path)?.contains("cache_mib = 2048 # fixed"));
-        assert!(ProfileFile::load(path.clone())?.saved == policy);
         fs::write(&path, original)?;
-        assert!(profile.save(policy).is_err());
+        assert!(profile.save(&after, &before).is_err());
         assert_eq!(fs::read_to_string(path)?, original);
         Ok(())
     }

@@ -45,7 +45,7 @@ pub fn start(
     dialog
 }
 
-struct Progress {
+pub(crate) struct Progress {
     dialog: Dialog,
     status: gtk::Label,
     list: gtk::Box,
@@ -53,7 +53,7 @@ struct Progress {
 }
 
 impl Progress {
-    fn new(parent: &impl IsA<gtk::Window>, profile: &str, verb: &str) -> Self {
+    pub(crate) fn new(parent: &impl IsA<gtk::Window>, profile: &str, verb: &str) -> Self {
         let dialog = Dialog::builder()
             .title("OneDrive")
             .transient_for(parent)
@@ -99,7 +99,7 @@ impl Progress {
         }
     }
 
-    async fn wait(
+    pub(crate) async fn wait(
         &self,
         id: Option<u64>,
         done: async_channel::Receiver<anyhow::Result<()>>,
@@ -127,6 +127,10 @@ impl Progress {
             }
             delay = Duration::from_secs(2);
         }
+    }
+
+    pub(crate) fn close(self) {
+        self.dialog.destroy();
     }
 
     fn update(&self, holders: Option<&[Holder]>) {

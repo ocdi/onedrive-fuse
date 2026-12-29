@@ -70,12 +70,15 @@ if you want the panel icon.
 
 Use the gear in **Manage profiles** or choose **Settings** in the tray.
 Find your saved profile and choose **Configure profile**. Switch directly between
-**Account**, **Folders**, and **Storage and startup**. Choose **Review changes**
-and **Save**. A stopped profile stays stopped unless you select **Mount now**.
+**Account**, **Folders**, and **Storage and startup**. Choose **Review changes**.
+A stopped profile stays stopped unless you select **Mount now**.
 
-While mounted, use **Storage settings** to change cache and thumbnail limits
-for the next mount without signing in. Stop the service or unmount before
-editing other settings, including [Trash behavior](../docs/filesystem.md#skip-gnome-trash).
+For a mounted profile, **Apply changes…** asks before restarting the service
+or remounting the folder. Close open files first. **Cancel** returns to review.
+If you only changed cache, thumbnails, search indexing or
+[Trash behavior](../docs/filesystem.md#skip-gnome-trash), **Save for next mount**
+saves without interrupting access or signing in. A manual remount uses saved
+profile settings, so one-time command-line overrides no longer apply.
 
 **Defaults for new profiles** sets the public Microsoft application ID, cache
 limit, remembered sign-in and **Skip Trash in GNOME Files** (`no_trash`) for
@@ -162,8 +165,8 @@ a systemd user service. Clear **Mount now** to save the profile for later.
 Clearing **Remember sign-in** skips the keyring. To delete existing saved
 credentials, unmount and run `onedrive-fuse --profile NAME logout`.
 Cancelling before Finish leaves the profile unchanged. To edit a profile,
-stop its service or unmount it, then choose **Configure profile**.
-**Browse** and **Save** check the saved sign-in for the selected access mode.
+choose **Configure profile**. Browsing remote folders or applying account
+and folder changes checks the saved sign-in for the selected access mode.
 Switching from write-back to [shared folders](../docs/sharing.md) may
 require a separate read-only sign-in. The client checks the drive before
 listing remote folders. For an existing personal drive with tenant

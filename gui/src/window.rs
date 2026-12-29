@@ -63,28 +63,13 @@ fn settings(parent: &gtk::ApplicationWindow, state: &Snapshot, events: &Sender) 
         note.set_wrap(true);
         note.set_max_width_chars(48);
         row.append(&note);
-        let actions = Box::new(Orientation::Horizontal, 8);
         for (_, _, action) in tray::profile_actions(p, state) {
-            match action {
-                Action::Setup(_) => actions.prepend(&shortcut("Configure profile…", action)),
-                Action::Storage(_) => actions.append(&shortcut("Storage settings…", action)),
-                _ => (),
+            if let Action::Setup(_) = action {
+                let button = shortcut("Configure profile…", action);
+                button.set_halign(Align::Start);
+                row.append(&button);
             }
         }
-        if p.live.is_some() && actions.first_child().is_some() {
-            let help = label(
-                if p.managed {
-                    "Stop the service to change account, folder or startup settings."
-                } else {
-                    "Unmount to change account, folder or startup settings."
-                },
-                "dim-label",
-            );
-            help.set_wrap(true);
-            help.set_max_width_chars(48);
-            row.append(&help);
-        }
-        row.append(&actions);
         card.set_child(Some(&row));
         body.append(&card);
     }
@@ -656,7 +641,6 @@ pub fn run(app: &gtk::Application, show: bool) {
                     action @ (Action::Add
                     | Action::Preferences
                     | Action::Defaults
-                    | Action::Storage(_)
                     | Action::Setup(_)
                     | Action::Mount(_)
                     | Action::Service(_, "install")),
@@ -671,7 +655,7 @@ pub fn run(app: &gtk::Application, show: bool) {
                         continue;
                     }
                     // The mount may have changed while Settings was open.
-                    if let Action::Setup(name) | Action::Storage(name) = &action
+                    if let Action::Setup(name) = &action
                         && !current.profiles.iter().any(|p| {
                             p.name == *name
                                 && tray::profile_actions(p, &current)
@@ -683,15 +667,6 @@ pub fn run(app: &gtk::Application, show: bool) {
                             "Profile status changed. Reopen Settings to see the available options."
                                 .into(),
                         ));
-                        continue;
-                    }
-                    if let Action::Storage(name) = action {
-                        match crate::storage::open(&window, name).await {
-                            Ok(dialog) => setup.set(Some(&dialog)),
-                            Err(e) => {
-                                let _ = events.try_send(Event::Error(format!("{e:#}")));
-                            }
-                        }
                         continue;
                     }
                     let new_profile = match &action {
@@ -762,7 +737,7 @@ mod tests {
 
     #[gtk::test]
     #[ignore = "needs a GTK display"]
-    fn settings_routes_only_stopped_profiles_to_the_editor() {
+    fn settings_routes_mounted_and_stopped_profiles_to_one_editor() {
         fn buttons(widget: &gtk::Widget, found: &mut Vec<Button>) {
             if let Some(button) = widget.downcast_ref::<Button>() {
                 found.push(button.clone());
@@ -795,14 +770,14 @@ mod tests {
                 .cloned()
                 .collect::<Vec<_>>()
         };
-        assert_eq!(find("Storage settings…").len(), 2);
+        assert!(find("Storage settings…").is_empty());
         assert_eq!(find("Defaults for new profiles…").len(), 1);
         assert_eq!(find("Add profile…").len(), 1);
         let configure = find("Configure profile…");
-        assert_eq!(configure.len(), 1);
+        assert_eq!(configure.len(), 2);
         configure[0].emit_clicked();
         assert!(
-            matches!(rx.try_recv(), Ok(Event::Action(Action::Setup(Some(name)))) if name == "stopped")
+            matches!(rx.try_recv(), Ok(Event::Action(Action::Setup(Some(name)))) if name == "mounted")
         );
         assert!(!dialog.is_visible());
         parent.destroy();

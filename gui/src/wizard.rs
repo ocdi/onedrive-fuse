@@ -1,5 +1,6 @@
 //! Graphical profile setup. All Microsoft, keyring and FUSE operations run
 //! in the client child. Replacing a session invalidates its outstanding replies.
+mod edit;
 mod form;
 
 use crate::{
@@ -8,7 +9,8 @@ use crate::{
     online::{PERSONAL_LOGIN, device_login_url},
     preferences::Defaults,
     profiles::Snapshot,
-    setup_protocol::{Account, Reply, Request},
+    setup_protocol::{Account, Options, Reply, Request},
+    storage::Change,
     window::{label, padded},
 };
 use anyhow::{Context, Result, ensure};
@@ -17,6 +19,7 @@ use gtk::prelude::*;
 use gtk::{Align, Box, Button, Label, Orientation, glib};
 
 enum Input {
+    Applied(Result<edit::Outcome>),
     Next,
     Back,
     Cancel,
@@ -49,6 +52,7 @@ struct Wizard {
     step: Step,
     stack: gtk::Stack,
     settings: Option<gtk::Stack>,
+    edit: edit::Editor,
     original_profile: Option<Reply>,
     connected_account: Option<Account>,
     pending_edit: Option<Request>,
@@ -106,6 +110,7 @@ impl Wizard {
             Action::Setup(name) | Action::Service(name, _) | Action::Mount(name) => name,
             _ => None,
         };
+        let edit = edit::Editor::new(state.profiles.iter().find(|p| p.name == name && editing));
         let window = gtk::Window::builder()
             .transient_for(parent)
             .modal(true)
@@ -256,6 +261,7 @@ impl Wizard {
             step: Step::Loading,
             stack,
             settings,
+            edit,
             original_profile: None,
             connected_account: None,
             pending_edit: None,
@@ -428,6 +434,13 @@ impl Wizard {
                 self.show(Step::Settings);
                 self.browse(folder)
             }
+            Request::Finish(options) if self.edit.mounted() => {
+                ensure!(
+                    self.supports_indexing,
+                    "Update onedrive-fuse to match the tray before restarting."
+                );
+                self.start_update(edit::Update::Stop(options))
+            }
             Request::Finish(options) => self.save(options),
             _ => anyhow::bail!("Unexpected profile settings request"),
         }
@@ -443,7 +456,7 @@ impl Wizard {
         Ok(())
     }
 
-    fn save(&mut self, options: crate::setup_protocol::Options) -> Result<()> {
+    fn save(&mut self, options: Options) -> Result<()> {
         ensure!(
             self.supports_indexing,
             "Update onedrive-fuse to match the tray before saving search indexing settings."
@@ -560,7 +573,8 @@ impl Wizard {
                     .load(account, options, library, managed, self.install);
                 if self.settings.is_some() {
                     ensure!(!local, "Local test profiles cannot be configured here.");
-                    self.form.edit_settings(managed);
+                    self.form.edit_settings(managed, self.edit.mounted());
+                    self.edit.before = Some((self.form.account(true)?, self.form.values()));
                     self.show(Step::Settings);
                     return Ok(());
                 }
@@ -645,7 +659,11 @@ impl Wizard {
                 }
                 self.stack.set_sensitive(true);
                 self.next.set_sensitive(true);
-                self.error.set_text(&message);
+                if self.edit.stopped {
+                    self.error.set_text(&format!("{message}\nThe mount is stopped. Correct the settings and save to mount again."));
+                } else {
+                    self.error.set_text(&message);
+                }
                 self.error.set_visible(true);
             }
             Reply::Progress { message } => {
@@ -689,6 +707,8 @@ impl Wizard {
         }
         if self.create && signing_in {
             self.error.set_text(&format!("{message}\nRetry sign-in, ask your administrator if consent is blocked, or clear Remember sign-in if the keyring is unavailable."));
+        } else if self.edit.stopped {
+            self.error.set_text(&format!("{message}\nThe previous mount was stopped. Check Manage profiles before starting it again."));
         } else {
             self.error.set_text(message);
         }
@@ -703,21 +723,28 @@ impl Wizard {
 
     fn handle(&mut self, input: Input) -> Result<bool> {
         match input {
+            Input::Applied(result) => self.updated(result?)?,
             Input::Cancel => return Ok(self.step != Step::Saving),
+            _ if self.step == Step::Saving && !matches!(input, Input::Message(..)) => (),
             Input::OpenBrowser => self.open_browser(),
             Input::Back => self.back(),
             Input::Next => match self.step {
                 Step::Settings => {
                     let tabs = self.settings.as_ref().unwrap();
-                    if let Err(e) = self.form.account(false) {
-                        tabs.set_visible_child_name("account");
-                        return Err(e);
-                    }
+                    let account = self
+                        .form
+                        .account(false)
+                        .inspect_err(|_| tabs.set_visible_child_name("account"))?;
                     if let Err(e) = self.form.review(None) {
                         tabs.set_visible_child_name("folders");
                         return Err(e);
                     }
+                    let change = self.edit.change(&account, &self.form.values())?;
+                    ensure!(change != Change::None, "There are no changes to apply.");
                     self.show(Step::Review);
+                    if self.edit.mounted() {
+                        self.next.set_label("Apply changes…");
+                    }
                 }
                 Step::Account => self.connect()?,
                 Step::Library => {
@@ -742,7 +769,11 @@ impl Wizard {
                     self.show(Step::Review);
                 }
                 Step::Review if self.settings.is_some() => {
-                    self.apply_settings(Request::Finish(self.form.options()?))?
+                    ensure!(
+                        !self.edit.mounted(),
+                        "Confirm the restart before applying changes."
+                    );
+                    self.commit_edit(false)?;
                 }
                 Step::Review => self.save(self.form.options()?)?,
                 Step::Downloading | Step::Done | Step::Failed => return Ok(true),
@@ -790,12 +821,19 @@ pub fn open(
         wizard.form.kind.grab_focus();
     } else {
         wizard.show(Step::Loading);
-        if let Err(e) = wizard.start() {
-            wizard.failure(&format!("{e:#}"));
-        }
     }
     window.present();
     glib::spawn_future_local(async move {
+        if !wizard.create {
+            let result = if wizard.settings.is_some() {
+                wizard.edit.load(wizard.name.clone()).await
+            } else {
+                Ok(())
+            };
+            if let Err(e) = result.and_then(|_| wizard.start()) {
+                wizard.failure(&format!("{e:#}"));
+            }
+        }
         while let Ok(input) = rx.recv().await {
             if matches!(input, Input::Next)
                 && wizard.step == Step::Done
@@ -803,7 +841,15 @@ pub fn open(
             {
                 let _ = events.try_send(Event::Action(action));
             }
-            match wizard.handle(input) {
+            let result = if matches!(input, Input::Next)
+                && wizard.step == Step::Review
+                && wizard.edit.mounted()
+            {
+                wizard.confirm_edit().await.map(|_| false)
+            } else {
+                wizard.handle(input)
+            };
+            match result {
                 Ok(true) => break,
                 Ok(false) => (),
                 Err(e) => {

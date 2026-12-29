@@ -333,7 +333,7 @@ pub struct Activity {
     downloads: u64,
     disconnected: bool,
     reconnecting: bool,
-    offline: bool,
+    pub(crate) offline: bool,
     pub sent: u64,
     pub received: u64,
     pub delta: Option<String>,
@@ -860,6 +860,10 @@ pub fn mounted_folders() -> Vec<PathBuf> {
 // Like CLI sharing, match the profile socket to the FUSE device's desktop
 // listener. The activity socket alone can exist before the mount is ready.
 pub fn setup_mount_ready(path: &Path, state: &Path) -> Result<bool> {
+    Ok(verified_mount(path, state)?.is_some())
+}
+
+pub(crate) fn verified_mount(path: &Path, state: &Path) -> Result<Option<(u64, i32)>> {
     let uid = getuid();
     let owner = format!("user_id={}", uid.as_raw());
     let table = fs::read("/proc/self/mountinfo")?;
@@ -888,16 +892,17 @@ pub fn setup_mount_ready(path: &Path, state: &Path) -> Result<bool> {
         let profile = socket_peercred(&activity)?;
         let mounted = socket_peercred(&actions)?;
         // Check the visible mount again after both socket connections.
-        return Ok(profile.uid == uid
+        let verified = profile.uid == uid
             && mounted.uid == uid
             && same_setup_mount(
                 id,
                 profile.pid.as_raw_pid(),
                 mounted.pid.as_raw_pid(),
                 crate::stopping::mount_id(path),
-            ));
+            );
+        return Ok(verified.then_some((id, mounted.pid.as_raw_pid())));
     }
-    Ok(false)
+    Ok(None)
 }
 
 fn same_setup_mount(id: u64, profile_pid: i32, device_pid: i32, visible: Option<u64>) -> bool {

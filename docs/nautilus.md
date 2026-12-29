@@ -206,8 +206,8 @@ See the [preview measurements and cache policy](adr/0004-free-space-previews.md)
 
 ## Experimental OneDrive thumbnails
 
-Open **Storage settings…** on the profile, enable **OneDrive thumbnails
-in Files and Dolphin**, save and remount. The same switch supports GNOME
+Open **Configure profile… → Storage and startup**, enable **OneDrive thumbnails
+in Files and Dolphin**, then apply now or save for the next mount. The same switch supports GNOME
 Files and [KDE Dolphin](dolphin.md#preview-reads-in-dolphin). For one online session,
 use `onedrive-fuse mount --cloud-thumbnails`. The option is off by default.
 It requires a private `XDG_RUNTIME_DIR` and permission to mount a second
@@ -252,7 +252,7 @@ and `large` elsewhere. With room for at least two links, the client
 tries to keep one link at the other size to detect zoom changes.
 For filenames with semicolons, the client also
 prioritizes the URI spelling used by the active file manager.
-Change the limit in **Storage settings…**, set `thumbnail_limit = 10000`
+Change the limit in **Storage and startup**, set `thumbnail_limit = 10000`
 in the profile, or use `mount --cloud-thumbnails --thumbnail-limit 10000`
 for one session (1–65,535). Older unopened links can be evicted to make
 room for a newly browsed folder. Files also inspects subfolders to count

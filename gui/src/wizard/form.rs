@@ -63,7 +63,7 @@ pub struct Form {
     cache: CacheControls,
     pin: CheckButton,
     no_trash: CheckButton,
-    cloud_thumbnails: CheckButton,
+    pub(super) cloud_thumbnails: CheckButton,
     thumbnail_limit: gtk::SpinButton,
     indexing: DropDown,
     pub login: CheckButton,
@@ -601,13 +601,17 @@ impl Form {
     }
 
     pub fn options(&self) -> Result<Options> {
-        let folder = self.remote.text().to_string();
-        check_folder(&folder)?;
-        let mountpoint = self.check_mountpoint()?;
+        check_folder(&self.remote.text())?;
+        self.check_mountpoint()?;
+        Ok(self.values())
+    }
+
+    pub fn values(&self) -> Options {
+        self.thumbnail_limit.update();
         let (cache_mib, cache_free_percent) = self.cache.values();
-        Ok(Options {
-            folder,
-            mountpoint,
+        Options {
+            folder: self.remote.text().to_string(),
+            mountpoint: PathBuf::from(self.mountpoint.text().as_str()),
             cache_mib,
             cache_free_percent,
             fixed_cache: cache_free_percent.is_none(),
@@ -622,12 +626,12 @@ impl Form {
             pin: self.pin.is_active(),
             login: self.login.is_active(),
             mount: self.mount.is_active(),
-        })
+        }
     }
 
-    pub fn edit_settings(&self, managed: bool) {
-        // Saving settings should leave a stopped profile stopped by default.
-        self.mount.set_active(false);
+    pub fn edit_settings(&self, managed: bool, mounted: bool) {
+        self.mount.set_active(mounted);
+        self.mount.set_visible(!mounted);
         self.preferences(managed);
         let trash = self.no_trash.clone();
         self.mode.connect_selected_notify(move |mode| {
@@ -707,7 +711,7 @@ impl Form {
         if !self.remember.is_active() && !self.name.is_sensitive() {
             warning.push_str("Any previously saved sign-in will remain in the keyring.\n");
         }
-        if o.login {
+        if o.login && self.login.is_sensitive() {
             warning.push_str("A systemd service will be installed for this profile.");
         }
         self.warning.set_text(warning.trim());
