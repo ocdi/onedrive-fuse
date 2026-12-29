@@ -206,7 +206,9 @@ static void listings()
         QJsonObject entries;
         for (int i = 0; i < count; ++i)
             entries.insert(QString::number(i), "online");
-        for (int round = 0; round < 4; ++round) {
+        // Mount replacement, initial listing, unchanged, pin, offline, recovered.
+        constexpr int revisions[] = {1, 1, 1, 2, 3, 4};
+        for (int round = 0; round < 6; ++round) {
             const int fd = accept(server, nullptr, nullptr);
             CHECK(fd >= 0);
             if (round)
@@ -217,12 +219,13 @@ static void listings()
                 CHECK(n > 0);
                 request.append(buf, n);
             }
-            CHECK(request == (round < 2 ? R"(["/",null,true])" : R"(["/",1,true])"));
+            const QJsonValue previous = round < 2 ? QJsonValue(QJsonValue::Null) : QJsonValue(revisions[round - 1]);
+            CHECK(QJsonDocument::fromJson(request).array() == (QJsonArray{"/", previous, true}));
             if (round == 0)
                 replaced = true;
             if (round == 3)
                 entries.insert("17", "pinned");
-            QJsonArray response{round == 3 ? 2 : 1, entries, QJsonObject{{"directory", "/"}}};
+            QJsonArray response{revisions[round], entries, QJsonObject{{"directory", "/"}, {"offline", round == 4}}};
             if (round == 2)
                 response = {1, QJsonValue::Null};
             const auto reply = QJsonDocument(response).toJson(QJsonDocument::Compact);
@@ -239,14 +242,18 @@ static void listings()
             live.id = "2";
         return Mounts{{mount.root, live}};
     });
-    int added = 0, removed = 0, updated = 0;
+    int added = 0, removed = 0, updated = 0, unavailable = 0;
     QObject::connect(&overlay, &KOverlayIconPlugin::overlaysChanged, [&](const QUrl &url, const QStringList &icons) {
         CHECK(overlay.getOverlays(url) == icons);
         if (icons.isEmpty())
             ++removed;
-        else if (icons == OneDrive::icons("online"))
+        else if (icons == OneDrive::icons("online")) {
+            CHECK(!updated || url.toLocalFile() != "/test/17");
             ++added;
-        else {
+        } else if (icons == OneDrive::icons("unavailable")) {
+            CHECK(url.toLocalFile() != "/test/17");
+            ++unavailable;
+        } else {
             CHECK(url.toLocalFile() == "/test/17" && icons == OneDrive::icons("pinned"));
             ++updated;
         }
@@ -260,6 +267,10 @@ static void listings()
         CHECK(overlay.getOverlays(QUrl::fromLocalFile("/outside/" + QString::number(i) + "/file")).isEmpty());
     until([&] { return updated == 1; });
     CHECK(calls == 3 && removed == 0 && added == count);
+    until([&] { return unavailable == count - 1; });
+    CHECK(calls == 4 && updated == 1 && removed == 0 && added == count);
+    until([&] { return added == 2 * count - 1; });
+    CHECK(calls == 5 && updated == 1 && removed == 0 && unavailable == count - 1);
     fixture.join();
     until([&] { return removed == count; });
     CHECK(overlay.getOverlays(QUrl("file:///test/17")).isEmpty());
