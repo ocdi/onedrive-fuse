@@ -756,7 +756,7 @@ impl Wizard {
                         self.form.review.text(),
                         yes(options.no_trash.unwrap_or_default()),
                         yes(account.shared_folders.unwrap_or_default()),
-                        yes(account.fresh)
+                        yes(account.browser || account.fresh)
                     ));
                     let previous = &self.edit.before.as_ref().unwrap().0;
                     if account.client_id != previous.client_id || account.tenant != previous.tenant

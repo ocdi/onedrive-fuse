@@ -163,9 +163,12 @@ fn prepare(
     Ok(mount)
 }
 
-fn same_application(original: &Settings, settings: &Settings) -> bool {
+fn preserve_overrides(original: &Settings, settings: &mut Settings) {
     // Sign-in resolves an omitted ID before the profile is published.
-    original.setup_client_id() == settings.setup_client_id()
+    if original.setup_client_id() == settings.setup_client_id() {
+        settings.state.clone_from(&original.state);
+        settings.client_id.clone_from(&original.client_id);
+    }
 }
 
 #[test]
@@ -175,9 +178,13 @@ fn resolved_application_id_keeps_the_original_cache() {
     let mut resolved = original.clone();
     resolved.client_id = Some(original.setup_client_id());
     resolved.state = Some("temporary-cache".into());
-    assert!(same_application(&original, &resolved));
+    let mut saved = resolved.clone();
+    preserve_overrides(&original, &mut saved);
+    let text = toml::to_string(&saved).unwrap();
+    assert!(!text.contains("client_id =") && !text.contains("state ="));
     resolved.client_id.as_mut().unwrap().push_str("-other");
-    assert!(!same_application(&original, &resolved));
+    preserve_overrides(&original, &mut resolved);
+    assert!(resolved.state.is_some() && resolved.client_id.is_some());
 }
 
 fn session(profile: Option<&str>, create: bool, override_state: Option<PathBuf>) -> Result<()> {
@@ -318,12 +325,11 @@ fn session(profile: Option<&str>, create: bool, override_state: Option<PathBuf>)
             == Some(&mount)
         && settings.drive_id == original.drive_id
         && settings.tenant == original.tenant
-        && same_application(&original, &settings)
         && settings.mode == original.mode
         && settings.shared_folders == original.shared_folders
         && settings.remember == original.remember
     {
-        settings.state.clone_from(&original.state);
+        preserve_overrides(&original, &mut settings);
     }
     let write = settings.mode != Mode::ReadOnly;
     let rules = settings.rules()?;

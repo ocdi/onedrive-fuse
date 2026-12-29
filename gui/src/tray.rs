@@ -119,7 +119,8 @@ pub fn profile_actions(
                 Action::Mount(p.name.clone()),
             ));
         }
-        if p.can_install && !p.managed {
+        // Cloud profiles expose login startup in Configure profile.
+        if p.can_install && !p.managed && p.kind == "Local" {
             items.push((
                 "Install login service…",
                 "system-run",
@@ -352,6 +353,7 @@ mod tests {
     fn settings_are_available_for_mounted_and_stopped_cloud_profiles() {
         let mut profile = Profile {
             configured: true,
+            can_install: true,
             kind: "OneDrive",
             ..Default::default()
         };
@@ -364,6 +366,11 @@ mod tests {
                 })
         };
         assert!(available(&profile));
+        assert!(
+            !profile_actions(&profile, &Snapshot::default())
+                .iter()
+                .any(|(_, _, a)| matches!(a, Action::Service(_, "install")))
+        );
         profile.name = Some("work".into());
         profile.live = Some(Default::default());
         profile.managed = true;
