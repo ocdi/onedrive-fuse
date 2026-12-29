@@ -32,7 +32,7 @@ The optional [KDE Dolphin plugins](docs/dolphin.md) require a separate build fro
 
 Open **OneDrive Activity → Add profile** or run `onedrive-fuse setup`. Follow the [setup guide](/docs) or [connect a SharePoint library](/sharepoint-linux).
 
-Choose **Read only** to browse without changing cloud files. Try writable mounts with disposable files first. Review the [privacy policy](/privacy) before signing in.
+OneDrive Fuse is in beta. New profiles default to write-back: saves upload in the background and deletions affect OneDrive. Try disposable files first or choose **Read only** to browse without making changes. Review the [privacy policy](/privacy) before signing in.
 
 If an older release asks for a client ID, use the [public ID in the Microsoft setup guide](docs/setup.md) or the ID supplied by your organization.
 

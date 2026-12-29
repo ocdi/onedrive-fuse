@@ -18,9 +18,10 @@ FUSE client fetches the parts your apps read and caches them across mounts.
 Shown in [KDE Dolphin](docs/dolphin.md) with separately built plugins.
 The [GNOME Files extension](docs/nautilus.md) ships with the Linux packages.
 
-**Experimental and read-only by default.** Try [writable mounts](docs/filesystem.md)
-with disposable files first. In write-back mode, saves on your own drive
-can finish locally before upload. Edits through shared shortcuts require
+**OneDrive Fuse is in beta.** New profiles default to [write-back](docs/filesystem.md).
+Edits and deletions affect OneDrive. Keep independent backups and try
+disposable files first. Saves on your own drive can finish locally before
+upload. Edits through shared shortcuts require
 a connection and affect the owner's files. Check `onedrive-fuse status`
 for pending uploads and recovery copies.
 
@@ -57,7 +58,8 @@ Most users can sign in without registering an app. If your organization requires
 approval or an older release asks for a client ID, see [Microsoft setup](docs/setup.md).
 
 1. Open [**OneDrive Activity → Add profile**](gui/README.md#set-up-a-profile).
-   Choose an empty folder outside other sync folders and start with **Read only**.
+   Choose an empty folder outside other sync folders. Keep **Read and write ·
+   background uploads** or choose **Read only** to browse without making changes.
    Choose whether to remember sign-in and mount at login.
 2. For a subfolder, offline downloads, shared shortcuts or custom registration,
    expand **Advanced settings**. Otherwise keep the defaults for on-demand

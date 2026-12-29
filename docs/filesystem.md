@@ -1,6 +1,8 @@
 # Saving files and Linux filesystem behavior
 
-Mounts default to read-only. Try writes with disposable files first. Avoid
+New profiles default to write-back. Existing profiles keep their access mode.
+One-off mounts without a profile default to read-only.
+Try writes with disposable files first. Avoid
 editing the same file on another device during a save. The client checks
 remote versions, but it cannot lock the remote item throughout a transfer.
 

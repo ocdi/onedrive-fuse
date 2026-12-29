@@ -43,7 +43,7 @@ tenant = "common"
 folder = "/"
 mountpoint = "~/OneDriveMount"
 remember = true
-mode = "read-only"
+mode = "write-back"
 cache_free_percent = 10
 indexing = "exclude-all"
 ttl = 15
@@ -59,7 +59,8 @@ again; it rewrites the file after confirmation.
 
 - `folder` selects the remote root. [Change it online](cache.md#changing-the-mounted-folder)
   only after resolving pending edits. SharePoint profiles also save `drive_id`.
-- `mode` accepts `read-only`, `write` and `write-back`. For a single mount,
+- `mode` accepts `read-only`, `write` and `write-back`. Setup selects `write-back`
+  for new profiles. A config without `mode` stays read-only. For a single mount,
   override it with `mount --read-only`, `mount --write` or
   `mount --write --write-back`. See [save behavior](filesystem.md).
 - `no_trash = true` asks [GNOME Files to skip Trash](filesystem.md#skip-gnome-trash)

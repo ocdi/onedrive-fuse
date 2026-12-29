@@ -58,6 +58,18 @@ maintenance.
    times for GNOME Files copies and queued uploads. In a shell, use
    `cp --preserve=timestamps`.
 
+## v0.6.0 (beta)
+
+1. [x] Simplify first-run setup with the [OneDrive Fuse application](docs/setup.md)
+   and default new profiles to write-back. Preserve existing profiles'
+   access modes and custom registrations.
+2. [x] [Resume queued saves](docs/cache.md#connection-lost-during-write-back)
+   after temporary connection failures.
+3. [x] [Batch repeated saves](docs/filesystem.md#background-uploads) during
+   editing and let users skip the delay with `onedrive-fuse sync-now`.
+4. [x] Show availability and manage offline files in [KDE Dolphin](docs/dolphin.md)
+   with optional plugins built from source.
+
 ## Everyday Linux desktop use
 
 - [x] Select a SharePoint Online document library by site URL or drive ID.

@@ -296,12 +296,14 @@ impl Settings {
         println!("Privacy: https://onedrive-fuse.ocdi.au/privacy");
         let id = self.setup_client_id();
         // A missing profile can still have a cache bound to a subfolder.
-        let advanced = advanced
-            || existing
-            || library
-            || super::state_path(self.state.clone(), profile)?
+        let recovering = !existing
+            && super::state_path(self.state.clone(), profile)?
                 .join("index.sqlite")
                 .try_exists()?;
+        let advanced = advanced || existing || library || recovering;
+        if !existing && !recovering {
+            self.mode = Mode::WriteBack;
+        }
         if advanced {
             self.client_id = Some(ask("Application (client) ID", &id)?);
             self.tenant = ask(
@@ -354,7 +356,7 @@ impl Settings {
             &default.to_string_lossy(),
         )?))?;
         println!(
-            "Read-only lets you browse and download. Writable access also allows cloud edits and deletions."
+            "Writable access allows cloud edits and deletions. Write-back saves locally before upload. Choose read-only to browse and download without changing files."
         );
         self.mode = match ask(
             "Access: read-only, write, or write-back (background uploads)",

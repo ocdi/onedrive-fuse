@@ -717,7 +717,7 @@ mod tests {
         wizard.show(Step::Account);
         let account = wizard.form.account(false).unwrap();
         assert!(account.browser);
-        assert!(account.mode == crate::setup_protocol::Mode::ReadOnly);
+        assert!(account.mode == crate::setup_protocol::Mode::WriteBack);
         assert!(!wizard.form.customize.is_active());
         wizard.form.mountpoint.set_text("~/Selected");
         wizard.form.login.set_active(true);
