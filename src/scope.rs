@@ -10,6 +10,9 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 pub(crate) fn init(db: &Connection) -> Result<()> {
     db.execute_batch(
         "
+        CREATE TABLE IF NOT EXISTS setup_pending (
+            singleton INTEGER PRIMARY KEY CHECK(singleton=1)
+        );
         CREATE TABLE IF NOT EXISTS mount_scope (
             singleton INTEGER PRIMARY KEY CHECK(singleton=1),
             identity TEXT NOT NULL, path TEXT NOT NULL
@@ -224,7 +227,21 @@ impl Cache {
     ) -> Result<()> {
         let pending = self.bind_scope(drive, true)?;
         drive.save_login()?;
-        save(drive)?;
+        // A crash between the TOML rename and SQLite commit must not expose
+        // the old offline tree at the new mountpoint. Preserve any marker
+        // from an earlier interrupted attempt until an online bind succeeds.
+        let marked = pending.is_some()
+            && self
+                .db
+                .lock()
+                .execute("INSERT OR IGNORE INTO setup_pending VALUES(1)", [])?
+                != 0;
+        if let Err(error) = save(drive) {
+            if marked {
+                self.db.lock().execute("DELETE FROM setup_pending", [])?;
+            }
+            return Err(error);
+        }
         if let Some(PendingSelection {
             identity,
             path,
@@ -236,8 +253,9 @@ impl Cache {
             let tx = db.transaction()?;
             record_chain(&tx, &chain)?;
             Self::store_selection(&tx, &identity, &path, url.as_deref())?;
-            self.select(path)?;
+            tx.execute("DELETE FROM setup_pending", [])?;
             tx.commit()?;
+            self.select(path)?;
         }
         Ok(())
     }
@@ -340,6 +358,7 @@ impl Cache {
         }
         record_chain(&tx, &chain)?;
         Self::store_selection(&tx, &identity, &path, drive.web_url())?;
+        tx.execute("DELETE FROM setup_pending", [])?;
         self.select(path)?;
         tx.commit()?;
         Ok(None)

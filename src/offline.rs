@@ -239,6 +239,14 @@ impl Cache {
     }
 
     pub fn offline(&self) -> Result<Box<dyn Drive>> {
+        anyhow::ensure!(
+            !self
+                .db
+                .lock()
+                .query_row("SELECT EXISTS(SELECT 1 FROM setup_pending)", [], |r| r
+                    .get::<_, bool>(0))?,
+            "Setup was interrupted. Mount this profile online before using it offline."
+        );
         let id: String = self
             .db
             .lock()

@@ -297,7 +297,7 @@ fn session(profile: Option<&str>, create: bool, override_state: Option<PathBuf>)
     };
     let drive: Box<dyn Drive> = match graph {
         Some(mut graph) => {
-            cache.bind_for_setup(&mut graph, |graph| {
+            let result = cache.bind_for_setup(&mut graph, |graph| {
                 unchanged()?;
                 if settings.remember {
                     graph.remember_after_bind(&state, write).with_context(|| {
@@ -309,7 +309,14 @@ fn session(profile: Option<&str>, create: bool, override_state: Option<PathBuf>)
                     })?;
                 }
                 save_profile()
-            })?;
+            });
+            if let Some(directory) = published.take() {
+                let sync = directory.sync_all();
+                result.context("Profile saved, but the offline folder could not be updated. Mount this profile online before using it offline.")?;
+                sync.context("Profile saved, but could not sync its configuration directory")?;
+            } else {
+                result?;
+            }
             Box::new(graph)
         }
         None => {

@@ -464,6 +464,24 @@ fn refused_profile_save_keeps_offline_root_listing() -> Result<()> {
         .unwrap_err();
     assert_eq!(err.to_string(), "profile busy");
     assert_eq!(checked()?, before);
+    open()?.offline()?;
+    db.execute_batch(
+        "CREATE TRIGGER fail_selection BEFORE INSERT ON mount_scope
+        BEGIN SELECT RAISE(ABORT,'selection failed'); END;",
+    )?;
+    let failure = open()?.bind_for_setup(&mut child, |_| Ok(())).unwrap_err();
+    assert!(failure.to_string().contains("selection failed"));
+    assert!(
+        open()?
+            .offline()
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("interrupted")
+    );
+    db.execute_batch("DROP TRIGGER fail_selection")?;
+    open()?.bind(&root)?;
+    open()?.offline()?;
     open()?.bind_for_setup(&mut child, |_| Ok(()))?;
     assert_eq!(checked()?, -2);
     Ok(())
