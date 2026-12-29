@@ -736,14 +736,14 @@ impl Wizard {
             Input::Next => match self.step {
                 Step::Settings => {
                     let tabs = self.settings.as_ref().unwrap();
-                    let account = self
-                        .form
-                        .account(false)
-                        .inspect_err(|_| tabs.set_visible_child_name("account"))?;
+                    let account = self.form.account(true)?;
                     let options = self.form.values();
                     let change = self.edit.change(&account, &options)?;
                     ensure!(change != Change::None, "There are no changes to apply.");
                     if change == Change::Setup {
+                        self.form
+                            .account(false)
+                            .inspect_err(|_| tabs.set_visible_child_name("account"))?;
                         self.form
                             .options()
                             .inspect_err(|_| tabs.set_visible_child_name("folders"))?;
@@ -845,6 +845,23 @@ pub fn open(
             }
         }
         while let Ok(input) = rx.recv().await {
+            // The helper's profile reply omits the cache location and drive ID.
+            // Check the original file even across helper restarts and retries.
+            if wizard.settings.is_some()
+                && (matches!(
+                    input,
+                    Input::Browse(_) | Input::Applied(Ok(edit::Outcome::Stopped(Ok(_))))
+                ) || (matches!(input, Input::Next) && wizard.step == Step::Review)
+                    || matches!(&input, Input::Message(id, Reply::Profile { .. } | Reply::Connected { .. })
+                        if wizard.session.as_ref().is_some_and(|s| s.id == *id)))
+                && let Err(error) = wizard.edit.check_original().await
+            {
+                if matches!(input, Input::Applied(_)) {
+                    wizard.edit.stopped = true;
+                }
+                wizard.failure(&format!("{error:#}"));
+                continue;
+            }
             if matches!(input, Input::Next)
                 && wizard.step == Step::Done
                 && let Some(action) = wizard.open_folder.take()

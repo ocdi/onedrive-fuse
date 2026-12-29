@@ -334,6 +334,7 @@ pub struct Activity {
     disconnected: bool,
     reconnecting: bool,
     pub(crate) offline: bool,
+    pub(crate) pid: i32,
     pub sent: u64,
     pub received: u64,
     pub delta: Option<String>,
@@ -462,6 +463,7 @@ impl Activity {
                 .clone()
                 .any(|line| matches!(line, "Write-back: reconnecting" | "Network: reconnecting")),
             offline: false,
+            pid: 0,
         })
     }
 
@@ -486,13 +488,18 @@ impl Activity {
         let mut text = String::new();
         stream.take(4096).read_to_string(&mut text)?;
         let mut live = Self::parse(&text)?;
+        live.pid = peer.pid.as_raw_pid();
         // The socket's "no requests" also occurs before the first online read.
         // Only report explicit offline mode if the serving process requested it.
-        if let Ok(args) = fs::read(format!("/proc/{}/cmdline", peer.pid.as_raw_pid())) {
-            live.offline = args.split(|b| *b == 0).any(|arg| arg == b"--offline");
-        }
+        live.offline = process_offline(live.pid).unwrap_or_default();
         Ok(Some(live))
     }
+}
+
+pub(crate) fn process_offline(pid: i32) -> Result<bool> {
+    let args = fs::read(format!("/proc/{pid}/cmdline")).context("Cannot verify mount mode.")?;
+    ensure!(!args.is_empty(), "Cannot verify mount mode.");
+    Ok(args.split(|b| *b == 0).any(|arg| arg == b"--offline"))
 }
 
 #[derive(Default, Deserialize)]

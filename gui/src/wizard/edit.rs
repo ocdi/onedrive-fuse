@@ -29,6 +29,7 @@ pub(super) enum Update {
 pub(super) enum Outcome {
     Saved,
     Restarted,
+    Busy(String),
     Stopped(Result<Options>),
 }
 
@@ -52,6 +53,13 @@ impl Editor {
 
     pub fn mounted(&self) -> bool {
         self.active.is_some() && !self.stopped
+    }
+
+    pub async fn check_original(&self) -> Result<()> {
+        let file = self.file.clone().context("Reopen Settings.")?;
+        gio::spawn_blocking(move || file.check())
+            .await
+            .map_err(|_| anyhow::anyhow!("Could not verify the profile."))?
     }
 
     fn restart_blocker(&self, managed: bool) -> Option<&'static str> {
@@ -106,7 +114,7 @@ impl Wizard {
     pub(super) async fn confirm_edit(&mut self) -> Result<()> {
         let change = self
             .edit
-            .change(&self.form.account(false)?, &self.form.values())?;
+            .change(&self.form.account(true)?, &self.form.values())?;
         ensure!(change != Change::None, "There are no changes to apply.");
         let (operation, apply, detail) = if self.managed {
             (
@@ -148,7 +156,10 @@ impl Wizard {
         let response = dialog.run_future().await;
         dialog.destroy();
         match response {
-            ResponseType::Accept => self.commit_edit(false),
+            ResponseType::Accept => {
+                self.edit.check_original().await?;
+                self.commit_edit(false)
+            }
             ResponseType::Apply => self.commit_edit(true),
             _ => Ok(()),
         }
@@ -156,7 +167,7 @@ impl Wizard {
 
     pub(super) fn commit_edit(&mut self, defer: bool) -> Result<()> {
         let options = self.form.values();
-        let change = self.edit.change(&self.form.account(false)?, &options)?;
+        let change = self.edit.change(&self.form.account(true)?, &options)?;
         ensure!(change != Change::None, "There are no changes to apply.");
         ensure!(
             !defer || change == Change::Preferences,
@@ -225,6 +236,12 @@ impl Wizard {
 
     pub(super) fn updated(&mut self, outcome: Outcome) -> Result<()> {
         match outcome {
+            Outcome::Busy(message) => {
+                self.show(Step::Review);
+                self.next.set_label("Apply changes…");
+                self.error.set_text(&message);
+                self.error.set_visible(true);
+            }
             Outcome::Stopped(options) => {
                 self.edit.stopped = true;
                 self.save(options?)?;
@@ -280,10 +297,10 @@ fn apply(
     let (current, pid) =
         profiles::verified_mount(path, state)?.context("Cannot verify the current mount.")?;
     ensure!(
-        current == id,
+        current == id && p.live.as_ref().is_some_and(|live| live.pid == pid),
         "Mount changed. Reopen Settings before applying changes."
     );
-    if p.managed {
+    let owner = if p.managed {
         // A login unit can exist while a manually launched process owns the folder.
         let unit = match &p.name {
             Some(name) => format!("onedrive-fuse@{name}.service"),
@@ -293,24 +310,53 @@ fn apply(
             .args(["--user", "show", "--property=MainPID", "--value", &unit])
             .output()?;
         ensure!(
-            owner.status.success()
-                && String::from_utf8_lossy(&owner.stdout).trim() == pid.to_string(),
+            owner.status.success(),
+            "Cannot check login service ownership."
+        );
+        Some(
+            String::from_utf8_lossy(&owner.stdout)
+                .trim()
+                .parse::<i32>()?,
+        )
+    } else {
+        None
+    };
+    apply_verified(file, p, pid, owner, update, commands::run)
+}
+
+fn apply_verified(
+    file: &ProfileFile,
+    p: &Profile,
+    pid: i32,
+    owner: Option<i32>,
+    update: Update,
+    run: impl FnOnce(Action) -> Result<()>,
+) -> Result<Outcome> {
+    if p.managed {
+        ensure!(
+            owner == Some(pid),
             "The login service does not own this mount. Check Manage profiles before applying changes."
         );
     }
+    ensure!(
+        !profiles::process_offline(pid)?,
+        "Cannot restart an explicit offline mount from Settings."
+    );
     match update {
         Update::Preferences { saved, options, .. } => {
             ensure!(p.managed, "Expected a login service.");
             file.save(&saved, &options)?;
-            commands::run(Action::Service(p.name.clone(), "restart"))
+            run(Action::Service(p.name.clone(), "restart"))
                 .context("Settings saved, but the service could not restart.")?;
             Ok(Outcome::Restarted)
         }
         Update::Stop(options) => {
+            let path = p.mount.as_ref().context("Missing mount folder.")?;
+            let state = p.state.as_ref().context("Missing profile state.")?;
             if p.managed {
-                commands::run(Action::Service(p.name.clone(), "stop"))?;
-            } else {
-                commands::run(Action::Unmount(path.clone()))?;
+                run(Action::Service(p.name.clone(), "stop"))?;
+            } else if let Err(error) = run(Action::Unmount(path.clone())) {
+                return Ok(Outcome::Busy(format!("{error:#}")));
             }
             Ok(Outcome::Stopped(wait_for_saves(state).map(|_| options)))
         }
@@ -336,6 +382,50 @@ mod tests {
     use super::*;
     use crate::{profiles::Snapshot, setup_protocol::Reply};
     use std::{fs, os::unix::fs::PermissionsExt};
+
+    #[test]
+    fn managed_restart_checks_owner_and_persists_before_restart() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("work.toml");
+        let p = Profile {
+            managed: true,
+            name: Some("work".into()),
+            ..Default::default()
+        };
+        let pid = std::process::id() as i32;
+        let saved: Options = serde_json::from_value(serde_json::json!({
+            "folder":"/","mountpoint":"~/Drive","cache_mib":256,
+            "mount":true,"login":true,"pin":false
+        }))?;
+        for fail in [false, true] {
+            fs::write(&path, "cache_mib = 256\n")?;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+            let file = ProfileFile::load(path.clone())?;
+            let update = || Update::Preferences {
+                saved: saved.clone(),
+                options: Options {
+                    cache_mib: 512,
+                    ..saved.clone()
+                },
+                restart: true,
+                service: Some("onedrive-fuse@work".into()),
+            };
+            assert!(apply_verified(&file, &p, pid, Some(pid + 1), update(), |_| panic!()).is_err());
+            file.check()?;
+            let result = apply_verified(&file, &p, pid, Some(pid), update(), |action| {
+                assert_eq!(action, Action::Service(p.name.clone(), "restart"));
+                assert!(fs::read_to_string(&path)?.contains("cache_mib = 512"));
+                ensure!(!fail, "simulated failure");
+                Ok(())
+            });
+            if fail {
+                assert!(result.err().unwrap().to_string().contains("Settings saved"));
+            } else {
+                assert!(matches!(result?, Outcome::Restarted));
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     #[ignore = "set ONEDRIVE_FUSE_TEST_CLIENT to test a disposable FUSE mount"]
@@ -411,10 +501,12 @@ mod tests {
             serde_json::from_str(&replies.next().unwrap()?)?,
             Reply::Done { .. }
         ));
+        let mut live = profiles::Activity::default();
+        live.pid = first.0.id() as i32;
         let profile = Profile {
             mount: Some(mount.clone()),
             state: Some(state.clone()),
-            live: Some(Default::default()),
+            live: Some(live),
             ..Default::default()
         };
         let test = || -> Result<()> {
@@ -432,6 +524,17 @@ mod tests {
                 .is_err()
             );
             assert_eq!(fs::read_to_string(mount.join("example"))?, "fixture");
+            let held = fs::File::open(mount.join("example"))?;
+            assert!(matches!(
+                apply(
+                    &file,
+                    Some(&profile),
+                    Some(id),
+                    Update::Stop(options.clone())
+                )?,
+                Outcome::Busy(_)
+            ));
+            drop(held);
             let Outcome::Stopped(Ok(options)) =
                 apply(&file, Some(&profile), Some(id), Update::Stop(options))?
             else {
@@ -484,7 +587,7 @@ mod tests {
             .message(
                 serde_json::from_value(serde_json::json!({
                     "event":"profile", "library":false, "managed":false, "local":false,
-                    "account":{"client_id":"00001111-aaaa-2222-bbbb-3333cccc4444","tenant":"common",
+                    "account":{"client_id":"","tenant":"common",
                         "mode":"write-back","remember":true,"fresh":false},
                     "options":{"folder":"/","mountpoint":"","cache_mib":256,
                         "mount":true,"login":false,"pin":false}
@@ -492,7 +595,7 @@ mod tests {
                 .unwrap(),
             )
             .unwrap();
-        editor.suggest_destination(&editor.form.account(false).unwrap());
+        editor.suggest_destination(&editor.form.account(true).unwrap());
         editor.show(Step::SigningIn);
         editor.back();
         assert!(editor.form.mountpoint.text().is_empty());
