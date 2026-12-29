@@ -288,6 +288,11 @@ fn session(profile: Option<&str>, create: bool, override_state: Option<PathBuf>)
         .cloud_thumbnails
         .unwrap_or(settings.cloud_thumbnails);
     settings.thumbnail_limit = options.thumbnail_limit.unwrap_or(settings.thumbnail_limit);
+    // Existing manual profiles use the override for this session only. A new
+    // login service, in contrast, needs the chosen cache after clearing its env.
+    if exists && !options.login {
+        settings.state.clone_from(&original.state);
+    }
     let write = settings.mode != Mode::ReadOnly;
     let rules = settings.rules()?;
     onedrive_fuse::logging::init(settings.verbose, settings.log_file.as_deref())?;

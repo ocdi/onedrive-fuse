@@ -487,7 +487,7 @@ impl Form {
 
     pub fn folder_list(&self, names: &[String], tx: Tx) {
         if names.is_empty() {
-            self.folder_hint("No subfolders. Choose Next to use this folder.");
+            self.folder_hint("No subfolders. This folder is selected.");
             return;
         }
         // Keep widget count bounded even for libraries with thousands of folders.

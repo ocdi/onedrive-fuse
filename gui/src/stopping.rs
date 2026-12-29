@@ -11,6 +11,9 @@ mod holders;
 use holders::Holder;
 pub(crate) use holders::mount_id;
 
+pub type Registry =
+    std::rc::Rc<std::cell::RefCell<std::collections::HashMap<Option<String>, Dialog>>>;
+
 pub fn start(
     parent: &gtk::ApplicationWindow,
     name: Option<String>,
@@ -46,7 +49,7 @@ pub fn start(
 }
 
 pub(crate) struct Progress {
-    dialog: Dialog,
+    pub(crate) dialog: Dialog,
     status: gtk::Label,
     list: gtk::Box,
     scroll: gtk::ScrolledWindow,

@@ -822,9 +822,11 @@ pub fn open(
     state: &Snapshot,
     events: Sender,
     defaults: Option<Defaults>,
+    stopping: crate::stopping::Registry,
 ) -> gtk::Window {
     let (tx, rx) = async_channel::unbounded();
     let mut wizard = Wizard::new(parent, action, state, tx, defaults);
+    wizard.edit.registry = stopping;
     let window = wizard.window.clone();
     if wizard.create {
         wizard.show(Step::Account);
@@ -867,6 +869,22 @@ pub fn open(
                 && let Some(action) = wizard.open_folder.take()
             {
                 let _ = events.try_send(Event::Action(action));
+            }
+            if wizard.settings.is_some()
+                && wizard.form.login.is_active()
+                && let Input::Message(
+                    id,
+                    Reply::Done {
+                        mountpoint: Some(path),
+                        state: Some(state),
+                    },
+                ) = &input
+                && wizard.session.as_ref().is_some_and(|s| s.id == *id)
+                && let Err(error) = wizard.edit.wait_ready(path.clone(), state.clone()).await
+            {
+                wizard.failure(&error.to_string());
+                let _ = events.try_send(Event::Action(Action::Refresh));
+                continue;
             }
             let result = if matches!(input, Input::Next)
                 && wizard.step == Step::Review

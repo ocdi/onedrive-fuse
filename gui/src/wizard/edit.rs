@@ -35,6 +35,7 @@ pub(super) enum Outcome {
 
 #[derive(Default)]
 pub(super) struct Editor {
+    pub registry: stopping::Registry,
     pub before: Option<(Account, Options)>,
     pub stopped: bool,
     pub indexing_supported: bool,
@@ -44,6 +45,21 @@ pub(super) struct Editor {
 }
 
 impl Editor {
+    pub async fn wait_ready(
+        &self,
+        path: std::path::PathBuf,
+        state: std::path::PathBuf,
+    ) -> Result<()> {
+        let old = self.mount_id.zip(
+            self.active
+                .as_ref()
+                .and_then(|p| p.live.as_ref())
+                .map(|a| a.pid),
+        );
+        gio::spawn_blocking(move || wait_ready(&path, &state, old))
+            .await
+            .map_err(|_| anyhow::anyhow!("Mount verification interrupted."))?
+    }
     pub fn new(profile: Option<&Profile>) -> Self {
         Self {
             active: profile.filter(|p| p.live.is_some()).cloned(),
@@ -206,9 +222,20 @@ impl Wizard {
             Update::Preferences { .. } => Some("restart"),
             Update::Stop(_) => Some("stop"),
         };
+        let registry = self.edit.registry.clone();
+        let name = self.name.clone();
+        ensure!(
+            !registry.borrow().contains_key(&name),
+            "A service operation is already in progress."
+        );
         let progress = verb
             .filter(|_| self.managed)
             .map(|verb| stopping::Progress::new(&self.window, &self.form.name.text(), verb));
+        if let Some(progress) = &progress {
+            registry
+                .borrow_mut()
+                .insert(name.clone(), progress.dialog.clone());
+        }
         self.show(Step::Saving);
         self.status.set_text(if verb.is_some() {
             "Waiting for the current mount to close. Close any open files."
@@ -224,6 +251,7 @@ impl Wizard {
             });
             if let Some(progress) = progress {
                 let _ = progress.wait(id, rx).await;
+                registry.borrow_mut().remove(&name);
                 progress.close();
             }
             let result = result
@@ -252,7 +280,7 @@ impl Wizard {
                 self.status.set_text(if matches!(outcome, Outcome::Saved) {
                     "Settings saved. Changes take effect on the next mount."
                 } else {
-                    "Settings saved. The service is restarting."
+                    "Settings saved. The service restarted and the folder is mounted."
                 });
             }
         }
@@ -321,7 +349,28 @@ fn apply(
     } else {
         None
     };
-    apply_verified(file, p, pid, owner, update, commands::run)
+    let result = apply_verified(file, p, pid, owner, update, commands::run)?;
+    if matches!(result, Outcome::Restarted) {
+        wait_ready(path, state, Some((id, pid)))?;
+    }
+    Ok(result)
+}
+
+fn wait_ready(
+    path: &std::path::Path,
+    state: &std::path::Path,
+    old: Option<(u64, i32)>,
+) -> Result<()> {
+    // Linux may reuse the old mount ID immediately after unmount.
+    for _ in 0..40 {
+        if let Ok(Some(identity)) = profiles::verified_mount(path, state)
+            && Some(identity) != old
+        {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    anyhow::bail!("Settings saved, but the mount could not be verified. Check Manage profiles.")
 }
 
 fn apply_verified(
@@ -551,6 +600,8 @@ mod tests {
             ));
             assert_eq!(fs::read_to_string(mount.join("example"))?, "fixture");
             assert!(fs::read_to_string(&config)?.contains("cache_mib = 256"));
+            assert!(!fs::read_to_string(&config)?.contains("state ="));
+            wait_ready(&mount, &state, Some((id, first.0.id() as i32)))?;
             commands::run(Action::Unmount(mount.clone()))?;
             next.0.wait()?;
             Ok(())
@@ -701,6 +752,32 @@ mod tests {
             editor.back();
         }
         editor.edit.stopped = false;
+        // Accept a managed restart with a missing fixture mount. The registry
+        // must expose the progress dialog until verification rejects the mount.
+        editor.managed = true;
+        let p = editor.edit.active.as_mut().unwrap();
+        p.live.as_mut().unwrap().offline = false;
+        p.managed = true;
+        editor.form.cloud_thumbnails.set_active(false);
+        editor.edit.before.as_mut().unwrap().1.cache_mib = 512;
+        editor.handle(Input::Next).unwrap();
+        respond(ResponseType::Accept, true, true);
+        editor.confirm_edit().await.unwrap();
+        let dialog = editor.edit.registry.borrow()[&None].clone();
+        dialog.present();
+        dialog.hide();
+        editor.edit.registry.borrow()[&None].present();
+        assert!(dialog.is_visible());
+        assert!(editor.commit_edit(false).is_err());
+        assert!(matches!(rx.recv().await.unwrap(), Input::Applied(Err(_))));
+        assert!(editor.edit.registry.borrow().is_empty());
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        editor.show(Step::Settings);
+        editor.managed = false;
+        let p = editor.edit.active.as_mut().unwrap();
+        p.live.as_mut().unwrap().offline = true;
+        p.managed = false;
+        editor.edit.before.as_mut().unwrap().1.cache_mib = 256;
         editor.form.cloud_thumbnails.set_active(true);
         editor.handle(Input::Next).unwrap();
         respond(ResponseType::Apply, true, false);

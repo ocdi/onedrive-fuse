@@ -420,7 +420,7 @@ pub fn run(app: &gtk::Application, show: bool) {
             }
             view.render(state, &events);
         };
-        let mut stopping = std::collections::HashMap::<Option<String>, gtk::Dialog>::new();
+        let stopping = crate::stopping::Registry::default();
         let mut status = None::<crate::queue::StatusWindow>;
         let mut initialized = false;
         let setup = glib::WeakRef::<gtk::Window>::new();
@@ -443,7 +443,7 @@ pub fn run(app: &gtk::Application, show: bool) {
                         )));
                     }
                     for profile in &mut state.profiles {
-                        profile.stopping = stopping.contains_key(&profile.name);
+                        profile.stopping = stopping.borrow().contains_key(&profile.name);
                     }
                     if initialized && state == current {
                         continue;
@@ -507,7 +507,7 @@ pub fn run(app: &gtk::Application, show: bool) {
                     let _ = wake.try_send(());
                 }
                 Event::ServiceFinished(name) => {
-                    if let Some(dialog) = stopping.remove(&name) {
+                    if let Some(dialog) = stopping.borrow_mut().remove(&name) {
                         dialog.destroy();
                     }
                     let _ = wake.try_send(());
@@ -523,12 +523,14 @@ pub fn run(app: &gtk::Application, show: bool) {
                     }
                 }
                 Event::Action(Action::ShowProcesses(name)) => {
-                    if let Some(dialog) = stopping.get(&name) {
+                    if let Some(dialog) = stopping.borrow().get(&name) {
                         dialog.present();
                     }
                 }
-                Event::Action(Action::Service(name, _)) if stopping.contains_key(&name) => {
-                    stopping[&name].present();
+                Event::Action(Action::Service(name, _))
+                    if stopping.borrow().contains_key(&name) =>
+                {
+                    stopping.borrow()[&name].present();
                 }
                 Event::Action(Action::Service(name, _) | Action::Setup(name))
                     if current
@@ -568,7 +570,7 @@ pub fn run(app: &gtk::Application, show: bool) {
                         .and_then(|p| p.mount.clone());
                     let dialog =
                         crate::stopping::start(&window, name.clone(), mount, verb, events.clone());
-                    stopping.insert(name, dialog);
+                    stopping.borrow_mut().insert(name, dialog);
                     let _ = wake.try_send(());
                 }
                 Event::Action(Action::Show) => window.present(),
@@ -699,11 +701,12 @@ pub fn run(app: &gtk::Application, show: bool) {
                         &current,
                         events.clone(),
                         defaults,
+                        stopping.clone(),
                     )));
                 }
                 Event::QuitForUpdate
                     if current.starting()
-                        || !stopping.is_empty()
+                        || !stopping.borrow().is_empty()
                         || setup.upgrade().is_some()
                         || gtk::Window::list_toplevels()
                             .iter()
