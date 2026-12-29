@@ -8,7 +8,7 @@ on a flight. Here's how to prepare it without downloading the whole drive.
 If your release asks for an Application (client) ID under **Sign-in options**,
 use the [public ID in the setup guide](setup.md) or your organization's ID.
 
-1. [Install OneDrive Fuse](https://onedrive-fuse.ocdi.au/download). Open **OneDrive Activity → Add profile**. Choose an empty folder outside any existing sync folder and keep **Read only**. Leave the full offline download option off.
+1. [Install OneDrive Fuse](https://onedrive-fuse.ocdi.au/download). Open **OneDrive Activity → Add profile**. Choose an empty folder outside any existing sync folder and select **Read only**. Leave the full offline download option off.
 2. Sign in, select **Finish → Open folder** and browse to a small test document.
 3. Open it in your usual app. The client fetches the bytes the app reads. Some apps and previewers read the entire file.
 

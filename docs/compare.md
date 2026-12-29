@@ -1,7 +1,36 @@
 # Choosing a OneDrive client for Linux
 
-Start with what should happen when you open your laptop without a connection.
-Do you need every file in a working directory, or just a few folders from a much larger drive?
+If your drive is larger than your laptop's disk, a mount lets you browse it
+on demand. If you need your files even when the client is closed, choose
+a local sync folder.
+
+## Linux client comparison
+
+| Client | How files arrive | What you can use offline | After the client stops |
+| --- | --- | --- | --- |
+| **OneDrive Fuse** | Reads parts of files on demand | Pin whole folders. Optional write-back queues edits to cached files. | Remount offline to use the cache |
+| [onedriver](https://github.com/jstaf/onedriver) | Downloads files on demand | Read previously opened files when the connection drops | Remount to use the cache |
+| [rclone mount](https://rclone.org/commands/rclone_mount/) | Streams data or caches ranges with `--vfs-cache-mode full` | For a complete offline folder, use [rclone copy](https://rclone.org/commands/rclone_copy/) before leaving | Local copies remain; the mount closes |
+| [abraunegg/onedrive](https://github.com/abraunegg/onedrive) | Syncs files selected by filters | Read and edit synced files locally | Synced files remain |
+| [Insync](https://www.insynchq.com/onedrive) | Selective sync through a desktop app | Read and edit locally synced files | Synced files remain |
+
+## What OneDrive Fuse does on the desktop
+
+| Task | What happens | What to check |
+| --- | --- | --- |
+| Preview a photo library | GNOME Files and Dolphin can use [cloud thumbnails](nautilus.md#experimental-onedrive-thumbnails) instead of reading each original. | Look for **OneDrive thumbnails in Files and Dolphin** in Storage settings. It's experimental and off by default. Missing previews can still trigger downloads. |
+| Limit background downloads | Builds with [search indexing controls](https://github.com/ocdi/onedrive-fuse/pull/46) can exclude a drive or selected folders from GNOME LocalSearch and KDE Baloo. | Look for **Background search indexing** in your profile. KDE requires the optional Dolphin helper. Excluded files may be missing from desktop search. |
+| Browse nested folders | Cached listings survive remounts. [Directory prefetch](cache.md#directory-refresh) loads nearby folder names without downloading file contents. | Prefetch requires delta tracking. Cached listings can briefly be out of date. |
+| Take a folder offline | Right-click to pin the folder and its contents. | Enable the [GNOME Files extension](nautilus.md) or build the [Dolphin plugins](dolphin.md) separately. |
+| Lose your connection while editing | An online [write-back mount](cache.md#connection-lost-during-write-back) can resume queued uploads when the connection returns. | Check `onedrive-fuse status` for conflicts. Shared shortcuts require a connection for edits. |
+| Save repeatedly in LibreOffice | [Write-back](filesystem.md) can batch quick saves into one upload. | Run `onedrive-fuse sync-now` to request an earlier upload. Check completion before switching devices. |
+| Review version history | Earlier versions remained available after saving in a [manual test](https://github.com/ocdi/onedrive-fuse/issues/35). | Check OneDrive on the web after upload. The test covered one workflow; the editor and mount mode weren't recorded. |
+| Check local files | [Verify a file or folder](recovery.md#verify-a-file-or-folder) against OneDrive and [review conflicts](recovery.md#review-file-conflicts) in OneDrive Activity. | Choose **Keep both** to preserve competing edits. |
+| Share from GNOME Files | [Inspect access](sharing.md), invite people or create a sharing link. | Invites and new links require a writable mount. |
+
+Using v0.5.0? That release predates cloud thumbnails, directory prefetch,
+Dolphin plugins, automatic write-back reconnection and `sync-now`.
+Check the [release notes](https://github.com/ocdi/onedrive-fuse/releases) for your build.
 
 ## Browse a large drive and keep selected files offline
 
@@ -10,7 +39,7 @@ large file without waiting for a full download. Pin a folder to keep complete
 copies for offline use. The mount must be running to access them through that folder.
 Try the [files on demand walkthrough](files-on-demand.md).
 
-The client is experimental and starts read-only. Review [write modes](filesystem.md)
+Choose **Read only** to explore safely. Review [write modes](filesystem.md)
 and [recovery](recovery.md) before editing important files. Personal Vault
 requires OneDrive on the web.
 

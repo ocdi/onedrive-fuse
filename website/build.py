@@ -22,7 +22,7 @@ layout = Template((site / "layout.html").read_text())
 
 
 descriptions = {
-    "index": "Mount OneDrive or SharePoint on Linux, open files on demand and pin folders for offline access. Open source and read-only by default.",
+    "index": "Mount OneDrive or SharePoint on Linux, open files on demand and pin folders for offline access with this open-source client.",
     "download": "Install OneDrive Fuse on Ubuntu, Debian, Fedora or Arch Linux. Verify your x86_64 or aarch64 package and start read-only.",
     "docs": "Connect a Microsoft account and manage offline files in GNOME Files or KDE Dolphin.",
     "support": "Get help with OneDrive Fuse and report problems safely.",
@@ -31,7 +31,7 @@ descriptions = {
     "404": "Find OneDrive Fuse downloads and documentation.",
     "files-on-demand": "Pin a folder, check download progress and test offline access before you travel.",
     "sharepoint-linux": "Find your SharePoint site URL and mount a document library with a work or school account.",
-    "compare": "Compare OneDrive Fuse, abraunegg/onedrive, Insync and rclone for local sync, on-demand access and cloud transfers.",
+    "compare": "Compare OneDrive Fuse, onedriver, rclone, abraunegg/onedrive and Insync for offline access, file caching and local sync on Linux.",
 }
 urls = []
 
@@ -80,7 +80,12 @@ def guide_link(match):
 for slug in guides:
     source = (root / f"docs/{slug}.md").read_text()
     title = source.splitlines()[0].removeprefix("# ")
-    body = markdown.markdown(source).replace('src="images/', 'src="/images/')
+    body = markdown.markdown(source, extensions=["tables"]).replace('src="images/', 'src="/images/')
+    body = re.sub(
+        r"<h2>([^<]+)</h2>\s*(<table>.*?</table>)",
+        r'<h2>\1</h2><div class="matrix" role="region" aria-label="\1" tabindex="0">\2</div>',
+        body, flags=re.S,
+    )
     body = re.sub(r'href="([\w-]+)\.md(?=["#])', guide_link, body)
     page(slug, f"{title} · OneDrive Fuse", f"<article>{body}</article>")
 
