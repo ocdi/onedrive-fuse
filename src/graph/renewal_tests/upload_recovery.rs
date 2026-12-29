@@ -381,19 +381,16 @@ fn mounted_session_resume_and_token_refresh_preserve_delays() -> Result<()> {
     file.write_all(&vec![42; CHUNK + 1])?;
     cache.enqueue("/file", &file, None)?;
     cache.release("/file")?;
-    for stage in ["create", "resume", "refresh", "probe"] {
+    for stage in ["create", "resume", "refresh"] {
         if stage == "refresh" {
             graph.auth.lock().tokens.expires_in = 1;
         }
         std::thread::scope(|scope| -> Result<()> {
             let worker = scope.spawn(|| {
                 LOOPBACK.set(Some(addr));
-                if stage == "probe" {
-                    return graph.probe_connection();
-                }
                 crate::writeback::with_queue_retry(|| cache.upload(&graph, "/file").map(drop))
             });
-            let mut request = if matches!(stage, "refresh" | "probe") {
+            let mut request = if stage == "refresh" {
                 receive(&server, "POST /token", None)?
             } else {
                 destination(&server, &row)?;
@@ -410,22 +407,20 @@ fn mounted_session_resume_and_token_refresh_preserve_delays() -> Result<()> {
             )?;
             drop(request);
             let err = worker.join().unwrap().unwrap_err();
-            if matches!(stage, "refresh" | "probe") {
+            if stage == "refresh" {
                 assert_eq!(err.downcast_ref::<Issue>(), Some(&Issue::Temporary));
+                graph.health.network.manager(Some(false));
+                graph.health.network.manager(Some(true));
+                let blocked = graph.probe_connection().unwrap_err();
+                assert!(blocked.is::<crate::drive::RetryAfter>());
+                assert_eq!(blocked.downcast_ref::<Issue>(), Some(&Issue::Temporary));
             }
-            if stage == "probe" {
-                assert_eq!(
-                    err.downcast_ref::<crate::drive::RetryAfter>().unwrap().0,
-                    Duration::from_secs(2)
-                );
-            } else {
-                assert_eq!(
-                    err.downcast_ref::<crate::drive::UploadDeferred>()
-                        .unwrap()
-                        .0,
-                    Duration::from_secs(2)
-                );
-            }
+            assert_eq!(
+                err.downcast_ref::<crate::drive::UploadDeferred>()
+                    .unwrap()
+                    .0,
+                Duration::from_secs(2)
+            );
             assert_eq!(cache.pending()?[0].state, "queued");
             Ok(())
         })?;
@@ -479,6 +474,37 @@ fn unsent_puts_and_short_preflight_throttles_return_to_queue() -> Result<()> {
 }
 
 #[test]
+fn interrupted_delete_preflight_defers_only_transport_errors() -> Result<()> {
+    for length in [1, 10] {
+        let (server, graph, row) = upload_fixture()?;
+        graph.health.network.enable_for_test();
+        let addr = server.local_addr()?;
+        let version = item(&row)?.version.unwrap();
+        std::thread::scope(|scope| -> Result<()> {
+            let work = scope.spawn(|| {
+                LOOPBACK.set(Some(addr));
+                graph.remove_file("/file", &version)
+            });
+            let mut request = receive(&server, "GET /v1.0/drives/test/root:/file", Some("old"))?;
+            write!(
+                request,
+                "HTTP/1.1 200 OK\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{{"
+            )?;
+            drop(request);
+            let err = work.join().unwrap().unwrap_err();
+            assert_eq!(
+                err.is::<crate::drive::NamespaceDeferred>(),
+                length > 1,
+                "{err:?}"
+            );
+            assert_eq!(graph.disconnected(), length > 1);
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
 fn unsent_namespace_changes_remain_queued() -> Result<()> {
     let (_server, graph, row) = upload_fixture()?;
     let tmp = tempfile::tempdir()?;
@@ -493,12 +519,18 @@ fn unsent_namespace_changes_remain_queued() -> Result<()> {
     assert!(err.is::<crate::drive::NamespaceDeferred>());
     assert_eq!(cache.pending_moves()?[0].state, "queued");
     cache.queue_folder("/new")?;
-    assert!(cache.claim_folder("/new")?);
-    let err = cache
-        .reconcile_folder(&graph, "/new", true, |_, _| unreachable!())
-        .unwrap_err();
-    assert!(err.is::<crate::drive::NamespaceDeferred>());
-    assert_eq!(cache.pending_folders()?[0].1, "queued");
+    for prior in ["queued", "pending"] {
+        cache
+            .db
+            .lock()
+            .execute("UPDATE pending_dirs SET state=? WHERE path='/new'", [prior])?;
+        let claim = cache.claim_folder("/new")?.unwrap();
+        let err = cache
+            .reconcile_folder(&graph, "/new", Some(claim), |_, _| unreachable!())
+            .unwrap_err();
+        assert!(err.is::<crate::drive::NamespaceDeferred>());
+        assert_eq!(cache.pending_folders()?[0].1, prior);
+    }
     cache.queue_delete("/old", false, original.version.as_ref().unwrap())?;
     let delete = cache.claim_delete("/old")?.unwrap();
     let err = delete.send(&graph, "/old").unwrap_err();

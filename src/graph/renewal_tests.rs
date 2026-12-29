@@ -155,10 +155,11 @@ fn reply(mut stream: TcpStream, code: u16, body: &str) -> Result<()> {
 fn upload_fixture() -> Result<(TcpListener, Graph, Value)> {
     let (server, http, auth) = setup()?;
     let base = format!("{GRAPH}/drives/test");
+    let health = auth.lock().health.clone();
     let graph = Graph {
         http,
         auth: Arc::new(auth),
-        health: Arc::default(),
+        health,
         sharepoint: Arc::default(),
         shared_writes: false,
         owner: None,

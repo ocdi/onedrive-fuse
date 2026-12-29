@@ -9,6 +9,7 @@ use dbus::{
 };
 use parking_lot::{Condvar, Mutex};
 use std::{
+    io,
     sync::{
         Arc, Weak,
         atomic::{AtomicBool, Ordering},
@@ -26,6 +27,7 @@ struct State {
     generation: u64,
     next: Option<Instant>,
     throttle: Duration,
+    identity_throttle: Duration,
     backoff: Duration,
     listeners: Vec<Box<dyn Fn(bool) + Send>>,
 }
@@ -70,7 +72,7 @@ impl Connectivity {
     }
 
     pub(crate) fn failed(&self, error: &reqwest::Error) {
-        if !self.enabled.load(Ordering::Acquire) || !(error.is_connect() || error.is_timeout()) {
+        if !self.enabled.load(Ordering::Acquire) || !transport_failure(error) {
             return;
         }
         let mut state = self.state.lock();
@@ -81,6 +83,32 @@ impl Connectivity {
             state.next = Some(Instant::now() + MIN);
             self.publish(&state, true);
         }
+    }
+
+    // Both resource tokens are renewed under the same Auth lock. Keep the
+    // identity service's deadline even if the next caller is a reconnect probe.
+    pub(crate) fn renew<T>(
+        &self,
+        exchange: impl FnOnce() -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        let remaining = self
+            .state
+            .lock()
+            .identity_throttle
+            .saturating_sub(crate::boottime());
+        if !remaining.is_zero() {
+            return Err(anyhow::anyhow!(RetryAfter(remaining))
+                .context(crate::auth_status::Issue::Temporary));
+        }
+        let result = exchange();
+        if let Err(err) = &result
+            && let Some(after) = err.downcast_ref::<RetryAfter>()
+        {
+            let mut state = self.state.lock();
+            state.identity_throttle = crate::boottime().saturating_add(after.0);
+            state.throttle = state.throttle.max(state.identity_throttle);
+        }
+        result
     }
 
     pub(crate) fn manager(&self, online: Option<bool>) {
@@ -211,6 +239,33 @@ impl Connectivity {
                 }
             });
     }
+}
+
+pub(crate) fn transport_failure(error: &reqwest::Error) -> bool {
+    if error.is_connect() || error.is_timeout() || error.is_request() || error.is_body() {
+        return true;
+    }
+    // JSON decoding wraps interrupted body reads. Invalid JSON by itself
+    // provides no evidence that connectivity has been lost.
+    let mut source = std::error::Error::source(error);
+    while let Some(cause) = source {
+        if cause.downcast_ref::<io::Error>().is_some_and(|e| {
+            matches!(
+                e.kind(),
+                io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::ConnectionAborted
+                    | io::ErrorKind::UnexpectedEof
+                    | io::ErrorKind::BrokenPipe
+            )
+        }) || cause
+            .downcast_ref::<reqwest::Error>()
+            .is_some_and(|e| e.is_body() || e.is_request())
+        {
+            return true;
+        }
+        source = cause.source();
+    }
+    false
 }
 
 fn connected(state: u32) -> Option<bool> {

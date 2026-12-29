@@ -555,13 +555,15 @@ impl Auth {
         rejected: Option<Duration>,
     ) -> Result<(RequestBuilder, Option<Duration>)> {
         if renew_token(self.issued, self.tokens.expires_in, rejected, boottime()) {
-            self.tokens = Self::refresh(
-                http,
-                &self.client_id,
-                &self.authority,
-                self.scope,
-                self.refresh_token()?,
-            )?;
+            self.tokens = self.health.network.renew(|| {
+                Self::refresh(
+                    http,
+                    &self.client_id,
+                    &self.authority,
+                    self.scope,
+                    self.refresh_token()?,
+                )
+            })?;
             self.issued = boottime();
             self.save()?;
         }
@@ -951,7 +953,7 @@ fn send_checked(
         if let (Some(link), Err(err)) = (monitor, &result)
             // An ambiguous chunk has its own read-only session check. Let
             // that check establish connectivity before blocking recovery.
-            && !(operation == "upload_chunk" && err.is_timeout())
+            && (operation != "upload_chunk" || (err.is_connect() && !err.is_timeout()))
         {
             link.failed(err);
         }

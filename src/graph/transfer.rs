@@ -115,13 +115,13 @@ impl Graph {
                 super::error(libc::ENETDOWN)
             );
             // Only use the previously consented resource from drive metadata.
-            let tokens = Auth::refresh(
+            let tokens = auth.health.network.renew(|| Auth::refresh(
                 &self.http,
                 &auth.client_id,
                 &auth.authority,
                 &format!("https://{}/.default", sp.host),
                 auth.refresh_token()?,
-            ).context("Cannot authorize file transfers. Check delegated SharePoint Online permissions and consent")?;
+            )).context("Cannot authorize file transfers. Check delegated SharePoint Online permissions and consent")?;
             auth.tokens.refresh_token = tokens.refresh_token;
             auth.save()?;
             sp.token = Some((boottime(), tokens.expires_in, tokens.access_token));

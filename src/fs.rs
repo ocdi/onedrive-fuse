@@ -651,28 +651,29 @@ impl Mount {
                 return Ok(());
             }
             if cache.pending_folder(path)? {
-                if !cache.claim_folder(path)? {
+                let Some(claim) = cache.claim_folder(path)? else {
                     return Ok(());
-                }
+                };
                 drop(names);
-                let result = cache.reconcile_folder(&*drive, path, true, |item, children| {
-                    // Publish under the two listing locks, in parent-first
-                    // order. Unrelated FUSE operations can keep running.
-                    let _names = namespace.read();
-                    let (node, parent) = {
-                        let mut index = index.lock();
-                        (index.register(path.into()), index.register(dir.into()))
-                    };
-                    let mut cached = parent.listing.lock();
-                    let mut contents = node.listing.lock();
-                    cache.publish_folder(path, &item, &children)?;
-                    member_changed(&parent);
-                    if let Some((_, listing)) = cached.as_mut() {
-                        listing.insert(name.into(), item);
-                    }
-                    *contents = Some((Some(Instant::now()), children));
-                    Ok(())
-                });
+                let result =
+                    cache.reconcile_folder(&*drive, path, Some(claim), |item, children| {
+                        // Publish under the two listing locks, in parent-first
+                        // order. Unrelated FUSE operations can keep running.
+                        let _names = namespace.read();
+                        let (node, parent) = {
+                            let mut index = index.lock();
+                            (index.register(path.into()), index.register(dir.into()))
+                        };
+                        let mut cached = parent.listing.lock();
+                        let mut contents = node.listing.lock();
+                        cache.publish_folder(path, &item, &children)?;
+                        member_changed(&parent);
+                        if let Some((_, listing)) = cached.as_mut() {
+                            listing.insert(name.into(), item);
+                        }
+                        *contents = Some((Some(Instant::now()), children));
+                        Ok(())
+                    });
                 if result
                     .as_ref()
                     .is_err_and(|e| e.is::<crate::drive::NamespaceDeferred>())
@@ -1120,15 +1121,7 @@ impl Mount {
     }
 
     fn can_retry_cached(&self, err: &anyhow::Error) -> bool {
-        self.shared.is_none()
-            && self.drive.disconnected()
-            && (err
-                .downcast_ref::<reqwest::Error>()
-                .is_some_and(|e| e.is_connect() || e.is_timeout())
-                || err
-                    .downcast_ref::<io::Error>()
-                    .and_then(io::Error::raw_os_error)
-                    == Some(libc::ENETDOWN))
+        self.shared.is_none() && self.drive.disconnected() && crate::drive::interrupted(err)
     }
 
     fn lookup_item(&self, n: &Node) -> Result<Option<Item>> {

@@ -11,6 +11,10 @@ use std::{
     time::{Duration, UNIX_EPOCH},
 };
 
+pub(crate) struct FolderClaim {
+    unattempted: bool,
+}
+
 pub(crate) fn init(db: &Connection) -> Result<()> {
     db.execute_batch(
         "
@@ -171,13 +175,25 @@ impl Cache {
 
     /// Reserve this name before releasing the namespace lock. An rmdir
     /// followed by another mkdir must not redirect an earlier worker.
-    pub(crate) fn claim_folder(&self, path: &str) -> Result<bool> {
+    pub(crate) fn claim_folder(&self, path: &str) -> Result<Option<FolderClaim>> {
         self.relative(path)?;
         self.require_parent(path)?;
-        Ok(self.db.lock().execute(
-            "UPDATE pending_dirs SET state='creating' WHERE path=? AND state!='creating'",
+        let mut db = self.db.lock();
+        let tx = db.transaction()?;
+        let claim = tx.query_row(
+            "SELECT state='queued' AND NOT EXISTS(SELECT 1 FROM confirmed_folders WHERE path=?1)
+             FROM pending_dirs WHERE path=?1 AND state!='creating'",
             [path],
-        )? == 1)
+            |row| Ok(FolderClaim { unattempted: row.get(0)? }),
+        ).optional()?;
+        if claim.is_some() {
+            tx.execute(
+                "UPDATE pending_dirs SET state='creating' WHERE path=?",
+                [path],
+            )?;
+        }
+        tx.commit()?;
+        Ok(claim)
     }
 
     /// A lost POST response can mean the folder already exists. Always
@@ -187,7 +203,7 @@ impl Cache {
         &self,
         drive: &dyn Drive,
         path: &str,
-        automatic: bool,
+        automatic: Option<FolderClaim>,
         publish: impl FnOnce(Item, Listing) -> Result<()>,
     ) -> Result<()> {
         let result = (|| -> Result<()> {
@@ -200,7 +216,7 @@ impl Cache {
                     r.get(0)
                 })
                 .optional()?;
-            if automatic && parent != "/" && expected.is_none() {
+            if automatic.is_some() && parent != "/" && expected.is_none() {
                 bail!("Cannot verify original folder; check status");
             }
             let check = || -> Result<()> {
@@ -260,7 +276,9 @@ impl Cache {
             publish(item, children)
         })();
         if let Err(e) = &result {
-            let state = if automatic && e.is::<crate::drive::NamespaceDeferred>() {
+            let state = if automatic.is_some_and(|claim| claim.unattempted)
+                && e.is::<crate::drive::NamespaceDeferred>()
+            {
                 "queued"
             } else if matches!(
                 errno(e),
@@ -313,10 +331,10 @@ impl Cache {
     }
 
     pub fn sync_folder(&self, drive: &dyn Drive, path: &str) -> Result<()> {
-        if !self.claim_folder(path)? {
+        if self.claim_folder(path)?.is_none() {
             return Ok(());
         }
-        self.reconcile_folder(drive, path, false, |item, children| {
+        self.reconcile_folder(drive, path, None, |item, children| {
             self.publish_folder(path, &item, &children)
         })
     }
@@ -343,10 +361,12 @@ mod tests {
         cache.bind(&drive)?;
         cache.queue_folder("/new")?;
         cache.queue_folder("/new/private")?;
-        assert!(cache.claim_folder("/new")?);
+        let claim = cache.claim_folder("/new")?.unwrap();
         assert!(
             cache
-                .reconcile_folder(&drive, "/new", true, |_, _| Err(error(libc::ENETDOWN)))
+                .reconcile_folder(&drive, "/new", Some(claim), |_, _| Err(error(
+                    libc::ENETDOWN
+                )))
                 .is_err()
         );
         drop(cache);
@@ -403,10 +423,10 @@ mod tests {
             cache.release(path)?;
             fs::rename(drive.0.join("A"), drive.0.join("previous"))?;
             fs::create_dir_all(drive.0.join(if collision { "A/new" } else { "A" }))?;
-            assert!(cache.claim_folder("/A/new")?);
+            let claim = cache.claim_folder("/A/new")?.unwrap();
             assert!(
                 cache
-                    .reconcile_folder(&drive, "/A/new", true, |_, _| unreachable!())
+                    .reconcile_folder(&drive, "/A/new", Some(claim), |_, _| unreachable!())
                     .is_err()
             );
             assert_eq!(cache.pending_folders()?[0].1, "conflict");
@@ -431,8 +451,8 @@ mod tests {
         let cache = open()?;
         cache.store_directory("/", &Listing::new())?;
         cache.queue_folder("/new")?;
-        assert!(cache.claim_folder("/new")?);
-        assert!(!cache.claim_folder("/new")?);
+        assert!(cache.claim_folder("/new")?.is_some());
+        assert!(cache.claim_folder("/new")?.is_none());
         assert_eq!(
             errno(&cache.cancel_folder("/new").unwrap_err()),
             Some(libc::EBUSY)

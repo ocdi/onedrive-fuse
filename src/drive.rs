@@ -28,15 +28,17 @@ impl std::fmt::Display for NamespaceDeferred {
     }
 }
 
-pub(crate) fn before_mutation(err: anyhow::Error) -> anyhow::Error {
-    if err
-        .downcast_ref::<io::Error>()
+pub(crate) fn interrupted(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<io::Error>()
         .and_then(io::Error::raw_os_error)
         == Some(libc::ENETDOWN)
         || err
             .downcast_ref::<reqwest::Error>()
-            .is_some_and(|e| e.is_connect() || e.is_timeout())
-    {
+            .is_some_and(crate::connectivity::transport_failure)
+}
+
+pub(crate) fn before_mutation(err: anyhow::Error) -> anyhow::Error {
+    if interrupted(&err) {
         err.context(NamespaceDeferred)
     } else {
         err

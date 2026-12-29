@@ -71,24 +71,33 @@ impl Refresh {
         let worker = thread::Builder::new()
             .name("onedrive-owner".into())
             .spawn(move || {
-                for job in jobs {
-                    if stopping.load(Ordering::Acquire) {
-                        break;
-                    }
+                'jobs: for job in jobs {
                     let current = |cached: &Option<Snapshot>| {
                         cached
                             .as_ref()
                             .is_some_and(|s| s.checked == job.checked && s.queued)
                             && shared.registry.read().revision(&job.entry.key) == job.revision
                     };
-                    let prior = {
-                        let cached = job.entry.children.lock();
-                        if !current(&cached) {
+                    let result = loop {
+                        while drive.disconnected() && !stopping.load(Ordering::Acquire) {
+                            thread::park();
+                        }
+                        if stopping.load(Ordering::Acquire) {
+                            break 'jobs;
+                        }
+                        let prior = {
+                            let cached = job.entry.children.lock();
+                            if !current(&cached) {
+                                continue 'jobs;
+                            }
+                            cached.as_ref().unwrap().stamp()
+                        };
+                        let result = shared.check_listing(&*drive, &job.entry, job.revision, ttl, Some(prior));
+                        if drive.disconnected() && result.as_ref().is_err_and(crate::drive::interrupted) {
                             continue;
                         }
-                        cached.as_ref().unwrap().stamp()
+                        break result;
                     };
-                    let result = shared.check_listing(&*drive, &job.entry, job.revision, ttl, Some(prior));
                     let mut cached = job.entry.children.lock();
                     // An edit clears this snapshot, a foreground check replaces
                     // it, and a new shortcut map changes the revision.
@@ -121,6 +130,14 @@ impl Refresh {
                     }
                 }
             })?;
+        if let Some(link) = mount.drive.connectivity() {
+            let thread = worker.thread().clone();
+            link.subscribe(move |down| {
+                if !down {
+                    thread.unpark();
+                }
+            });
+        }
         Ok(Self {
             sender: Some(sender),
             stop,
@@ -154,7 +171,9 @@ impl Drop for Refresh {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
         self.sender.take();
-        if self.worker.take().unwrap().join().is_err() {
+        let worker = self.worker.take().unwrap();
+        worker.thread().unpark();
+        if worker.join().is_err() {
             event!("shared listing worker stopped unexpectedly");
         }
     }
