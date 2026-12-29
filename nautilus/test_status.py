@@ -39,6 +39,20 @@ class File(GObject.GObject):
 
 
 class StatusTests(unittest.TestCase):
+    def test_mixed_directory_selection_requires_all_directories_online(self):
+        provider = status.OneDriveStatus()
+        mount = ("1", "0:1")
+        files = [File("/Work/a/cloud"), File("/Work/b/conflict")]
+        for folder, name, state, offline in (("a", "cloud", "online", True),
+                                             ("b", "conflict", "conflict", False)):
+            hints = dict(directory="/" + folder, local=False, offline=offline)
+            provider.cache["/Work/" + folder] = (mount, 1, {name: state}, hints)
+        for selection in (files, files[::-1]):
+            self.assertFalse(provider.get_file_items(selection))
+        provider.cache["/Work/a"][3]["offline"] = False
+        items = provider.get_file_items(files)[0].props.menu.get_items()
+        self.assertIn("Always keep on this device", [item.props.label for item in items])
+
     def test_only_cloud_and_shortcut_emblems_change_during_outage(self):
         provider = status.OneDriveStatus()
         badges = {"cloud": "online", "pin": "pinned", "part": "partial",

@@ -603,6 +603,7 @@ class OneDriveStatus(GObject.GObject, Nautilus.InfoProvider, Nautilus.ColumnProv
         to_pin, to_free = [], []
         refresh, separate = [], []
         snapshots = {}
+        online = True
         for file in files:
             if file.get_uri_scheme() != "file":
                 return []
@@ -614,6 +615,8 @@ class OneDriveStatus(GObject.GObject, Nautilus.InfoProvider, Nautilus.ColumnProv
             if not current or len(current) != 4 or (mount and current[0] != mount):
                 return []
             mount, _, badges, hints = current
+            # Search results can span directories refreshed at different times.
+            online = online and not hints.get("offline", True)
             shortcuts = hints.get("shortcuts") or {}
             if (shortcut(current, name) or shortcuts.get("catalog")
                     or (shortcuts.get("root") and name == ".shared-dest")):
@@ -658,7 +661,6 @@ class OneDriveStatus(GObject.GObject, Nautilus.InfoProvider, Nautilus.ColumnProv
                 item.connect("activate", activate, action, mount, entries)
             menu.append_item(item)
 
-        online = not hints.get("offline", True)
         if online and conflicts:
             add("review", "Resolve conflicts…", "Review conflicts in the selection", conflicts)
         if online and to_pin:
