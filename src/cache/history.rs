@@ -29,6 +29,13 @@ pub(super) fn init(db: &Connection) -> Result<()> {
             source TEXT, at INTEGER NOT NULL DEFAULT (unixepoch())
          );
          DELETE FROM sync_history WHERE at < unixepoch()-86400;
+         DELETE FROM sync_history WHERE operation='upload' AND id NOT IN
+            (SELECT max(id) FROM sync_history WHERE operation='upload' GROUP BY path);
+         -- Replace before trimming so a repeat save cannot evict another file.
+         CREATE TRIGGER IF NOT EXISTS replace_upload_history BEFORE INSERT ON sync_history
+         WHEN new.operation='upload' BEGIN
+            DELETE FROM sync_history WHERE operation='upload' AND path=new.path;
+         END;
          CREATE TRIGGER IF NOT EXISTS trim_sync_history AFTER INSERT ON sync_history
          BEGIN
             DELETE FROM sync_history WHERE at < unixepoch()-86400 OR id <=
@@ -543,6 +550,47 @@ mod tests {
             .query_map([], |row| row.get(0))?
             .collect::<rusqlite::Result<_>>()?;
         assert_eq!(completed, ["/success"]);
+        Ok(())
+    }
+
+    #[test]
+    fn repeated_saves_refresh_one_upload_without_evicting_other_activity() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let state = tmp.path().join("state");
+        let cache = Cache::open(&state, 0)?;
+        cache.db.lock().execute_batch(
+            "DROP TRIGGER replace_upload_history;
+             INSERT INTO sync_history(operation,path,size,at) VALUES
+                ('download','/note',1,unixepoch()-60),
+                ('upload','/note',2,unixepoch()-60),
+                ('upload','/note',3,unixepoch()-60);",
+        )?;
+        drop(cache);
+        let cache = Cache::open(&state, 0)?;
+        let db = cache.db.lock();
+        let uploads = || {
+            db.query_row(
+                "SELECT count(*),max(size) FROM sync_history WHERE operation='upload' AND path='/note'",
+                [],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+            )
+        };
+        assert_eq!(uploads()?, (1, 3));
+        for n in 0..98 {
+            Cache::completed(&db, "upload", &format!("/{n}/note"), None);
+        }
+        Cache::completed_size(&db, "upload", "/note", None, Some(4));
+        assert_eq!(uploads()?, (1, 4));
+        assert!(
+            db.prepare("SELECT 1 FROM sync_history WHERE operation='download' AND path='/note'")?
+                .exists([])?
+        );
+        let newest: String = db.query_row(
+            "SELECT path FROM sync_history ORDER BY at DESC,id DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(newest, "/note");
         Ok(())
     }
 

@@ -45,6 +45,8 @@ The size next to the time is the file size or pinned snapshot total; a dash
 means the size is unavailable. **Completed** hides partial and pending work.
 History keeps the latest 100 entries per profile from the last 24 hours,
 including uploads, moves, folder syncs, deletions, pins and downloads.
+Repeated saves to the same path refresh one upload entry with the latest
+size and time, moving it to the top of history.
 Shared downloads use a verified shortcut path. When several shortcuts point
 to the same folder, the displayed name can differ from the one you opened.
 Read-ahead can complete a download even for a small preview. Shared downloads
