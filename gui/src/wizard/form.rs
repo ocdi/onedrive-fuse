@@ -65,7 +65,7 @@ pub struct Form {
     no_trash: CheckButton,
     pub(super) cloud_thumbnails: CheckButton,
     thumbnail_limit: gtk::SpinButton,
-    indexing: DropDown,
+    pub(super) indexing: DropDown,
     pub login: CheckButton,
     mount: CheckButton,
     pub review: Label,
@@ -657,12 +657,21 @@ impl Form {
 
     pub fn review(&self, library: Option<String>) -> Result<()> {
         let o = self.options()?;
+        self.review_values(library, &o);
+        Ok(())
+    }
+
+    pub fn review_values(&self, library: Option<String>, o: &Options) {
         let yes = |v| if v { "Yes" } else { "No" };
         let text = format!(
             "Profile: {}\n\nRemote: {}\nLocal: {}\n\nAccess: {}\nCache: {}\nDownload for offline use: {}\nSearch: {}\n\nRemember sign-in: {}\nMount now: {}\nStart at login: {}",
             self.name.text(),
             o.folder,
-            o.mountpoint.display(),
+            if o.mountpoint.as_os_str().is_empty() {
+                "Not configured".into()
+            } else {
+                o.mountpoint.to_string_lossy()
+            },
             ACCESS[self.mode.selected() as usize],
             o.cache_free_percent.map_or_else(
                 || format!("{} MiB", o.cache_mib),
@@ -715,7 +724,6 @@ impl Form {
             warning.push_str("A systemd service will be installed for this profile.");
         }
         self.warning.set_text(warning.trim());
-        Ok(())
     }
 }
 

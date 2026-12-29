@@ -35,6 +35,7 @@ pub(super) enum Outcome {
 pub(super) struct Editor {
     pub before: Option<(Account, Options)>,
     pub stopped: bool,
+    pub indexing_supported: bool,
     active: Option<Profile>,
     mount_id: Option<u64>,
     file: Option<Arc<ProfileFile>>,
@@ -71,11 +72,17 @@ impl Editor {
     }
 
     pub fn change(&self, account: &Account, options: &Options) -> Result<Change> {
-        Ok(storage::changes(
-            self.before.as_ref().context("Reopen Settings.")?,
-            account,
-            options,
-        ))
+        let before = self.before.as_ref().context("Reopen Settings.")?;
+        ensure!(
+            self.indexing_supported || options.indexing == before.1.indexing,
+            "Update onedrive-fuse to match the tray before saving search indexing settings."
+        );
+        // A failed Finish can leave a previously mounted profile stopped.
+        // Even reverting all fields still needs Finish to restore that mount.
+        if self.stopped {
+            return Ok(Change::Setup);
+        }
+        Ok(storage::changes(before, account, options))
     }
 }
 
@@ -83,7 +90,7 @@ impl Wizard {
     pub(super) async fn confirm_edit(&mut self) -> Result<()> {
         let change = self
             .edit
-            .change(&self.form.account(false)?, &self.form.options()?)?;
+            .change(&self.form.account(false)?, &self.form.values())?;
         ensure!(change != Change::None, "There are no changes to apply.");
         let (operation, apply, detail) = if self.managed {
             (
@@ -111,7 +118,14 @@ impl Wizard {
         if change == Change::Preferences {
             dialog.add_button("Save for next mount", ResponseType::Apply);
         }
-        dialog.add_button(apply, ResponseType::Accept);
+        if self.managed || self.form.check_mountpoint().is_ok() {
+            dialog.add_button(apply, ResponseType::Accept);
+        } else {
+            dialog.set_text(Some("Save for the next mount?"));
+            dialog.set_secondary_text(Some(
+                "This profile has no saved mount folder. The current mount will keep its settings.",
+            ));
+        }
         dialog_actions(&dialog, ResponseType::Cancel);
         let response = dialog.run_future().await;
         dialog.destroy();
@@ -123,7 +137,7 @@ impl Wizard {
     }
 
     pub(super) fn commit_edit(&mut self, defer: bool) -> Result<()> {
-        let options = self.form.options()?;
+        let options = self.form.values();
         let change = self.edit.change(&self.form.account(false)?, &options)?;
         ensure!(change != Change::None, "There are no changes to apply.");
         ensure!(
@@ -150,7 +164,7 @@ impl Wizard {
             })
         } else {
             // A manual remount needs an authenticated helper to own the new mount.
-            self.apply_settings(Request::Finish(options))
+            self.apply_settings(Request::Finish(self.form.options()?))
         }
     }
 
@@ -422,6 +436,46 @@ mod tests {
 
     #[gtk::test]
     #[ignore = "needs a GTK display"]
+    fn legacy_profile_can_review_storage_without_a_destination_but_not_new_indexing() {
+        let parent = gtk::Window::new();
+        let (tx, _) = async_channel::unbounded();
+        let mut editor = Wizard::new(&parent, Action::Setup(None), &Snapshot::default(), tx, None);
+        editor.show(Step::Loading);
+        editor
+            .message(
+                serde_json::from_value(serde_json::json!({
+                    "event":"profile", "library":false, "managed":false, "local":false,
+                    "account":{"client_id":"00001111-aaaa-2222-bbbb-3333cccc4444","tenant":"common",
+                        "mode":"write-back","remember":true,"fresh":false},
+                    "options":{"folder":"/","mountpoint":"","cache_mib":256,
+                        "mount":true,"login":false,"pin":false}
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        editor.form.indexing.set_selected(0);
+        assert!(
+            editor
+                .handle(Input::Next)
+                .unwrap_err()
+                .to_string()
+                .contains("Update onedrive-fuse")
+        );
+        assert!(editor.commit_edit(true).is_err());
+        editor.form.indexing.set_selected(2);
+        editor.form.cloud_thumbnails.set_active(true);
+        editor.handle(Input::Next).unwrap();
+        assert!(editor.step == Step::Review && editor.session.is_none());
+        assert!(editor.form.review.text().contains("Not configured"));
+        editor.back();
+        editor.form.remote.set_text("/Other");
+        assert!(editor.handle(Input::Next).is_err());
+        editor.window.destroy();
+        parent.destroy();
+    }
+
+    #[gtk::test]
+    #[ignore = "needs a GTK display"]
     async fn mounted_changes_require_confirmation_and_preferences_can_wait() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("work.toml");
@@ -463,6 +517,22 @@ mod tests {
         assert_eq!(fs::read_to_string(&path).unwrap(), original);
         editor.back();
         editor.form.remote.set_text("/Docs");
+        editor.edit.stopped = true;
+        editor.show(Step::Saving);
+        editor
+            .message(Reply::Invalid {
+                message: "Invalid folder".into(),
+            })
+            .unwrap();
+        for previews in [false, true] {
+            editor.form.cloud_thumbnails.set_active(previews);
+            editor.handle(Input::Next).unwrap();
+            assert_eq!(editor.next.label().as_deref(), Some("Save and remount"));
+            assert!(editor.commit_edit(true).is_err());
+            assert!(editor.form.values().mount);
+            editor.back();
+        }
+        editor.edit.stopped = false;
         editor.form.cloud_thumbnails.set_active(true);
         editor.handle(Input::Next).unwrap();
         respond(ResponseType::Apply, true);

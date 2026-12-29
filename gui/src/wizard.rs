@@ -569,6 +569,7 @@ impl Wizard {
                 }
                 self.local = local;
                 self.managed = managed;
+                self.edit.indexing_supported = options.indexing.is_some();
                 self.form
                     .load(account, options, library, managed, self.install);
                 if self.settings.is_some() {
@@ -735,15 +736,20 @@ impl Wizard {
                         .form
                         .account(false)
                         .inspect_err(|_| tabs.set_visible_child_name("account"))?;
-                    if let Err(e) = self.form.review(None) {
-                        tabs.set_visible_child_name("folders");
-                        return Err(e);
-                    }
-                    let change = self.edit.change(&account, &self.form.values())?;
+                    let options = self.form.values();
+                    let change = self.edit.change(&account, &options)?;
                     ensure!(change != Change::None, "There are no changes to apply.");
+                    if change == Change::Setup {
+                        self.form
+                            .options()
+                            .inspect_err(|_| tabs.set_visible_child_name("folders"))?;
+                    }
+                    self.form.review_values(None, &options);
                     self.show(Step::Review);
                     if self.edit.mounted() {
                         self.next.set_label("Apply changes…");
+                    } else if self.edit.stopped {
+                        self.next.set_label("Save and remount");
                     }
                 }
                 Step::Account => self.connect()?,
