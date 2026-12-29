@@ -173,8 +173,13 @@ pub fn run(action: Action) -> Result<()> {
                 "Close open files and try unmounting again."
             );
         }
-        Action::Service(name, verb @ ("start" | "stop" | "restart" | "uninstall")) => {
-            let result = cli(name.as_deref(), client()?)?
+        Action::Service(name, verb @ ("start" | "stop" | "restart" | "uninstall" | "update")) => {
+            let binary = if verb == "update" {
+                PathBuf::from(profiles::PACKAGE)
+            } else {
+                client()?
+            };
+            let result = cli(name.as_deref(), binary)?
                 .args(["service", verb])
                 .output()?;
             ensure!(

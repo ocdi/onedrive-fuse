@@ -214,7 +214,12 @@ under `~/.local/lib/onedrive-fuse/`. Each package upgrade takes effect on
 the next service start. Running mounts stay on the previous version until
 restarted. Removing the package prevents linked services from starting.
 
-To migrate a service that still has a private copy, run
+Starting with 0.6.1, the system package’s tray offers **Update service…**
+for a managed profile with a private copy or an older running executable.
+Reopen the tray after upgrading. Confirm the update to switch that profile
+to the system package, including if you previously installed a custom build.
+
+To migrate a service from the terminal, run
 `/usr/bin/onedrive-fuse service update` once with a package that supports
 linking. Repeat for each named profile with
 `/usr/bin/onedrive-fuse --profile NAME service update`. You can also use

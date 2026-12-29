@@ -526,3 +526,25 @@ fn only_offer_our_own_fuse_roots() {
         None
     );
 }
+#[test]
+fn service_upgrade_detects_copies_and_running_replaced_executables() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let package = dir.path().join("client");
+    let link = dir.path().join("service");
+    std::fs::write(&package, "release")?;
+    std::fs::copy(&package, &link)?;
+    assert!(super::needs_update(&link, &package, None));
+    std::fs::remove_file(&link)?;
+    std::os::unix::fs::symlink(&package, &link)?;
+    let live = super::Activity {
+        executable: super::identity(&package),
+        ..Default::default()
+    };
+    assert!(!super::needs_update(&link, &package, Some(&live)));
+    let next = dir.path().join("next");
+    std::fs::write(&next, "next release")?;
+    std::fs::rename(next, &package)?;
+    assert!(super::needs_update(&link, &package, Some(&live)));
+    assert!(!super::needs_update(&link, &package, None));
+    Ok(())
+}
