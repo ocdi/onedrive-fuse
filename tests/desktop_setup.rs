@@ -346,6 +346,54 @@ fn immediate_mount_survives_closing_the_wizard() -> Result<()> {
 
 #[test]
 #[ignore = "requires FUSE"]
+fn failed_worker_startup_returns_without_announcing_readiness() -> Result<()> {
+    use onedrive_fuse::{cache::Cache, drive::Local, fs::Mount, shutdown};
+    use std::time::Duration;
+
+    let tmp = tempfile::tempdir()?;
+    let mount = tmp.path().join("mount");
+    let remote = tmp.path().join("remote");
+    fs::create_dir(&mount)?;
+    fs::create_dir(&remote)?;
+    let cache = Cache::open(&tmp.path().join("state"), 0)?;
+    let drive = Mount::new(Box::new(Local(remote)), cache, false, Duration::ZERO)?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let path = mount.clone();
+    let worker = std::thread::spawn(move || {
+        // fuser rejects zero workers in Session::run, after the handshake.
+        let mut config = fuser::Config::default();
+        config.n_threads = Some(0);
+        let mut ready = false;
+        let result = shutdown::run_with_ready(drive, &path, &config, || ready = true);
+        let _ = tx.send((ready, result));
+    });
+    let outcome = rx.recv_timeout(Duration::from_secs(5));
+    if outcome.is_err() {
+        let _ = Command::new("fusermount3")
+            .args(["-uz", "--"])
+            .arg(&mount)
+            .status();
+    }
+    let (ready, result) = outcome?;
+    worker.join().unwrap();
+    assert!(!ready);
+    assert!(result.unwrap_err().to_string().contains("n_threads"));
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires FUSE"]
+fn first_read_after_done_succeeds_on_fresh_mounts() -> Result<()> {
+    // The race only affects the first lookup on a cold mount. Repeat the
+    // mount, not the read: a retry would hide a transient permission error.
+    for _ in 0..20 {
+        check_mount(json!({"request":"mount"}), false)?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires FUSE"]
 fn mount_saved_profile_never_rewrites_settings_with_environment_overrides() -> Result<()> {
     check_mount(json!({"request":"mount"}), false)
 }
@@ -372,13 +420,17 @@ fn check_mount(request: Value, saving: bool) -> Result<()> {
     drop(child.stdin.take());
     drop(output);
     let text = fs::read_to_string(mount.join("example"));
-    assert!(
-        Command::new("fusermount3")
-            .args(["-u", "--"])
-            .arg(mount)
-            .status()?
-            .success()
-    );
+    // Detach this disposable mount even if a desktop process is briefly
+    // inspecting it. Still wait for the server to finish before cleanup.
+    let unmount = Command::new("fusermount3")
+        .args(["-uz", "--"])
+        .arg(mount)
+        .status();
+    if !unmount.as_ref().is_ok_and(|status| status.success()) {
+        let _ = child.kill();
+        let _ = child.wait();
+        anyhow::bail!("Could not detach test mount: {unmount:?}");
+    }
     assert!(child.wait()?.success());
     assert_eq!(text?, "test content");
     assert_eq!(fs::read(path)? != before, saving);
