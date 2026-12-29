@@ -83,6 +83,13 @@ with tempfile.TemporaryDirectory() as tmp:
     # Kill the owner without cleanup. The next session must adopt the exact
     # managed entry, even if KDE also has a user rule for the same folder.
     request = (json.dumps([str(home / "Drive")]) + "\n").encode()
+    removal = (json.dumps({"wanted": [], "removed": [str(home / "Drive")]}) + "\n").encode()
+    # Path spelling alone cannot prove ownership, even in a recovery request.
+    user_owned = original.replace("$HOME/unrelated/", "$HOME/unrelated/,$HOME/Drive/./")
+    config.write_text(user_owned)
+    result = subprocess.run([sys.argv[1]], input=request + removal, stdout=subprocess.PIPE,
+                            check=True, env=env, timeout=4)
+    assert result.stdout == b"++" and config.read_text() == user_owned
     for user_rule in ("", ",$HOME/Drive/"):
         config.write_text(original)
         with subprocess.Popen([sys.argv[1]], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -90,6 +97,10 @@ with tempfile.TemporaryDirectory() as tmp:
             helper.stdin.write(request)
             helper.stdin.flush()
             assert helper.stdout.read(1) == b"+"
+            # A different session's recovery cannot drop an active lease.
+            result = subprocess.run([sys.argv[1]], input=removal, stdout=subprocess.PIPE,
+                                    check=True, env=env, timeout=4)
+            assert result.stdout == b"+"
             helper.kill()
         stale = config.read_text()
         assert stale.count("$HOME/Drive/./") == 1
@@ -102,6 +113,17 @@ with tempfile.TemporaryDirectory() as tmp:
             assert config.read_text().count("$HOME/Drive/./") == 1
         assert successor.returncode == 0
         assert config.read_text() == original.replace("$HOME/unrelated/", "$HOME/unrelated/" + user_rule)
+        # Even without a file change, adoption needs a confirmed reload.
+        config.write_text(stale)
+        result = subprocess.run([sys.argv[1]], input=request, stdout=subprocess.PIPE, timeout=4,
+                                env=dict(env, DBUS_SESSION_BUS_ADDRESS="unix:path=" + tmp + "/none"))
+        assert result.stdout == b"?" and result.returncode == 3
+        assert config.read_text() == original
+        # The replacement can also be asked to retire the last path directly.
+        config.write_text(stale)
+        result = subprocess.run([sys.argv[1]], input=removal, stdout=subprocess.PIPE,
+                                check=True, env=env, timeout=4)
+        assert result.stdout == b"+" and config.read_text() == original
     # A replacement selected in KDE has the same clean path, but belongs to the user.
     config.write_text(original)
     with subprocess.Popen([sys.argv[1]], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -111,7 +133,7 @@ with tempfile.TemporaryDirectory() as tmp:
         assert helper.stdout.read(1) == b"+"
         replacement = config.read_text().replace("/Drive/./", "/Drive/")
         config.write_text(replacement)
-    assert config.read_text() == replacement and "/Drive/" in replacement
+    assert config.read_text() == original.replace("$HOME/unrelated/", "$HOME/unrelated/,/Drive/")
     config.write_text(original.replace("unrelated/", "new/"))
     # Unreachable bus: retry notification even on an unchanged list, and
     # distinguish a failed reload from failure to restore the file.

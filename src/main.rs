@@ -837,7 +837,7 @@ fn serve(
     if indexing == Indexing::Selected {
         let (tx, rx) = std::sync::mpsc::channel();
         fs = fs.with_folder_indexing(tx)?;
-        updates = Some(rx);
+        updates = Some(baloo::folders(mount, rx));
     }
     let mut config = Config::default();
     config.n_threads = Some(8);
@@ -864,8 +864,8 @@ fn serve(
     let _activity = onedrive_fuse::activity::Server::start(state, &fs)?;
     std::thread::scope(|scope| {
         onedrive_fuse::shutdown::run_with_ready(fs, mount, &config, || {
-            if let Some(rx) = updates {
-                scope.spawn(move || baloo::folders(mount, rx));
+            if let Some(worker) = updates {
+                scope.spawn(worker);
             }
             ready();
         })

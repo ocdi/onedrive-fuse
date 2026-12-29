@@ -139,8 +139,10 @@ folder created at the old path inherits that path's rule.
   helper uses KDE's configuration library to add paths to Baloo's excluded
   folders without removing existing rules. Explicit inclusions take precedence.
   The helper sets `baloofilerc` to owner-only access when writing folder paths.
-  Temporary entries end in `/./` so the helper can distinguish them from
-  ordinary replacements saved in KDE. Baloo treats both spellings alike.
+  Temporary entries end in `/./`. Baloo treats this spelling like `/`.
+  The helper records a hash for each temporary entry in the same file so
+  it can distinguish its rules from your own after a crash. Entries without
+  that ownership record are left alone, even if they end in `/./`.
   If Baloo cannot confirm a reload, the mount logs a warning. Selected-folder
   mode retries automatically; for a whole-drive exclusion, remount after
   restoring the desktop session bus.
@@ -148,7 +150,7 @@ folder created at the old path inherits that path's rule.
   sign, or the exclusion list is inherited or uses
   variables other than `$HOME/`, the helper can skip the update to avoid
   rewriting those settings. Use KDE File Search settings in that case.
-  Whole-drive exclusion runs before mounting to cover the first scan. A
+  Whole-drive and saved folder exclusions run before mounting to cover the first scan. A
   stalled helper can delay startup by about four seconds. If KDE settings
   are busy, check **System Settings → File Search** and retry by remounting.
   Each managed folder needs an open file descriptor to coordinate overlapping

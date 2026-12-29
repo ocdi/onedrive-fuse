@@ -26,8 +26,24 @@ impl Session {
         Ok(Self { child, socket })
     }
 
-    fn update(&mut self, paths: &BTreeSet<PathBuf>) -> io::Result<bool> {
-        let mut request = serde_json::to_vec(paths)?;
+    fn update(
+        &mut self,
+        paths: &BTreeSet<PathBuf>,
+        removed: &BTreeSet<PathBuf>,
+    ) -> io::Result<bool> {
+        #[derive(serde::Serialize)]
+        struct Recovery<'a> {
+            wanted: &'a BTreeSet<PathBuf>,
+            removed: &'a BTreeSet<PathBuf>,
+        }
+        let mut request = if removed.is_empty() {
+            serde_json::to_vec(paths)?
+        } else {
+            serde_json::to_vec(&Recovery {
+                wanted: paths,
+                removed,
+            })?
+        };
         request.push(b'\n');
         exchange(&mut self.socket, &request, TIMEOUT)
     }
@@ -93,11 +109,15 @@ impl Drop for Session {
     }
 }
 
-fn apply(session: &mut Option<Session>, paths: &BTreeSet<PathBuf>) -> bool {
-    if session.is_none() && !paths.is_empty() {
+fn apply(
+    session: &mut Option<Session>,
+    paths: &BTreeSet<PathBuf>,
+    removed: &BTreeSet<PathBuf>,
+) -> bool {
+    if session.is_none() && (!paths.is_empty() || !removed.is_empty()) {
         match Session::start() {
             Ok(helper) => *session = Some(helper),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return true,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return removed.is_empty(),
             Err(e) => {
                 eprintln!("Could not start the KDE search helper: {e}");
                 return false;
@@ -105,7 +125,7 @@ fn apply(session: &mut Option<Session>, paths: &BTreeSet<PathBuf>) -> bool {
         }
     }
     let Some(helper) = session else { return true };
-    match helper.update(paths) {
+    match helper.update(paths, removed) {
         Ok(applied) => applied, // Keep previous leases while the config is busy.
         Err(_) => {
             *session = None;
@@ -116,51 +136,88 @@ fn apply(session: &mut Option<Session>, paths: &BTreeSet<PathBuf>) -> bool {
 
 pub fn exclude(mount: &Path) -> Option<Session> {
     let mut session = None;
-    if !apply(&mut session, &BTreeSet::from([mount.to_owned()])) {
+    if !apply(
+        &mut session,
+        &BTreeSet::from([mount.to_owned()]),
+        &BTreeSet::new(),
+    ) {
         eprintln!("Could not apply KDE search exclusion. Check File Search settings.");
     }
     session
 }
 
-pub fn folders(mount: &Path, updates: Receiver<(String, bool)>) {
+/// Apply the saved rules before mounting. Only interactive updates need
+/// the worker, which starts once FUSE is ready.
+pub fn folders<'a>(
+    mount: &'a Path,
+    updates: Receiver<(String, bool)>,
+) -> impl FnOnce() + Send + 'a {
     let mut session = None;
-    let mut paths = BTreeSet::new();
-    let mut retry = None;
-    loop {
-        let change = if let Some(delay) = retry {
-            match updates.recv_timeout(delay) {
-                Ok(change) => Some(change),
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
-            }
-        } else {
-            let Ok(change) = updates.recv() else { return };
-            Some(change)
-        };
-        // Coalesce startup replay and discard outstanding work on disconnect.
-        let mut change = change;
-        while let Some((relative, add)) = change {
-            let path = mount.join(relative.trim_start_matches('/'));
-            if add {
-                paths.insert(path);
+    // Only saved additions can be queued before FUSE starts serving requests.
+    let mut paths = updates
+        .try_iter()
+        .map(|(path, _)| mount.join(path.trim_start_matches('/')))
+        .collect::<BTreeSet<_>>();
+    let mut removed = BTreeSet::new();
+    let mut retry = if apply(&mut session, &paths, &removed) {
+        None
+    } else {
+        eprintln!("Could not apply KDE search exclusions. Retrying.");
+        Some(Duration::from_secs(1))
+    };
+    move || {
+        let mut recovering = retry.is_some() && session.is_none();
+        'worker: loop {
+            let change = if let Some(delay) = retry {
+                match updates.recv_timeout(delay) {
+                    Ok(change) => Some(change),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                }
             } else {
-                paths.remove(&path);
+                let Ok(change) = updates.recv() else { break };
+                Some(change)
+            };
+            // Coalesce edits and discard outstanding additions on disconnect.
+            let mut change = change;
+            while let Some((relative, add)) = change {
+                let path = mount.join(relative.trim_start_matches('/'));
+                if add {
+                    removed.remove(&path);
+                    paths.insert(path);
+                } else if paths.remove(&path) && (session.is_some() || recovering) {
+                    // Retain removals until acknowledged, including the last path.
+                    removed.insert(path);
+                }
+                match updates.try_recv() {
+                    Ok(next) => change = Some(next),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => break 'worker,
+                }
             }
-            match updates.try_recv() {
-                Ok(next) => change = Some(next),
-                Err(std::sync::mpsc::TryRecvError::Empty) => break,
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => return,
+            let empty = BTreeSet::new();
+            if apply(
+                &mut session,
+                &paths,
+                if recovering { &removed } else { &empty },
+            ) {
+                removed.clear();
+                recovering = false;
+                retry = None;
+            } else {
+                recovering |= session.is_none();
+                if retry.is_none() {
+                    eprintln!("Could not apply KDE search exclusions. Retrying.");
+                }
+                retry = Some(retry.map_or(Duration::from_secs(1), |d| {
+                    (d * 2).min(Duration::from_secs(60))
+                }));
             }
         }
-        if apply(&mut session, &paths) {
-            retry = None;
-        } else {
-            if retry.is_none() {
-                eprintln!("Could not apply KDE search exclusions. Retrying.");
-            }
-            retry = Some(retry.map_or(Duration::from_secs(1), |d| {
-                (d * 2).min(Duration::from_secs(60))
-            }));
+        // Unmount can interrupt backoff just after the old helper died.
+        // Give pending removals one final attempt without replaying additions.
+        if recovering && !removed.is_empty() && !apply(&mut session, &BTreeSet::new(), &removed) {
+            eprintln!("Could not confirm KDE search cleanup. Check File Search settings.");
         }
     }
 }

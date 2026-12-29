@@ -292,12 +292,19 @@ fn fake_search_helper(root: &Path) -> Result<()> {
     fs::write(
         &tool,
         r#"#!/usr/bin/python3
-import json, pathlib, sys
+import json, os, pathlib, sys
 root = pathlib.Path.home()
 entries = {'mnt':'exclusion', 'mnt/docs':'parent', 'mnt/docs/sub':'child'}
 owned = set()
 for line in sys.stdin:
     paths = json.loads(line)
+    if isinstance(paths, dict):
+        assert paths['wanted'] == [] and paths['removed'] == [str(root / 'mnt/docs/sub')]
+        owned.add(root / 'child')
+        paths = paths['wanted']
+    if (root / 'check-replay').exists():
+        assert not os.path.ismount(root / 'mnt')
+        (root / 'check-replay').unlink()
     if (root / 'busy').exists():
         (root / 'busy').unlink()
         print('-', end='', flush=True)
@@ -312,6 +319,9 @@ for line in sys.stdin:
             flag.unlink()
             owned.remove(flag)
     print('+', end='', flush=True)
+    if (root / 'crash').exists():
+        (root / 'crash').unlink()
+        os._exit(1)
 for flag in owned:
     flag.unlink()
 "#,
@@ -1114,11 +1124,15 @@ fn selected_search_exclusions_survive_remount_without_pinning() -> Result<()> {
         assert_eq!(action("removeexclusion", "/docs")?["done"], 0);
     }
     {
+        fs::write(root.join("check-replay"), "")?;
         let _session = mount("--index-selected")?;
+        assert!(!root.join("check-replay").exists());
         wait("child", true)?;
         wait("parent", true)?;
+        fs::write(root.join("crash"), "")?;
         assert_eq!(action("removeexclusion", "/docs")?["done"], 1);
         wait("parent", false)?;
+        wait("crash", false)?;
         assert!(!m.join("docs/.trackerignore").try_exists()?);
         assert!(m.join("docs/sub/.trackerignore").is_file());
         assert_eq!(action("removeexclusion", "/docs/sub")?["done"], 1);
