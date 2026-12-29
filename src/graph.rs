@@ -934,14 +934,7 @@ fn send_checked(
         // and preconditions, but never carry a second or expired bearer.
         let next = request.try_clone();
         check_link().map_err(unsent)?;
-        let (authorized, issued) = authorize(request, rejected.take()).map_err(|e| {
-            if let Some(link) = monitor
-                && let Some(err) = e.downcast_ref::<reqwest::Error>()
-            {
-                link.failed(err);
-            }
-            unsent(e)
-        })?;
+        let (authorized, issued) = authorize(request, rejected.take()).map_err(unsent)?;
         // A wait or token renewal can outlive the destination precondition.
         // Run after authorization releases its locks: verification uses Graph.
         if attempt > 0 || retried_auth {
@@ -1355,6 +1348,15 @@ impl Graph {
         Ok(self.http.request(method, url))
     }
 
+    // Publish before releasing Auth so a waiting caller sees the outage.
+    fn renewal_failed(&self, operation: &str, error: &anyhow::Error) {
+        if !matches!(operation, "socket_io" | "thumbnail")
+            && let Some(err) = error.downcast_ref::<reqwest::Error>()
+        {
+            self.health.network.failed(err);
+        }
+    }
+
     fn send(&self, operation: &'static str, request: RequestBuilder) -> Result<Response> {
         self.send_checked(operation, request, || Ok(()))
     }
@@ -1379,6 +1381,7 @@ impl Graph {
                         error(libc::ENETDOWN)
                     );
                     auth.authorize(&self.http, request, rejected)
+                        .inspect_err(|e| self.renewal_failed(operation, e))
                 },
                 before_replay,
             )
@@ -2578,8 +2581,16 @@ impl Drive for Graph {
                     activity::RETRIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     continue;
                 }
-                Err(e) if end < size => return Err(before_upload_commit(e)),
-                Err(e) => return Err(e),
+                Err(e) => {
+                    if let Some(err) = e.downcast_ref::<reqwest::Error>() {
+                        self.health.network.failed(err);
+                    }
+                    return Err(if end < size {
+                        before_upload_commit(e)
+                    } else {
+                        e
+                    });
+                }
             };
             let status = response.status();
             progress.advance(end - offset);

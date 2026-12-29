@@ -178,7 +178,7 @@ impl Queue {
     fn reconnect(&self, path: &str, after: Duration) {
         let mut state = self.state.lock();
         // A reachable Graph root does not guarantee the transfer host is
-        // available. Keep increasing the delay until an upload succeeds.
+        // available. Keep increasing the delay until work succeeds.
         state.pause(after);
         if !state.stopping {
             state.schedule(path.into(), Instant::now());
@@ -209,6 +209,13 @@ impl Reservation<'_> {
     }
     pub fn reconnect(&self, after: Duration) {
         self.queue.reconnect(&self.path, after);
+    }
+
+    pub fn namespace_published(&self) {
+        let mut state = self.queue.state.lock();
+        if state.paused.is_none() {
+            state.backoff = Duration::ZERO;
+        }
     }
 
     // A foreground upload may have paused the queue while a worker
@@ -620,6 +627,25 @@ mod tests {
         assert!(!state.probing);
         assert!(state.paused.unwrap().1 >= Duration::from_secs(120));
         assert!(state.deadlines.contains_key("/file"));
+    }
+
+    #[test]
+    fn namespace_success_resets_backoff_without_clearing_concurrent_pause() {
+        let queue = Queue::default();
+        queue.state.lock().schedule("/dir".into(), Instant::now());
+        let job = queue.next(&|| unreachable!()).unwrap();
+        for _ in 0..3 {
+            queue.state.lock().pause(Duration::ZERO);
+            assert_eq!(queue.state.lock().backoff, Duration::from_secs(2));
+            queue.state.lock().paused = None;
+            job.namespace_published();
+        }
+        queue.state.lock().pause(Duration::from_secs(90));
+        job.namespace_published();
+        assert_eq!(
+            queue.state.lock().paused.unwrap().1,
+            Duration::from_secs(90)
+        );
     }
 
     #[test]

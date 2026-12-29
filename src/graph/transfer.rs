@@ -92,7 +92,7 @@ impl Graph {
                     Some(&self.health.network),
                     operation,
                     request,
-                    |r, rejected| self.authorize_sharepoint(r, rejected),
+                    |r, rejected| self.authorize_sharepoint(operation, r, rejected),
                     before_replay,
                 )
             }),
@@ -101,6 +101,7 @@ impl Graph {
 
     fn authorize_sharepoint(
         &self,
+        operation: &str,
         request: RequestBuilder,
         rejected: Option<Duration>,
     ) -> Result<(RequestBuilder, Option<Duration>)> {
@@ -121,7 +122,8 @@ impl Graph {
                 &auth.authority,
                 &format!("https://{}/.default", sp.host),
                 auth.refresh_token()?,
-            )).context("Cannot authorize file transfers. Check delegated SharePoint Online permissions and consent")?;
+            )).inspect_err(|e| self.renewal_failed(operation, e))
+                .context("Cannot authorize file transfers. Check delegated SharePoint Online permissions and consent")?;
             auth.tokens.refresh_token = tokens.refresh_token;
             auth.save()?;
             sp.token = Some((boottime(), tokens.expires_in, tokens.access_token));

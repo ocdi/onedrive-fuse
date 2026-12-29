@@ -620,6 +620,7 @@ impl Mount {
                     if cache.delete_ready(dir)? {
                         job.wake_parent(dir);
                     }
+                    job.namespace_published();
                     return Ok(());
                 }
                 // A failed child also cancels every queued ancestor. Force
@@ -679,7 +680,7 @@ impl Mount {
                     job.reconnect(delay.0);
                     return Ok(());
                 }
-                return result;
+                return result.inspect(|_| job.namespace_published());
             }
             if cache.move_source(path)?.is_some() {
                 // Both names remain reserved by the journal. No FUSE or
@@ -738,6 +739,7 @@ impl Mount {
                 }
                 drop(live);
                 drop(guard);
+                job.namespace_published();
                 return cache.evict();
             }
             let (node, parent) = {
