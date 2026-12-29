@@ -54,6 +54,22 @@ pub(crate) fn selected(db: &Connection) -> Result<String> {
     Ok(last_scope(db)?.map_or_else(|| "/".into(), |(_, path)| path))
 }
 
+fn interrupted(db: &Connection) -> Result<bool> {
+    Ok(
+        db.query_row("SELECT EXISTS(SELECT 1 FROM setup_pending)", [], |r| {
+            r.get(0)
+        })?,
+    )
+}
+
+pub(crate) fn confirmed_selection(db: &Connection) -> Result<String> {
+    ensure!(
+        !interrupted(db)?,
+        "Setup was interrupted. Mount this profile online before using the cached folder."
+    );
+    selected(db)
+}
+
 pub(crate) fn absolute(root: &str, path: &str) -> Result<String> {
     if path == "/" {
         return Ok(root.into());
@@ -217,6 +233,11 @@ pub(crate) struct PendingSelection {
 }
 
 impl Cache {
+    pub fn with_profile_path(mut self, path: &std::path::Path) -> Self {
+        self.profile_path = Some(path.to_owned());
+        self
+    }
+
     /// Validate the drive before saving credentials, but leave an existing
     /// offline selection alone until setup has actually saved the profile.
     /// Never hold a SQLite transaction across a keyring or profile write.
@@ -225,6 +246,7 @@ impl Cache {
     pub fn bind_for_setup<D: Drive>(
         &self,
         drive: &mut D,
+        publishing: bool,
         save: impl FnOnce(&mut D) -> Result<Option<std::fs::File>>,
     ) -> Result<()> {
         let pending = self.bind_scope(drive, true)?;
@@ -232,7 +254,8 @@ impl Cache {
         // A crash between the TOML rename and SQLite commit must not expose
         // the old offline tree at the new mountpoint. Preserve any marker
         // from an earlier interrupted attempt until an online bind succeeds.
-        let marked = pending.is_some()
+        let marked = publishing
+            && pending.is_some()
             && self
                 .db
                 .lock()
@@ -289,6 +312,18 @@ impl Cache {
             ensure!(stored.as_ref() == Some(&identity), "Offline drive mismatch");
             self.select(last.map_or_else(|| "/".into(), |(_, p)| p))?;
             return Ok(None);
+        }
+        if interrupted(&self.db.lock())? {
+            // The previous rename may have succeeded without a durable
+            // directory entry. Retry that sync even on an unchanged mount.
+            let parent = self
+                .profile_path
+                .as_deref()
+                .and_then(std::path::Path::parent)
+                .context("Setup was interrupted. Mount this profile online to recover.")?;
+            std::fs::File::open(parent)?
+                .sync_all()
+                .context("Could not sync the profile directory during recovery")?;
         }
         if last.is_some() {
             ensure!(

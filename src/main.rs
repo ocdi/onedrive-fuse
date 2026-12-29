@@ -630,7 +630,9 @@ fn main() -> Result<()> {
         print!("{}", Cache::stats(&state)?);
         return Ok(());
     }
-    let cache = Cache::open(&state, limit)?.with_free_percent(settings.cache_free_percent)?;
+    let cache = Cache::open(&state, limit)?
+        .with_free_percent(settings.cache_free_percent)?
+        .with_profile_path(&path);
     let state = state.canonicalize()?;
     match cli.command {
         Command::Logout => {

@@ -9,7 +9,7 @@ use std::{fs::File, path::Path};
 
 impl Cache {
     pub fn unpin(&self, path: &str) -> Result<()> {
-        let absolute = scope::absolute(&scope::selected(&self.db.lock())?, path)?;
+        let absolute = scope::absolute(&scope::confirmed_selection(&self.db.lock())?, path)?;
         // An explicit unmounted cancellation names the request by path,
         // even when the original item is no longer listed.
         let count = self
@@ -239,20 +239,12 @@ impl Cache {
     }
 
     pub fn offline(&self) -> Result<Box<dyn Drive>> {
-        anyhow::ensure!(
-            !self
-                .db
-                .lock()
-                .query_row("SELECT EXISTS(SELECT 1 FROM setup_pending)", [], |r| r
-                    .get::<_, bool>(0))?,
-            "Setup was interrupted. Mount this profile online before using it offline."
-        );
         let id: String = self
             .db
             .lock()
             .query_row("SELECT identity FROM drive", [], |r| r.get(0))
             .context("Open this profile online first")?;
-        let root = scope::selected(&self.db.lock())?;
+        let root = scope::confirmed_selection(&self.db.lock())?;
         self.directory(&root, std::time::Duration::MAX)?
             .context("Browse or pin the root online first")?;
         Ok(Box::new(Offline(id)))

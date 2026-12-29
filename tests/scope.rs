@@ -460,7 +460,7 @@ fn refused_profile_save_keeps_offline_root_listing() -> Result<()> {
     assert_ne!(before, -2);
     let mut child = View::new(tmp.path(), VIEW);
     let err = open()?
-        .bind_for_setup(&mut child, |_| anyhow::bail!("profile busy"))
+        .bind_for_setup(&mut child, true, |_| anyhow::bail!("profile busy"))
         .unwrap_err();
     assert_eq!(err.to_string(), "profile busy");
     assert_eq!(checked()?, before);
@@ -470,7 +470,7 @@ fn refused_profile_save_keeps_offline_root_listing() -> Result<()> {
         BEGIN SELECT RAISE(ABORT,'selection failed'); END;",
     )?;
     let failure = open()?
-        .bind_for_setup(&mut child, |_| Ok(Some(File::open(tmp.path())?)))
+        .bind_for_setup(&mut child, true, |_| Ok(Some(File::open(tmp.path())?)))
         .unwrap_err();
     assert!(failure.to_string().contains("Profile saved"));
     assert!(format!("{failure:#}").contains("selection failed"));
@@ -483,15 +483,26 @@ fn refused_profile_save_keeps_offline_root_listing() -> Result<()> {
             .contains("interrupted")
     );
     db.execute_batch("DROP TRIGGER fail_selection")?;
-    open()?.bind(&root)?;
+    let profile = tmp.path().join("profile.toml");
+    open()?.with_profile_path(&profile).bind(&root)?;
     open()?.offline()?;
     let failure = open()?
-        .bind_for_setup(&mut child, |_| Ok(Some(File::open("/dev/null")?)))
+        .bind_for_setup(&mut child, true, |_| Ok(Some(File::open("/dev/null")?)))
         .unwrap_err();
     assert!(failure.to_string().contains("directory sync failed"));
     assert_eq!(checked()?, before);
     assert!(open()?.offline().is_err());
-    open()?.bind_for_setup(&mut child, |_| Ok(Some(File::open(tmp.path())?)))?;
+    assert!(open()?.bind(&child).is_err());
+    assert!(
+        open()?
+            .with_profile_path(Path::new("/dev/null/profile.toml"))
+            .bind_for_setup(&mut child, false, |_| Ok(None))
+            .is_err()
+    );
+    assert!(open()?.offline().is_err());
+    open()?
+        .with_profile_path(&profile)
+        .bind_for_setup(&mut child, false, |_| Ok(None))?;
     assert_eq!(checked()?, -2);
     Ok(())
 }
@@ -519,19 +530,36 @@ fn refused_profile_save_preserves_offline_folder_and_web_url() -> Result<()> {
     let before = selection()?;
     assert!(
         open()?
-            .bind_for_setup(&mut first, |_| anyhow::bail!("profile busy"))
+            .bind_for_setup(&mut first, true, |_| anyhow::bail!("profile busy"))
             .is_err()
     );
     assert_eq!(selection()?, before);
     let err = open()?
-        .bind_for_setup(&mut second, |_| anyhow::bail!("profile busy"))
+        .bind_for_setup(&mut second, true, |_| anyhow::bail!("profile busy"))
         .unwrap_err();
     assert_eq!(err.to_string(), "profile busy");
     assert_eq!(selection()?, before);
-    open()?.bind_for_setup(&mut second, |_| Ok(None))?;
+    let db = Connection::open(state.join("index.sqlite"))?;
+    open()?.bind_for_setup(&mut second, false, |_| {
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM setup_pending", [], |r| r
+                .get::<_, i64>(0))?,
+            0
+        );
+        Ok(None)
+    })?;
     assert_eq!(
         selection()?,
         (SIBLING.into(), second.web_url().unwrap().into())
+    );
+    db.execute("INSERT INTO setup_pending VALUES(1)", [])?;
+    for folder in [VIEW, SIBLING] {
+        db.execute("INSERT INTO pins VALUES(?,1)", [format!("{folder}/file")])?;
+    }
+    assert!(open()?.unpin("/file").is_err());
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM pins", [], |r| r.get::<_, i64>(0))?,
+        2
     );
     Ok(())
 }

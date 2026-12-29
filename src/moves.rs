@@ -326,7 +326,7 @@ impl Cache {
     pub fn cancel_move(&self, path: &str) -> Result<()> {
         let mut db = self.db.lock();
         let tx = db.transaction()?;
-        let path = scope::absolute(&scope::selected(&tx)?, path)?;
+        let path = scope::absolute(&scope::confirmed_selection(&tx)?, path)?;
         let source: String = tx
             .query_row(
                 "DELETE FROM pending_moves WHERE path=? RETURNING source",

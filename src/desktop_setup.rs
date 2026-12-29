@@ -284,11 +284,13 @@ fn session(profile: Option<&str>, create: bool, override_state: Option<PathBuf>)
     let rules = settings.rules()?;
     onedrive_fuse::logging::init(settings.verbose, settings.log_file.as_deref())?;
     let cache = Cache::open(&state, u64::from(settings.cache_mib) * 1024 * 1024)?
-        .with_free_percent(settings.cache_free_percent)?;
+        .with_free_percent(settings.cache_free_percent)?
+        .with_profile_path(&path);
     let state = state.canonicalize()?;
     separate(&mount, &state)?;
+    let publishing = save && (!exists || settings != original);
     let save_profile = || -> Result<Option<std::fs::File>> {
-        if save && (!exists || settings != original) {
+        if publishing {
             unchanged()?;
             return settings
                 .publish(&path, exists.then_some(&original))
@@ -298,7 +300,7 @@ fn session(profile: Option<&str>, create: bool, override_state: Option<PathBuf>)
     };
     let drive: Box<dyn Drive> = match graph {
         Some(mut graph) => {
-            cache.bind_for_setup(&mut graph, |graph| {
+            cache.bind_for_setup(&mut graph, publishing, |graph| {
                 unchanged()?;
                 if settings.remember {
                     graph.remember_after_bind(&state, write).with_context(|| {
