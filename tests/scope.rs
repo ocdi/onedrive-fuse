@@ -485,13 +485,14 @@ fn refused_profile_save_keeps_offline_root_listing() -> Result<()> {
     db.execute_batch("DROP TRIGGER fail_selection")?;
     let profile = tmp.path().join("profile.toml");
     open()?.with_profile_path(&profile).bind(&root)?;
-    open()?.offline()?;
+    let retained = open()?.offline()?;
     let failure = open()?
         .bind_for_setup(&mut child, true, |_| Ok(Some(File::open("/dev/null")?)))
         .unwrap_err();
     assert!(failure.to_string().contains("directory sync failed"));
     assert_eq!(checked()?, before);
     assert!(open()?.offline().is_err());
+    assert!(open()?.bind(&*retained).is_err());
     assert!(open()?.bind(&child).is_err());
     assert!(
         open()?

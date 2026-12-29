@@ -310,7 +310,7 @@ impl Cache {
         let stable = drive.drive_identity();
         if drive.offline() {
             ensure!(stored.as_ref() == Some(&identity), "Offline drive mismatch");
-            self.select(last.map_or_else(|| "/".into(), |(_, p)| p))?;
+            self.select(confirmed_selection(&self.db.lock())?)?;
             return Ok(None);
         }
         if interrupted(&self.db.lock())? {
