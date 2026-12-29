@@ -20,6 +20,9 @@ pub fn run(fs: Mount, path: &Path, config: &Config) -> Result<()> {
     run_with_ready(fs, path, config, || {})
 }
 
+/// Signal that the mounted root can serve requests. This is not a guarantee
+/// that every configured worker has started: fuser starts them sequentially
+/// and can still report a later failure through `Session::run`.
 pub fn run_with_ready(
     mut fs: Mount,
     path: &Path,
@@ -81,10 +84,11 @@ pub fn run_with_ready(
         let probe = std::thread::Builder::new()
             .name("onedrive-ready".into())
             .spawn_scoped(scope, || {
-                let result = check_root(path, id);
-                if result.is_ok() {
-                    ready();
-                } else {
+                let result = check_root(path, id).and_then(|()| {
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(ready))
+                        .map_err(|_| std::io::Error::other("Mount readiness callback failed"))
+                });
+                if result.is_err() {
                     let _ = tx.send(Event::Stop);
                 }
                 result
