@@ -123,6 +123,7 @@ struct Auth {
 
 #[derive(Default)]
 struct SessionHealth {
+    network: Arc<crate::drive::Connectivity>,
     graph: AuthHealth,
     sharepoint: AuthHealth,
     save_failed: AtomicBool,
@@ -833,10 +834,11 @@ fn send(
         Option<Duration>,
     ) -> Result<(RequestBuilder, Option<Duration>)>,
 ) -> Result<Response> {
-    send_checked(operation, request, authorize, || Ok(()))
+    send_checked(None, operation, request, authorize, || Ok(()))
 }
 
 fn send_checked(
+    network: Option<&crate::drive::Connectivity>,
     operation: &'static str,
     mut request: RequestBuilder,
     mut authorize: impl FnMut(
@@ -854,30 +856,51 @@ fn send_checked(
     let mut attempt = 0;
     let mut rejected = None;
     let mut retried_auth = false;
+    let monitor = network.filter(|_| !matches!(operation, "socket_io" | "thumbnail"));
+    let check_link = || {
+        ensure!(
+            operation == "reconnect" || !network.is_some_and(|n| n.disconnected()),
+            error(libc::ENETDOWN)
+        );
+        Ok(())
+    };
+    // Authorization and replay validation precede transmission. Only a
+    // committing PUT we have not sent can safely be deferred here.
+    let unsent = |err| {
+        if matches!(operation, "upload_empty" | "upload_chunk") {
+            before_upload_commit(err)
+        } else {
+            err
+        }
+    };
     let (mut response, authenticated) = loop {
         // Clone before authorization: retries must preserve the body, range
         // and preconditions, but never carry a second or expired bearer.
         let next = request.try_clone();
+        check_link().map_err(unsent)?;
         let (authorized, issued) = authorize(request, rejected.take()).map_err(|e| {
-            // Authorization precedes transmission, including on retries
-            // after explicit refusals. Applies to Graph and SharePoint.
-            if matches!(operation, "upload_empty" | "upload_chunk") {
-                before_upload_commit(e)
-            } else {
-                e
+            if let Some(link) = monitor
+                && let Some(err) = e.downcast_ref::<reqwest::Error>()
+            {
+                link.failed(err);
             }
+            unsent(e)
         })?;
         // A wait or token renewal can outlive the destination precondition.
         // Run after authorization releases its locks: verification uses Graph.
         if attempt > 0 || retried_auth {
             before_replay()?;
         }
+        check_link().map_err(unsent)?;
         #[cfg(test)]
         let authorized = renewal_tests::route(authorized)?;
         let result = authorized.send().map_err(reqwest::Error::without_url);
+        if let (Some(link), Err(err)) = (monitor, &result) {
+            link.failed(err);
+        }
         // Optional discovery can fail independently of normal drive access.
         if !matches!(operation, "socket_io" | "thumbnail") {
-            activity::network(result.is_ok());
+            activity::network(result.is_ok() && !network.is_some_and(|link| link.disconnected()));
         }
         // No HTTP request reached the destination if connection setup
         // failed. Keep timeouts and lost responses on the uncertain path.
@@ -921,6 +944,7 @@ fn send_checked(
             .and_then(|r| r.headers().get("retry-after")?.to_str().ok());
         // Discovery and reconnect already have interruptible backoff.
         if retry
+            && !network.is_some_and(|n| n.disconnected())
             && !matches!(
                 operation,
                 "socket_io" | "reconnect" | "thumbnail" | CHECK_LOCK
@@ -1260,9 +1284,19 @@ impl Graph {
     ) -> Result<Response> {
         self.health.graph.track(|| {
             send_checked(
+                Some(&self.health.network),
                 operation,
                 request,
-                |request, rejected| self.auth.lock().authorize(&self.http, request, rejected),
+                |request, rejected| {
+                    let mut auth = self.auth.lock();
+                    // Requests waiting on an earlier token exchange must
+                    // recheck before attempting another one.
+                    ensure!(
+                        operation == "reconnect" || !self.disconnected(),
+                        error(libc::ENETDOWN)
+                    );
+                    auth.authorize(&self.http, request, rejected)
+                },
                 before_replay,
             )
         })
@@ -1612,6 +1646,10 @@ fn before_upload_commit(err: anyhow::Error) -> anyhow::Error {
         return err.context(crate::drive::UploadDeferred(delay));
     }
     if err.downcast_ref::<Issue>() == Some(&Issue::Temporary)
+        || err
+            .downcast_ref::<io::Error>()
+            .and_then(io::Error::raw_os_error)
+            == Some(libc::ENETDOWN)
         || err.downcast_ref::<reqwest::Error>().is_some_and(|e| {
             e.is_connect() || e.is_timeout() || e.is_request() || e.is_body() || e.is_decode()
         })
@@ -1622,6 +1660,10 @@ fn before_upload_commit(err: anyhow::Error) -> anyhow::Error {
 }
 
 impl Drive for Graph {
+    fn connectivity(&self) -> Option<&Arc<crate::drive::Connectivity>> {
+        Some(&self.health.network)
+    }
+
     fn lock_exists(&self, path: &str) -> Result<bool> {
         match self.get(CHECK_LOCK, &endpoint(&self.root, path, "")) {
             Ok(_) => Ok(true),
@@ -1823,6 +1865,7 @@ impl Drive for Graph {
         // Discovery is optional. Leave token renewal and credential writes to
         // normal Graph requests so shutdown never waits for a refresh here.
         let response = send_checked(
+            Some(&self.health.network),
             "socket_io",
             request,
             |request, _| {

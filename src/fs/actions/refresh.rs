@@ -21,6 +21,7 @@ const RETRY: Duration = Duration::from_secs(300);
 
 #[derive(Default)]
 struct Work {
+    disconnected: bool,
     initial: bool,
     dirs: BTreeSet<String>,
     not_before: Option<Instant>,
@@ -60,6 +61,10 @@ impl Queue {
     fn next(&self, earliest: Instant) -> Option<Work> {
         let mut pending = self.pending.lock();
         while !self.stop.load(Ordering::Acquire) {
+            if pending.1.disconnected {
+                self.changed.wait(&mut pending);
+                continue;
+            }
             let limit = pending.1.not_before.unwrap_or(earliest).max(earliest);
             match pending.0.map(|due| due.max(limit)) {
                 None => self.changed.wait(&mut pending),
@@ -83,6 +88,15 @@ impl Refresh {
     pub(in crate::fs) fn start(mount: &Mount) -> Result<Self> {
         let actions = Actions::new(mount);
         let queue = mount.pin_queue.clone();
+        if let Some(link) = mount.drive.connectivity() {
+            let target = Arc::downgrade(&queue);
+            link.subscribe(move |down| {
+                if let Some(queue) = target.upgrade() {
+                    queue.pending.lock().1.disconnected = down;
+                    queue.changed.notify_one();
+                }
+            });
+        }
         let jobs = queue.clone();
         let worker = thread::Builder::new()
             .name("onedrive-pins".into())
@@ -227,6 +241,10 @@ impl Actions {
         let mut updated = 0;
         while let Some(dir) = dirs.pop_first() {
             ensure!(!stop.load(Ordering::Acquire), "Stopping");
+            ensure!(
+                !self.drive.disconnected(),
+                crate::drive::error(libc::ENETDOWN)
+            );
             let inherited = covers(&dir);
             if (!inherited && !parents.contains(Path::new(&dir)))
                 || self.cache.relative(&dir).is_err()
@@ -262,6 +280,10 @@ impl Actions {
             let mut blocked = false;
             for (name, item) in listing {
                 ensure!(!stop.load(Ordering::Acquire), "Stopping");
+                ensure!(
+                    !self.drive.disconnected(),
+                    crate::drive::error(libc::ENETDOWN)
+                );
                 let path = format!("{}/{name}", dir.trim_end_matches('/'));
                 let pinned = inherited || pins.contains(&path);
                 if item.folder {

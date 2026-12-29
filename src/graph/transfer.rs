@@ -80,12 +80,17 @@ impl Graph {
         let target = audience(&url, self.sharepoint.lock().as_ref())?;
         let request = prepare(self.http.request(method, url));
         match target {
-            Audience::Anonymous => {
-                send_checked(operation, request, |r, _| Ok((r, None)), before_replay)
-            }
+            Audience::Anonymous => send_checked(
+                Some(&self.health.network),
+                operation,
+                request,
+                |r, _| Ok((r, None)),
+                before_replay,
+            ),
             Audience::Graph => self.send_checked(operation, request, before_replay),
             Audience::SharePoint => self.health.sharepoint.track(|| {
                 send_checked(
+                    Some(&self.health.network),
                     operation,
                     request,
                     |r, rejected| self.authorize_sharepoint(r, rejected),
@@ -106,6 +111,10 @@ impl Graph {
             renew_token(*issued, *lifetime, rejected, boottime())
         }) {
             let mut auth = self.auth.lock();
+            ensure!(
+                !self.health.network.disconnected(),
+                super::error(libc::ENETDOWN)
+            );
             // Only use the previously consented resource from drive metadata.
             let tokens = Auth::refresh(
                 &self.http,

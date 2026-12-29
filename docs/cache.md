@@ -145,6 +145,26 @@ eligible for eviction again.
 
 ## Work offline and reconnect
 
+### Automatic connection detection
+
+Each online mount watches NetworkManager on the system bus when available.
+If the network goes down, **Sync status** shows **Reconnecting**. Connection
+errors and timeouts on ordinary Microsoft requests also trigger this mode,
+including on systems without NetworkManager. A permission denial, a throttle
+or a failed preview alone does not take the mount offline.
+
+While reconnecting, the mount pauses change polling, background directory
+and pin refreshes, and uploads. Read-only mounts can use cached listings
+and file data too. Missing data still needs a connection. Mounts with shared
+shortcuts retain their online checks. New sign-ins and initial mount setup
+still require network access.
+
+When NetworkManager reports a connection, the client checks the mounted
+folder with an authenticated Graph request before resuming. Failed checks
+back off from 2 seconds to 1 minute and respect Microsoft's retry delays.
+While NetworkManager reports no connection the client checks once a minute
+in case another network interface is available. No remount is needed.
+
 ### Connection lost during write-back
 
 On an online `--write --write-back` mount, a temporary connection failure

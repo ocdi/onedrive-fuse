@@ -37,6 +37,7 @@ struct State {
     cancelled: HashSet<String>,
     // One reconnect deadline and at most one in-flight read per mount.
     paused: Option<(Instant, Duration)>,
+    disconnected: bool,
     probing: bool,
     backoff: Duration,
     stopping: bool,
@@ -176,7 +177,11 @@ pub(crate) struct Reservation<'a> {
 impl Queue {
     fn reconnect(&self, path: &str, after: Duration) {
         let mut state = self.state.lock();
-        state.pause(after);
+        // The shared monitor already owns the reconnect probe. Preserve
+        // independent pauses (notably a server-supplied Retry-After).
+        if !state.disconnected || !after.is_zero() {
+            state.pause(after);
+        }
         if !state.stopping {
             state.schedule(path.into(), Instant::now());
         }
@@ -215,7 +220,7 @@ impl Reservation<'_> {
         if state.cancelled.contains(&self.path) {
             return true;
         }
-        if state.paused.is_none() {
+        if state.paused.is_none() && !state.disconnected {
             return false;
         }
         state.schedule(self.path.clone(), Instant::now());
@@ -301,6 +306,13 @@ impl Queue {
     fn next(&self, probe: &dyn Fn() -> Result<()>) -> Option<Reservation<'_>> {
         let mut state = self.state.lock();
         loop {
+            if state.disconnected {
+                if state.stopping {
+                    return None;
+                }
+                self.changed.wait(&mut state);
+                continue;
+            }
             if let Some((start, delay)) = state.paused {
                 // Leave unattempted work in SQLite on shutdown. Don't drain
                 // an offline queue by sending a request for every name.
@@ -369,6 +381,17 @@ pub(crate) struct WriteBack {
 }
 
 impl WriteBack {
+    pub fn monitor(&self, link: &crate::drive::Connectivity) {
+        let queue = Arc::downgrade(&self.queue);
+        link.subscribe(move |down| {
+            if let Some(queue) = queue.upgrade() {
+                queue.state.lock().disconnected = down;
+                queue.changed.notify_all();
+                queue.finished.notify_all();
+            }
+        });
+    }
+
     pub fn reconnect(&self, path: &str, after: Duration) {
         self.queue.reconnect(path, after);
     }
@@ -381,17 +404,21 @@ impl WriteBack {
     pub fn wait_for_reconnect(&self) {
         let until = Instant::now() + Duration::from_secs(5);
         let mut state = self.queue.state.lock();
-        while state.paused.is_some() {
+        while state.paused.is_some() || state.disconnected {
             assert!(!self.queue.changed.wait_until(&mut state, until).timed_out());
         }
     }
     pub fn reconnecting(&self) -> bool {
-        self.queue.state.lock().paused.is_some()
+        let state = self.queue.state.lock();
+        state.disconnected || state.paused.is_some()
     }
 
     pub fn reporter(&self) -> impl Fn() -> bool + Send + use<> {
         let queue = self.queue.clone();
-        move || queue.state.lock().paused.is_some()
+        move || {
+            let state = queue.state.lock();
+            state.disconnected || state.paused.is_some()
+        }
     }
 
     pub fn waiting_on_lock(&self, path: &str) -> bool {
@@ -504,6 +531,7 @@ impl WriteBack {
         state.expedite_folder(path);
         queue.changed.notify_all();
         while state.paused.is_none()
+            && !state.disconnected
             && (state.running.contains(path) || state.deadlines.contains_key(path))
         {
             if queue.finished.wait_until(&mut state, until).timed_out() {

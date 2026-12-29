@@ -345,6 +345,8 @@ enum Phase {
 
 #[derive(Default)]
 struct State {
+    disconnected: bool,
+    restored: bool,
     connection: Connection,
     pending: bool,
     throttled_until: Duration,
@@ -470,6 +472,15 @@ impl Wake {
         let mut left = state.schedule(base, finished, retry, now());
         self.changed.notify_all();
         while !state.stopping {
+            if state.disconnected {
+                self.changed.wait(&mut state);
+                continue;
+            }
+            if state.restored {
+                // Reconcile missed changes promptly, respecting Retry-After.
+                state.restored = false;
+                left = state.throttled_until.saturating_sub(now());
+            }
             if left.is_zero() {
                 state.phase = Phase::Checking;
                 if state.discovering {
@@ -530,6 +541,19 @@ impl Worker {
             }
         }
         let healthy = Arc::new(AtomicBool::new(last.is_some()));
+        if let Some(link) = drive.connectivity() {
+            let worker = Arc::downgrade(&wake);
+            let valid = healthy.clone();
+            link.subscribe(move |down| {
+                if let Some(wake) = worker.upgrade() {
+                    let mut state = wake.state.lock();
+                    state.disconnected = down;
+                    state.restored = !down;
+                    valid.store(false, Ordering::Release);
+                    wake.changed.notify_all();
+                }
+            });
+        }
         let active = healthy.clone();
         let worker = thread::Builder::new()
             .name("onedrive-delta".into())

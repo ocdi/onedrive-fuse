@@ -183,8 +183,8 @@ impl Server {
                     if let Ok((mut client, _)) = listener.accept() {
                         let _ = client.set_nonblocking(true);
                         let mut report = snapshot(delta.as_deref());
-                        if reconnecting() {
-                            report.push_str("Write-back: reconnecting\n");
+                        if let Some(line) = reconnecting() {
+                            report.push_str(line);
                         }
                         if let Ok(space) = cache.space_report() {
                             report.push_str(&space);

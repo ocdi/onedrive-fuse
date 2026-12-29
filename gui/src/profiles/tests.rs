@@ -475,9 +475,11 @@ fn statuses_distinguish_network_failure_from_idle_and_prioritize_conflicts() {
     };
     assert_eq!(profile.description(), "Connection failed");
     assert_eq!(profile.status(), Status::Waiting);
-    profile.live = Some(Activity::parse(&format!("{REPORT}Write-back: reconnecting\n")).unwrap());
-    assert_eq!(profile.status(), Status::Waiting);
-    assert!(profile.description().contains("Reconnecting"));
+    for source in ["Write-back", "Network"] {
+        profile.live = Some(Activity::parse(&format!("{REPORT}{source}: reconnecting\n")).unwrap());
+        assert_eq!(profile.status(), Status::Waiting);
+        assert!(profile.description().contains("Reconnecting"));
+    }
     profile.live = Some(
         Activity::parse(
             &REPORT

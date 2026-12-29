@@ -23,7 +23,8 @@ transfer counters. They reset at each mount.
 | --- | --- |
 | `0 unsynced file(s)` with no folder count | The local upload queue is empty. Check `Last delta (UTC)` if changes from another device are missing. |
 | `0 active` uploads with unsynced items | A save may be waiting for the [upload delay](filesystem.md#background-uploads), a parent folder, or [manual recovery](recovery.md). Use `onedrive-fuse sync-now` to skip save delays. |
-| `Graph: reachable` or `connection failed` | This is the last connection outcome. A server can be reachable and still reject a sign-in. |
+| `Graph: reachable` or `connection failed` | Check the connection to Microsoft. A server can be reachable and still reject a sign-in. |
+| `Network: reconnecting` | The mount is waiting for an authenticated Graph check after a network interruption. See [automatic connection detection](cache.md#automatic-connection-detection). |
 | `Write-back: reconnecting` | Background writes are waiting for an authenticated connection check. [Queued saves resume automatically](cache.md#connection-lost-during-write-back). Check for a sign-in warning if this persists. |
 | `Authentication: …` | Check the [sign-in warning](#authentication-warnings). `Last mount attempt` means unattended sign-in failed before the mount started. |
 | `Graph: no requests` | No connection result yet. An offline mount makes no Graph requests. |

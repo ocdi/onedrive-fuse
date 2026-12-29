@@ -338,9 +338,22 @@ impl Mount {
         move || queue.as_ref().map(|q| q.report())
     }
 
-    pub(crate) fn reconnect_reporter(&self) -> impl Fn() -> bool + use<> {
+    pub(crate) fn reconnect_reporter(&self) -> impl Fn() -> Option<&'static str> + use<> {
         let report = self.uploads.as_ref().map(|u| u.reporter());
-        move || report.as_ref().is_some_and(|f| f())
+        let drive = self.drive.clone();
+        move || {
+            if drive.disconnected() {
+                Some("Network: reconnecting\n")
+            } else if report.as_ref().is_some_and(|f| f()) {
+                Some("Write-back: reconnecting\n")
+            } else {
+                None
+            }
+        }
+    }
+
+    fn reconnecting(&self) -> bool {
+        self.drive.disconnected() || self.uploads.as_ref().is_some_and(|u| u.reconnecting())
     }
 
     pub(crate) fn auth_reporter(&self) -> impl Fn() -> Option<crate::auth_status::Issue> + use<> {
@@ -380,6 +393,14 @@ impl Mount {
         );
         let mut index = Index::default();
         index.register(cache.root().to_owned());
+        let drive: Arc<dyn Drive> = drive.into();
+        if let Some(link) = drive.connectivity() {
+            link.start_probes(Arc::downgrade(&drive))?;
+            // Unit fixtures supply their own link events.
+            if !cfg!(test) {
+                link.watch_manager();
+            }
+        }
         Ok(Self {
             thumbnails: None,
             local: Overlay::load(&cache, Rules::new(Vec::new(), None)?)?,
@@ -393,7 +414,7 @@ impl Mount {
             reads: reads::Pool::default(),
             uploads: None,
             shutdown: None,
-            drive: drive.into(),
+            drive,
             cache: Arc::new(cache),
             namespace: Arc::new(RwLock::new(())),
             index: Arc::new(Mutex::new(index)),
@@ -760,6 +781,9 @@ impl Mount {
             drop(live);
             cache.evict()
         })?));
+        if let Some(link) = self.drive.connectivity() {
+            self.uploads.as_ref().unwrap().monitor(link);
+        }
         self.conflicts = Some(conflicts::Server::start(&self)?);
         event!("write-back enabled");
         Ok(self)
@@ -847,6 +871,23 @@ impl Mount {
             .ok_or_else(|| error(libc::ESTALE))
     }
 
+    fn cached_listing<'a>(
+        &self,
+        dir: &Node,
+        cached: &'a mut Option<(Option<Instant>, Listing)>,
+    ) -> Result<&'a Listing> {
+        if cached.is_none()
+            && !self.ttl.is_zero()
+            && let Some(snapshot) = self.cache.browse_snapshot(&dir.path)?
+        {
+            *cached = Some((None, snapshot.items));
+        }
+        cached
+            .as_ref()
+            .map(|(_, items)| items)
+            .ok_or_else(|| error(libc::ENETDOWN))
+    }
+
     fn with_listing<T>(
         &self,
         dir: &Arc<Node>,
@@ -869,20 +910,8 @@ impl Mount {
         }
         // Reconnecting must not make cached lookups wait on a remote TTL
         // refresh. Never treat a missing snapshot as an empty directory.
-        if browse
-            && self.shared.is_none()
-            && self.uploads.as_ref().is_some_and(|u| u.reconnecting())
-        {
-            if let Some((_, items)) = cached.as_ref() {
-                return Ok(f(items));
-            }
-            if !self.ttl.is_zero()
-                && let Some(snapshot) = self.cache.browse_snapshot(&dir.path)?
-            {
-                let (_, items) = cached.insert((None, snapshot.items));
-                return Ok(f(items));
-            }
-            bail!(error(libc::ENETDOWN));
+        if browse && self.shared.is_none() && self.reconnecting() {
+            return Ok(f(self.cached_listing(dir, &mut cached)?));
         }
         let tracked = self.delta.as_ref().is_some_and(|w| w.healthy());
         let ttl = if let Some(shared) = &self.shared
@@ -990,7 +1019,13 @@ impl Mount {
                     }
                     result?
                 } else {
-                    fetch()?
+                    match fetch() {
+                        // This lookup may itself have detected the outage.
+                        Err(err) if browse && self.can_retry_cached(&err) => {
+                            return Ok(f(self.cached_listing(dir, &mut cached)?));
+                        }
+                        result => result?,
+                    }
                 };
                 if !self.ttl.is_zero() {
                     let stored = self.cache.store_verified_listing(
@@ -1056,6 +1091,18 @@ impl Mount {
             }
         }
         Ok(f(&cached.as_ref().unwrap().1))
+    }
+
+    fn can_retry_cached(&self, err: &anyhow::Error) -> bool {
+        self.shared.is_none()
+            && self.drive.disconnected()
+            && (err
+                .downcast_ref::<reqwest::Error>()
+                .is_some_and(|e| e.is_connect() || e.is_timeout())
+                || err
+                    .downcast_ref::<io::Error>()
+                    .and_then(io::Error::raw_os_error)
+                    == Some(libc::ENETDOWN))
     }
 
     fn lookup_item(&self, n: &Node) -> Result<Option<Item>> {
@@ -1309,6 +1356,7 @@ impl Mount {
             bail!(error(libc::EBUSY));
         }
         if write && native.is_none() && self.uploads.is_none() {
+            ensure!(!self.drive.disconnected(), error(libc::ENETDOWN));
             self.cache.require_parent(&n.path)?;
         }
         if write
@@ -1336,15 +1384,19 @@ impl Mount {
         } else {
             // During reconnect, open from the existing view, including
             // journal overlays. Remote mutations keep their normal checks.
-            let reconnecting =
-                self.shared.is_none() && self.uploads.as_ref().is_some_and(|u| u.reconnecting());
+            let reconnecting = self.shared.is_none() && self.reconnecting();
             let parent_id = if create && native.is_none() {
                 self.cache
                     .observed_parent(&self.cache.lookup.lock(), &n.path)?
             } else {
                 None
             };
-            let item = self.item(n, reconnecting)?;
+            let item = match self.item(n, reconnecting) {
+                Err(err) if !write && !reconnecting && self.can_retry_cached(&err) => {
+                    self.item(n, true)?
+                }
+                result => result?,
+            };
             if create && item.is_some() {
                 bail!(error(libc::EEXIST));
             }
@@ -1679,7 +1731,7 @@ impl Mount {
                     renamed();
                     return Ok(());
                 }
-                if self.drive.offline() {
+                if self.drive.offline() || self.drive.disconnected() {
                     bail!(error(libc::ENETDOWN));
                 }
                 let dir = split(&dst.path).0;
@@ -1754,9 +1806,7 @@ impl Mount {
         let Some(live) = guard.as_mut() else {
             // A local replacement journals the observed version and the
             // worker checks it again before uploading the saved bytes.
-            let browse = local_save
-                && self.shared.is_none()
-                && self.uploads.as_ref().is_some_and(|u| u.reconnecting());
+            let browse = local_save && self.shared.is_none() && self.reconnecting();
             return self.item(n, browse);
         };
         if let Contents::Ranged(item, _) = &live.contents {
@@ -1765,7 +1815,7 @@ impl Mount {
             }
             // Preserve the old reader without downloading under the
             // exclusive namespace lock during a reconnect.
-            let file = if self.uploads.as_ref().is_some_and(|u| u.reconnecting()) {
+            let file = if self.reconnecting() {
                 self.cache
                     .cached(&n.path, Some(item), true)?
                     .ok_or_else(|| error(libc::ENETDOWN))?
@@ -2070,7 +2120,7 @@ impl Mount {
             }
             return self.queue_delete(uploads, n, &item);
         }
-        if self.drive.offline() {
+        if self.drive.offline() || self.drive.disconnected() {
             bail!(error(libc::ENETDOWN));
         }
         let item = self
@@ -2231,7 +2281,7 @@ impl Filesystem for Mount {
         self.request_activity();
         let result = (|| -> Result<_> {
             let local = crate::drive::space(&self.cache.blobs)?;
-            let (total, remaining) = if self.uploads.as_ref().is_some_and(|u| u.reconnecting()) {
+            let (total, remaining) = if self.reconnecting() {
                 local
             } else {
                 self.drive.quota()?.unwrap_or(local)
@@ -2333,7 +2383,7 @@ impl Filesystem for Mount {
                 self.cache.require_no_edits(&n.path)?;
                 return self.queue_delete(uploads, &n, &item);
             }
-            if self.drive.offline() {
+            if self.drive.offline() || self.drive.disconnected() {
                 bail!(error(libc::ENETDOWN));
             }
             if self.index.lock().open_descendant(&n.path).is_some() {
@@ -2766,7 +2816,7 @@ impl Filesystem for Mount {
                 std::fs::create_dir(path)?;
             } else if self.local.rules.matches(self.cache.relative(&n.path)?) {
                 self.local.create(&self.cache, &n.path)?;
-            } else if self.drive.offline() {
+            } else if self.drive.offline() || self.drive.disconnected() {
                 bail!(error(libc::ENETDOWN));
             } else {
                 self.cache.require_parent(&n.path)?;

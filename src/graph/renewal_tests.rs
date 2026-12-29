@@ -182,6 +182,59 @@ fn upload_fixture() -> Result<(TcpListener, Graph, Value)> {
 }
 
 #[test]
+fn connection_failure_blocks_other_requests_before_authorization() -> Result<()> {
+    let (server, graph, _) = upload_fixture()?;
+    let addr = server.local_addr()?;
+    let network = &graph.health.network;
+    network.enable_for_test();
+    drop(server);
+    let get = || graph.http.get(format!("http://{addr}/file"));
+    let err = graph.send("delta", get()).unwrap_err();
+    assert!(err.downcast_ref::<reqwest::Error>().unwrap().is_connect());
+    assert!(graph.disconnected());
+    for op in ["delta", "thumbnail", "socket_io", "upload_chunk"] {
+        let err = send_checked(
+            Some(network),
+            op,
+            get(),
+            |_, _| panic!("unexpected authorization"),
+            || Ok(()),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<io::Error>().unwrap().raw_os_error(),
+            Some(libc::ENETDOWN)
+        );
+        assert_eq!(
+            err.is::<crate::drive::UploadDeferred>(),
+            op == "upload_chunk"
+        );
+    }
+    assert!(graph.auth_issue().is_none());
+    Ok(())
+}
+
+#[test]
+fn failed_refresh_connection_pauses_the_mount_but_http_denial_does_not() -> Result<()> {
+    let (server, graph, _) = upload_fixture()?;
+    graph.health.network.enable_for_test();
+    let url = format!("http://{}/file", server.local_addr()?);
+    std::thread::scope(|s| -> Result<()> {
+        let denied = s.spawn(|| graph.send("delta", graph.http.get(&url)));
+        reply(receive(&server, "GET /file", Some("old"))?, 403, "{}")?;
+        assert!(denied.join().unwrap().is_err());
+        assert!(!graph.disconnected());
+        Ok(())
+    })?;
+    drop(server);
+    graph.auth.lock().tokens.expires_in = 1;
+    let err = graph.send("delta", graph.http.get(url)).unwrap_err();
+    assert_eq!(err.downcast_ref::<Issue>(), Some(&Issue::Temporary));
+    assert!(graph.disconnected());
+    Ok(())
+}
+
+#[test]
 fn shared_thumbnail_checks_owner_path_before_and_after_download() -> Result<()> {
     for changed in [0, 1, 2] {
         let (server, graph, mut row) = upload_fixture()?;

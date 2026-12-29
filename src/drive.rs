@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 use tempfile::NamedTempFile;
 
+pub use crate::connectivity::Connectivity;
+
 pub fn error(code: i32) -> anyhow::Error {
     io::Error::from_raw_os_error(code).into()
 }
@@ -258,6 +260,14 @@ pub trait Drive: Send + Sync {
     }
     fn offline(&self) -> bool {
         false
+    }
+    /// Shared by all resources of an online mount. Explicit offline and
+    /// local drives never start a network monitor.
+    fn connectivity(&self) -> Option<&std::sync::Arc<Connectivity>> {
+        None
+    }
+    fn disconnected(&self) -> bool {
+        self.connectivity().is_some_and(|link| link.disconnected())
     }
     /// Lightweight authenticated read before resuming a paused write queue.
     fn probe_connection(&self) -> Result<()> {

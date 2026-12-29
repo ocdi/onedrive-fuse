@@ -70,6 +70,7 @@ struct State {
     attempted: bool,
     cancelled: bool,
     uploads: Option<Weak<super::WriteBack>>,
+    disconnected: bool,
     joins: u64,
 }
 
@@ -405,6 +406,10 @@ impl Queue {
     fn next(&self) -> Option<Job> {
         let mut state = self.state.lock();
         while !self.stop.load(Ordering::Acquire) {
+            if state.disconnected {
+                self.ready.wait(&mut state);
+                continue;
+            }
             if let Some(due) = state.paused
                 && due > Instant::now()
             {
@@ -469,6 +474,15 @@ impl Refresh {
         let root = mount.cache.root().to_owned();
         let index = mount.index.clone();
         let queue = Arc::new(Queue::default());
+        if let Some(link) = mount.drive.connectivity() {
+            let target = Arc::downgrade(&queue);
+            link.subscribe(move |down| {
+                if let Some(queue) = target.upgrade() {
+                    queue.state.lock().disconnected = down;
+                    queue.ready.notify_all();
+                }
+            });
+        }
         let jobs = queue.clone();
         let worker = thread::Builder::new()
             .name("onedrive-list".into())

@@ -458,7 +458,9 @@ impl Activity {
             pin: lines.clone().find_map(Pin::parse),
             delta: lines.clone().find_map(delta_caption),
             disconnected: header.contains("Graph: connection failed"),
-            reconnecting: lines.clone().any(|line| line == "Write-back: reconnecting"),
+            reconnecting: lines
+                .clone()
+                .any(|line| matches!(line, "Write-back: reconnecting" | "Network: reconnecting")),
             offline: false,
         })
     }
