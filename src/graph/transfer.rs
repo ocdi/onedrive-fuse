@@ -1,11 +1,10 @@
 //! Graph can return a signed link, a Graph URL, or a SharePoint URL that
 //! requires a separate Entra access token. Never forward tokens on redirects.
-use super::{Auth, Graph, boottime, graph_url, renew_token, send_checked, target::sharepoint_host};
-use anyhow::{Context, Result, ensure};
-use reqwest::{
-    Method,
-    blocking::{RequestBuilder, Response},
+use super::{
+    Auth, Graph, Response, boottime, graph_url, renew_token, send_checked, target::sharepoint_host,
 };
+use anyhow::{Context, Result, ensure};
+use reqwest::{Method, blocking::RequestBuilder};
 use serde_json::Value;
 use std::time::Duration;
 use url::Url;
@@ -80,15 +79,20 @@ impl Graph {
         let target = audience(&url, self.sharepoint.lock().as_ref())?;
         let request = prepare(self.http.request(method, url));
         match target {
-            Audience::Anonymous => {
-                send_checked(operation, request, |r, _| Ok((r, None)), before_replay)
-            }
+            Audience::Anonymous => send_checked(
+                Some(&self.health.network),
+                operation,
+                request,
+                |r, _| Ok((r, None)),
+                before_replay,
+            ),
             Audience::Graph => self.send_checked(operation, request, before_replay),
             Audience::SharePoint => self.health.sharepoint.track(|| {
                 send_checked(
+                    Some(&self.health.network),
                     operation,
                     request,
-                    |r, rejected| self.authorize_sharepoint(r, rejected),
+                    |r, rejected| self.authorize_sharepoint(operation, r, rejected),
                     before_replay,
                 )
             }),
@@ -97,6 +101,7 @@ impl Graph {
 
     fn authorize_sharepoint(
         &self,
+        operation: &str,
         request: RequestBuilder,
         rejected: Option<Duration>,
     ) -> Result<(RequestBuilder, Option<Duration>)> {
@@ -106,14 +111,19 @@ impl Graph {
             renew_token(*issued, *lifetime, rejected, boottime())
         }) {
             let mut auth = self.auth.lock();
+            ensure!(
+                !self.health.network.disconnected(),
+                super::error(libc::ENETDOWN)
+            );
             // Only use the previously consented resource from drive metadata.
-            let tokens = Auth::refresh(
+            let tokens = auth.health.network.renew(|| Auth::refresh(
                 &self.http,
                 &auth.client_id,
                 &auth.authority,
                 &format!("https://{}/.default", sp.host),
                 auth.refresh_token()?,
-            ).context("Cannot authorize file transfers. Check delegated SharePoint Online permissions and consent")?;
+            )).inspect_err(|e| self.renewal_failed(operation, e))
+                .context("Cannot authorize file transfers. Check delegated SharePoint Online permissions and consent")?;
             auth.tokens.refresh_token = tokens.refresh_token;
             auth.save()?;
             sp.token = Some((boottime(), tokens.expires_in, tokens.access_token));

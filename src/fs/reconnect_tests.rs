@@ -5,6 +5,8 @@ use std::{fs, path::Path, sync::mpsc};
 // A real write-back mount with a disposable backend. The probe waits on a
 // channel so the test can inspect and replace saved bytes during the outage.
 struct Intermittent {
+    network: Arc<crate::drive::Connectivity>,
+    disconnect_on_list: Arc<std::sync::atomic::AtomicBool>,
     local: Local,
     online: std::sync::atomic::AtomicBool,
     probe: mpsc::Sender<()>,
@@ -14,6 +16,9 @@ struct Intermittent {
 }
 
 impl Drive for Intermittent {
+    fn connectivity(&self) -> Option<&Arc<crate::drive::Connectivity>> {
+        Some(&self.network)
+    }
     fn identity(&self) -> String {
         self.local.identity()
     }
@@ -24,6 +29,10 @@ impl Drive for Intermittent {
         Ok(())
     }
     fn list(&self, path: &str) -> Result<Listing> {
+        if self.disconnect_on_list.swap(false, Ordering::Relaxed) {
+            self.network.manager(Some(false));
+            return Err(error(libc::ENETDOWN));
+        }
         if self.attempts.load(Ordering::Relaxed) > 0 && !self.online.load(Ordering::Acquire) {
             bail!("unexpected remote listing while reconnecting")
         }
@@ -320,6 +329,8 @@ fn foreground_lock_survives_sync_now() -> Result<()> {
     let attempts = Arc::new(AtomicU64::default());
     let delay = Duration::from_secs(180);
     let drive = Intermittent {
+        network: Arc::default(),
+        disconnect_on_list: Arc::default(),
         local: Local(root),
         online: Default::default(),
         probe: mpsc::channel().0,
@@ -368,6 +379,8 @@ fn foreground_throttle_pauses_workers_but_allows_atomic_replacement() -> Result<
     let attempts = Arc::new(AtomicU64::default());
     let delay = Duration::from_secs(120);
     let drive = Intermittent {
+        network: Arc::default(),
+        disconnect_on_list: Arc::default(),
         local: Local(root.clone()),
         online: Default::default(),
         probe,
@@ -426,6 +439,87 @@ fn foreground_throttle_pauses_workers_but_allows_atomic_replacement() -> Result<
 }
 
 #[test]
+fn link_loss_uses_cached_reads_and_holds_writes_until_the_probe_succeeds() -> Result<()> {
+    for writable in [false, true] {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().join("remote");
+        fs::create_dir(&root)?;
+        fs::write(root.join("file"), b"original")?;
+        let (probe, started) = mpsc::channel();
+        let (resume, go) = mpsc::channel();
+        let attempts = Arc::new(AtomicU64::default());
+        let network = Arc::new(crate::drive::Connectivity::default());
+        let disconnect_on_list = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let drive = Intermittent {
+            network: network.clone(),
+            disconnect_on_list: disconnect_on_list.clone(),
+            local: Local(root.clone()),
+            online: Default::default(),
+            probe,
+            resume: Mutex::new(go),
+            attempts: attempts.clone(),
+            delay: Duration::ZERO,
+        };
+        let cache = Cache::open(&tmp.path().join("state"), 0)?;
+        cache.pin(&drive, "/file")?;
+        let mut mount = Mount::new(Box::new(drive), cache, writable, Duration::from_nanos(1))?;
+        if writable {
+            mount = mount.with_write_back()?;
+        }
+        let node = mount.index.lock().register("/file".into());
+        mount.lookup_item(&node)?;
+        *mount.parent(&node).listing.lock() = None;
+        if writable {
+            network.manager(Some(false));
+        } else {
+            // An expired foreground lookup discovers the outage itself.
+            disconnect_on_list.store(true, Ordering::Relaxed);
+            assert!(mount.item(&node, true)?.is_some());
+        }
+        assert_eq!(
+            mount.reconnect_reporter()(),
+            Some("Network: reconnecting\n")
+        );
+        let reader = mount.begin(&node, OpenFlags(libc::O_RDONLY), false)?;
+        assert!(matches!(
+            node.live.lock().as_ref().unwrap().contents,
+            Contents::Complete(_)
+        ));
+        assert!(matches!(
+            &*mount.parent(&node).listing.lock(),
+            Some((None, _))
+        ));
+        mount.finish(&node, reader, true)?;
+        if !writable {
+            mount.ttl = Duration::ZERO;
+            assert!(mount.item(&node, true).is_err());
+        }
+        if writable {
+            let writer = mount.begin(&node, OpenFlags(libc::O_WRONLY | libc::O_TRUNC), false)?;
+            mount.finish(&node, writer, true)?;
+            assert_eq!(mount.cache.pending()?[0].state, "queued");
+        }
+        network.manager(Some(true));
+        started.recv_timeout(Duration::from_secs(5))?;
+        assert_eq!(
+            mount.reconnect_reporter()(),
+            Some("Network: reconnecting\n")
+        );
+        assert_eq!(attempts.load(Ordering::Relaxed), 0);
+        assert_eq!(fs::read(root.join("file"))?, b"original");
+        resume.send(())?;
+        if let Some(uploads) = &mount.uploads {
+            uploads.wait_for_reconnect();
+            uploads.wait_for_folder("/file");
+            assert_eq!(attempts.load(Ordering::Relaxed), 1);
+            assert!(mount.cache.pending()?.is_empty());
+            assert!(fs::read(root.join("file"))?.is_empty());
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn reconnect_uploads_latest_save_and_preserves_competing_edit() -> Result<()> {
     for conflict in [false, true] {
         let tmp = tempfile::tempdir()?;
@@ -437,6 +531,8 @@ fn reconnect_uploads_latest_save_and_preserves_competing_edit() -> Result<()> {
         let (resume, go) = mpsc::channel();
         let attempts = Arc::new(AtomicU64::default());
         let drive = Intermittent {
+            network: Arc::default(),
+            disconnect_on_list: Arc::default(),
             local: Local(root.clone()),
             online: Default::default(),
             probe,
@@ -464,7 +560,10 @@ fn reconnect_uploads_latest_save_and_preserves_competing_edit() -> Result<()> {
         save(b"first")?;
         uploads.wait_for_folder("/file");
         started.recv_timeout(Duration::from_secs(6))?;
-        assert!(mount.reconnect_reporter()());
+        assert_eq!(
+            mount.reconnect_reporter()(),
+            Some("Write-back: reconnecting\n")
+        );
         assert_eq!(mount.cache.pending()?[0].state, "queued");
         *mount.parent(&node).listing.lock() = None;
         let pinned = mount.index.lock().register("/pinned".into());
@@ -506,7 +605,7 @@ fn reconnect_uploads_latest_save_and_preserves_competing_edit() -> Result<()> {
         // Shutdown drains an online queue; ensure recovery happens before it.
         uploads.wait_for_reconnect();
         uploads.wait_for_folder("/file");
-        assert!(!mount.reconnect_reporter()());
+        assert!(mount.reconnect_reporter()().is_none());
         assert_eq!(attempts.load(Ordering::Relaxed), 2);
         if conflict {
             assert_eq!(fs::read(root.join("file"))?, b"another writer");

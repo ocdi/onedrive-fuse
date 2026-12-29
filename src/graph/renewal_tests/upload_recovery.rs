@@ -381,19 +381,16 @@ fn mounted_session_resume_and_token_refresh_preserve_delays() -> Result<()> {
     file.write_all(&vec![42; CHUNK + 1])?;
     cache.enqueue("/file", &file, None)?;
     cache.release("/file")?;
-    for stage in ["create", "resume", "refresh", "probe"] {
+    for stage in ["create", "resume", "refresh"] {
         if stage == "refresh" {
             graph.auth.lock().tokens.expires_in = 1;
         }
         std::thread::scope(|scope| -> Result<()> {
             let worker = scope.spawn(|| {
                 LOOPBACK.set(Some(addr));
-                if stage == "probe" {
-                    return graph.probe_connection();
-                }
                 crate::writeback::with_queue_retry(|| cache.upload(&graph, "/file").map(drop))
             });
-            let mut request = if matches!(stage, "refresh" | "probe") {
+            let mut request = if stage == "refresh" {
                 receive(&server, "POST /token", None)?
             } else {
                 destination(&server, &row)?;
@@ -410,22 +407,29 @@ fn mounted_session_resume_and_token_refresh_preserve_delays() -> Result<()> {
             )?;
             drop(request);
             let err = worker.join().unwrap().unwrap_err();
-            if matches!(stage, "refresh" | "probe") {
+            if stage == "refresh" {
                 assert_eq!(err.downcast_ref::<Issue>(), Some(&Issue::Temporary));
+                cache.queue_delete("/old", false, item(&row)?.version.as_ref().unwrap())?;
+                let delete = cache.claim_delete("/old")?.unwrap();
+                let blocked = delete.send(&graph, "/old").unwrap_err();
+                let delay = blocked
+                    .downcast_ref::<crate::drive::NamespaceDeferred>()
+                    .unwrap();
+                assert!(!delay.0.is_zero() && delay.0 <= Duration::from_secs(2));
+                cache.defer_delete("/old")?;
+                assert!(cache.delete_ready("/old")?);
+                graph.health.network.manager(Some(false));
+                graph.health.network.manager(Some(true));
+                let blocked = graph.probe_connection().unwrap_err();
+                assert!(blocked.is::<crate::drive::RetryAfter>());
+                assert_eq!(blocked.downcast_ref::<Issue>(), Some(&Issue::Temporary));
             }
-            if stage == "probe" {
-                assert_eq!(
-                    err.downcast_ref::<crate::drive::RetryAfter>().unwrap().0,
-                    Duration::from_secs(2)
-                );
-            } else {
-                assert_eq!(
-                    err.downcast_ref::<crate::drive::UploadDeferred>()
-                        .unwrap()
-                        .0,
-                    Duration::from_secs(2)
-                );
-            }
+            assert_eq!(
+                err.downcast_ref::<crate::drive::UploadDeferred>()
+                    .unwrap()
+                    .0,
+                Duration::from_secs(2)
+            );
             assert_eq!(cache.pending()?[0].state, "queued");
             Ok(())
         })?;
@@ -479,9 +483,121 @@ fn unsent_puts_and_short_preflight_throttles_return_to_queue() -> Result<()> {
 }
 
 #[test]
-fn uncertain_final_put_retries_only_after_confirmed_offset() -> Result<()> {
-    for long_delay in [false, true] {
+fn disconnected_delete_preserves_preflight_and_refusal_delays() -> Result<()> {
+    for (preflight, status) in [(true, 429), (false, 429), (true, 504)] {
         let (server, graph, row) = upload_fixture()?;
+        let addr = server.local_addr()?;
+        let version = item(&row)?.version.unwrap();
+        std::thread::scope(|scope| -> Result<()> {
+            let work = scope.spawn(|| {
+                LOOPBACK.set(Some(addr));
+                graph.remove_file("/file", &version)
+            });
+            let mut request = if preflight {
+                receive(&server, "GET /v1.0/drives/test/root:/file", Some("old"))?
+            } else {
+                destination(&server, &row)?;
+                receive(&server, "DELETE /v1.0/drives/test/items/abc", Some("old"))?
+            };
+            graph.health.network.manager(Some(false));
+            write!(
+                request,
+                "HTTP/1.1 {status} Busy\r\nRetry-After: 90\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )?;
+            let err = work.join().unwrap().unwrap_err();
+            assert_eq!(
+                err.downcast_ref::<crate::drive::NamespaceDeferred>()
+                    .unwrap()
+                    .0,
+                Duration::from_secs(90)
+            );
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn interrupted_delete_preflight_defers_only_transport_errors() -> Result<()> {
+    for length in [1, 10] {
+        let (server, graph, row) = upload_fixture()?;
+        graph.health.network.enable_for_test();
+        let addr = server.local_addr()?;
+        let version = item(&row)?.version.unwrap();
+        std::thread::scope(|scope| -> Result<()> {
+            let work = scope.spawn(|| {
+                LOOPBACK.set(Some(addr));
+                graph.remove_file("/file", &version)
+            });
+            let mut request = receive(&server, "GET /v1.0/drives/test/root:/file", Some("old"))?;
+            write!(
+                request,
+                "HTTP/1.1 200 OK\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{{"
+            )?;
+            drop(request);
+            let err = work.join().unwrap().unwrap_err();
+            assert_eq!(
+                err.is::<crate::drive::NamespaceDeferred>(),
+                length > 1,
+                "{err:?}"
+            );
+            assert_eq!(graph.disconnected(), length > 1);
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn unsent_namespace_changes_remain_queued() -> Result<()> {
+    let (_server, graph, row) = upload_fixture()?;
+    let tmp = tempfile::tempdir()?;
+    let cache = Cache::open(&tmp.path().join("state"), 0)?;
+    cache.bind(&graph)?;
+    graph.health.network.manager(Some(false));
+    let original = item(&row)?;
+    cache.queue_move("/file", "/dir/renamed", &original, Some("parent"))?;
+    let err = cache
+        .transfer_move(&graph, "/dir/renamed", false)
+        .unwrap_err();
+    assert!(err.is::<crate::drive::NamespaceDeferred>());
+    assert_eq!(cache.pending_moves()?[0].state, "queued");
+    cache.queue_folder("/new")?;
+    for prior in ["queued", "pending"] {
+        cache
+            .db
+            .lock()
+            .execute("UPDATE pending_dirs SET state=? WHERE path='/new'", [prior])?;
+        let claim = cache.claim_folder("/new")?.unwrap();
+        let err = cache
+            .reconcile_folder(&graph, "/new", Some(claim), |_, _| unreachable!())
+            .unwrap_err();
+        assert_eq!(
+            err.is::<crate::drive::NamespaceDeferred>(),
+            prior == "queued"
+        );
+        assert_eq!(cache.pending_folders()?[0].1, prior);
+    }
+    cache.queue_delete("/old", false, original.version.as_ref().unwrap())?;
+    let delete = cache.claim_delete("/old")?.unwrap();
+    let err = delete.send(&graph, "/old").unwrap_err();
+    assert!(err.is::<crate::drive::NamespaceDeferred>());
+    cache.defer_delete("/old")?;
+    assert!(cache.delete_ready("/old")?);
+    Ok(())
+}
+
+#[test]
+fn uncertain_final_put_retries_only_after_confirmed_offset() -> Result<()> {
+    for (long_delay, timeout) in [(false, false), (true, false), (false, true)] {
+        let (server, mut graph, row) = upload_fixture()?;
+        if timeout {
+            graph.health.network.enable_for_test();
+            graph.http = Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_millis(500))
+                .build()?;
+        }
         let addr = server.local_addr()?;
         let tmp = tempfile::tempdir()?;
         let cache = Cache::open(&tmp.path().join("state"), 0)?;
@@ -510,8 +626,13 @@ fn uncertain_final_put_retries_only_after_confirmed_offset() -> Result<()> {
                 );
                 assert_eq!(cache.pending()?[0].state, "pending");
             } else {
-                drop(first);
-                receive(&server,"GET /v1.0/last",None)?.write_all(b"HTTP/1.1 429 Busy\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?;
+                // Keep the socket open without headers for the timeout case.
+                let _stalled = timeout.then_some(first);
+                let mut check = receive(&server, "GET /v1.0/last", None)?;
+                if !timeout {
+                    check.write_all(b"HTTP/1.1 429 Busy\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?;
+                }
+                drop(check);
                 reply(
                     receive(&server, "GET /v1.0/last", None)?,
                     200,

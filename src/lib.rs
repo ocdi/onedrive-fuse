@@ -5,6 +5,7 @@ pub mod auth_status;
 mod badges;
 pub mod cache;
 pub mod conflict_protocol;
+mod connectivity;
 pub mod credentials;
 mod delete_status;
 pub mod deletes;

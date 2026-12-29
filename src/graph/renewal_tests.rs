@@ -155,10 +155,11 @@ fn reply(mut stream: TcpStream, code: u16, body: &str) -> Result<()> {
 fn upload_fixture() -> Result<(TcpListener, Graph, Value)> {
     let (server, http, auth) = setup()?;
     let base = format!("{GRAPH}/drives/test");
+    let health = auth.lock().health.clone();
     let graph = Graph {
         http,
         auth: Arc::new(auth),
-        health: Arc::default(),
+        health,
         sharepoint: Arc::default(),
         shared_writes: false,
         owner: None,
@@ -179,6 +180,140 @@ fn upload_fixture() -> Result<(TcpListener, Graph, Value)> {
     let row = json!({"id":"abc","eTag":"original","size":3,"file":{},
             "lastModifiedDateTime":"2026-01-01T00:00:00Z"});
     Ok((server, graph, row))
+}
+
+#[test]
+fn diagnostic_timeout_reports_outage_without_losing_retry_after() -> Result<()> {
+    for stalled in [false, true] {
+        let (server, graph, _) = upload_fixture()?;
+        graph.health.network.enable_for_test();
+        let url = format!("http://{}/children", server.local_addr()?);
+        std::thread::scope(|scope| -> Result<()> {
+            let work = scope.spawn(|| {
+                graph.send(
+                    "list_children",
+                    graph.http.get(url).timeout(Duration::from_millis(500)),
+                )
+            });
+            let mut stream = receive(&server, "GET /children", Some("old"))?;
+            // A complete but malformed JSON body must not trigger an outage.
+            let length = if stalled { 4 } else { 1 };
+            write!(
+                stream,
+                "HTTP/1.1 503 Busy\r\nRetry-After: 90\r\nContent-Length: {length}\r\n\r\n{{"
+            )?;
+            let err = work.join().unwrap().unwrap_err();
+            assert_eq!(
+                err.downcast_ref::<crate::drive::RetryAfter>().unwrap().0,
+                Duration::from_secs(90)
+            );
+            assert_eq!(graph.disconnected(), stalled);
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn stalled_bodies_pause_the_mount_except_for_previews() -> Result<()> {
+    for operation in ["delta", "download", "thumbnail"] {
+        let (server, graph, _) = upload_fixture()?;
+        graph.health.network.enable_for_test();
+        let url = format!("http://{}/file", server.local_addr()?);
+        std::thread::scope(|scope| -> Result<()> {
+            let work = scope.spawn(|| -> Result<()> {
+                let mut response = graph.send(
+                    operation,
+                    graph.http.get(url).timeout(Duration::from_millis(300)),
+                )?;
+                if operation == "delta" {
+                    response.json::<Value>()?;
+                } else {
+                    response.read_exact(&mut [0; 4])?;
+                }
+                Ok(())
+            });
+            let mut stream = receive(&server, "GET /file", Some("old"))?;
+            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n{")?;
+            assert!(work.join().unwrap().is_err());
+            assert_eq!(
+                graph.disconnected(),
+                operation != "thumbnail",
+                "{operation}"
+            );
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn connection_failure_blocks_other_requests_before_authorization() -> Result<()> {
+    let (server, graph, _) = upload_fixture()?;
+    let addr = server.local_addr()?;
+    let network = &graph.health.network;
+    network.enable_for_test();
+    drop(server);
+    let get = || graph.http.get(format!("http://{addr}/file"));
+    let err = graph.send("delta", get()).unwrap_err();
+    assert!(err.downcast_ref::<reqwest::Error>().unwrap().is_connect());
+    assert!(graph.disconnected());
+    for op in [
+        "delta",
+        "thumbnail",
+        "socket_io",
+        "upload_chunk",
+        "rename",
+        "create_folder",
+        "recycle_file",
+        "recycle_folder",
+    ] {
+        let err = send_checked(
+            Some(network),
+            op,
+            get(),
+            |_, _| panic!("unexpected authorization"),
+            || Ok(()),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<io::Error>().unwrap().raw_os_error(),
+            Some(libc::ENETDOWN)
+        );
+        assert_eq!(
+            err.is::<crate::drive::UploadDeferred>(),
+            op == "upload_chunk"
+        );
+        assert_eq!(
+            err.is::<crate::drive::NamespaceDeferred>(),
+            matches!(
+                op,
+                "rename" | "create_folder" | "recycle_file" | "recycle_folder"
+            )
+        );
+    }
+    assert!(graph.auth_issue().is_none());
+    Ok(())
+}
+
+#[test]
+fn failed_refresh_connection_pauses_the_mount_but_http_denial_does_not() -> Result<()> {
+    let (server, graph, _) = upload_fixture()?;
+    graph.health.network.enable_for_test();
+    let url = format!("http://{}/file", server.local_addr()?);
+    std::thread::scope(|s| -> Result<()> {
+        let denied = s.spawn(|| graph.send("delta", graph.http.get(&url)));
+        reply(receive(&server, "GET /file", Some("old"))?, 403, "{}")?;
+        assert!(denied.join().unwrap().is_err());
+        assert!(!graph.disconnected());
+        Ok(())
+    })?;
+    drop(server);
+    graph.auth.lock().tokens.expires_in = 1;
+    let err = graph.send("delta", graph.http.get(url)).unwrap_err();
+    assert_eq!(err.downcast_ref::<Issue>(), Some(&Issue::Temporary));
+    assert!(graph.disconnected());
+    Ok(())
 }
 
 #[test]

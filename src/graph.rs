@@ -5,7 +5,7 @@ use crate::drive::{Drive, Item, Listing, Replacement, Version, check, error, spl
 use crate::{activity, boottime};
 use anyhow::{Context, Result, bail, ensure};
 use parking_lot::Mutex;
-use reqwest::blocking::{Client, RequestBuilder, Response};
+use reqwest::blocking::{Client, RequestBuilder};
 use reqwest::header::{ACCEPT_ENCODING, CONTENT_RANGE, RANGE};
 use reqwest::{Method, StatusCode, redirect::Policy};
 use serde::Deserialize;
@@ -123,6 +123,7 @@ struct Auth {
 
 #[derive(Default)]
 struct SessionHealth {
+    network: Arc<crate::drive::Connectivity>,
     graph: AuthHealth,
     sharepoint: AuthHealth,
     save_failed: AtomicBool,
@@ -315,7 +316,11 @@ fn auth_error(stage: &str, status: StatusCode, body: &Value) -> anyhow::Error {
     anyhow::anyhow!("Microsoft {stage} failed (HTTP {status}, {reason}{detail}). {hint}")
 }
 
-fn auth_response(response: Response, stage: &str, polling: bool) -> Result<Value> {
+fn auth_response(
+    response: reqwest::blocking::Response,
+    stage: &str,
+    polling: bool,
+) -> Result<Value> {
     let status = response.status();
     let body: Value = response
         .json()
@@ -550,13 +555,15 @@ impl Auth {
         rejected: Option<Duration>,
     ) -> Result<(RequestBuilder, Option<Duration>)> {
         if renew_token(self.issued, self.tokens.expires_in, rejected, boottime()) {
-            self.tokens = Self::refresh(
-                http,
-                &self.client_id,
-                &self.authority,
-                self.scope,
-                self.refresh_token()?,
-            )?;
+            self.tokens = self.health.network.renew(|| {
+                Self::refresh(
+                    http,
+                    &self.client_id,
+                    &self.authority,
+                    self.scope,
+                    self.refresh_token()?,
+                )
+            })?;
             self.issued = boottime();
             self.save()?;
         }
@@ -833,10 +840,55 @@ fn send(
         Option<Duration>,
     ) -> Result<(RequestBuilder, Option<Duration>)>,
 ) -> Result<Response> {
-    send_checked(operation, request, authorize, || Ok(()))
+    send_checked(None, operation, request, authorize, || Ok(()))
+}
+
+// reqwest returns after headers. Watch body reads separately so a stalled
+// listing or download is detected without classifying disk errors as outages.
+struct Response {
+    inner: reqwest::blocking::Response,
+    monitor: Option<Arc<crate::drive::Connectivity>>,
+}
+
+impl std::fmt::Debug for Response {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Response")
+            .field(&self.inner.status())
+            .finish()
+    }
+}
+
+impl std::ops::Deref for Response {
+    type Target = reqwest::blocking::Response;
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+impl Response {
+    fn json<T: serde::de::DeserializeOwned>(self) -> reqwest::Result<T> {
+        self.inner.json().inspect_err(|e| {
+            if let Some(link) = self.monitor {
+                link.failed(e);
+            }
+        })
+    }
+}
+
+impl Read for Response {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.inner.read(buf).inspect_err(|e| {
+            if let Some(link) = &self.monitor
+                && let Some(err) = e.get_ref().and_then(|e| e.downcast_ref::<reqwest::Error>())
+            {
+                link.failed(err);
+            }
+        })
+    }
 }
 
 fn send_checked(
+    network: Option<&Arc<crate::drive::Connectivity>>,
     operation: &'static str,
     mut request: RequestBuilder,
     mut authorize: impl FnMut(
@@ -854,33 +906,65 @@ fn send_checked(
     let mut attempt = 0;
     let mut rejected = None;
     let mut retried_auth = false;
-    let (mut response, authenticated) = loop {
+    let monitor = network.filter(|_| !matches!(operation, "socket_io" | "thumbnail"));
+    let check_link = || {
+        ensure!(
+            operation == "reconnect" || !network.is_some_and(|n| n.disconnected()),
+            error(libc::ENETDOWN)
+        );
+        Ok(())
+    };
+    // Authorization and replay validation precede transmission. Only a
+    // committing PUT we have not sent can safely be deferred here.
+    let namespace = matches!(
+        operation,
+        "rename" | "create_folder" | "recycle_folder" | "recycle_file"
+    );
+    let unsent = |err| {
+        if matches!(operation, "upload_empty" | "upload_chunk") {
+            before_upload_commit(err)
+        } else if namespace {
+            crate::drive::before_mutation(err)
+        } else {
+            err
+        }
+    };
+    let (response, authenticated) = loop {
         // Clone before authorization: retries must preserve the body, range
         // and preconditions, but never carry a second or expired bearer.
         let next = request.try_clone();
-        let (authorized, issued) = authorize(request, rejected.take()).map_err(|e| {
-            // Authorization precedes transmission, including on retries
-            // after explicit refusals. Applies to Graph and SharePoint.
-            if matches!(operation, "upload_empty" | "upload_chunk") {
-                before_upload_commit(e)
-            } else {
-                e
-            }
-        })?;
+        check_link().map_err(unsent)?;
+        let (authorized, issued) = authorize(request, rejected.take()).map_err(unsent)?;
         // A wait or token renewal can outlive the destination precondition.
         // Run after authorization releases its locks: verification uses Graph.
         if attempt > 0 || retried_auth {
             before_replay()?;
         }
+        check_link().map_err(unsent)?;
         #[cfg(test)]
         let authorized = renewal_tests::route(authorized)?;
         let result = authorized.send().map_err(reqwest::Error::without_url);
+        if let (Some(link), Err(err)) = (monitor, &result)
+            && operation != "confirm_upload"
+            // An ambiguous chunk has its own read-only session check. Let
+            // that check establish connectivity before blocking recovery.
+            && (operation != "upload_chunk" || (err.is_connect() && !err.is_timeout()))
+        {
+            link.failed(err);
+        }
         // Optional discovery can fail independently of normal drive access.
         if !matches!(operation, "socket_io" | "thumbnail") {
-            activity::network(result.is_ok());
+            activity::network(result.is_ok() && !network.is_some_and(|link| link.disconnected()));
         }
         // No HTTP request reached the destination if connection setup
         // failed. Keep timeouts and lost responses on the uncertain path.
+        if namespace
+            && result
+                .as_ref()
+                .is_err_and(|e| e.is_connect() && !e.is_timeout())
+        {
+            return Err(unsent(result.unwrap_err().into()));
+        }
         if matches!(operation, "upload_chunk" | "upload_empty")
             && crate::writeback::queue_retry()
             && result
@@ -921,6 +1005,7 @@ fn send_checked(
             .and_then(|r| r.headers().get("retry-after")?.to_str().ok());
         // Discovery and reconnect already have interruptible backoff.
         if retry
+            && !network.is_some_and(|n| n.disconnected())
             && !matches!(
                 operation,
                 "socket_io" | "reconnect" | "thumbnail" | CHECK_LOCK
@@ -950,8 +1035,21 @@ fn send_checked(
             std::thread::sleep(delay);
             request = next;
         } else {
+            // Exhaust bounded read-only confirmation attempts before a
+            // transport failure closes the gate on this upload session.
+            if operation == "confirm_upload"
+                && let (Some(link), Err(err)) = (monitor, &result)
+            {
+                link.failed(err);
+            }
             break (result?, issued.is_some());
         }
+    };
+    // Diagnostic reads can stall after the headers too. Keep the HTTP
+    // status and Retry-After even if the diagnostic body is incomplete.
+    let mut response = Response {
+        inner: response,
+        monitor: monitor.cloned(),
     };
     let status = response.status();
     let elapsed_ms = start.elapsed().as_millis();
@@ -965,7 +1063,7 @@ fn send_checked(
         && !(operation == "upload_chunk" && matches!(status.as_u16(), 408 | 500 | 502 | 503 | 504))
         && (graph_url(response.url().as_str())
             || (cfg!(test)
-                && operation == CHECK_LOCK
+                && matches!(operation, CHECK_LOCK | "list_children")
                 && response.url().host_str() == Some("127.0.0.1")))
     {
         body = serde_json::from_reader(response.by_ref().take(16 * 1024)).unwrap_or_default();
@@ -999,10 +1097,15 @@ fn send_checked(
     // Preserve server deadlines across delta, pin and upload retries.
     let refused_put = status == StatusCode::TOO_MANY_REQUESTS
         && matches!(operation, "upload_empty" | "upload_chunk");
+    let refused_change = namespace && status == StatusCode::TOO_MANY_REQUESTS;
     if refused_put
+        || refused_change
         || matches!(
             operation,
             "delta"
+                | "check_path"
+                | "check_folder"
+                | "check_empty"
                 | MOVE_PARENT
                 | "reconnect"
                 | "check_upload"
@@ -1025,6 +1128,9 @@ fn send_checked(
             || (matches!(
                 operation,
                 "check_upload"
+                    | "check_path"
+                    | "check_folder"
+                    | "check_empty"
                     | MOVE_PARENT
                     | "check_commit"
                     | "upload_chunk"
@@ -1050,8 +1156,8 @@ fn send_checked(
         if deadline.is_none() && matches!(operation, "list_children" | "verify_folder") {
             return Err(err.context(crate::drive::ListingBackoff(Duration::from_secs(seconds))));
         }
-        return Err(if refused_put {
-            before_upload_commit(err)
+        return Err(if refused_put || refused_change {
+            unsent(err)
         } else {
             err
         });
@@ -1248,6 +1354,15 @@ impl Graph {
         Ok(self.http.request(method, url))
     }
 
+    // Publish before releasing Auth so a waiting caller sees the outage.
+    fn renewal_failed(&self, operation: &str, error: &anyhow::Error) {
+        if !matches!(operation, "socket_io" | "thumbnail")
+            && let Some(err) = error.downcast_ref::<reqwest::Error>()
+        {
+            self.health.network.failed(err);
+        }
+    }
+
     fn send(&self, operation: &'static str, request: RequestBuilder) -> Result<Response> {
         self.send_checked(operation, request, || Ok(()))
     }
@@ -1260,9 +1375,20 @@ impl Graph {
     ) -> Result<Response> {
         self.health.graph.track(|| {
             send_checked(
+                Some(&self.health.network),
                 operation,
                 request,
-                |request, rejected| self.auth.lock().authorize(&self.http, request, rejected),
+                |request, rejected| {
+                    let mut auth = self.auth.lock();
+                    // Requests waiting on an earlier token exchange must
+                    // recheck before attempting another one.
+                    ensure!(
+                        operation == "reconnect" || !self.disconnected(),
+                        error(libc::ENETDOWN)
+                    );
+                    auth.authorize(&self.http, request, rejected)
+                        .inspect_err(|e| self.renewal_failed(operation, e))
+                },
                 before_replay,
             )
         })
@@ -1600,7 +1726,15 @@ impl Graph {
 // Separate interrupted body reads (including reqwest decode errors) from
 // malformed JSON. Only the caller knows whether a commit was possible.
 fn upload_json(response: Response) -> Result<Value> {
-    let bytes = response.bytes().map_err(reqwest::Error::without_url)?;
+    let bytes = response
+        .inner
+        .bytes()
+        .inspect_err(|e| {
+            if let Some(link) = response.monitor {
+                link.failed(e);
+            }
+        })
+        .map_err(reqwest::Error::without_url)?;
     Ok(serde_json::from_slice(&bytes)?)
 }
 
@@ -1612,6 +1746,10 @@ fn before_upload_commit(err: anyhow::Error) -> anyhow::Error {
         return err.context(crate::drive::UploadDeferred(delay));
     }
     if err.downcast_ref::<Issue>() == Some(&Issue::Temporary)
+        || err
+            .downcast_ref::<io::Error>()
+            .and_then(io::Error::raw_os_error)
+            == Some(libc::ENETDOWN)
         || err.downcast_ref::<reqwest::Error>().is_some_and(|e| {
             e.is_connect() || e.is_timeout() || e.is_request() || e.is_body() || e.is_decode()
         })
@@ -1622,6 +1760,10 @@ fn before_upload_commit(err: anyhow::Error) -> anyhow::Error {
 }
 
 impl Drive for Graph {
+    fn connectivity(&self) -> Option<&Arc<crate::drive::Connectivity>> {
+        Some(&self.health.network)
+    }
+
     fn lock_exists(&self, path: &str) -> Result<bool> {
         match self.get(CHECK_LOCK, &endpoint(&self.root, path, "")) {
             Ok(_) => Ok(true),
@@ -1743,7 +1885,9 @@ impl Drive for Graph {
         // otherwise recycle an entire tree with a single DELETE.
         let url = endpoint(&self.root, path, "")
             + "?$select=id,name,eTag,cTag,folder,size,lastModifiedDateTime,remoteItem,deleted,parentReference";
-        let row = self.get("check_folder", &url)?;
+        let row = self
+            .get("check_folder", &url)
+            .map_err(crate::drive::before_mutation)?;
         if row["name"] != split(path).1 || row["id"] != version.id {
             bail!(error(libc::ESTALE));
         }
@@ -1751,7 +1895,9 @@ impl Drive for Graph {
             shared::check_member(&row, &self.drive_id, split(path).1)?;
         }
         let url = self.by_id(&version.id);
-        let children = self.get("check_empty", &format!("{url}/children?$top=1&$select=id"))?;
+        let children = self
+            .get("check_empty", &format!("{url}/children?$top=1&$select=id"))
+            .map_err(crate::drive::before_mutation)?;
         let delete = empty_delete(
             self.request(Method::DELETE, &url)?,
             &row,
@@ -1823,6 +1969,7 @@ impl Drive for Graph {
         // Discovery is optional. Leave token renewal and credential writes to
         // normal Graph requests so shutdown never waits for a refresh here.
         let response = send_checked(
+            Some(&self.health.network),
             "socket_io",
             request,
             |request, _| {
@@ -2397,6 +2544,9 @@ impl Drive for Graph {
                         && crate::writeback::queue_retry()
                         && (e.is::<crate::drive::RetryAfter>() || e.is::<reqwest::Error>()) =>
                 {
+                    if let Some(err) = e.downcast_ref::<reqwest::Error>() {
+                        self.health.network.failed(err);
+                    }
                     return Err(before_upload_commit(e));
                 }
                 Err(e)
@@ -2437,8 +2587,16 @@ impl Drive for Graph {
                     activity::RETRIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     continue;
                 }
-                Err(e) if end < size => return Err(before_upload_commit(e)),
-                Err(e) => return Err(e),
+                Err(e) => {
+                    if let Some(err) = e.downcast_ref::<reqwest::Error>() {
+                        self.health.network.failed(err);
+                    }
+                    return Err(if end < size {
+                        before_upload_commit(e)
+                    } else {
+                        e
+                    });
+                }
             };
             let status = response.status();
             progress.advance(end - offset);
@@ -2489,7 +2647,14 @@ impl Drive for Graph {
         let url = if let Some(id) = parent_id {
             format!("{}/children", self.by_id(id))
         } else if self.shared_writes && parent != "/" {
-            format!("{}/children", self.by_id(&self.move_parent(parent, None)?))
+            format!(
+                "{}/children",
+                self.by_id(
+                    &self
+                        .move_parent(parent, None)
+                        .map_err(crate::drive::before_mutation)?
+                )
+            )
         } else {
             endpoint(&self.root, parent, "/children")
         };
@@ -2559,13 +2724,18 @@ impl Drive for Graph {
         version: &Version,
         parent_id: Option<&str>,
     ) -> Result<Item> {
-        let source = self.verify_path(from, version)?;
+        let source = self
+            .verify_path(from, version)
+            .map_err(crate::drive::before_mutation)?;
         let (parent, name) = split(to);
         let folder = if parent == split(from).0 {
             None
         } else {
             // Even the drive root requires its actual item ID.
-            Some(self.move_parent(parent, parent_id)?)
+            Some(
+                self.move_parent(parent, parent_id)
+                    .map_err(crate::drive::before_mutation)?,
+            )
         };
         let body = move_body(
             name,
@@ -2605,7 +2775,9 @@ impl Drive for Graph {
     }
 
     fn remove_file(&self, path: &str, version: &Version) -> Result<()> {
-        let current = self.verify_path(path, version)?;
+        let current = self
+            .verify_path(path, version)
+            .map_err(crate::drive::before_mutation)?;
         check(Some(&current), Some(version))?;
         let delete = self
             .request(Method::DELETE, &self.by_id(&version.id))?

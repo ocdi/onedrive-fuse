@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 use tempfile::NamedTempFile;
 
+pub use crate::connectivity::Connectivity;
+
 pub fn error(code: i32) -> anyhow::Error {
     io::Error::from_raw_os_error(code).into()
 }
@@ -14,6 +16,37 @@ pub fn error(code: i32) -> anyhow::Error {
 /// A server delay that outlasted the inline HTTP retries.
 #[derive(Debug)]
 pub(crate) struct RetryAfter(pub Duration);
+
+/// The connection failed before the namespace mutation could be sent.
+/// Never attach this to an ambiguous PATCH, POST or DELETE response.
+#[derive(Debug)]
+pub(crate) struct NamespaceDeferred(pub Duration);
+
+impl std::fmt::Display for NamespaceDeferred {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Waiting for a connection before sending the change")
+    }
+}
+
+pub(crate) fn interrupted(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<io::Error>()
+        .and_then(io::Error::raw_os_error)
+        == Some(libc::ENETDOWN)
+        || err
+            .downcast_ref::<reqwest::Error>()
+            .is_some_and(crate::connectivity::transport_failure)
+}
+
+pub(crate) fn before_mutation(err: anyhow::Error) -> anyhow::Error {
+    if let Some(delay) = err.downcast_ref::<RetryAfter>() {
+        let delay = delay.0;
+        err.context(NamespaceDeferred(delay))
+    } else if interrupted(&err) {
+        err.context(NamespaceDeferred(Duration::ZERO))
+    } else {
+        err
+    }
+}
 
 /// Locally chosen listing backoff when Graph did not supply a deadline.
 #[derive(Debug)]
@@ -258,6 +291,14 @@ pub trait Drive: Send + Sync {
     }
     fn offline(&self) -> bool {
         false
+    }
+    /// Shared by all resources of an online mount. Explicit offline and
+    /// local drives never start a network monitor.
+    fn connectivity(&self) -> Option<&std::sync::Arc<Connectivity>> {
+        None
+    }
+    fn disconnected(&self) -> bool {
+        self.connectivity().is_some_and(|link| link.disconnected())
     }
     /// Lightweight authenticated read before resuming a paused write queue.
     fn probe_connection(&self) -> Result<()> {

@@ -29,6 +29,7 @@ enum Priority {
 pub(super) const CAPACITY: usize = 128;
 
 struct Job {
+    retry: RefreshRetry,
     warm: bool,
     after_unlink: bool,
     priority: Priority,
@@ -37,11 +38,30 @@ struct Job {
     queued: Instant,
 }
 
+// A link can recover between the failed read and the worker handling it.
+// Allow one retry per job across reconnects: a successful root probe does
+// not guarantee that the same directory can be listed.
+#[derive(Default)]
+pub(super) struct RefreshRetry {
+    retried: bool,
+}
+
+impl RefreshRetry {
+    pub(super) fn retain(&mut self, err: &anyhow::Error) -> bool {
+        if self.retried || !crate::drive::interrupted(err) || err.is::<RetryAfter>() {
+            return false;
+        }
+        self.retried = true;
+        true
+    }
+}
+
 impl Job {
     fn update(&mut self, node: &Arc<Node>, generation: u64, priority: Priority, queued: Instant) {
         let changed = generation != self.generation || !Arc::ptr_eq(node, &self.node);
         if changed {
             self.after_unlink = false;
+            self.retry = RefreshRetry::default();
         }
         // A listing obtained before invalidation or promotion cannot
         // satisfy the newer request. Plain duplicates keep their cutoff.
@@ -70,10 +90,34 @@ struct State {
     attempted: bool,
     cancelled: bool,
     uploads: Option<Weak<super::WriteBack>>,
+    disconnected: bool,
     joins: u64,
 }
 
 impl State {
+    fn retain_interrupted(&mut self, mut job: Job, priority: Priority) {
+        if self.cancelled
+            || self.superseded
+            || self.rerun.is_some()
+            || job.node.invalidations.load(Ordering::Relaxed) != job.generation
+            || self
+                .pending
+                .iter()
+                .any(|other| other.node.ino == job.node.ino)
+        {
+            return;
+        }
+        job.priority = priority;
+        if self.pending.len() == CAPACITY {
+            self.rerun = Some(job);
+        } else {
+            let i = self
+                .pending
+                .partition_point(|other| other.priority > priority);
+            self.pending.insert(i, job);
+        }
+    }
+
     fn reconnecting(&self) -> bool {
         self.uploads
             .as_ref()
@@ -377,6 +421,7 @@ impl Queue {
             pending.remove(i).unwrap()
         } else {
             Job {
+                retry: RefreshRetry::default(),
                 warm,
                 after_unlink: false,
                 priority,
@@ -405,6 +450,10 @@ impl Queue {
     fn next(&self) -> Option<Job> {
         let mut state = self.state.lock();
         while !self.stop.load(Ordering::Acquire) {
+            if state.disconnected {
+                self.ready.wait(&mut state);
+                continue;
+            }
             if let Some(due) = state.paused
                 && due > Instant::now()
             {
@@ -469,11 +518,20 @@ impl Refresh {
         let root = mount.cache.root().to_owned();
         let index = mount.index.clone();
         let queue = Arc::new(Queue::default());
+        if let Some(link) = mount.drive.connectivity() {
+            let target = Arc::downgrade(&queue);
+            link.subscribe(move |down| {
+                if let Some(queue) = target.upgrade() {
+                    queue.state.lock().disconnected = down;
+                    queue.ready.notify_all();
+                }
+            });
+        }
         let jobs = queue.clone();
         let worker = thread::Builder::new()
             .name("onedrive-list".into())
             .spawn(move || {
-                while let Some(job) = jobs.next() {
+                while let Some(mut job) = jobs.next() {
                     let speculative = job.priority < Priority::Delta;
                     let source = if speculative {
                         Fetch::Prefetch(&job.node, job.generation, &jobs)
@@ -497,9 +555,8 @@ impl Refresh {
                         }
                     }
                     let mut state = jobs.state.lock();
-                    let still_speculative =
-                        state.active.is_some_and(|(_, _, p)| p < Priority::Delta);
-                    state.active = None;
+                    let active = state.active.take().map(|(_, _, p)| p);
+                    let still_speculative = active.is_some_and(|p| p < Priority::Delta);
                     if jobs.stop.load(Ordering::Acquire) {
                         progress!("Background directory refresh stopped.");
                         break;
@@ -530,6 +587,12 @@ impl Refresh {
                         }
                         let now = Instant::now();
                         state.backoff(&err, now, still_speculative);
+                        if job.retry.retain(&err)
+                            && let Some(priority) = active
+                        {
+                            state.retain_interrupted(job, priority);
+                            continue;
+                        }
                         if !speculative
                             && job.node.invalidations.load(Ordering::Relaxed) == job.generation
                         {
@@ -1264,6 +1327,53 @@ mod tests {
             assert!(items.contains_key("unrelated"));
         }
         Ok(())
+    }
+
+    #[test]
+    fn fast_recovery_retries_interrupted_refresh_only_once() {
+        let mut retry = RefreshRetry::default();
+        let err = crate::drive::error(libc::ENETDOWN);
+        assert!(!retry.retain(&crate::drive::error(libc::EACCES)));
+        assert!(!retry.retain(
+            &crate::drive::error(libc::ENETDOWN).context(RetryAfter(Duration::from_secs(90)))
+        ));
+        assert!(retry.retain(&err));
+        assert!(!retry.retain(&err));
+    }
+
+    #[test]
+    fn interrupted_delta_refresh_survives_reconnect_without_a_browse() {
+        let queue = Queue::default();
+        let mut index = Index::default();
+        let node = index.register("/dir".into());
+        let other = index.register("/other".into());
+        queue.schedule(&node);
+        let mut job = queue.next().unwrap();
+        queue.schedule(&other);
+        let mut state = queue.state.lock();
+        let (_, _, priority) = state.active.take().unwrap();
+        state.disconnected = true;
+        let deadline = Instant::now() + Duration::from_secs(90);
+        state.paused = Some(deadline);
+        let interrupted = crate::drive::error(libc::ENETDOWN);
+        assert!(job.retry.retain(&interrupted));
+        state.retain_interrupted(job, priority);
+        assert_eq!(state.paused, Some(deadline));
+        assert_eq!(state.pending.len(), 2);
+        state.paused = None;
+        state.disconnected = false;
+        drop(state);
+        let mut retry = queue.next().unwrap();
+        assert!(retry.priority == Priority::Delta && retry.node.ino == node.ino);
+        // Another outage on the same listing must let the sibling run
+        // after the next successful root probe.
+        let mut state = queue.state.lock();
+        state.disconnected = true;
+        state.active = None;
+        assert!(!retry.retry.retain(&interrupted));
+        state.disconnected = false;
+        drop(state);
+        assert_eq!(queue.next().unwrap().node.ino, other.ino);
     }
 
     #[test]

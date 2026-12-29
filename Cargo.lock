@@ -1486,6 +1486,7 @@ dependencies = [
  "chrono",
  "clap",
  "ctrlc",
+ "dbus",
  "fuser",
  "futures-util",
  "getrandom 0.4.4",

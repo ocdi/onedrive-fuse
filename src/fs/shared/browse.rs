@@ -71,24 +71,39 @@ impl Refresh {
         let worker = thread::Builder::new()
             .name("onedrive-owner".into())
             .spawn(move || {
-                for job in jobs {
-                    if stopping.load(Ordering::Acquire) {
-                        break;
-                    }
-                    let current = |cached: &Option<Snapshot>| {
-                        cached
-                            .as_ref()
-                            .is_some_and(|s| s.checked == job.checked && s.queued)
-                            && shared.registry.read().revision(&job.entry.key) == job.revision
-                    };
-                    let prior = {
-                        let cached = job.entry.children.lock();
-                        if !current(&cached) {
+                'jobs: for mut job in jobs {
+                    let mut interrupted = false;
+                    let mut retry = crate::fs::browse::RefreshRetry::default();
+                    let result = loop {
+                        while drive.disconnected() && !stopping.load(Ordering::Acquire) {
+                            interrupted = true;
+                            thread::park();
+                        }
+                        if stopping.load(Ordering::Acquire) {
+                            break 'jobs;
+                        }
+                        let prior = {
+                            let cached = job.entry.children.lock();
+                            let Some(snapshot) = cached.as_ref().filter(|s| s.checked == job.checked && s.queued) else {
+                                continue 'jobs;
+                            };
+                            let registry = shared.registry.read();
+                            let revision = registry.revision(&job.entry.key);
+                            if !registry.current(&job.entry) || (!interrupted && revision != job.revision) {
+                                continue 'jobs;
+                            }
+                            // Interrupted access checks invalidate all aliases.
+                            // Verify again without reusing their old feed stamp.
+                            job.revision = revision;
+                            (!interrupted).then(|| snapshot.stamp())
+                        };
+                        let result = shared.check_listing(&*drive, &job.entry, job.revision, ttl, prior);
+                        if result.as_ref().is_err_and(|err| retry.retain(err)) {
+                            interrupted = true;
                             continue;
                         }
-                        cached.as_ref().unwrap().stamp()
+                        break result;
                     };
-                    let result = shared.check_listing(&*drive, &job.entry, job.revision, ttl, Some(prior));
                     let mut cached = job.entry.children.lock();
                     // An edit clears this snapshot, a foreground check replaces
                     // it, and a new shortcut map changes the revision.
@@ -121,6 +136,14 @@ impl Refresh {
                     }
                 }
             })?;
+        if let Some(link) = mount.drive.connectivity() {
+            let thread = worker.thread().clone();
+            link.subscribe(move |down| {
+                if !down {
+                    thread.unpark();
+                }
+            });
+        }
         Ok(Self {
             sender: Some(sender),
             stop,
@@ -154,7 +177,9 @@ impl Drop for Refresh {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
         self.sender.take();
-        if self.worker.take().unwrap().join().is_err() {
+        let worker = self.worker.take().unwrap();
+        worker.thread().unpark();
+        if worker.join().is_err() {
             event!("shared listing worker stopped unexpectedly");
         }
     }

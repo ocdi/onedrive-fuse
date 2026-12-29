@@ -30,6 +30,7 @@ fn reason(err: &anyhow::Error) -> &'static str {
         .downcast_ref::<std::io::Error>()
         .and_then(|e| e.raw_os_error())
     {
+        Some(libc::ENETDOWN) => "network",
         Some(libc::EBUSY) => "busy",
         _ => match err.to_string().as_str() {
             "Busy" | "In use" | "Listing busy" => "busy",
@@ -415,6 +416,7 @@ impl Actions {
         let relative = self.cache.relative(path)?;
         ensure!(
             !self.drive.offline()
+                && !self.drive.disconnected()
                 && !self.cache.local_only(path)?
                 && !self.shared.as_ref().is_some_and(|s| s.protected(relative)),
             "Unavailable"

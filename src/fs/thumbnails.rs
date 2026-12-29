@@ -812,7 +812,7 @@ struct Targets {
 
 impl Targets {
     fn fetch(&self, entry: &Preview) -> Option<Vec<u8>> {
-        if self.registry.lock().throttled() {
+        if self.drive.disconnected() || self.registry.lock().throttled() {
             return None;
         }
         match entry.fetch(&*self.drive, &self.cache) {

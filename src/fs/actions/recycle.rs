@@ -27,7 +27,10 @@ impl Actions {
     fn tree_version(&self, path: &str) -> Result<Version> {
         let relative = self.cache.relative(path)?;
         ensure!(
-            self.recycle_tree && !self.drive.offline() && relative != "/",
+            self.recycle_tree
+                && !self.drive.offline()
+                && !self.drive.disconnected()
+                && relative != "/",
             "Unavailable"
         );
         // Allow a whole Trash directory, never its files/ or info/ subtree.

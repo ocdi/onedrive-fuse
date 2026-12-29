@@ -554,6 +554,7 @@ impl Actions {
                     return Err(err);
                 }
                 let local = err.is::<crate::drive::ListingBackoff>();
+                let interrupted = crate::drive::interrupted(&err);
                 let _ = sender.send(Err(err));
                 if let Some(delay) = delay {
                     if local {
@@ -562,6 +563,9 @@ impl Actions {
                     }
                     return Err(anyhow::anyhow!("Prefetch throttled")
                         .context(crate::drive::RetryAfter(delay)));
+                }
+                if interrupted {
+                    return Err(crate::drive::error(libc::ENETDOWN));
                 }
                 anyhow::bail!("Prefetch failed");
             }

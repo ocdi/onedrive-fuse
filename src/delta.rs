@@ -345,6 +345,8 @@ enum Phase {
 
 #[derive(Default)]
 struct State {
+    disconnected: bool,
+    restored: bool,
     connection: Connection,
     pending: bool,
     throttled_until: Duration,
@@ -382,6 +384,10 @@ impl State {
         let interval = if let Some(delay) = retry {
             self.phase = Phase::Retry(delay);
             delay
+        } else if self.restored {
+            // A healthy Graph root can accelerate a normal poll, but it
+            // doesn't prove the delta endpoint has recovered.
+            Duration::ZERO
         } else {
             let delay = if self.pending {
                 Duration::from_secs(1)
@@ -470,6 +476,14 @@ impl Wake {
         let mut left = state.schedule(base, finished, retry, now());
         self.changed.notify_all();
         while !state.stopping {
+            if state.disconnected {
+                self.changed.wait(&mut state);
+                continue;
+            }
+            if state.restored {
+                left = state.schedule(base, finished, retry, now());
+                state.restored = false;
+            }
             if left.is_zero() {
                 state.phase = Phase::Checking;
                 if state.discovering {
@@ -530,6 +544,19 @@ impl Worker {
             }
         }
         let healthy = Arc::new(AtomicBool::new(last.is_some()));
+        if let Some(link) = drive.connectivity() {
+            let worker = Arc::downgrade(&wake);
+            let valid = healthy.clone();
+            link.subscribe(move |down| {
+                if let Some(wake) = worker.upgrade() {
+                    let mut state = wake.state.lock();
+                    state.disconnected = down;
+                    state.restored = !down;
+                    valid.store(false, Ordering::Release);
+                    wake.changed.notify_all();
+                }
+            });
+        }
         let active = healthy.clone();
         let worker = thread::Builder::new()
             .name("onedrive-delta".into())
@@ -701,6 +728,12 @@ mod tests {
             state.schedule(base, finished, Some(secs(180)), secs(150)),
             secs(130)
         );
+        state.restored = true;
+        assert_eq!(
+            state.schedule(base, finished, Some(secs(180)), secs(150)),
+            secs(130)
+        );
+        assert_eq!(state.schedule(base, secs(150), None, secs(150)), secs(0));
     }
 
     #[test]

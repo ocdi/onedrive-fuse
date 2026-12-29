@@ -46,7 +46,10 @@ impl Wake {
             // Serialize discovery with the whole delta round, including
             // authorization, HTTP retries and pagination. Only a successful
             // delta round clears the shared Graph throttle.
-            if matches!(state.phase, super::Phase::Checking) || !state.throttled_until.is_zero() {
+            if state.disconnected
+                || matches!(state.phase, super::Phase::Checking)
+                || !state.throttled_until.is_zero()
+            {
                 self.changed.wait(&mut state);
                 continue;
             }
@@ -145,7 +148,13 @@ fn reconnect_delay(previous: Duration) -> Duration {
 
 async fn run_until_stopped(endpoint: Url, namespace: String, wake: &Wake) {
     let mut session = std::pin::pin!(connect(endpoint, namespace, wake));
-    while !wake.state.lock().stopping {
+    loop {
+        {
+            let state = wake.state.lock();
+            if state.stopping || state.disconnected {
+                break;
+            }
+        }
         let before = now();
         if timeout(Duration::from_millis(500), &mut session)
             .await

@@ -1372,7 +1372,7 @@ impl Cache {
         let editing = remote.is_none() || truncate;
         // Reserving a full download may evict other locally readable files.
         // Offline cache misses cannot be satisfied regardless of free space.
-        if !editing && drive.offline() {
+        if !editing && (drive.offline() || drive.disconnected()) {
             bail!(error(libc::ENETDOWN));
         }
         let version = remote.and_then(|m| m.version.as_ref());

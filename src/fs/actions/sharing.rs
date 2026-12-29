@@ -131,7 +131,7 @@ impl Actions {
     fn share(&self, request: Request, pending: &mut Tickets, stop: &AtomicBool) -> Result<Reply> {
         let work = self.drive.sharing().context("Sharing unavailable")?;
         ensure!(
-            !self.drive.offline() && !stop.load(Ordering::Acquire),
+            !self.drive.offline() && !self.drive.disconnected() && !stop.load(Ordering::Acquire),
             "Unavailable"
         );
         pending.retain(|_, t| t.issued.elapsed() < Duration::from_secs(600));
