@@ -916,13 +916,14 @@ fn send_checked(
     };
     // Authorization and replay validation precede transmission. Only a
     // committing PUT we have not sent can safely be deferred here.
+    let namespace = matches!(
+        operation,
+        "rename" | "create_folder" | "recycle_folder" | "recycle_file"
+    );
     let unsent = |err| {
         if matches!(operation, "upload_empty" | "upload_chunk") {
             before_upload_commit(err)
-        } else if matches!(
-            operation,
-            "rename" | "create_folder" | "recycle_folder" | "recycle_file"
-        ) {
+        } else if namespace {
             crate::drive::before_mutation(err)
         } else {
             err
@@ -951,6 +952,7 @@ fn send_checked(
         let authorized = renewal_tests::route(authorized)?;
         let result = authorized.send().map_err(reqwest::Error::without_url);
         if let (Some(link), Err(err)) = (monitor, &result)
+            && operation != "confirm_upload"
             // An ambiguous chunk has its own read-only session check. Let
             // that check establish connectivity before blocking recovery.
             && (operation != "upload_chunk" || (err.is_connect() && !err.is_timeout()))
@@ -963,12 +965,10 @@ fn send_checked(
         }
         // No HTTP request reached the destination if connection setup
         // failed. Keep timeouts and lost responses on the uncertain path.
-        if matches!(
-            operation,
-            "rename" | "create_folder" | "recycle_folder" | "recycle_file"
-        ) && result
-            .as_ref()
-            .is_err_and(|e| e.is_connect() && !e.is_timeout())
+        if namespace
+            && result
+                .as_ref()
+                .is_err_and(|e| e.is_connect() && !e.is_timeout())
         {
             return Err(unsent(result.unwrap_err().into()));
         }
@@ -1042,6 +1042,13 @@ fn send_checked(
             std::thread::sleep(delay);
             request = next;
         } else {
+            // Exhaust bounded read-only confirmation attempts before a
+            // transport failure closes the gate on this upload session.
+            if operation == "confirm_upload"
+                && let (Some(link), Err(err)) = (monitor, &result)
+            {
+                link.failed(err);
+            }
             break (result?, issued.is_some());
         }
     };
@@ -1094,10 +1101,15 @@ fn send_checked(
     // Preserve server deadlines across delta, pin and upload retries.
     let refused_put = status == StatusCode::TOO_MANY_REQUESTS
         && matches!(operation, "upload_empty" | "upload_chunk");
+    let refused_change = namespace && status == StatusCode::TOO_MANY_REQUESTS;
     if refused_put
+        || refused_change
         || matches!(
             operation,
             "delta"
+                | "check_path"
+                | "check_folder"
+                | "check_empty"
                 | MOVE_PARENT
                 | "reconnect"
                 | "check_upload"
@@ -1145,8 +1157,8 @@ fn send_checked(
         if deadline.is_none() && matches!(operation, "list_children" | "verify_folder") {
             return Err(err.context(crate::drive::ListingBackoff(Duration::from_secs(seconds))));
         }
-        return Err(if refused_put {
-            before_upload_commit(err)
+        return Err(if refused_put || refused_change {
+            unsent(err)
         } else {
             err
         });

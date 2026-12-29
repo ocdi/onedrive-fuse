@@ -483,6 +483,38 @@ fn unsent_puts_and_short_preflight_throttles_return_to_queue() -> Result<()> {
 }
 
 #[test]
+fn disconnected_delete_preserves_preflight_and_refusal_delays() -> Result<()> {
+    for preflight in [true, false] {
+        let (server, graph, row) = upload_fixture()?;
+        let addr = server.local_addr()?;
+        let version = item(&row)?.version.unwrap();
+        std::thread::scope(|scope| -> Result<()> {
+            let work = scope.spawn(|| {
+                LOOPBACK.set(Some(addr));
+                graph.remove_file("/file", &version)
+            });
+            let mut request = if preflight {
+                receive(&server, "GET /v1.0/drives/test/root:/file", Some("old"))?
+            } else {
+                destination(&server, &row)?;
+                receive(&server, "DELETE /v1.0/drives/test/items/abc", Some("old"))?
+            };
+            graph.health.network.manager(Some(false));
+            request.write_all(b"HTTP/1.1 429 Busy\r\nRetry-After: 90\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?;
+            let err = work.join().unwrap().unwrap_err();
+            assert_eq!(
+                err.downcast_ref::<crate::drive::NamespaceDeferred>()
+                    .unwrap()
+                    .0,
+                Duration::from_secs(90)
+            );
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
 fn interrupted_delete_preflight_defers_only_transport_errors() -> Result<()> {
     for length in [1, 10] {
         let (server, graph, row) = upload_fixture()?;
@@ -593,7 +625,11 @@ fn uncertain_final_put_retries_only_after_confirmed_offset() -> Result<()> {
             } else {
                 // Keep the socket open without headers for the timeout case.
                 let _stalled = timeout.then_some(first);
-                receive(&server,"GET /v1.0/last",None)?.write_all(b"HTTP/1.1 429 Busy\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?;
+                let mut check = receive(&server, "GET /v1.0/last", None)?;
+                if !timeout {
+                    check.write_all(b"HTTP/1.1 429 Busy\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?;
+                }
+                drop(check);
                 reply(
                     receive(&server, "GET /v1.0/last", None)?,
                     200,

@@ -71,15 +71,11 @@ impl Refresh {
         let worker = thread::Builder::new()
             .name("onedrive-owner".into())
             .spawn(move || {
-                'jobs: for job in jobs {
-                    let current = |cached: &Option<Snapshot>| {
-                        cached
-                            .as_ref()
-                            .is_some_and(|s| s.checked == job.checked && s.queued)
-                            && shared.registry.read().revision(&job.entry.key) == job.revision
-                    };
+                'jobs: for mut job in jobs {
+                    let mut interrupted = false;
                     let result = loop {
                         while drive.disconnected() && !stopping.load(Ordering::Acquire) {
+                            interrupted = true;
                             thread::park();
                         }
                         if stopping.load(Ordering::Acquire) {
@@ -87,13 +83,22 @@ impl Refresh {
                         }
                         let prior = {
                             let cached = job.entry.children.lock();
-                            if !current(&cached) {
+                            let Some(snapshot) = cached.as_ref().filter(|s| s.checked == job.checked && s.queued) else {
+                                continue 'jobs;
+                            };
+                            let registry = shared.registry.read();
+                            let revision = registry.revision(&job.entry.key);
+                            if !registry.current(&job.entry) || (!interrupted && revision != job.revision) {
                                 continue 'jobs;
                             }
-                            cached.as_ref().unwrap().stamp()
+                            // Interrupted access checks invalidate all aliases.
+                            // Verify again without reusing their old feed stamp.
+                            job.revision = revision;
+                            (!interrupted).then(|| snapshot.stamp())
                         };
-                        let result = shared.check_listing(&*drive, &job.entry, job.revision, ttl, Some(prior));
+                        let result = shared.check_listing(&*drive, &job.entry, job.revision, ttl, prior);
                         if drive.disconnected() && result.as_ref().is_err_and(crate::drive::interrupted) {
+                            interrupted = true;
                             continue;
                         }
                         break result;
