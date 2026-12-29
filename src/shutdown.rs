@@ -3,6 +3,7 @@
 use crate::{cache::Cache, fs::Mount};
 use anyhow::{Result, anyhow};
 use fuser::{Config, Session, SessionUnmounter};
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
@@ -74,9 +75,23 @@ pub fn run_with_ready(
     let monitor = std::thread::Builder::new()
         .name("onedrive-stop".into())
         .spawn(move || monitor(rx, unmount, id, &cache))?;
-    ready();
-    // run() includes dropping the filesystem and joining its upload worker.
-    let result = session.run();
+    let result = (|| -> std::io::Result<()> {
+        // The FUSE handshake alone doesn't establish that the kernel has
+        // the root's owner and search permissions. Complete a root getattr
+        // before the wizard can send a client straight into a child lookup.
+        // Root attributes are local and don't require a directory listing.
+        let session = session.spawn()?;
+        let root = std::fs::symlink_metadata(path)?;
+        if !root.is_dir()
+            || root.ino() != fuser::INodeNo::ROOT.0
+            || id.is_some() && holders::mount_id(path) != id
+        {
+            return Err(std::io::Error::other("Mount changed during startup"));
+        }
+        ready();
+        // Joining includes dropping the filesystem and its upload worker.
+        session.join()
+    })();
     drop(sharing);
     drop(actions);
     let _ = tx.send(Event::Finished(result.is_ok()));

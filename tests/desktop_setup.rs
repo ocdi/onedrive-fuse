@@ -346,6 +346,17 @@ fn immediate_mount_survives_closing_the_wizard() -> Result<()> {
 
 #[test]
 #[ignore = "requires FUSE"]
+fn first_read_after_done_succeeds_on_fresh_mounts() -> Result<()> {
+    // The race only affects the first lookup on a cold mount. Repeat the
+    // mount, not the read: a retry would hide a transient permission error.
+    for _ in 0..20 {
+        check_mount(json!({"request":"mount"}), false)?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires FUSE"]
 fn mount_saved_profile_never_rewrites_settings_with_environment_overrides() -> Result<()> {
     check_mount(json!({"request":"mount"}), false)
 }
@@ -372,13 +383,17 @@ fn check_mount(request: Value, saving: bool) -> Result<()> {
     drop(child.stdin.take());
     drop(output);
     let text = fs::read_to_string(mount.join("example"));
-    assert!(
-        Command::new("fusermount3")
-            .args(["-u", "--"])
-            .arg(mount)
-            .status()?
-            .success()
-    );
+    // Detach this disposable mount even if a desktop process is briefly
+    // inspecting it. Still wait for the server to finish before cleanup.
+    let unmount = Command::new("fusermount3")
+        .args(["-uz", "--"])
+        .arg(mount)
+        .status();
+    if !unmount.as_ref().is_ok_and(|status| status.success()) {
+        let _ = child.kill();
+        let _ = child.wait();
+        anyhow::bail!("Could not detach test mount: {unmount:?}");
+    }
     assert!(child.wait()?.success());
     assert_eq!(text?, "test content");
     assert_eq!(fs::read(path)? != before, saving);
