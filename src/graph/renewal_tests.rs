@@ -1020,6 +1020,19 @@ fn replay_commit_failure_only_counts_against_graph() -> Result<()> {
 }
 
 #[test]
+fn late_success_restarts_grace_without_overwriting_newer_status() {
+    let mut report = AuthReport::default();
+    let start = Instant::now();
+    report.record(1, Some(Issue::Temporary), start);
+    report.record(0, None, start + Duration::from_secs(5));
+    assert_eq!(report.issue, Some(Issue::Retrying));
+    report.record(2, Some(Issue::Temporary), start + Duration::from_secs(30));
+    assert_eq!(report.issue, Some(Issue::Retrying));
+    report.record(3, Some(Issue::Temporary), start + Duration::from_secs(60));
+    assert_eq!(report.issue, Some(Issue::Temporary));
+}
+
+#[test]
 fn refresh_alert_requires_another_failure_after_the_grace_period() {
     let health = SessionHealth::default();
     let start = Instant::now();

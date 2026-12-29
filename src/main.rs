@@ -343,21 +343,27 @@ fn state_path(base: Option<PathBuf>, profile: Option<&str>) -> Result<PathBuf> {
     Ok(state)
 }
 
+// Snapshot the previous unattended failure before a slow connection attempt
+// can outlive the marker's 90-second freshness window.
+fn startup_reporter(state: &Path, unattended: bool) -> impl Fn(&anyhow::Error) + Copy + '_ {
+    let repeated = unattended && auth_status::startup(state).is_some_and(Issue::is_temporary);
+    move |err| {
+        if unattended {
+            let issue = match err.downcast_ref::<Issue>().copied() {
+                Some(Issue::Temporary) if !repeated => Some(Issue::Retrying),
+                issue => issue,
+            };
+            startup_issue(state, issue);
+        }
+    }
+}
+
 // Only called after checking profile state. Startup reporting is best effort;
 // never mask the actual login error or save the server's error text.
 fn startup_issue(state: &Path, issue: Option<Issue>) {
     use std::io::Write;
     let path = state.join(auth_status::STARTUP);
     if let Some(issue) = issue {
-        // Each unattended retry runs in a fresh process. A recent marker
-        // is evidence of a previous failure, unlike repeated tray scans.
-        let issue = if issue == Issue::Temporary
-            && !auth_status::startup(state).is_some_and(Issue::is_temporary)
-        {
-            Issue::Retrying
-        } else {
-            issue
-        };
         if let Ok(mut file) = tempfile::NamedTempFile::new_in(state)
             && file.write_all(issue.line().as_bytes()).is_ok()
         {
@@ -372,16 +378,21 @@ fn startup_issue(state: &Path, issue: Option<Issue>) {
 fn startup_refresh_alert_requires_a_recent_failure() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let state = dir.path();
-    startup_issue(state, Some(Issue::Temporary));
+    let failure = anyhow::anyhow!("refresh failed").context(Issue::Temporary);
+    startup_reporter(state, true)(&failure);
     assert_eq!(auth_status::startup(state), Some(Issue::Retrying));
-    startup_issue(state, Some(Issue::Temporary));
+    let report = startup_reporter(state, true);
+    std::fs::File::open(state.join(auth_status::STARTUP))?
+        .set_modified(std::time::SystemTime::now() - Duration::from_secs(91))?;
+    assert_eq!(auth_status::startup(state), None);
+    report(&failure);
     assert_eq!(auth_status::startup(state), Some(Issue::Temporary));
     std::fs::File::open(state.join(auth_status::STARTUP))?
         .set_modified(std::time::SystemTime::now() - Duration::from_secs(91))?;
-    startup_issue(state, Some(Issue::Temporary));
+    startup_reporter(state, true)(&failure);
     assert_eq!(auth_status::startup(state), Some(Issue::Retrying));
     startup_issue(state, None);
-    startup_issue(state, Some(Issue::Temporary));
+    startup_reporter(state, true)(&failure);
     assert_eq!(auth_status::startup(state), Some(Issue::Retrying));
     Ok(())
 }
@@ -764,11 +775,7 @@ fn main() -> Result<()> {
             separate(&state, &mount)?;
             let rules = settings.rules()?;
             let unattended = source.non_interactive && !offline;
-            let report = |err: &anyhow::Error| {
-                if unattended {
-                    startup_issue(&state, err.downcast_ref::<Issue>().copied());
-                }
-            };
+            let report = startup_reporter(&state, unattended);
             let drive = if offline {
                 cache.offline()?
             } else {

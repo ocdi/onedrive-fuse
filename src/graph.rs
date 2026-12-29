@@ -168,6 +168,11 @@ struct AuthReport {
 impl AuthReport {
     fn record(&mut self, sequence: u64, issue: Option<Issue>, now: Instant) {
         if sequence < self.sequence {
+            // A late success interrupts the failure streak without
+            // replacing the newer request's displayed status.
+            if issue.is_none() {
+                self.first_failure = None;
+            }
             return;
         }
         self.sequence = sequence;
