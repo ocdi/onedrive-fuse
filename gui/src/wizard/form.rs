@@ -47,7 +47,7 @@ pub struct Form {
     pub site: Entry,
     client: Entry,
     advanced: gtk::Expander,
-    tenant: Entry,
+    pub(super) tenant: Entry,
     mode: DropDown,
     shared_folders: CheckButton,
     remember: CheckButton,

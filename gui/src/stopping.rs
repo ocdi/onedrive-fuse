@@ -11,8 +11,9 @@ mod holders;
 use holders::Holder;
 pub(crate) use holders::mount_id;
 
+// None keeps service commands blocked while setup owns the stopped profile.
 pub type Registry =
-    std::rc::Rc<std::cell::RefCell<std::collections::HashMap<Option<String>, Dialog>>>;
+    std::rc::Rc<std::cell::RefCell<std::collections::HashMap<Option<String>, Option<Dialog>>>>;
 
 pub fn start(
     parent: &gtk::ApplicationWindow,

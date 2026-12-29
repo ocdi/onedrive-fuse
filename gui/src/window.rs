@@ -443,7 +443,9 @@ pub fn run(app: &gtk::Application, show: bool) {
                         )));
                     }
                     for profile in &mut state.profiles {
-                        profile.stopping = stopping.borrow().contains_key(&profile.name);
+                        let registry = stopping.borrow();
+                        profile.stopping = matches!(registry.get(&profile.name), Some(Some(_)));
+                        profile.applying = matches!(registry.get(&profile.name), Some(None));
                     }
                     if initialized && state == current {
                         continue;
@@ -507,7 +509,7 @@ pub fn run(app: &gtk::Application, show: bool) {
                     let _ = wake.try_send(());
                 }
                 Event::ServiceFinished(name) => {
-                    if let Some(dialog) = stopping.borrow_mut().remove(&name) {
+                    if let Some(Some(dialog)) = stopping.borrow_mut().remove(&name) {
                         dialog.destroy();
                     }
                     let _ = wake.try_send(());
@@ -523,14 +525,16 @@ pub fn run(app: &gtk::Application, show: bool) {
                     }
                 }
                 Event::Action(Action::ShowProcesses(name)) => {
-                    if let Some(dialog) = stopping.borrow().get(&name) {
+                    if let Some(Some(dialog)) = stopping.borrow().get(&name) {
                         dialog.present();
                     }
                 }
                 Event::Action(Action::Service(name, _))
                     if stopping.borrow().contains_key(&name) =>
                 {
-                    stopping.borrow()[&name].present();
+                    if let Some(dialog) = &stopping.borrow()[&name] {
+                        dialog.present();
+                    }
                 }
                 Event::Action(Action::Service(name, _) | Action::Setup(name))
                     if current
@@ -570,7 +574,7 @@ pub fn run(app: &gtk::Application, show: bool) {
                         .and_then(|p| p.mount.clone());
                     let dialog =
                         crate::stopping::start(&window, name.clone(), mount, verb, events.clone());
-                    stopping.borrow_mut().insert(name, dialog);
+                    stopping.borrow_mut().insert(name, Some(dialog));
                     let _ = wake.try_send(());
                 }
                 Event::Action(Action::Show) => window.present(),

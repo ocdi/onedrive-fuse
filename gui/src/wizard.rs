@@ -573,7 +573,7 @@ impl Wizard {
                 }
                 self.local = local;
                 self.managed = managed;
-                self.edit.indexing_supported = options.indexing.is_some();
+                self.edit.original_options = Some(options.clone());
                 self.form
                     .load(account, options, library, managed, self.install);
                 if self.settings.is_some() {
@@ -697,6 +697,7 @@ impl Wizard {
     }
 
     fn failure(&mut self, message: &str) {
+        self.edit.release(&self.name);
         let signing_in = self.step == Step::SigningIn;
         self.session = None;
         self.connected_account = None;
@@ -749,6 +750,16 @@ impl Wizard {
                             .inspect_err(|_| tabs.set_visible_child_name("folders"))?;
                     }
                     self.form.review_values(None, &options);
+                    let previous = &self.edit.before.as_ref().unwrap().0;
+                    if account.client_id != previous.client_id || account.tenant != previous.tenant
+                    {
+                        self.form.review.set_text(&format!(
+                            "Application ID: {}\nTenant: {}\n\n{}",
+                            account.client_id,
+                            account.tenant,
+                            self.form.review.text()
+                        ));
+                    }
                     self.show(Step::Review);
                     if self.edit.mounted() {
                         self.next.set_label("Apply changes…");
@@ -910,6 +921,7 @@ pub fn open(
                 }
             }
             if matches!(wizard.step, Step::Done | Step::Failed) {
+                wizard.edit.release(&wizard.name);
                 let _ = events.try_send(Event::Action(Action::Refresh));
             }
         }
@@ -919,18 +931,38 @@ pub fn open(
             // Release all widgets, but still report failures after the user
             // chooses to let the client finish downloading in the background.
             let id = wizard.session.as_ref().map(|s| s.id);
+            let mut edit = std::mem::take(&mut wizard.edit);
+            let name = wizard.name.clone();
             drop(wizard);
             while let Ok(input) = rx.recv().await {
                 match input {
-                    Input::Message(pid, Reply::Done { .. }) if Some(pid) == id => break,
+                    Input::Message(pid, Reply::Done { mountpoint, state }) if Some(pid) == id => {
+                        if edit.stopped
+                            && let Some((path, state)) = mountpoint.zip(state)
+                            && let Err(e) = edit.wait_ready(path, state).await
+                        {
+                            let _ = events.try_send(Event::Error(e.to_string()));
+                        }
+                        break;
+                    }
                     Input::Message(pid, Reply::Error { message }) if Some(pid) == id => {
+                        let message = if edit.stopped {
+                            format!(
+                                "{message}\nThe previous mount was stopped. Restart it in Manage profiles."
+                            )
+                        } else {
+                            message
+                        };
                         let _ = events.try_send(Event::Error(message));
                         break;
                     }
                     _ => (),
                 }
             }
+            edit.release(&name);
             let _ = events.try_send(Event::Action(Action::Refresh));
+        } else {
+            wizard.edit.release(&wizard.name);
         }
     });
     window
@@ -1038,6 +1070,11 @@ mod tests {
         assert_eq!(tabs.visible_child_name().as_deref(), Some("account"));
         tabs.set_visible_child_name("folders");
         assert_eq!(editor.form.remote.text(), "/Docs");
+        editor.form.tenant.set_text("organizations");
+        editor.handle(Input::Next).unwrap();
+        assert!(editor.form.review.text().contains("Tenant: organizations"));
+        editor.back();
+        editor.form.tenant.set_text("common");
         editor.form.mountpoint.set_text("~/Work");
         tabs.set_visible_child_name("options");
         editor.handle(Input::Next).unwrap();

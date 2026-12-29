@@ -148,6 +148,7 @@ pub struct Profile {
     pub managed: bool,
     pub starting: Option<Instant>,
     pub stopping: bool,
+    pub applying: bool,
     pub can_install: bool,
     pub kind: &'static str,
     pub mount: Option<PathBuf>,

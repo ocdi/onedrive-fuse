@@ -39,7 +39,7 @@ pub fn profile_actions(
     p: &Profile,
     snapshot: &Snapshot,
 ) -> Vec<(&'static str, &'static str, Action)> {
-    if p.starting.is_some() {
+    if p.starting.is_some() || p.applying {
         return Vec::new();
     }
     if p.stopping {

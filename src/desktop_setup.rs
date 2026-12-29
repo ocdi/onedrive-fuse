@@ -288,9 +288,24 @@ fn session(profile: Option<&str>, create: bool, override_state: Option<PathBuf>)
         .cloud_thumbnails
         .unwrap_or(settings.cloud_thumbnails);
     settings.thumbnail_limit = options.thumbnail_limit.unwrap_or(settings.thumbnail_limit);
-    // Existing manual profiles use the override for this session only. A new
-    // login service, in contrast, needs the chosen cache after clearing its env.
-    if exists && !options.login {
+    // Preference-only remounts keep runtime overrides temporary. If the
+    // destination or identity changes, retain the cache verified by setup.
+    if exists
+        && !options.login
+        && settings.folder == original.folder
+        && original
+            .mountpoint
+            .as_deref()
+            .and_then(|path| settings::expand(path).ok())
+            .as_ref()
+            == Some(&mount)
+        && settings.drive_id == original.drive_id
+        && settings.tenant == original.tenant
+        && settings.client_id == original.client_id
+        && settings.mode == original.mode
+        && settings.shared_folders == original.shared_folders
+        && settings.remember == original.remember
+    {
         settings.state.clone_from(&original.state);
     }
     let write = settings.mode != Mode::ReadOnly;

@@ -36,15 +36,25 @@ pub(super) enum Outcome {
 #[derive(Default)]
 pub(super) struct Editor {
     pub registry: stopping::Registry,
+    reserved: bool,
     pub before: Option<(Account, Options)>,
     pub stopped: bool,
-    pub indexing_supported: bool,
+    pub original_options: Option<Options>,
     active: Option<Profile>,
     mount_id: Option<u64>,
     file: Option<Arc<ProfileFile>>,
 }
 
 impl Editor {
+    pub fn release(&mut self, name: &Option<String>) {
+        if !std::mem::take(&mut self.reserved) {
+            return;
+        }
+        let mut registry = self.registry.borrow_mut();
+        if matches!(registry.get(name), Some(None)) {
+            registry.remove(name);
+        }
+    }
     pub async fn wait_ready(
         &self,
         path: std::path::PathBuf,
@@ -113,9 +123,15 @@ impl Editor {
 
     pub fn change(&self, account: &Account, options: &Options) -> Result<Change> {
         let before = self.before.as_ref().context("Reopen Settings.")?;
+        let original = self.original_options.as_ref().context("Reopen Settings.")?;
         ensure!(
-            self.indexing_supported || options.indexing == before.1.indexing,
-            "Update onedrive-fuse to match the tray before saving search indexing settings."
+            (original.indexing.is_some() || options.indexing == before.1.indexing)
+                && (original.no_trash.is_some() || options.no_trash == before.1.no_trash)
+                && (original.cloud_thumbnails.is_some()
+                    || options.cloud_thumbnails == before.1.cloud_thumbnails)
+                && (original.thumbnail_limit.is_some()
+                    || options.thumbnail_limit == before.1.thumbnail_limit),
+            "Update onedrive-fuse to match the tray before saving these preferences."
         );
         // A failed Finish can leave a previously mounted profile stopped.
         // Even reverting all fields still needs Finish to restore that mount.
@@ -145,13 +161,18 @@ impl Wizard {
                 "The folder will be unmounted and mounted again using the saved profile. One-time command-line options will no longer apply. Close open files first.",
             )
         };
+        let outage = if self.form.values().pin {
+            "\n\nThe folder will remain unavailable until the offline download finishes, even in the background. This can take hours. If it fails, restart the profile in Manage profiles."
+        } else {
+            ""
+        };
         let dialog = gtk::MessageDialog::builder()
             .transient_for(&self.window)
             .modal(true)
             .destroy_with_parent(true)
             .text(format!("{operation} for {}?", self.form.name.text()))
             .secondary_text(format!(
-                "Applying these changes interrupts access to files. {detail}"
+                "Applying these changes interrupts access to files. {detail}{outage}"
             ))
             .build();
         dialog.add_button("Cancel", ResponseType::Cancel);
@@ -232,9 +253,10 @@ impl Wizard {
             .filter(|_| self.managed)
             .map(|verb| stopping::Progress::new(&self.window, &self.form.name.text(), verb));
         if let Some(progress) = &progress {
+            self.edit.reserved = true;
             registry
                 .borrow_mut()
-                .insert(name.clone(), progress.dialog.clone());
+                .insert(name.clone(), Some(progress.dialog.clone()));
         }
         self.show(Step::Saving);
         self.status.set_text(if verb.is_some() {
@@ -249,15 +271,25 @@ impl Wizard {
                 let _ = done.send_blocking(Ok(()));
                 result
             });
-            if let Some(progress) = progress {
+            if let Some(progress) = &progress {
                 let _ = progress.wait(id, rx).await;
-                registry.borrow_mut().remove(&name);
-                progress.close();
             }
             let result = result
                 .await
                 .unwrap_or_else(|_| Err(anyhow::anyhow!("Settings update interrupted.")));
-            let _ = tx.try_send(Input::Applied(result));
+            if let Some(progress) = progress {
+                if matches!(result, Ok(Outcome::Stopped(Ok(_)))) {
+                    registry.borrow_mut().insert(name.clone(), None);
+                } else {
+                    registry.borrow_mut().remove(&name);
+                }
+                progress.close();
+            }
+            let reserved = matches!(result, Ok(Outcome::Stopped(Ok(_))))
+                && registry.borrow().get(&name).is_some_and(Option::is_none);
+            if tx.try_send(Input::Applied(result)).is_err() && reserved {
+                registry.borrow_mut().remove(&name);
+            }
         });
         Ok(())
     }
@@ -640,7 +672,7 @@ mod tests {
                     "event":"profile", "library":false, "managed":false, "local":false,
                     "account":{"client_id":"","tenant":"common",
                         "mode":"write-back","remember":true,"fresh":false},
-                    "options":{"folder":"/","mountpoint":"","cache_mib":256,
+                    "options":{"folder":"/","mountpoint":"","cache_mib":256,"cloud_thumbnails":false,
                         "mount":true,"login":false,"pin":false}
                 }))
                 .unwrap(),
@@ -660,6 +692,14 @@ mod tests {
         );
         assert!(editor.commit_edit(true).is_err());
         editor.form.indexing.set_selected(2);
+        let mut unsupported = editor.form.values();
+        unsupported.no_trash = Some(true);
+        assert!(
+            editor
+                .edit
+                .change(&editor.form.account(true).unwrap(), &unsupported)
+                .is_err()
+        );
         editor.form.cloud_thumbnails.set_active(true);
         editor.handle(Input::Next).unwrap();
         assert!(editor.step == Step::Review && editor.session.is_none());
@@ -708,7 +748,7 @@ mod tests {
                     "event":"profile", "library":false, "managed":false, "local":false,
                     "account":{"client_id":"00001111-aaaa-2222-bbbb-3333cccc4444","tenant":"common",
                         "mode":"write-back","remember":true,"fresh":false},
-                    "options":{"folder":"/Docs","mountpoint":"~/Drive","cache_mib":256,
+                    "options":{"folder":"/Docs","mountpoint":"~/Drive","cache_mib":256,"cloud_thumbnails":false,
                         "mount":true,"login":false,"pin":false}
                 }))
                 .unwrap(),
@@ -763,13 +803,20 @@ mod tests {
         editor.handle(Input::Next).unwrap();
         respond(ResponseType::Accept, true, true);
         editor.confirm_edit().await.unwrap();
-        let dialog = editor.edit.registry.borrow()[&None].clone();
+        let dialog = editor.edit.registry.borrow()[&None].clone().unwrap();
         dialog.present();
         dialog.hide();
-        editor.edit.registry.borrow()[&None].present();
+        editor.edit.registry.borrow()[&None]
+            .as_ref()
+            .unwrap()
+            .present();
         assert!(dialog.is_visible());
         assert!(editor.commit_edit(false).is_err());
         assert!(matches!(rx.recv().await.unwrap(), Input::Applied(Err(_))));
+        assert!(editor.edit.registry.borrow().is_empty());
+        editor.edit.registry.borrow_mut().insert(None, None);
+        assert!(editor.commit_edit(false).is_err());
+        editor.edit.release(&None);
         assert!(editor.edit.registry.borrow().is_empty());
         assert_eq!(fs::read_to_string(&path).unwrap(), original);
         editor.show(Step::Settings);
