@@ -637,7 +637,7 @@ impl Form {
     pub fn review(&self, library: Option<String>) -> Result<()> {
         let o = self.options()?;
         let yes = |v| if v { "Yes" } else { "No" };
-        let text = format!(
+        let mut text = format!(
             "Profile: {}\n\nRemote: {}\nLocal: {}\n\nAccess: {}\nCache: {}\nDownload for offline use: {}\nSearch: {}\n\nRemember sign-in: {}\nMount now: {}\nStart at login: {}",
             self.name.text(),
             o.folder,
@@ -653,6 +653,14 @@ impl Form {
             yes(o.mount),
             yes(o.login)
         );
+        if o.login
+            && std::env::current_exe().is_ok_and(|exe| {
+                exe.with_file_name("onedrive-fuse")
+                    == std::path::Path::new(crate::profiles::PACKAGE)
+            })
+        {
+            text.push_str("\n\nFinish will link the login service to the system package for future upgrades, replacing any private service copy.");
+        }
         let heading = match library {
             Some(library) => format!(
                 "SharePoint library: {library}\n{}\n\n",

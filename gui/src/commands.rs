@@ -179,8 +179,13 @@ pub fn run(action: Action) -> Result<()> {
             } else {
                 client()?
             };
+            let command = if verb == "update" {
+                "update-linked"
+            } else {
+                verb
+            };
             let result = cli(name.as_deref(), binary)?
-                .args(["service", verb])
+                .args(["service", command])
                 .output()?;
             if verb == "update" && !result.status.success() {
                 let error = String::from_utf8_lossy(&result.stderr);

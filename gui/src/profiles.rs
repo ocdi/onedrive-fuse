@@ -874,7 +874,7 @@ impl Paths {
         }
         let package = std::env::current_exe()
             .ok()
-            .filter(|exe| exe.with_file_name("onedrive-fuse") == Path::new(PACKAGE))
+            .filter(|exe| exe == Path::new("/usr/bin/onedrive-fuse-tray"))
             .map(|_| Path::new(PACKAGE));
         let profiles = names
             .into_iter()

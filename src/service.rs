@@ -22,6 +22,8 @@ pub enum Action {
     /// Check sign-in, install this binary, enable login startup and start now.
     Install,
     /// Refresh the installed client and restart it only if already running.
+    // The tray uses this spelling so a downgraded CLI rejects the request.
+    #[command(alias = "update-linked")]
     Update,
     /// Stop and disable login startup, keeping the profile, keyring and cache.
     Uninstall,
