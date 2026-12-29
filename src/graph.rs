@@ -929,7 +929,7 @@ fn send_checked(
             err
         }
     };
-    let (mut response, authenticated) = loop {
+    let (response, authenticated) = loop {
         // Clone before authorization: retries must preserve the body, range
         // and preconditions, but never carry a second or expired bearer.
         let next = request.try_clone();
@@ -1045,6 +1045,12 @@ fn send_checked(
             break (result?, issued.is_some());
         }
     };
+    // Diagnostic reads can stall after the headers too. Keep the HTTP
+    // status and Retry-After even if the diagnostic body is incomplete.
+    let mut response = Response {
+        inner: response,
+        monitor: monitor.cloned(),
+    };
     let status = response.status();
     let elapsed_ms = start.elapsed().as_millis();
     let unmodified = operation == MOVE_PARENT && status == StatusCode::NOT_MODIFIED;
@@ -1057,7 +1063,7 @@ fn send_checked(
         && !(operation == "upload_chunk" && matches!(status.as_u16(), 408 | 500 | 502 | 503 | 504))
         && (graph_url(response.url().as_str())
             || (cfg!(test)
-                && operation == CHECK_LOCK
+                && matches!(operation, CHECK_LOCK | "list_children")
                 && response.url().host_str() == Some("127.0.0.1")))
     {
         body = serde_json::from_reader(response.by_ref().take(16 * 1024)).unwrap_or_default();
@@ -1073,10 +1079,7 @@ fn send_checked(
         status.as_u16(),
     );
     if status.is_success() || unmodified {
-        return Ok(Response {
-            inner: response,
-            monitor: monitor.cloned(),
-        });
+        return Ok(response);
     }
     if (operation == "shared_delta" && matches!(status.as_u16(), 405 | 501))
         || (operation == "socket_io" && matches!(status.as_u16(), 400 | 403 | 404 | 405 | 501))

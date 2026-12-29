@@ -29,6 +29,7 @@ enum Priority {
 pub(super) const CAPACITY: usize = 128;
 
 struct Job {
+    retry: RefreshRetry,
     warm: bool,
     after_unlink: bool,
     priority: Priority,
@@ -37,11 +38,29 @@ struct Job {
     queued: Instant,
 }
 
+// A link can recover between the failed read and the worker handling it.
+// While disconnected the queue parks. Otherwise allow just one immediate
+// retry per job, since a transport error need not bring the whole link down.
+#[derive(Default)]
+pub(super) struct RefreshRetry {
+    retried: bool,
+}
+
+impl RefreshRetry {
+    pub(super) fn retain(&mut self, err: &anyhow::Error, disconnected: bool) -> bool {
+        if !crate::drive::interrupted(err) || err.is::<RetryAfter>() {
+            return false;
+        }
+        disconnected || !std::mem::replace(&mut self.retried, true)
+    }
+}
+
 impl Job {
     fn update(&mut self, node: &Arc<Node>, generation: u64, priority: Priority, queued: Instant) {
         let changed = generation != self.generation || !Arc::ptr_eq(node, &self.node);
         if changed {
             self.after_unlink = false;
+            self.retry = RefreshRetry::default();
         }
         // A listing obtained before invalidation or promotion cannot
         // satisfy the newer request. Plain duplicates keep their cutoff.
@@ -401,6 +420,7 @@ impl Queue {
             pending.remove(i).unwrap()
         } else {
             Job {
+                retry: RefreshRetry::default(),
                 warm,
                 after_unlink: false,
                 priority,
@@ -510,7 +530,7 @@ impl Refresh {
         let worker = thread::Builder::new()
             .name("onedrive-list".into())
             .spawn(move || {
-                while let Some(job) = jobs.next() {
+                while let Some(mut job) = jobs.next() {
                     let speculative = job.priority < Priority::Delta;
                     let source = if speculative {
                         Fetch::Prefetch(&job.node, job.generation, &jobs)
@@ -566,8 +586,7 @@ impl Refresh {
                         }
                         let now = Instant::now();
                         state.backoff(&err, now, still_speculative);
-                        if state.disconnected
-                            && crate::drive::interrupted(&err)
+                        if job.retry.retain(&err, state.disconnected)
                             && let Some(priority) = active
                         {
                             state.retain_interrupted(job, priority);
@@ -1307,6 +1326,17 @@ mod tests {
             assert!(items.contains_key("unrelated"));
         }
         Ok(())
+    }
+
+    #[test]
+    fn fast_recovery_retries_interrupted_refresh_only_once() {
+        let mut retry = RefreshRetry::default();
+        let err = crate::drive::error(libc::ENETDOWN);
+        assert!(!retry.retain(&crate::drive::error(libc::EACCES), false));
+        assert!(retry.retain(&err, true));
+        assert!(retry.retain(&err, false));
+        assert!(!retry.retain(&err, false));
+        assert!(!retry.retain(&err.context(RetryAfter(Duration::from_secs(90))), true));
     }
 
     #[test]

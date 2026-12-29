@@ -73,6 +73,7 @@ impl Refresh {
             .spawn(move || {
                 'jobs: for mut job in jobs {
                     let mut interrupted = false;
+                    let mut retry = crate::fs::browse::RefreshRetry::default();
                     let result = loop {
                         while drive.disconnected() && !stopping.load(Ordering::Acquire) {
                             interrupted = true;
@@ -97,7 +98,7 @@ impl Refresh {
                             (!interrupted).then(|| snapshot.stamp())
                         };
                         let result = shared.check_listing(&*drive, &job.entry, job.revision, ttl, prior);
-                        if drive.disconnected() && result.as_ref().is_err_and(crate::drive::interrupted) {
+                        if result.as_ref().is_err_and(|err| retry.retain(err, drive.disconnected())) {
                             interrupted = true;
                             continue;
                         }

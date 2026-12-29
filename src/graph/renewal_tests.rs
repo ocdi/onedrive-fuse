@@ -183,6 +183,38 @@ fn upload_fixture() -> Result<(TcpListener, Graph, Value)> {
 }
 
 #[test]
+fn diagnostic_timeout_reports_outage_without_losing_retry_after() -> Result<()> {
+    for stalled in [false, true] {
+        let (server, graph, _) = upload_fixture()?;
+        graph.health.network.enable_for_test();
+        let url = format!("http://{}/children", server.local_addr()?);
+        std::thread::scope(|scope| -> Result<()> {
+            let work = scope.spawn(|| {
+                graph.send(
+                    "list_children",
+                    graph.http.get(url).timeout(Duration::from_millis(500)),
+                )
+            });
+            let mut stream = receive(&server, "GET /children", Some("old"))?;
+            // A complete but malformed JSON body must not trigger an outage.
+            let length = if stalled { 4 } else { 1 };
+            write!(
+                stream,
+                "HTTP/1.1 503 Busy\r\nRetry-After: 90\r\nContent-Length: {length}\r\n\r\n{{"
+            )?;
+            let err = work.join().unwrap().unwrap_err();
+            assert_eq!(
+                err.downcast_ref::<crate::drive::RetryAfter>().unwrap().0,
+                Duration::from_secs(90)
+            );
+            assert_eq!(graph.disconnected(), stalled);
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
 fn stalled_bodies_pause_the_mount_except_for_previews() -> Result<()> {
     for operation in ["delta", "download", "thumbnail"] {
         let (server, graph, _) = upload_fixture()?;
