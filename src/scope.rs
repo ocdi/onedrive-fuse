@@ -4,7 +4,7 @@ use crate::{
     cache::Cache,
     drive::{Drive, Folder, Listing, error, split, valid_name},
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 pub(crate) fn init(db: &Connection) -> Result<()> {
@@ -220,10 +220,12 @@ impl Cache {
     /// Validate the drive before saving credentials, but leave an existing
     /// offline selection alone until setup has actually saved the profile.
     /// Never hold a SQLite transaction across a keyring or profile write.
+    /// Return the locked configuration directory after a successful rename,
+    /// or None when mounting an unchanged profile.
     pub fn bind_for_setup<D: Drive>(
         &self,
         drive: &mut D,
-        save: impl FnOnce(&mut D) -> Result<()>,
+        save: impl FnOnce(&mut D) -> Result<Option<std::fs::File>>,
     ) -> Result<()> {
         let pending = self.bind_scope(drive, true)?;
         drive.save_login()?;
@@ -236,12 +238,24 @@ impl Cache {
                 .lock()
                 .execute("INSERT OR IGNORE INTO setup_pending VALUES(1)", [])?
                 != 0;
-        if let Err(error) = save(drive) {
+        let directory = save(drive).or_else(|error| {
             if marked {
                 self.db.lock().execute("DELETE FROM setup_pending", [])?;
             }
-            return Err(error);
+            Err(error)
+        })?;
+        if let Some(dir) = &directory {
+            dir.sync_all().context("Profile replaced, but directory sync failed. Check the profile and mount online before using it offline.")?;
         }
+        let result = self.finish_setup(pending);
+        if directory.is_some() {
+            result.context("Profile saved, but the offline folder could not be updated. Mount this profile online before using it offline.")
+        } else {
+            result
+        }
+    }
+
+    fn finish_setup(&self, pending: Option<PendingSelection>) -> Result<()> {
         if let Some(PendingSelection {
             identity,
             path,

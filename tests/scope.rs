@@ -469,8 +469,11 @@ fn refused_profile_save_keeps_offline_root_listing() -> Result<()> {
         "CREATE TRIGGER fail_selection BEFORE INSERT ON mount_scope
         BEGIN SELECT RAISE(ABORT,'selection failed'); END;",
     )?;
-    let failure = open()?.bind_for_setup(&mut child, |_| Ok(())).unwrap_err();
-    assert!(failure.to_string().contains("selection failed"));
+    let failure = open()?
+        .bind_for_setup(&mut child, |_| Ok(Some(File::open(tmp.path())?)))
+        .unwrap_err();
+    assert!(failure.to_string().contains("Profile saved"));
+    assert!(format!("{failure:#}").contains("selection failed"));
     assert!(
         open()?
             .offline()
@@ -482,7 +485,13 @@ fn refused_profile_save_keeps_offline_root_listing() -> Result<()> {
     db.execute_batch("DROP TRIGGER fail_selection")?;
     open()?.bind(&root)?;
     open()?.offline()?;
-    open()?.bind_for_setup(&mut child, |_| Ok(()))?;
+    let failure = open()?
+        .bind_for_setup(&mut child, |_| Ok(Some(File::open("/dev/null")?)))
+        .unwrap_err();
+    assert!(failure.to_string().contains("directory sync failed"));
+    assert_eq!(checked()?, before);
+    assert!(open()?.offline().is_err());
+    open()?.bind_for_setup(&mut child, |_| Ok(Some(File::open(tmp.path())?)))?;
     assert_eq!(checked()?, -2);
     Ok(())
 }
@@ -519,7 +528,7 @@ fn refused_profile_save_preserves_offline_folder_and_web_url() -> Result<()> {
         .unwrap_err();
     assert_eq!(err.to_string(), "profile busy");
     assert_eq!(selection()?, before);
-    open()?.bind_for_setup(&mut second, |_| Ok(()))?;
+    open()?.bind_for_setup(&mut second, |_| Ok(None))?;
     assert_eq!(
         selection()?,
         (SIBLING.into(), second.web_url().unwrap().into())

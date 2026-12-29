@@ -287,17 +287,18 @@ fn session(profile: Option<&str>, create: bool, override_state: Option<PathBuf>)
         .with_free_percent(settings.cache_free_percent)?;
     let state = state.canonicalize()?;
     separate(&mount, &state)?;
-    let mut published = None;
-    let mut save_profile = || -> Result<()> {
+    let save_profile = || -> Result<Option<std::fs::File>> {
         if save && (!exists || settings != original) {
             unchanged()?;
-            published = Some(settings.publish(&path, exists.then_some(&original))?);
+            return settings
+                .publish(&path, exists.then_some(&original))
+                .map(Some);
         }
-        Ok(())
+        Ok(None)
     };
     let drive: Box<dyn Drive> = match graph {
         Some(mut graph) => {
-            let result = cache.bind_for_setup(&mut graph, |graph| {
+            cache.bind_for_setup(&mut graph, |graph| {
                 unchanged()?;
                 if settings.remember {
                     graph.remember_after_bind(&state, write).with_context(|| {
@@ -309,14 +310,7 @@ fn session(profile: Option<&str>, create: bool, override_state: Option<PathBuf>)
                     })?;
                 }
                 save_profile()
-            });
-            if let Some(directory) = published.take() {
-                let sync = directory.sync_all();
-                result.context("Profile saved, but the offline folder could not be updated. Mount this profile online before using it offline.")?;
-                sync.context("Profile saved, but could not sync its configuration directory")?;
-            } else {
-                result?;
-            }
+            })?;
             Box::new(graph)
         }
         None => {
@@ -328,13 +322,12 @@ fn session(profile: Option<&str>, create: bool, override_state: Option<PathBuf>)
             separate(&local, &state)?;
             let drive = Local(local);
             cache.bind(&drive)?;
-            save_profile()?;
+            if let Some(directory) = save_profile()? {
+                directory.sync_all()?;
+            }
             Box::new(drive)
         }
     };
-    if let Some(directory) = published {
-        directory.sync_all()?;
-    }
     super::startup_issue(&state, None);
     if options.pin {
         let _ = reply(Reply::Progress {
