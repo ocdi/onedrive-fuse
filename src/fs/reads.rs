@@ -94,6 +94,7 @@ fn first_read_of_changed_pin_fetches_one_complete_copy() -> Result<()> {
                 path: "/notes".into(),
                 item: item.clone(),
                 staged: Mutex::new(Some(tmp)),
+                budget: None,
             });
             *node.refresh.lock() = Arc::downgrade(&fetch);
             Some(fetch)
@@ -122,6 +123,23 @@ fn first_read_of_changed_pin_fetches_one_complete_copy() -> Result<()> {
             uploads: None,
         };
         let mut buf = [0; 3];
+        if !low_space {
+            // Interrupt at the first transfer checkpoint. An unrelated
+            // namespace mutation must be able to run while the GET waits.
+            let interrupt = || {
+                if let Some(_guard) = node.live.try_lock() {
+                    assert!(mount.namespace.try_write().is_some());
+                    return Err(error(libc::EINTR));
+                }
+                Ok(())
+            };
+            assert!(
+                reader
+                    .read_at(node.ino, 4, &mut buf, &interrupt, || true)
+                    .is_err()
+            );
+            assert!(node.live.lock().as_ref().unwrap().check_pin);
+        }
         assert_eq!(
             reader.read_at(node.ino, 4, &mut buf, &|| Ok(()), || true)?,
             3
@@ -493,8 +511,7 @@ impl Reader {
                 && offset < item.size
                 && !buf.is_empty()
             {
-                live.check_pin = false;
-                let shared = live.refresh.take().filter(|f| {
+                let shared = live.refresh.clone().filter(|f| {
                     f.path == n.path && f.item.version == item.version && f.item.size == item.size
                 });
                 if !n.unlinked
@@ -503,6 +520,11 @@ impl Reader {
                     && (shared.is_some() || self.cache.covered_by_pin(&n.path)?)
                     && self.cache.move_source(&n.path)?.is_none()
                 {
+                    // The read pool serializes requests per inode. Release
+                    // live during network I/O so a rename can't block the
+                    // entire namespace waiting for this download.
+                    let item = item.clone();
+                    drop(guard);
                     let _download = self.cache.downloads.start(&n.path);
                     let mut ready = None;
                     if let Some(fetch) = shared {
@@ -512,6 +534,7 @@ impl Reader {
                                 .staged
                                 .try_lock_for(std::time::Duration::from_millis(50))
                             {
+                                wanted()?;
                                 ready = slot.take();
                                 break;
                             }
@@ -522,16 +545,35 @@ impl Reader {
                         None => self.cache.stage_checked(
                             &*self.drive,
                             &n.path,
-                            Some(item),
+                            Some(&item),
                             false,
                             false,
                             wanted,
                         ),
                     };
                     wanted()?;
+                    let names = self.namespace.read();
+                    if !Arc::ptr_eq(&n, &self.index.lock().node(ino)?) {
+                        continue;
+                    }
+                    guard = n.live.lock();
+                    drop(names);
+                    wanted()?;
+                    let live = guard.as_mut().ok_or_else(|| error(libc::EBADF))?;
+                    if !matches!(&live.contents, Contents::Ranged(current, _) if current == &item) {
+                        continue;
+                    }
+                    live.refresh = None;
                     match staged {
                         Ok(tmp) => {
-                            let file = self.cache.install(&n.path, Some(item), false, tmp)?;
+                            let file = self.cache.install(&n.path, Some(&item), false, tmp)?;
+                            if live
+                                .next_copy
+                                .as_ref()
+                                .is_some_and(|copy| copy.item == item)
+                            {
+                                live.next_copy = None;
+                            }
                             live.contents = Contents::Complete(file.into());
                         }
                         // Preserve streaming when an offline copy won't fit.
@@ -543,7 +585,9 @@ impl Reader {
                         Err(e) => download_error = Some(e),
                     }
                 }
+                guard.as_mut().unwrap().check_pin = false;
             }
+            let live = guard.as_mut().unwrap();
             let result = match &mut live.contents {
                 Contents::Complete(file) => {
                     let count = file.read_at(buf, offset)?;

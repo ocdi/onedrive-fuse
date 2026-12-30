@@ -699,10 +699,28 @@ impl Actions {
     }
 
     fn pin_file(&self, path: &str, item: &Item, stop: &AtomicBool, mode: Download) -> Result<()> {
+        // Staged updates can outlive the worker while a reader holds the
+        // previous revision. Count them together against the fixed limit.
+        let budget = if mode == Download::Cached {
+            let bytes = &self.cache.staged_updates;
+            if bytes
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                    used.checked_add(item.size)
+                        .filter(|total| *total <= self.cache.limit)
+                })
+                .is_err()
+            {
+                return Ok(());
+            }
+            Some(bytes.clone())
+        } else {
+            None
+        };
         let fetch = Arc::new(super::PinFetch {
             path: path.into(),
             item: item.clone(),
             staged: Mutex::new(None),
+            budget,
         });
         let mut downloading = None;
         loop {
@@ -745,10 +763,11 @@ impl Actions {
                             && reader.watch.is_some(),
                         "In use"
                     );
-                    if reader
-                        .watch
-                        .as_ref()
-                        .is_some_and(|w| Some(&w.version) == item.version.as_ref())
+                    if (downloading.is_none()
+                        && reader
+                            .watch
+                            .as_ref()
+                            .is_some_and(|w| Some(&w.version) == item.version.as_ref()))
                         || reader
                             .next_copy
                             .as_ref()
@@ -787,6 +806,9 @@ impl Actions {
                     }
                     let tmp = fetch.staged.lock().take().context("Download claimed")?;
                     self.cache.install(path, Some(item), false, tmp)?;
+                    if mode == Download::Cached {
+                        self.pin_queue.refreshed(path, item);
+                    }
                     return self.cache.release_handle(path);
                 }
                 staged = fetch.staged.lock();

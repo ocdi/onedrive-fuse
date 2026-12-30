@@ -70,6 +70,15 @@ impl Queue {
         self.recent.lock().remove(path);
     }
 
+    pub(in crate::fs) fn refreshed(&self, path: &str, item: &Item) {
+        // Eviction must not make an unchanged revision look new again.
+        if let Some(version) = &item.version
+            && let Some((_, old)) = self.recent.lock().get_mut(path)
+        {
+            old.clone_from(version);
+        }
+    }
+
     fn changed_files(&self, dirty: &HashSet<String>) {
         if self.enabled() && !dirty.is_empty() {
             let mut pending = self.pending.lock();
@@ -279,7 +288,7 @@ impl Cache {
             .collect::<rusqlite::Result<_>>()?)
     }
 
-    pub(in crate::fs) fn publish_after_read(&self, next: &crate::fs::PinFetch) -> Result<()> {
+    pub(in crate::fs) fn publish_after_read(&self, next: &crate::fs::PinFetch) -> Result<bool> {
         let (dir, name) = split(&next.path);
         self.require_clean(&next.path)?;
         ensure!(
@@ -294,8 +303,9 @@ impl Cache {
         );
         if let Some(tmp) = next.staged.lock().take() {
             self.install(&next.path, Some(&next.item), false, tmp)?;
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
     }
 
     pub(in crate::fs) fn covered_by_pin(&self, path: &str) -> Result<bool> {
@@ -717,6 +727,7 @@ mod tests {
             );
         }
         assert!(!mount.pin_queue.recent.lock().contains_key("/expired"));
+        let read_at = mount.pin_queue.recent.lock()["/recent"].0;
         let actions = Actions::new(&mount);
         for _ in 0..2 {
             actions.refresh_cached(&changed("/").dirs, &AtomicBool::new(false))?;
@@ -731,6 +742,67 @@ mod tests {
             assert!(!mount.cache.covered_by_pin(&path)?);
         }
         assert!(mount.cache.unsynced("/edited")?.is_some());
+        assert_eq!(mount.pin_queue.recent.lock()["/recent"].0, read_at);
+        mount.cache.discard("/recent")?;
+        actions.refresh_cached(&changed("/").dirs, &AtomicBool::new(false))?;
+        assert!(
+            !mount
+                .cache
+                .current_copy("/recent", &mount.drive.list("/")?["recent"])?
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn staged_reader_updates_share_the_cache_budget() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let drive = Local(tmp.path().join("remote"));
+        fs::create_dir(&drive.0)?;
+        for name in ["a", "b"] {
+            fs::write(drive.0.join(name), "old")?;
+        }
+        let mount = Mount::new(
+            Box::new(Local(drive.0.clone())),
+            Cache::open(&tmp.path().join("state"), 8)?,
+            false,
+            BATCH,
+        )?
+        .with_delta(BATCH)?;
+        let mut handles = Vec::new();
+        for name in ["a", "b"] {
+            let node = mount.index.lock().register(format!("/{name}"));
+            let handle = mount.begin(&node, fuser::OpenFlags(libc::O_RDONLY), false)?;
+            handles.push((node, handle));
+            fs::write(drive.0.join(name), "updated")?;
+        }
+        mount.cache.store_directory("/", &drive.list("/")?)?;
+        *mount.index.lock().paths["/"].listing.lock() = None;
+        Actions::new(&mount).refresh_cached(&changed("/").dirs, &AtomicBool::new(false))?;
+        assert_eq!(mount.cache.staged_updates.load(Ordering::Relaxed), 7);
+        assert!(
+            handles[0]
+                .0
+                .live
+                .lock()
+                .as_ref()
+                .unwrap()
+                .next_copy
+                .is_some()
+        );
+        assert!(
+            handles[1]
+                .0
+                .live
+                .lock()
+                .as_ref()
+                .unwrap()
+                .next_copy
+                .is_none()
+        );
+        for (node, handle) in handles {
+            mount.finish(&node, handle, true)?;
+        }
+        assert_eq!(mount.cache.staged_updates.load(Ordering::Relaxed), 0);
         Ok(())
     }
 

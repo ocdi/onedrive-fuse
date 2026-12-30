@@ -149,6 +149,15 @@ struct PinFetch {
     path: String,
     item: Item,
     staged: Mutex<Option<tempfile::NamedTempFile>>,
+    budget: Option<Arc<AtomicU64>>,
+}
+
+impl Drop for PinFetch {
+    fn drop(&mut self) {
+        if let Some(budget) = &self.budget {
+            budget.fetch_sub(self.item.size, Ordering::Relaxed);
+        }
+    }
 }
 
 struct ReadWatch {
@@ -1755,9 +1764,12 @@ impl Mount {
                     }
                     if let Some(next) = live.next_copy.take()
                         && next.path == n.path
-                        && self.cache.publish_after_read(&next).is_err()
                     {
-                        event!("discarded superseded background download");
+                        match self.cache.publish_after_read(&next) {
+                            Ok(true) => self.pin_queue.refreshed(&n.path, &next.item),
+                            Ok(false) => {}
+                            Err(_) => event!("discarded superseded background download"),
+                        }
                     }
                 }
                 if !n.unlinked

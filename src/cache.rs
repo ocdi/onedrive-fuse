@@ -9,7 +9,10 @@ use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::Relaxed;
-use std::sync::{Arc, atomic::AtomicUsize};
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, AtomicUsize},
+};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tempfile::{NamedTempFile, TempPath};
 
@@ -323,6 +326,7 @@ pub struct Cache {
     pub(crate) deferred_space: Mutex<std::collections::HashSet<String>>,
     pub(crate) downloads: std::sync::Arc<crate::badges::Downloads>,
     pub(crate) pin_publish: Mutex<()>,
+    pub(crate) staged_updates: Arc<AtomicU64>,
     pub(crate) scope: std::sync::OnceLock<String>,
     pub(crate) profile_path: Option<PathBuf>,
     pub(crate) db: Mutex<Connection>,
@@ -559,6 +563,7 @@ impl Cache {
             downloads: Default::default(),
             live: Default::default(),
             pin_publish: Mutex::default(),
+            staged_updates: Arc::default(),
             scope: Default::default(),
             profile_path: None,
             use_listing_ids: true,
@@ -1990,7 +1995,9 @@ impl Cache {
             |r| r.get(0),
         )?;
         drop(db);
-        let mut excess = u64::try_from(total)?.saturating_sub(self.limit);
+        let mut excess = u64::try_from(total)?
+            .saturating_add(self.staged_updates.load(Relaxed))
+            .saturating_sub(self.limit);
         if excess > 0 {
             while excess > 0 {
                 let Some(removed) = self.remove_batch(excess, false)? else {
