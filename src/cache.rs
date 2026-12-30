@@ -18,6 +18,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tempfile::{NamedTempFile, TempPath};
 
 mod capacity;
+pub(crate) mod video;
 
 pub(crate) enum Admission {
     Save,
@@ -1496,6 +1497,18 @@ impl Cache {
         tmp: NamedTempFile,
         expected_parent: Option<&str>,
     ) -> Result<File> {
+        self.install_with_bytes(path, remote, truncate, tmp, expected_parent, None)
+    }
+
+    pub(crate) fn install_with_bytes(
+        &self,
+        path: &str,
+        remote: Option<&Item>,
+        truncate: bool,
+        tmp: NamedTempFile,
+        expected_parent: Option<&str>,
+        retrieved: Option<u64>,
+    ) -> Result<File> {
         let version = remote.and_then(|m| m.version.as_ref());
         let editing = remote.is_none() || truncate;
         let name = tmp.path().file_name().unwrap().to_str().unwrap();
@@ -1545,7 +1558,7 @@ impl Cache {
             let _ = fs::remove_file(self.blobs.join(blob));
         }
         if let Some(item) = remote.filter(|_| !editing) {
-            DownloadEvent::new(path, item, item.size, item.size).record(&conn);
+            DownloadEvent::new(path, item, item.size, retrieved.unwrap_or(item.size)).record(&conn);
         }
         if let Some(old) = old {
             let _ = fs::remove_file(self.blobs.join(old.blob));
@@ -1635,6 +1648,13 @@ impl Cache {
     /// Shared keys are outside the absolute drive path namespace. They
     /// participate in normal range eviction but never in ordinary lookups,
     /// offline pins, or pending moves. Only shared read workers may use them.
+    pub(crate) fn shared_key(destination: &str, path: &str, item: &Item) -> Result<String> {
+        Ok(format!(
+            "shared:{}",
+            serde_json::to_string(&(destination, path, &item.version, item.size))?
+        ))
+    }
+
     pub(crate) fn shared_extent(
         &self,
         destination: &str,
@@ -1643,10 +1663,7 @@ impl Cache {
         span: std::ops::Range<u64>,
         fetch: impl FnMut(u64, &mut [u8]) -> Result<()>,
     ) -> Result<Vec<u8>> {
-        let key = format!(
-            "shared:{}",
-            serde_json::to_string(&(destination, path, &item.version, item.size))?
-        );
+        let key = Self::shared_key(destination, path, item)?;
         let offset = span.start;
         let extent = self.extent(fetch, &key, item, offset, span)?;
         let mut bytes = vec![0; (extent.end() - offset).min(MAX_READ_AHEAD) as usize];

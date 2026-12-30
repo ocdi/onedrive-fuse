@@ -407,6 +407,20 @@ impl Queue {
             .upgrade()
             .filter(|cache| buffered && cache.limit > 0);
         let mut verified = self.state.lock().verified.get(&read.entry.ino) == Some(&epoch);
+        if !verified
+            && let Some(cache) = &cache
+            && cache.video(&read.entry.path, &read.entry.item)
+            && !drive.offline()
+            && !drive.disconnected()
+        {
+            match self.video(shared, drive, read, cache, epoch) {
+                Ok(installed) => verified = installed,
+                Err(e)
+                    if crate::cache::Cache::allocation_failed(&e)
+                        || e.is::<crate::cache::DownloadLimit>() => {}
+                Err(e) => return Err(e),
+            }
+        }
         while out.len() < read.count {
             let part = Read {
                 fh: read.fh,
@@ -479,6 +493,81 @@ impl Queue {
         })
     }
 
+    fn video(
+        &self,
+        shared: &Shared,
+        drive: &dyn Drive,
+        read: &Read,
+        cache: &crate::cache::Cache,
+        epoch: u64,
+    ) -> Result<bool> {
+        use crate::cache::{Cache, video::Request};
+        let entry = &read.entry;
+        let key = Cache::shared_key(&entry.key, &entry.path, &entry.item)?;
+        let check = || {
+            self.check(shared, read)?;
+            if shared.read_epoch.load(Ordering::Acquire) != epoch {
+                bail!(error(libc::ESTALE));
+            }
+            Ok(())
+        };
+        let mut path = None;
+        let mut transfer = None;
+        let staged = cache.stage_video(&key, &entry.item, &check, |request| {
+            let (alias, prepared) = shared.check_aliases(entry, |path, link| {
+                drive.prepare_shared_read(path, link, Some(&entry.item))
+            })?;
+            check()?;
+            let relative = format!("{alias}{}", entry.path);
+            path = Some(crate::scope::absolute(cache.root(), &relative)?);
+            transfer.get_or_insert_with(|| {
+                cache
+                    .live
+                    .start(&relative, false, entry.item.size, 0, false)
+            });
+            match request {
+                Request::Full(file) => {
+                    drive.download_shared(prepared, &entry.path, &entry.item, file, &check)
+                }
+                Request::Gap(pos, bytes) => drive.prepared_shared_range(
+                    prepared,
+                    &entry.path,
+                    &entry.item,
+                    pos,
+                    bytes,
+                    &check,
+                ),
+            }
+            .inspect_err(|e| Self::invalidate_denied(shared, entry, e))
+        })?;
+        let Some((tmp, retrieved)) = staged else {
+            return Ok(false);
+        };
+        check()?;
+        cache.install_shared_video(
+            &key,
+            &path.ok_or_else(|| error(libc::EIO))?,
+            &entry.item,
+            tmp,
+            retrieved,
+        )?;
+        Ok(true)
+    }
+
+    fn invalidate_denied(shared: &Shared, entry: &Entry, e: &anyhow::Error) {
+        if e.downcast_ref::<std::io::Error>()
+            .and_then(std::io::Error::raw_os_error)
+            .is_some_and(|code| {
+                matches!(
+                    code,
+                    libc::EACCES | libc::EPERM | libc::ESTALE | libc::ENOENT
+                )
+            })
+        {
+            shared.invalidate_access(&entry.key);
+        }
+    }
+
     fn check(&self, shared: &Shared, read: &Read) -> Result<()> {
         if self.state.lock().running[&read.fh].reply.is_none() {
             bail!(error(libc::EINTR));
@@ -522,19 +611,7 @@ impl Queue {
                 bytes,
                 &check,
             )
-            .inspect_err(|e| {
-                if e.downcast_ref::<std::io::Error>()
-                    .and_then(std::io::Error::raw_os_error)
-                    .is_some_and(|code| {
-                        matches!(
-                            code,
-                            libc::EACCES | libc::EPERM | libc::ESTALE | libc::ENOENT
-                        )
-                    })
-                {
-                    shared.invalidate_access(&entry.key);
-                }
-            })?;
+            .inspect_err(|e| Self::invalidate_denied(shared, entry, e))?;
         check()?;
         let absolute = cache
             .as_ref()

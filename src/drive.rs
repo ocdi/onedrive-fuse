@@ -442,6 +442,16 @@ pub trait Drive: Send + Sync {
     fn verify_shared_file(&self, _link: &Shortcut, _path: &str, _item: &Item) -> Result<()> {
         bail!(error(libc::EOPNOTSUPP))
     }
+    fn download_shared(
+        &self,
+        _read: SharedRead,
+        _path: &str,
+        _item: &Item,
+        _dest: &mut File,
+        _check: &dyn Fn() -> Result<()>,
+    ) -> Result<()> {
+        bail!(error(libc::EOPNOTSUPP))
+    }
     fn prepared_shared_range(
         &self,
         read: SharedRead,

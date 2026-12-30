@@ -30,6 +30,7 @@ struct Access {
     view_only: AtomicBool,
     locked: AtomicBool,
     bytes: AtomicUsize,
+    full: AtomicUsize,
     verified_files: AtomicUsize,
     aliases: Mutex<BTreeMap<String, Shortcut>>,
     listings: Mutex<BTreeMap<String, usize>>,
@@ -267,8 +268,25 @@ impl Drive for Drives {
         self.owner
             .read_range(&format!("/{}{path}", link.folder), item, offset, dest)
     }
-    fn download(&self, _: &str, _: &Version, _: &mut File) -> Result<()> {
-        panic!("unexpected download")
+    fn download_shared(
+        &self,
+        _: onedrive_fuse::drive::SharedRead,
+        path: &str,
+        item: &Item,
+        dest: &mut File,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<()> {
+        check()?;
+        assert_eq!(path, "/clip.MTS");
+        self.access.full.fetch_add(1, Ordering::Relaxed);
+        self.owner
+            .download("/a/clip.MTS", item.version.as_ref().unwrap(), dest)?;
+        check()
+    }
+    fn download(&self, path: &str, version: &Version, file: &mut File) -> Result<()> {
+        assert_eq!(path, "/clip.mp4");
+        self.access.full.fetch_add(1, Ordering::Relaxed);
+        self.mine.download(path, version, file)
     }
     fn read_range(&self, path: &str, item: &Item, offset: u64, dest: &mut [u8]) -> Result<()> {
         self.mine.read_range(path, item, offset, dest)
@@ -1434,11 +1452,50 @@ fn sequential_sidecar_probes_only_fetch_the_prefix() -> Result<()> {
 
 #[test]
 #[ignore = "requires /dev/fuse and fusermount3"]
+fn video_first_read_downloads_once_and_photos_stay_ranged() -> Result<()> {
+    let (tmp, access) = fixture()?;
+    let home = tmp.path();
+    let m = home.join("mnt");
+    let content: Vec<_> = (0..400_000).map(|n| (n % 251) as u8).collect();
+    fs::write(home.join("mine/clip.mp4"), &content)?;
+    fs::write(home.join("owner/a/clip.MTS"), &content)?;
+    fs::write(home.join("owner/a/photo.JPG"), &content)?;
+    for pass in 0..2 {
+        let fs = mount(home, &access, Duration::from_secs(60))?;
+        let session = fuser::Session::new(fs, &m, &fuser::Config::default())?.spawn()?;
+        for (index, path) in ["clip.mp4", "Projects/clip.MTS"].iter().enumerate() {
+            let file = File::open(m.join(path))?;
+            assert_eq!(
+                access.full.load(Ordering::Relaxed),
+                if pass == 0 { index } else { 2 }
+            );
+            let mut bytes = [0; 8];
+            file.read_exact_at(&mut bytes, 399_992)?;
+            assert_eq!(bytes, content[399_992..]);
+            assert_eq!(
+                access.full.load(Ordering::Relaxed),
+                if pass == 0 { index + 1 } else { 2 }
+            );
+            file.read_exact_at(&mut bytes, 0)?;
+            assert_eq!(bytes, content[..8]);
+            assert_eq!(fs::read(m.join(path))?, content);
+        }
+        File::open(m.join("Projects/photo.JPG"))?.read_exact_at(&mut [0; 8], 0)?;
+        assert_eq!(access.bytes.load(Ordering::Relaxed), 65536);
+        session.umount_and_join()?;
+    }
+    assert_eq!(access.full.load(Ordering::Relaxed), 2);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires /dev/fuse and fusermount3"]
 fn shared_video_index_survives_rewind_and_reopen_until_access_failure() -> Result<()> {
     let (tmp, access) = fixture()?;
     let home = tmp.path();
     let m = home.join("mnt");
-    let data: Vec<_> = (0..400_000).map(|i| (i % 251) as u8).collect();
+    // Larger than this mount's 1 MiB budget: preserve the range fallback.
+    let data: Vec<_> = (0..1_200_000).map(|i| (i % 251) as u8).collect();
     fs::write(home.join("owner/a/video.mp4"), &data)?;
     let mount = mount(home, &access, Duration::from_secs(15))?;
     let session = fuser::Session::new(mount, &m, &fuser::Config::default())?.spawn()?;
