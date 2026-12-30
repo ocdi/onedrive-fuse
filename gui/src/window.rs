@@ -535,9 +535,9 @@ pub fn run(app: &gtk::Application, show: bool) {
                         dialog.present();
                     }
                 }
-                Event::Action(Action::Service(name, _))
-                    if stopping.borrow().contains_key(&name) =>
-                {
+                Event::Action(
+                    Action::Service(name, _) | Action::Setup(name) | Action::Mount(name),
+                ) if stopping.borrow().contains_key(&name) => {
                     if let Some(dialog) = &stopping.borrow()[&name] {
                         dialog.present();
                     }

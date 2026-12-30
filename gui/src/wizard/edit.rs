@@ -36,7 +36,7 @@ pub(super) enum Outcome {
 #[derive(Default)]
 pub(super) struct Editor {
     pub registry: stopping::Registry,
-    reserved: bool,
+    pub(super) reserved: bool,
     pub before: Option<(Account, Options)>,
     pub stopped: bool,
     pub original_options: Option<Options>,
@@ -250,16 +250,15 @@ impl Wizard {
         let name = self.name.clone();
         ensure!(
             !registry.borrow().contains_key(&name),
-            "A service operation is already in progress."
+            "A profile operation is already in progress."
         );
         let progress = verb
             .filter(|_| self.managed)
             .map(|verb| stopping::Progress::new(&self.window, &self.form.name.text(), verb));
-        if let Some(progress) = &progress {
-            self.edit.reserved = true;
-            registry
-                .borrow_mut()
-                .insert(name.clone(), Some(progress.dialog.clone()));
+        let reserve = verb.is_some();
+        if reserve {
+            let dialog = progress.as_ref().map(|p| p.dialog.clone());
+            registry.borrow_mut().insert(name.clone(), dialog);
         }
         self.show(Step::Saving);
         self.status.set_text(if verb.is_some() {
@@ -280,17 +279,19 @@ impl Wizard {
             let result = result
                 .await
                 .unwrap_or_else(|_| Err(anyhow::anyhow!("Settings update interrupted.")));
-            if let Some(progress) = progress {
-                if matches!(result, Ok(Outcome::Stopped(Ok(_)))) {
+            // Hand the reservation to the wizard only for a pending remount.
+            let remount = matches!(result, Ok(Outcome::Stopped(Ok(_))));
+            if reserve {
+                if remount {
                     registry.borrow_mut().insert(name.clone(), None);
                 } else {
                     registry.borrow_mut().remove(&name);
                 }
+            }
+            if let Some(progress) = progress {
                 progress.close();
             }
-            let reserved = matches!(result, Ok(Outcome::Stopped(Ok(_))))
-                && registry.borrow().get(&name).is_some_and(Option::is_none);
-            if tx.try_send(Input::Applied(result)).is_err() && reserved {
+            if tx.try_send(Input::Applied(result)).is_err() && remount {
                 registry.borrow_mut().remove(&name);
             }
         });
@@ -360,7 +361,10 @@ fn apply(
     let (current, pid) =
         profiles::verified_mount(path, state)?.context("Cannot verify the current mount.")?;
     ensure!(
-        current == id && p.live.as_ref().is_some_and(|live| live.peer_pid == Some(pid)),
+        current == id
+            && p.live
+                .as_ref()
+                .is_some_and(|live| live.peer_pid == Some(pid)),
         "Mount changed. Reopen Settings before applying changes."
     );
     let owner = if p.managed {
@@ -384,7 +388,7 @@ fn apply(
     } else {
         None
     };
-    let result = apply_verified(file, p, pid, owner, update, commands::run)?;
+    let result = apply_verified(file, p, (id, pid), owner, update, commands::run)?;
     if matches!(result, Outcome::Restarted) {
         wait_ready(path, state, Some((id, pid)))?;
     }
@@ -411,7 +415,7 @@ fn wait_ready(
 fn apply_verified(
     file: &ProfileFile,
     p: &Profile,
-    pid: i32,
+    (id, pid): (u64, i32),
     owner: Option<i32>,
     update: Update,
     run: impl FnOnce(Action) -> Result<()>,
@@ -439,7 +443,11 @@ fn apply_verified(
             let state = p.state.as_ref().context("Missing profile state.")?;
             if p.managed {
                 run(Action::Service(p.name.clone(), "stop"))?;
-            } else if let Err(error) = run(Action::Unmount(path.clone())) {
+            } else if let Err(error) = run(Action::UnmountForRemount {
+                path: path.clone(),
+                state: state.clone(),
+                expected: (id, pid),
+            }) {
                 return Ok(Outcome::Busy(format!("{error:#}")));
             }
             Ok(Outcome::Stopped(wait_for_saves(state).map(|_| options)))
@@ -494,9 +502,11 @@ mod tests {
                 restart: true,
                 service: Some("onedrive-fuse@work".into()),
             };
-            assert!(apply_verified(&file, &p, pid, Some(pid + 1), update(), |_| panic!()).is_err());
+            assert!(
+                apply_verified(&file, &p, (1, pid), Some(pid + 1), update(), |_| panic!()).is_err()
+            );
             file.check()?;
-            let result = apply_verified(&file, &p, pid, Some(pid), update(), |action| {
+            let result = apply_verified(&file, &p, (1, pid), Some(pid), update(), |action| {
                 assert_eq!(action, Action::Service(p.name.clone(), "restart"));
                 assert!(fs::read_to_string(&path)?.contains("cache_mib = 512"));
                 ensure!(!fail, "simulated failure");
@@ -637,6 +647,13 @@ mod tests {
             assert!(fs::read_to_string(&config)?.contains("cache_mib = 256"));
             assert!(!fs::read_to_string(&config)?.contains("state ="));
             wait_ready(&mount, &state, Some((id, first.0.id() as i32)))?;
+            let stale = Action::UnmountForRemount {
+                path: mount.clone(),
+                state: state.clone(),
+                expected: (id, first.0.id() as i32),
+            };
+            assert!(commands::run(stale).is_err());
+            assert_eq!(fs::read_to_string(mount.join("example"))?, "fixture");
             commands::run(Action::Unmount(mount.clone()))?;
             next.0.wait()?;
             Ok(())
@@ -803,6 +820,17 @@ mod tests {
             editor.back();
         }
         editor.edit.stopped = false;
+        // Manual stops exclude competing edits without a service dialog.
+        let options = editor.form.values();
+        editor.start_update(Update::Stop(options.clone())).unwrap();
+        assert!(matches!(
+            editor.edit.registry.borrow().get(&None),
+            Some(None)
+        ));
+        assert!(editor.start_update(Update::Stop(options)).is_err());
+        assert!(matches!(rx.recv().await.unwrap(), Input::Applied(Err(_))));
+        assert!(editor.edit.registry.borrow().is_empty());
+        editor.show(Step::Settings);
         // Accept a managed restart with a missing fixture mount. The registry
         // must expose the progress dialog until verification rejects the mount.
         editor.managed = true;
@@ -828,7 +856,8 @@ mod tests {
         editor.edit.registry.borrow_mut().insert(None, None);
         assert!(editor.commit_edit(false).is_err());
         editor.edit.release(&None);
-        assert!(editor.edit.registry.borrow().is_empty());
+        assert!(editor.edit.registry.borrow().contains_key(&None));
+        editor.edit.registry.borrow_mut().clear();
         assert_eq!(fs::read_to_string(&path).unwrap(), original);
         editor.show(Step::Settings);
         editor.managed = false;

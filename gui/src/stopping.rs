@@ -11,7 +11,7 @@ mod holders;
 use holders::Holder;
 pub(crate) use holders::mount_id;
 
-// None keeps service commands blocked while setup owns the stopped profile.
+// None reserves the profile during a remount without a service dialog.
 pub type Registry =
     std::rc::Rc<std::cell::RefCell<std::collections::HashMap<Option<String>, Option<Dialog>>>>;
 

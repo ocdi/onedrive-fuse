@@ -866,18 +866,22 @@ pub fn open(
             }
         }
         while let Ok(input) = rx.recv().await {
+            // Take ownership before checking the file so failure also releases it.
+            let remount = matches!(input, Input::Applied(Ok(edit::Outcome::Stopped(Ok(_)))));
+            if remount {
+                wizard.edit.reserved = true;
+            }
             // The helper's profile reply omits the cache location and drive ID.
             // Check the original file even across helper restarts and retries.
             if wizard.settings.is_some()
-                && (matches!(
-                    input,
-                    Input::Browse(_) | Input::Applied(Ok(edit::Outcome::Stopped(Ok(_))))
-                ) || (matches!(input, Input::Next) && wizard.step == Step::Review)
+                && (remount
+                    || matches!(input, Input::Browse(_))
+                    || (matches!(input, Input::Next) && wizard.step == Step::Review)
                     || matches!(&input, Input::Message(id, Reply::Profile { .. } | Reply::Connected { .. })
                         if wizard.session.as_ref().is_some_and(|s| s.id == *id)))
                 && let Err(error) = wizard.edit.check_original().await
             {
-                if matches!(input, Input::Applied(_)) {
+                if remount {
                     wizard.edit.stopped = true;
                 }
                 wizard.failure(&format!("{error:#}"));

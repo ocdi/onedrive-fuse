@@ -48,6 +48,11 @@ enum Action {
     Setup(Option<String>),
     Mount(Option<String>),
     Unmount(PathBuf),
+    UnmountForRemount {
+        path: PathBuf,
+        state: PathBuf,
+        expected: (u64, i32),
+    },
     Service(Option<String>, &'static str),
     ShowProcesses(Option<String>),
     Quit,
