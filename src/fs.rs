@@ -31,6 +31,7 @@ mod thumbnails;
 mod upload_race_tests;
 
 const TTL: Duration = Duration::from_secs(1);
+pub const DEFAULT_CACHE_REFRESH_MIB: u32 = 5;
 const DIRECT: FopenFlags = FopenFlags::FOPEN_DIRECT_IO;
 
 pub(crate) fn office_lock(path: &str) -> bool {
@@ -142,12 +143,31 @@ enum Contents {
     Complete(Arc<File>),
 }
 
+// A reader opening during a refresh can take its verified download. The
+// refresh releases this lock before reacquiring namespace or live locks.
+struct PinFetch {
+    path: String,
+    item: Item,
+    staged: Mutex<Option<tempfile::NamedTempFile>>,
+}
+
+struct ReadWatch {
+    version: crate::drive::Version,
+    size: u64,
+    delivered: crate::cache::Ranges,
+}
+
 // We share one cached file among all readers and allow one writer per inode.
 // FUSE supplies the inode on every call, so the handle only needs the access mode.
 struct Live {
     last_save: Option<Instant>,
     native: bool,
     contents: Contents,
+    check_pin: bool,
+    refresh: Option<Arc<PinFetch>>,
+    watch: Option<ReadWatch>,
+    // Keep a verified newer revision separate from the shared open inode.
+    next_copy: Option<Arc<PinFetch>>,
     refs: usize,
     writer: bool,
     dirty: bool,
@@ -166,6 +186,7 @@ struct Node {
     // A write-back fsync can then drop live while readers inspect the file.
     writer: Mutex<()>,
     live: Mutex<Option<Live>>,
+    refresh: Mutex<std::sync::Weak<PinFetch>>,
     released: Condvar,
     // Serialize foreground rechecks without locking out cached readdir.
     recheck: Mutex<()>,
@@ -240,6 +261,7 @@ impl Index {
                     unlinked: false,
                     writer: Mutex::new(()),
                     live: Mutex::new(None),
+                    refresh: Mutex::default(),
                     released: Condvar::new(),
                     recheck: Mutex::new(()),
                     listing: Mutex::new(None),
@@ -284,6 +306,7 @@ impl Index {
                 unlinked: to.is_none(),
                 writer: Mutex::new(()),
                 live: Mutex::new(old.live.lock().take()),
+                refresh: Mutex::default(),
                 released: Condvar::new(),
                 recheck: Mutex::new(()),
                 listing: Mutex::new(None),
@@ -407,7 +430,7 @@ impl Mount {
             local: Overlay::load(&cache, Rules::new(Vec::new(), None)?)?,
             delta: None,
             refresh: None,
-            pin_queue: Arc::default(),
+            pin_queue: Arc::new(actions::PinQueue::new(DEFAULT_CACHE_REFRESH_MIB)),
             next_directory: AtomicU64::new(1),
             directories: Mutex::default(),
             notifier: Arc::default(),
@@ -492,6 +515,11 @@ impl Mount {
         self
     }
 
+    pub fn with_cache_refresh_mib(mut self, mib: u32) -> Self {
+        self.pin_queue = Arc::new(actions::PinQueue::new(mib));
+        self
+    }
+
     pub fn with_delta(self, interval: Duration) -> Result<Self> {
         self.with_delta_options(interval, false)
     }
@@ -516,8 +544,8 @@ impl Mount {
                 // write lock behind a paged listing would stall other readers.
                 let guard = batch.may_invalidate().then(|| namespace.write());
                 let dirty = cache.apply_delta(root, batch)?;
-                pins.schedule(&dirty);
                 if dirty.is_empty() {
+                    pins.schedule(&dirty);
                     if guard.is_some() {
                         queue.reset_flight();
                     }
@@ -542,6 +570,7 @@ impl Mount {
                 // after applying all generation changes from this batch.
                 queue.reset_flight();
                 drop(guard);
+                pins.schedule(&dirty);
                 if let Some(notify) = notifier.get() {
                     for n in &nodes {
                         let (dir, name) = split(&n.path);
@@ -1406,6 +1435,7 @@ impl Mount {
                     .cache
                     .acquire(&*self.drive, &n.path, Some(item), truncate, true)?;
                 l.contents = Contents::Complete(file.into());
+                l.refresh = None;
             }
         } else {
             // During reconnect, open from the existing view, including
@@ -1435,6 +1465,18 @@ impl Mount {
             if item.as_ref().is_some_and(|i| i.folder) {
                 bail!(error(libc::EISDIR));
             }
+            let watch = item
+                .as_ref()
+                .filter(|_| {
+                    !write && native.is_none() && self.delta.is_some() && self.pin_queue.enabled()
+                })
+                .and_then(|item| {
+                    Some(ReadWatch {
+                        version: item.version.clone()?,
+                        size: item.size,
+                        delivered: Default::default(),
+                    })
+                });
             let contents = if recreate {
                 ensure!(native.is_none(), error(libc::EBUSY));
                 let tmp = self
@@ -1478,6 +1520,10 @@ impl Mount {
             *guard = Some(Live {
                 last_save: None,
                 native: native.is_some(),
+                check_pin: matches!(contents, Contents::Ranged(..)),
+                refresh: n.refresh.lock().upgrade(),
+                watch,
+                next_copy: None,
                 contents,
                 refs: 0,
                 writer: false,
@@ -1503,6 +1549,10 @@ impl Mount {
             return Err(e);
         }
         live.refs += 1;
+        if write {
+            live.watch = None;
+            live.next_copy = None;
+        }
         live.writer |= write;
         if create
             && !live.native
@@ -1684,6 +1734,19 @@ impl Mount {
             }
             if live.refs == 0 {
                 let native = live.native;
+                if !n.unlinked && !native {
+                    if let Some(watch) = live.watch.take()
+                        && watch.delivered.complete(watch.size)
+                    {
+                        self.pin_queue.remember(&n.path, watch.version);
+                    }
+                    if let Some(next) = live.next_copy.take()
+                        && next.path == n.path
+                        && self.cache.publish_after_read(&next).is_err()
+                    {
+                        event!("discarded superseded background download");
+                    }
+                }
                 if !n.unlinked
                     && let Contents::Ranged(_, window) = &mut live.contents
                 {

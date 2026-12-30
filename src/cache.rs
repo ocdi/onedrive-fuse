@@ -48,7 +48,7 @@ pub(crate) struct DownloadCoverage {
 }
 
 #[derive(Default)]
-struct Ranges {
+pub(crate) struct Ranges {
     read_through: u64,
     ahead: Vec<std::ops::Range<u64>>,
 }
@@ -100,7 +100,11 @@ impl DownloadCoverage {
 }
 
 impl Ranges {
-    fn insert(&mut self, offset: u64, count: usize) {
+    pub(crate) fn complete(&self, size: u64) -> bool {
+        size > 0 && self.read_through == size
+    }
+
+    pub(crate) fn insert(&mut self, offset: u64, count: usize) {
         if count == 0 {
             return;
         }
@@ -324,7 +328,7 @@ pub struct Cache {
     pub(crate) db: Mutex<Connection>,
     pub(crate) lookup: Mutex<Connection>,
     pub(crate) blobs: PathBuf,
-    limit: u64,
+    pub(crate) limit: u64,
     capacity: capacity::Capacity,
     // Fields drop in declaration order. Keep exclusive ownership through
     // both SQLite closes and any final WAL checkpoint.

@@ -61,6 +61,95 @@ struct Reader {
 }
 
 #[test]
+fn first_read_of_changed_pin_fetches_one_complete_copy() -> Result<()> {
+    use crate::drive::Local;
+    use std::{ffi::OsStr, fs, time::Duration};
+    for (pin, low_space, already_fetching) in [
+        ("/notes", false, false),
+        ("/", false, false),
+        ("/notes", true, false),
+        ("/notes", false, true),
+    ] {
+        let tmp = tempfile::tempdir()?;
+        let drive = Local(tmp.path().join("remote"));
+        fs::create_dir(&drive.0)?;
+        fs::write(drive.0.join("notes"), b"old")?;
+        let cache = Cache::open(&tmp.path().join("state"), 0)?;
+        cache.pin(&drive, pin)?;
+        fs::write(drive.0.join("notes"), b"new contents")?;
+        let listing = drive.list("/")?;
+        cache.store_directory("/", &listing)?;
+        let mount = Mount::new(
+            Box::new(Local(drive.0.clone())),
+            cache,
+            false,
+            Duration::from_secs(60),
+        )?;
+        let node = mount.child(INodeNo(1), OsStr::new("notes"))?;
+        let item = &listing["notes"];
+        // Simulate an open between background staging and publication.
+        let fetch = if already_fetching {
+            let tmp = mount.cache.stage(&drive, "/notes", Some(item), false)?;
+            let fetch = Arc::new(super::PinFetch {
+                path: "/notes".into(),
+                item: item.clone(),
+                staged: Mutex::new(Some(tmp)),
+            });
+            *node.refresh.lock() = Arc::downgrade(&fetch);
+            Some(fetch)
+        } else {
+            None
+        };
+        let fh = mount.begin(&node, fuser::OpenFlags(libc::O_RDONLY), false)?;
+        assert!(matches!(
+            node.live.lock().as_ref().unwrap().contents,
+            Contents::Ranged(..)
+        ));
+        drop(fetch);
+        if already_fetching {
+            fs::remove_file(drive.0.join("notes"))?;
+        }
+        if low_space {
+            mount.cache.fail_next_download(libc::ENOSPC);
+        }
+        let (history, completed) = std::sync::mpsc::sync_channel(1);
+        let reader = Reader {
+            history,
+            namespace: mount.namespace.clone(),
+            index: mount.index.clone(),
+            cache: mount.cache.clone(),
+            drive: mount.drive.clone(),
+            uploads: None,
+        };
+        let mut buf = [0; 3];
+        assert_eq!(
+            reader.read_at(node.ino, 4, &mut buf, &|| Ok(()), || true)?,
+            3
+        );
+        assert_eq!(&buf, b"con");
+        assert_eq!(completed.try_recv().is_ok(), low_space);
+        assert_eq!(
+            matches!(
+                node.live.lock().as_ref().unwrap().contents,
+                Contents::Complete(_)
+            ),
+            !low_space
+        );
+        mount.finish(&node, fh, true)?;
+        assert!(mount.cache.covered_by_pin("/notes")?);
+        let full = mount.cache.cached("/notes", Some(item), false)?;
+        assert_eq!(full.is_some(), !low_space);
+        if let Some(file) = full {
+            let mut all = [0; 12];
+            file.read_exact_at(&mut all, 0)?;
+            assert_eq!(&all, b"new contents");
+            mount.cache.release("/notes")?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn cancelled_final_range_does_not_enter_history() -> Result<()> {
     use crate::drive::Local;
     use std::{ffi::OsStr, fs, time::Duration};
@@ -147,11 +236,17 @@ impl Mount {
             Contents::Complete(file) => {
                 let mut buf = vec![0; size];
                 let len = file.read_at(&mut buf, offset)?;
+                if let Some(watch) = &mut live.watch {
+                    watch.delivered.insert(offset, len);
+                }
                 buf.truncate(len);
                 Ok(Some(buf))
             }
             Contents::Ranged(item, window) => {
                 let hit = window.read_cached(offset, size, item.size)?;
+                if let (Some(bytes), Some(watch)) = (&hit, &mut live.watch) {
+                    watch.delivered.insert(offset, bytes.len());
+                }
                 if hit.is_some()
                     && !n.unlinked
                     && let Some(history) = &self.reads.history
@@ -342,8 +437,52 @@ impl Reader {
             drop(names);
             wanted()?;
             let live = guard.as_mut().ok_or_else(|| error(libc::EBADF))?;
+            // A completed pin needs the whole revision anyway. Wait until
+            // actual I/O so metadata probes never trigger a full download.
+            if live.check_pin
+                && let Contents::Ranged(item, _) = &live.contents
+                && offset < item.size
+                && !buf.is_empty()
+            {
+                live.check_pin = false;
+                let shared = live.refresh.take().filter(|f| {
+                    f.path == n.path && f.item.version == item.version && f.item.size == item.size
+                });
+                if !n.unlinked
+                    && !self.drive.offline()
+                    && !self.drive.disconnected()
+                    && (shared.is_some() || self.cache.covered_by_pin(&n.path)?)
+                    && self.cache.move_source(&n.path)?.is_none()
+                {
+                    let _download = self.cache.downloads.start(&n.path);
+                    let staged = match shared.and_then(|f| f.staged.lock().take()) {
+                        Some(tmp) => Ok(tmp),
+                        None => self.cache.stage(&*self.drive, &n.path, Some(item), false),
+                    };
+                    wanted()?;
+                    match staged {
+                        Ok(tmp) => {
+                            let file = self.cache.install(&n.path, Some(item), false, tmp)?;
+                            live.contents = Contents::Complete(file.into());
+                        }
+                        // Preserve streaming when an offline copy won't fit.
+                        Err(e)
+                            if Cache::allocation_failed(&e)
+                                || e.is::<crate::cache::DownloadLimit>() => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
             let result = match &mut live.contents {
-                Contents::Complete(file) => return Ok(file.read_at(buf, offset)?),
+                Contents::Complete(file) => {
+                    let count = file.read_at(buf, offset)?;
+                    if let Some(watch) = &mut live.watch
+                        && claim()
+                    {
+                        watch.delivered.insert(offset, count);
+                    }
+                    return Ok(count);
+                }
                 Contents::Ranged(item, window) => {
                     let read = self.cache.read_range_with(
                         &n.path,
@@ -363,6 +502,9 @@ impl Reader {
                         && claim()
                     {
                         window.download.delivered(offset, count);
+                        if let Some(watch) = &mut live.watch {
+                            watch.delivered.insert(offset, count);
+                        }
                         if !n.unlinked {
                             window.download.report(&n.path, item, &self.history);
                         }
