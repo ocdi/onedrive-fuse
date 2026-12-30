@@ -249,11 +249,12 @@ fn video_probe_hits_stay_local_until_playback() -> Result<()> {
     use crate::drive::Local;
     use VideoDownloads::*;
     use std::{ffi::OsStr, fs, time::Duration};
-    for (mode, pinned) in [
-        (Balanced, false),
-        (Conservative, false),
-        (Conservative, true),
-        (Aggressive, false),
+    for (mode, pinned, low_space) in [
+        (Balanced, false, false),
+        (Balanced, false, true),
+        (Conservative, false, false),
+        (Conservative, true, false),
+        (Aggressive, false, false),
     ] {
         let root = tempfile::tempdir()?;
         let drive = Local(root.path().join("remote"));
@@ -287,6 +288,19 @@ fn video_probe_hits_stay_local_until_playback() -> Result<()> {
             )
         };
         let mut buf = [0; 8];
+        if low_space {
+            // A player falls back to streaming at the tail. A thumbnailer
+            // seeking back to zero must still skip the small-file shortcut.
+            mount.cache.simulate_space(2000 << 20, 1 << 20);
+            reader.read_from(player, node.ino, 399_992, &mut buf, &|| Ok(()), || true)?;
+            assert!(!node.live.lock().as_ref().unwrap().check_pin);
+            mount.cache.simulate_space(2000 << 20, 1000 << 20);
+            reader.read_from(probe, node.ino, 0, &mut buf, &|| Ok(()), || true)?;
+            assert_eq!(mount.local_read(node.ino, 0, 8, probe)?, Some(buf.to_vec()));
+            assert!(mount.local_read(node.ino, 16384, 8, probe)?.is_none());
+            mount.finish(&node, fh, true)?;
+            continue;
+        }
         reader.read_from(probe, node.ino, 0, &mut buf, &|| Ok(()), || true)?;
         assert_eq!(buf, [42; 8]);
         assert_eq!(complete(), pinned || mode == Aggressive);
@@ -685,7 +699,10 @@ impl Reader {
                 .map(|_| error(libc::EAGAIN));
             // Wait for actual I/O before staging a pin or video. Opening
             // and inspecting file attributes alone cost no content bytes.
-            let mut probe = false;
+            // Staging eligibility belongs to the open inode. Read-ahead
+            // depends on the caller even after a player fell back to ranges.
+            let video = matches!(&live.contents, Contents::Ranged(item, _) if self.cache.video(&n.path, item));
+            let probe = video && range_only();
             if live.check_pin
                 && download_error.is_none()
                 && let Contents::Ranged(item, _) = &live.contents
@@ -695,8 +712,6 @@ impl Reader {
                 let shared = live.refresh.clone().filter(|f| {
                     f.path == n.path && f.item.version == item.version && f.item.size == item.size
                 });
-                let video = self.cache.video(&n.path, item);
-                probe = video && range_only();
                 let disconnected = self.drive.disconnected();
                 let mut deferred = video
                     && (probe || disconnected)
@@ -860,16 +875,13 @@ impl Reader {
                     return Ok(count);
                 }
                 Contents::Ranged(item, window) => {
-                    let limited = probe
-                        || (self.cache.video_downloads == VideoDownloads::Conservative
-                            && self.cache.video(&n.path, item));
                     let read = self.cache.read_range_with(
                         &n.path,
                         item,
                         window,
                         offset,
                         buf,
-                        limited,
+                        probe,
                         |path, start, bytes| {
                             if download_error.is_some() {
                                 return Err(error(libc::ENETDOWN));
