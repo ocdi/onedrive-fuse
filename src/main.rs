@@ -688,13 +688,16 @@ fn main() -> Result<()> {
             for job in report.moves {
                 println!("move-{}\t{:?} -> {:?}", job.state, job.source, job.path);
             }
-            let editing = report.files.iter().any(|entry| entry.state == "editing");
+            let may_be_open = report
+                .files
+                .iter()
+                .any(|entry| matches!(entry.state.as_str(), "editing" | "queued"));
             for entry in report.files {
                 println!("{}\t{:?}", entry.state, entry.path);
             }
-            if editing {
+            if may_be_open {
                 println!(
-                    "editing: waiting for the application to finish writing. Save and close the file to allow upload."
+                    "Unfinished writes can delay uploads. If an open file still shows “editing” or “queued”, save and close it, then check status again."
                 );
             }
             for job in report.deletes {

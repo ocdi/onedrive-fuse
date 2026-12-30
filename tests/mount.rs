@@ -2057,7 +2057,9 @@ fn write_back_combines_editor_saves_and_drains_on_exit() -> Result<()> {
             assert_eq!(fs::read_dir(root.join("mnt"))?.count(), 1);
             assert_eq!(fs::read_to_string(&notes)?, text);
             assert_eq!(fs::read(&remote)?, b"before");
-            assert_eq!(status(root)?, "1 unsynced file(s)\nqueued\t\"/notes\"\n");
+            let report = status(root)?;
+            assert!(report.starts_with("1 unsynced file(s)\nqueued\t\"/notes\"\n"));
+            assert!(report.contains("save and close it"), "{report}");
         }
     }
     assert_eq!(fs::read(&remote)?, b"edit two");
