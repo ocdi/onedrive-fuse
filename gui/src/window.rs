@@ -401,6 +401,8 @@ pub fn run(app: &gtk::Application, show: bool) {
         // Keep listening when the panel starts late. tray_unavailable still
         // opens Activity on desktops without a tray.
         .assume_sni_available(true)
+        // The callbacks do not use XDG activation tokens.
+        .xdg_token_timeout(Duration::ZERO)
         .spawn()
         .map_err(|err| eprintln!("Tray unavailable: {err}"))
         .ok();
