@@ -1551,7 +1551,19 @@ fn cancel_active_video_and_retry_without_publishing_incomplete_content() -> Resu
             Some(libc::ECANCELED)
         );
         *access.block.lock() = false;
-        assert_eq!(fs::read(m.join(path))?, content);
+        // VLC probes again on another descriptor and thread after an error.
+        let retry = File::open(m.join(path))?;
+        assert_eq!(
+            retry
+                .read_at(&mut [0; 6], 32769)
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::ECANCELED)
+        );
+        // A different application can still open the file immediately.
+        let other = Command::new("cat").arg(m.join(path)).output()?;
+        assert!(other.status.success());
+        assert_eq!(other.stdout, content);
     }
     assert_eq!(access.full.load(Ordering::Relaxed), 2);
     session.umount_and_join()?;

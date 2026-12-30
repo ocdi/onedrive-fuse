@@ -43,7 +43,9 @@ stay quiet. A video preview that triggers a full download can still appear.
 Choose **×** to dismiss just that download and let it continue. **Cancel**
 stops the current transfer at the next download checkpoint. A pending
 network request may take time to return. The app opening the file may
-report a read error or retry. Later opens and offline sync can start new
+report a read error. To prevent automatic retries, the mount blocks new
+downloads of that file by the same process for three seconds. Other apps
+can still open it immediately. Later opens and offline sync can start new
 downloads. Cancellation leaves the cloud file and existing verified ranges
 intact. Older mounts don't offer **Cancel**.
 Turn this off in **Settings → General → Show download progress after two seconds**.

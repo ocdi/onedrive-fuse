@@ -28,6 +28,7 @@ struct Read {
     entry: Arc<Entry>,
     offset: u64,
     count: usize,
+    pid: u32,
 }
 
 struct Job {
@@ -152,6 +153,7 @@ impl State {
 
 #[derive(Default)]
 struct Queue {
+    recent: crate::fs::cancelled::Recent,
     state: Mutex<State>,
     ready: Condvar,
 }
@@ -203,7 +205,7 @@ impl Pool {
 
     pub(crate) fn submit(
         &self,
-        id: RequestId,
+        req: &fuser::Request,
         ino: INodeNo,
         fh: FileHandle,
         offset: u64,
@@ -224,6 +226,7 @@ impl Pool {
             entry,
             offset,
             count,
+            pid: req.pid(),
         };
         let mut state = self.queue.state.lock();
         if let Some((bytes, start)) = state.hit(&read, &self.shared) {
@@ -235,7 +238,11 @@ impl Pool {
             drop(state);
             return reply.error(Errno::EAGAIN);
         }
-        state.pending.push(Job { id, read, reply });
+        state.pending.push(Job {
+            id: req.request_id(),
+            read,
+            reply,
+        });
         self.queue.ready.notify_one();
     }
 
@@ -340,7 +347,13 @@ impl Queue {
             drop(state);
 
             let epoch = shared.read_epoch.load(Ordering::Acquire);
-            let result = self.assemble(shared, drive, &read, epoch, buffered, partial);
+            let result = if self.recent.blocked(read.entry.ino, read.pid) {
+                Err(error(libc::ECANCELED))
+            } else {
+                let result = self.assemble(shared, drive, &read, epoch, buffered, partial);
+                self.recent.record(read.entry.ino, read.pid, &result);
+                result
+            };
             let mut state = self.state.lock();
             let running = state.running.remove(&read.fh).unwrap();
             self.ready.notify_one();
@@ -427,6 +440,7 @@ impl Queue {
                 entry: read.entry.clone(),
                 offset: read.offset + out.len() as u64,
                 count: read.count - out.len(),
+                pid: read.pid,
             };
             let mut state = self.state.lock();
             let (bytes, index) = if let Some(hit) = state.cached(&part, epoch, 1) {
@@ -654,6 +668,7 @@ mod tests {
             entry,
             offset: 4096,
             count: 4096,
+            pid: std::process::id(),
         };
         let mut state = State::default();
         state.windows.push_back(Window {

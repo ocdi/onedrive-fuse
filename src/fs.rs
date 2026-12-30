@@ -17,6 +17,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 pub(crate) mod actions;
 mod browse;
+mod cancelled;
 #[cfg(test)]
 mod capacity_tests;
 mod conflicts;
@@ -3103,9 +3104,9 @@ impl Filesystem for Mount {
                     Err(e) => reply.error(errno(e)),
                 };
             }
-            return reads.submit(req.request_id(), ino, fh, offset, size, reply);
+            return reads.submit(req, ino, fh, offset, size, reply);
         }
-        self.read_file(req.request_id(), ino, fh, offset, size, reply);
+        self.read_file(req, ino, fh, offset, size, reply);
     }
 
     fn write(

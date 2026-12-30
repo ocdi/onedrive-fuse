@@ -23,6 +23,7 @@ struct Request {
 }
 
 struct Job {
+    pid: u32,
     ino: INodeNo,
     offset: u64,
     size: usize,
@@ -39,6 +40,7 @@ struct State {
 
 #[derive(Default)]
 struct Queue {
+    recent: super::cancelled::Recent,
     state: Mutex<State>,
     ready: Condvar,
 }
@@ -395,7 +397,7 @@ impl Mount {
 
     pub(super) fn read_file(
         &self,
-        id: RequestId,
+        req: &fuser::Request,
         ino: INodeNo,
         fh: FileHandle,
         offset: u64,
@@ -414,11 +416,12 @@ impl Mount {
             return reply.error(Errno::EAGAIN);
         }
         state.pending.push(Job {
+            pid: req.pid(),
             ino,
             offset,
             size,
             request: Request {
-                id,
+                id: req.request_id(),
                 fh,
                 reply: Some(reply),
             },
@@ -511,6 +514,7 @@ impl Queue {
                 self.ready.wait(&mut state);
             };
             let Job {
+                pid,
                 ino,
                 offset,
                 size,
@@ -518,6 +522,14 @@ impl Queue {
             } = state.pending.remove(i);
             state.running.insert(ino, request);
             drop(state);
+            if self.recent.blocked(ino, pid) {
+                let request = self.state.lock().running.remove(&ino).unwrap();
+                self.ready.notify_one();
+                if let Some(reply) = request.reply {
+                    reply.error(Errno::ECANCELED);
+                }
+                continue;
+            }
             let mut buf = vec![0; size];
             let mut claimed = None;
             let result = reader.read_at(
@@ -542,6 +554,7 @@ impl Queue {
                     claimed.is_some()
                 },
             );
+            self.recent.record(ino, pid, &result);
             let request = self.state.lock().running.remove(&ino).unwrap();
             self.ready.notify_one();
             if let Some(reply) = claimed.or(request.reply) {

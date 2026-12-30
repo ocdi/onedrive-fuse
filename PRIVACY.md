@@ -66,6 +66,9 @@ Work and school accounts may also be subject to your organization's policies.
   **Settings → General → Show download progress after two seconds**.
   Cancel sends a temporary transfer ID over a separate same-user socket.
   Other processes running as your user can also request cancellation.
+  To suppress automatic retries for three seconds, the mount reads the
+  requesting thread's process ID from `/proc` and keeps recent cancellation
+  times, process IDs and file inode numbers in memory.
   The optional GNOME Shell extension matches the application and the
   fixed window title to position the popup. It doesn't request transfer data.
   Entries older than 24 hours are hidden and removed the next time the
