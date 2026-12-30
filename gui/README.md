@@ -70,6 +70,12 @@ if you want the panel icon.
 
 Use the gear in **Manage profiles** or choose **Settings** in the tray.
 
+Under **General**, **Start tray icon at login** is on by default. The first
+time you run OneDrive Activity, it creates a per-user XDG autostart entry
+for the current executable. At desktop login the tray starts silently,
+even if the panel is still loading. Changes take effect at the next login
+and apply to all profiles. Each profile's mount service remains independent.
+
 **Install video optimisation rules** is off by default. It helps Files
 identify [camera sidecars](../docs/nautilus.md#video-optimisation-rules)
 by name without reading their contents. The rules apply across your
