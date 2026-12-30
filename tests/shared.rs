@@ -30,6 +30,7 @@ struct Access {
     view_only: AtomicBool,
     locked: AtomicBool,
     bytes: AtomicUsize,
+    verified_files: AtomicUsize,
     aliases: Mutex<BTreeMap<String, Shortcut>>,
     listings: Mutex<BTreeMap<String, usize>>,
     changes: Mutex<Vec<Change>>,
@@ -229,6 +230,18 @@ impl Drive for Drives {
             bail!(error(libc::ESTALE));
         }
         Ok(Box::new(Local(root.0.join(&path[1..]))))
+    }
+    fn verify_shared_file(&self, link: &Shortcut, path: &str, expected: &Item) -> Result<()> {
+        self.access.verified_files.fetch_add(1, Ordering::Relaxed);
+        let (dir, name) = path.rsplit_once('/').unwrap();
+        let listing = self.owner.list(&format!("/{}{dir}", link.folder))?;
+        if listing
+            .get(name)
+            .is_none_or(|item| item.version != expected.version || item.size != expected.size)
+        {
+            bail!(error(libc::ESTALE));
+        }
+        Ok(())
     }
     fn shared_range(
         &self,
@@ -1452,6 +1465,54 @@ fn shared_video_index_survives_rewind_and_reopen_until_access_failure() -> Resul
     );
     let err = file.read_at(&mut buf, (tail + 32) as u64).unwrap_err();
     assert_eq!(err.raw_os_error(), Some(libc::EACCES));
+    drop(file);
+    session.umount_and_join()?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires /dev/fuse and fusermount3"]
+fn shared_disk_ranges_require_one_verification_per_mount() -> Result<()> {
+    let (tmp, access) = fixture()?;
+    let home = tmp.path();
+    let m = home.join("mnt");
+    let data: Vec<_> = (0..400_000).map(|i| (i % 251) as u8).collect();
+    let source = home.join("owner/a/movie");
+    fs::write(&source, &data)?;
+    let run = || -> Result<_> {
+        let fs = mount(home, &access, Duration::from_secs(60))?;
+        Ok(fuser::Session::new(fs, &m, &fuser::Config::default())?.spawn()?)
+    };
+    let path = m.join("Projects/movie");
+    for expected in 0..3 {
+        let session = run()?;
+        for offset in [0, 130000, 0] {
+            let mut bytes = [0; 4096];
+            File::open(&path)?.read_exact_at(&mut bytes, offset)?;
+            assert_eq!(bytes, data[offset as usize..offset as usize + bytes.len()]);
+        }
+        assert_eq!(access.bytes.load(Ordering::Relaxed), 2 * 65536);
+        assert_eq!(access.verified_files.load(Ordering::Relaxed), expected);
+        session.umount_and_join()?;
+    }
+    let session = run()?;
+    let file = File::open(&path)?;
+    access.revoked.store(true, Ordering::Release);
+    assert_eq!(
+        file.read_at(&mut [0; 8], 0).unwrap_err().raw_os_error(),
+        Some(libc::EACCES)
+    );
+    drop(file);
+    session.umount_and_join()?;
+    access.revoked.store(false, Ordering::Release);
+    let session = run()?;
+    let file = File::open(&path)?;
+    fs::write(home.join("owner/a/new"), b"changed")?;
+    fs::rename(home.join("owner/a/new"), source)?;
+    assert_eq!(
+        file.read_at(&mut [0; 8], 0).unwrap_err().raw_os_error(),
+        Some(libc::ESTALE)
+    );
     drop(file);
     session.umount_and_join()?;
     Ok(())

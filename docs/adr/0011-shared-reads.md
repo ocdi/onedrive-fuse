@@ -7,7 +7,11 @@
 **Updated 2026-12-30:** The original per-handle limits and seek, expiry
 and close rules below are superseded by the [mount session cache](../sharing.md).
 VLC opens the same file several times and jumps between index entries.
-Keep verified ranges in a 64 MiB, 256-entry RAM cache across those opens.
+Keep verified ranges in a 64 MiB, 256-entry RAM cache across those opens
+and in the disposable disk cache under a separate key containing the
+destination, relative path, file ID, version and size. Verify access and
+version on first use after remount or invalidation. Disk hits cannot
+be used through the ordinary drive namespace or an offline mount.
 Sequential misses can grow to 4 MiB. A zero TTL still disables buffering.
 Remote changes may remain undetected for the lifetime of the mount.
 

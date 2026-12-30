@@ -2290,6 +2290,17 @@ impl Drive for Graph {
         )
     }
 
+    fn verify_shared_file(
+        &self,
+        link: &crate::drive::Shortcut,
+        path: &str,
+        remote: &Item,
+    ) -> Result<()> {
+        let root = shared::address(&link.drive, &link.folder)?;
+        let row = self.get("verify_shared_range", &endpoint(&root, path, ""))?;
+        shared::check_file(&row, &link.drive, remote)
+    }
+
     fn prepared_shared_range(
         &self,
         read: crate::drive::SharedRead,
@@ -2305,7 +2316,6 @@ impl Drive for Graph {
             .as_ref()
             .context("Missing shared file version")?;
         let url = shared::address(&link.drive, &version.id)?;
-        let root = shared::address(&link.drive, &link.folder)?;
         let row = match read.metadata.transpose()? {
             Some(row) if row["@microsoft.graph.downloadUrl"].is_null() => {
                 shared::check_file(&row, &link.drive, remote)?;
@@ -2320,8 +2330,7 @@ impl Drive for Graph {
         check()?;
         self.fetch_range(&row, remote.size, offset, dest)?;
         check()?;
-        let after = self.get("verify_shared_range", &endpoint(&root, path, ""))?;
-        shared::check_file(&after, &link.drive, remote)
+        self.verify_shared_file(link, path, remote)
     }
 
     fn download(&self, path: &str, version: &Version, dest: &mut File) -> Result<()> {

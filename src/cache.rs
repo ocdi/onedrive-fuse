@@ -1632,9 +1632,31 @@ impl Cache {
         RangeData::Memory(Preview { bytes, budget })
     }
 
+    /// Shared keys are outside the absolute drive path namespace. They
+    /// participate in normal range eviction but never in ordinary lookups,
+    /// offline pins, or pending moves. Only shared read workers may use them.
+    pub(crate) fn shared_extent(
+        &self,
+        destination: &str,
+        path: &str,
+        item: &Item,
+        span: std::ops::Range<u64>,
+        fetch: impl FnMut(u64, &mut [u8]) -> Result<()>,
+    ) -> Result<Vec<u8>> {
+        let key = format!(
+            "shared:{}",
+            serde_json::to_string(&(destination, path, &item.version, item.size))?
+        );
+        let offset = span.start;
+        let extent = self.extent(fetch, &key, item, offset, span)?;
+        let mut bytes = vec![0; (extent.end() - offset).min(MAX_READ_AHEAD) as usize];
+        extent.read(&mut bytes, offset - extent.start)?;
+        Ok(bytes)
+    }
+
     fn extent(
         &self,
-        mut fetch: impl FnMut(&str, u64, &mut [u8]) -> Result<()>,
+        mut fetch: impl FnMut(u64, &mut [u8]) -> Result<()>,
         path: &str,
         item: &Item,
         offset: u64,
@@ -1705,12 +1727,7 @@ impl Cache {
         let mut bytes = vec![0; size as usize];
         event!("range miss offset={start} bytes={size}");
         activity::MISSES.fetch_add(1, Relaxed);
-        let source = self.move_source(path)?;
-        fetch(
-            self.relative(source.as_deref().unwrap_or(path))?,
-            start,
-            &mut bytes,
-        )?;
+        fetch(start, &mut bytes)?;
         // A preview must remain readable even when there is no room to
         // persist it. Never consume the journal reserve for a temporary range.
         let reservation = (size <= self.limit).then(|| self.reserve(size, false, None));
@@ -1829,7 +1846,9 @@ impl Cache {
                 .is_none_or(|e| pos < e.start || pos >= e.end())
             {
                 let planned = window.plan(pos, (count - done) as u64, item.size, self.limit);
-                let get = |source: &str, start, bytes: &mut [u8]| {
+                let get = |start, bytes: &mut [u8]| {
+                    let source = self.move_source(path)?;
+                    let source = self.relative(source.as_deref().unwrap_or(path))?;
                     // A seek to the end is not a nearly finished download.
                     let partial = window.download.partial(offset);
                     let _transfer =

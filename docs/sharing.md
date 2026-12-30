@@ -178,20 +178,23 @@ conflict review leave these copies alone. See [ADR 0013](adr/0013-shared-writes.
   downloads. [Shared listings](#browsing-during-previews) are due for a
   check on access after 15 seconds or a shorter `ttl`. Recent names and
   counts can appear immediately, including after a remount.
-  Verified ranges stay in memory across seeks, closes and reopens until
-  unmount, eviction or invalidation. The mount retains up to 64 MiB or
-  256 ranges, evicting the least recently used first. Reads fully covered
-  by these ranges make no content or permission requests. Directory
-  lookups can still contact OneDrive.
+  Verified ranges share the profile's disk cache budget and eviction
+  policy. A separate in-memory buffer holds up to 64 MiB or 256 ranges.
+  After a remount the first use of retained bytes checks the shortcut
+  and the file at its owner-relative path, including ID, version and size.
+  Later reads of verified ranges, including after a seek or reopen, make
+  no content or permission requests. Directory lookups can still contact
+  OneDrive.
 
   **A remote revocation or edit can go unnoticed until unmount.** Known
   access failures, changes detected by shared listings or delta, and
-  local shared writes invalidate cached ranges. Set `ttl = 0` to disable
-  this buffering and directory reuse. The owner's
-  file bytes stay out of the persistent drive cache. **Sync status** shows
+  local shared writes require verification again. Invalidated bytes can
+  remain on disk until eviction or `cache clear`. A zero disk cache limit
+  permits only memory buffering. Set `ttl = 0` to disable both shared
+  range caches and directory reuse. **Sync status** shows
   active downloads and records partial and completed downloads under a verified
-  shortcut path. Read-ahead counts toward completion on that handle, even
-  though the bytes are only buffered in memory. Several shortcuts can lead
+  shortcut path. Read-ahead counts toward completion on that handle.
+  Several shortcuts can lead
   to the same destination, so this may
   differ from the shortcut you used. Applications can
   still save copies or thumbnails. Offline mounts and recursive pins skip

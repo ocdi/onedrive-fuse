@@ -37,6 +37,7 @@ struct Job {
 }
 
 struct Running {
+    ino: INodeNo,
     id: RequestId,
     // Cancellation takes the reply. Keep the handle busy until the worker
     // returns; the kernel may already be reusing the request ID by then.
@@ -72,6 +73,7 @@ struct State {
     downloads: HashMap<FileHandle, Download>,
     pending: Vec<Job>,
     running: HashMap<FileHandle, Running>,
+    verified: HashMap<INodeNo, u64>,
     windows: VecDeque<Window>,
     hits: u64,
     cancelled: u64,
@@ -297,17 +299,16 @@ impl Queue {
     fn run(&self, shared: &Shared, drive: &dyn Drive, buffered: bool) {
         loop {
             let mut state = self.state.lock();
-            // Serialize one handle's misses without occupying another worker
-            // while it waits. Independent files can make progress in parallel.
+            // One producer per cached inode, including across simultaneous
+            // opens. Recheck for a hit after the previous worker publishes.
             let i = loop {
                 if state.stopping {
                     return;
                 }
-                if let Some(i) = state
-                    .pending
-                    .iter()
-                    .position(|j| !state.running.contains_key(&j.read.fh))
-                {
+                if let Some(i) = state.pending.iter().position(|j| {
+                    !state.running.contains_key(&j.read.fh)
+                        && (!buffered || !state.running.values().any(|r| r.ino == j.read.entry.ino))
+                }) {
                     break i;
                 }
                 self.ready.wait(&mut state);
@@ -331,6 +332,7 @@ impl Queue {
             state.running.insert(
                 read.fh,
                 Running {
+                    ino: read.entry.ino,
                     id,
                     reply: Some(reply),
                 },
@@ -349,11 +351,14 @@ impl Queue {
                     // A concurrent invalidation can affect cached fragments.
                     // A fully verified GET may still satisfy its own caller.
                     if !current
-                        && !matches!(fetched.as_slice(), [(w, _)] if w.start == read.offset && w.bytes.len() >= read.count)
+                        && !matches!(fetched.as_slice(), [(w, Some(_))] if w.start == read.offset && w.bytes.len() >= read.count)
                     {
                         drop(state);
                         reply.error(Errno::ESTALE);
                         continue;
+                    }
+                    if current && buffered && !fetched.is_empty() {
+                        state.verified.insert(read.entry.ino, epoch);
                     }
                     for (window, path) in fetched {
                         if let Some(path) = path {
@@ -397,6 +402,11 @@ impl Queue {
     ) -> Result<Response> {
         let mut fetched = Vec::new();
         let mut out = Vec::new();
+        let cache = shared
+            .cache
+            .upgrade()
+            .filter(|cache| buffered && cache.limit > 0);
+        let mut verified = self.state.lock().verified.get(&read.entry.ino) == Some(&epoch);
         while out.len() < read.count {
             let part = Read {
                 fh: read.fh,
@@ -415,7 +425,37 @@ impl Queue {
                     part.count
                 };
                 drop(state);
-                let (bytes, path) = self.fetch(shared, drive, &part, span, partial)?;
+                let mut path = None;
+                let mut download = |start, bytes: &mut [u8]| {
+                    debug_assert_eq!(start, part.offset);
+                    path = self.fetch(shared, drive, &part, bytes, partial)?;
+                    verified = true;
+                    Ok(())
+                };
+                let bytes = if let Some(cache) = &cache {
+                    cache.shared_extent(
+                        &part.entry.key,
+                        &part.entry.path,
+                        &part.entry.item,
+                        part.offset..part.offset + span as u64,
+                        download,
+                    )?
+                } else {
+                    let mut bytes = vec![0; span];
+                    download(part.offset, &mut bytes)?;
+                    bytes
+                };
+                if !verified {
+                    self.check(shared, &part)?;
+                    let link = shared.verified(drive, &part.entry)?;
+                    self.check(shared, &part)?;
+                    drive
+                        .verify_shared_file(&link, &part.entry.path, &part.entry.item)
+                        .inspect_err(|_| shared.invalidate_access(&part.entry.key))?;
+                    self.check(shared, &part)?;
+                    verified = true;
+                }
+                let bytes = Arc::new(bytes);
                 fetched.push((
                     Window {
                         ino: read.entry.ino,
@@ -439,24 +479,26 @@ impl Queue {
         })
     }
 
+    fn check(&self, shared: &Shared, read: &Read) -> Result<()> {
+        if self.state.lock().running[&read.fh].reply.is_none() {
+            bail!(error(libc::EINTR));
+        }
+        if !shared.registry.read().current(&read.entry) {
+            bail!(error(libc::ESTALE));
+        }
+        Ok(())
+    }
+
     fn fetch(
         &self,
         shared: &Shared,
         drive: &dyn Drive,
         read: &Read,
-        span: usize,
+        bytes: &mut [u8],
         partial: bool,
-    ) -> Result<(Arc<Vec<u8>>, Option<String>)> {
+    ) -> Result<Option<String>> {
         let entry = &read.entry;
-        let check = || {
-            if self.state.lock().running[&read.fh].reply.is_none() {
-                bail!(error(libc::EINTR));
-            }
-            if !shared.registry.read().current(entry) {
-                bail!(error(libc::ESTALE));
-            }
-            Ok(())
-        };
+        let check = || self.check(shared, read);
         check()?;
         let (alias, prepared) = shared.check_aliases(entry, |path, link| {
             drive.prepare_shared_read(path, link, Some(&entry.item))
@@ -471,14 +513,13 @@ impl Queue {
                 .live
                 .start(&path, false, entry.item.size, read.offset, partial)
         });
-        let mut bytes = vec![0; span];
         drive
             .prepared_shared_range(
                 prepared,
                 &entry.path,
                 &entry.item,
                 read.offset,
-                &mut bytes,
+                bytes,
                 &check,
             )
             .inspect_err(|e| {
@@ -498,7 +539,7 @@ impl Queue {
         let absolute = cache
             .as_ref()
             .and_then(|cache| crate::scope::absolute(cache.root(), &path).ok());
-        Ok((Arc::new(bytes), absolute))
+        Ok(absolute)
     }
 }
 

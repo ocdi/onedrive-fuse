@@ -437,6 +437,11 @@ pub trait Drive: Send + Sync {
     ) -> Result<Box<dyn Drive>> {
         bail!(error(libc::EROFS))
     }
+    /// Confirm the file at its current owner-relative path before admitting
+    /// disk ranges from a previous mount. The caller verifies the shortcut.
+    fn verify_shared_file(&self, _link: &Shortcut, _path: &str, _item: &Item) -> Result<()> {
+        bail!(error(libc::EOPNOTSUPP))
+    }
     fn prepared_shared_range(
         &self,
         read: SharedRead,
