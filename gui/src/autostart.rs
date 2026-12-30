@@ -45,13 +45,16 @@ fn read(path: &Path) -> Result<Option<bool>> {
 fn command(exe: &Path) -> Result<String> {
     let exe = exe.to_str().context("Tray path is not UTF-8")?;
     ensure!(!exe.contains(char::is_control), "Invalid tray path");
+    // systemd's XDG generator looks up literal %% before expanding field codes.
+    ensure!(
+        !exe.contains('%'),
+        "Install OneDrive Activity in a path without % to start at login"
+    );
     // Exec has its own quoting rules beneath the desktop file string escaping.
     let mut command = String::from("\"");
     for ch in exe.chars() {
-        match ch {
-            '"' | '`' | '$' | '\\' => command.push('\\'),
-            '%' => command.push('%'),
-            _ => {}
+        if matches!(ch, '"' | '`' | '$' | '\\') {
+            command.push('\\');
         }
         command.push(ch);
     }
@@ -103,27 +106,38 @@ fn apply_for(path: &Path, exe: &Path, change: Option<bool>) -> Result<bool> {
     if change.is_none() && !enabled(&entry) {
         return Ok(false);
     }
-    let exec = command(exe)?;
+    let exec = if replace && change == Some(false) {
+        None
+    } else {
+        Some(command(exe)?)
+    };
     if let Some(on) = change {
         entry.set_boolean(GROUP, "Hidden", !on);
         if on && entry.has_key(GROUP, "X-GNOME-Autostart-enabled")? {
             entry.set_boolean(GROUP, "X-GNOME-Autostart-enabled", true);
         }
-    } else if entry.string(GROUP, "Exec").is_ok_and(|old| old == exec) {
+    } else if entry
+        .string(GROUP, "Exec")
+        .is_ok_and(|old| Some(old.as_str()) == exec.as_deref())
+    {
         return Ok(true);
     }
-    if !replace || change != Some(false) {
+    if let Some(exec) = exec {
         entry.set_string(GROUP, "Exec", &exec);
     }
     save(path, &entry, replace)?;
     Ok(enabled(&entry))
 }
 
-pub fn append_setting(body: &gtk::Box) {
-    append(body, path());
+pub fn append_setting(body: &gtk::Box, initializing: Option<async_channel::Receiver<()>>) {
+    append(body, path(), initializing);
 }
 
-fn append(body: &gtk::Box, path: Result<PathBuf>) {
+fn append(
+    body: &gtk::Box,
+    path: Result<PathBuf>,
+    initializing: Option<async_channel::Receiver<()>>,
+) {
     let check = gtk::CheckButton::with_label("Start tray icon at login");
     check.set_sensitive(false);
     body.append(&check);
@@ -132,6 +146,9 @@ fn append(body: &gtk::Box, path: Result<PathBuf>) {
     error.set_visible(false);
     body.append(&error);
     glib::spawn_future_local(async move {
+        if let Some(ready) = initializing {
+            let _ = ready.recv().await;
+        }
         let load = gio::spawn_blocking(move || {
             let path = path?;
             let enabled = read(&path)?.unwrap_or(false);
@@ -194,10 +211,13 @@ mod tests {
     fn checkbox_saves_immediately_and_opt_out_survives_restart() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("autostart/tray.desktop");
-        assert!(apply(&path, None).unwrap());
         let body = gtk::Box::new(gtk::Orientation::Vertical, 0);
         let window = gtk::Window::builder().child(&body).build();
-        append(&body, Ok(path.clone()));
+        let (done, ready) = async_channel::bounded(1);
+        append(&body, Ok(path.clone()), Some(ready));
+        glib::MainContext::default().iteration(false);
+        assert!(apply(&path, None).unwrap());
+        done.close();
         let check = body
             .first_child()
             .unwrap()
@@ -226,7 +246,8 @@ mod tests {
     fn entry_round_trips_and_first_run_cannot_overwrite_opt_out() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("autostart/tray.desktop");
-        let exe = Path::new("/opt/My $Tray/100%/bin/onedrive-fuse-tray");
+        assert!(command(Path::new("/opt/100%/tray")).is_err());
+        let exe = Path::new("/opt/My $Tray/bin/onedrive-fuse-tray");
         assert_eq!(read(&path)?, None);
         apply_for(&path, exe, None)?;
         assert_eq!(read(&path)?, Some(true));
@@ -235,7 +256,7 @@ mod tests {
         let exec = entry.string(GROUP, "Exec")?;
         assert_eq!(
             exec,
-            r#""/opt/My \$Tray/100%%/bin/onedrive-fuse-tray" --autostart"#
+            r#""/opt/My \$Tray/bin/onedrive-fuse-tray" --autostart"#
         );
         let moved = Path::new("/opt/new/tray");
         apply_for(&path, moved, None)?;

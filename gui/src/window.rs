@@ -16,7 +16,12 @@ fn on_click(button: &Button, events: &Sender, action: Action) {
     button.connect_clicked(move |_| send(&events, action.clone()));
 }
 
-fn settings(parent: &gtk::ApplicationWindow, state: &Snapshot, events: &Sender) -> gtk::Window {
+fn settings(
+    parent: &gtk::ApplicationWindow,
+    state: &Snapshot,
+    events: &Sender,
+    initializing: Option<async_channel::Receiver<()>>,
+) -> gtk::Window {
     let window = gtk::Window::builder()
         .title("Settings")
         .transient_for(parent)
@@ -46,7 +51,7 @@ fn settings(parent: &gtk::ApplicationWindow, state: &Snapshot, events: &Sender) 
         button
     };
     body.append(&label("General", "title-3"));
-    crate::autostart::append_setting(&body);
+    crate::autostart::append_setting(&body, initializing);
     body.append(&gtk::Separator::new(Orientation::Horizontal));
     body.append(&label("Profiles", "title-3"));
     let mut any = false;
@@ -384,12 +389,15 @@ impl View {
 }
 
 pub fn run(app: &gtk::Application, show: bool, login: bool) {
-    let mut initializing = (!login).then(|| {
-        gtk::gio::spawn_blocking(|| {
+    let initializing = (!login).then(|| {
+        let (done, ready) = async_channel::bounded(1);
+        gtk::gio::spawn_blocking(move || {
             if let Err(e) = crate::autostart::initialize() {
                 eprintln!("Could not set up tray autostart: {e:#}");
             }
-        })
+            done.close();
+        });
+        ready
     });
     let (events, rx) = async_channel::unbounded();
     crate::conflicts::register(app, &events);
@@ -712,11 +720,12 @@ pub fn run(app: &gtk::Application, show: bool, login: bool) {
                         continue;
                     }
                     if matches!(action, Action::Preferences) {
-                        // Read the checkbox only after the first-run entry is committed.
-                        if let Some(task) = initializing.take() {
-                            let _ = task.await;
-                        }
-                        setup.set(Some(&settings(&window, &current, &events)));
+                        setup.set(Some(&settings(
+                            &window,
+                            &current,
+                            &events,
+                            initializing.clone(),
+                        )));
                         continue;
                     }
                     // The mount may have changed while Settings was open.
@@ -826,7 +835,7 @@ mod tests {
                 ..Default::default()
             });
         }
-        let dialog = settings(&parent, &state, &tx);
+        let dialog = settings(&parent, &state, &tx, None);
         let mut items = vec![];
         buttons(dialog.upcast_ref(), &mut items);
         let find = |text: &str| {
