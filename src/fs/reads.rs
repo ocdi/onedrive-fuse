@@ -729,10 +729,6 @@ impl Reader {
                             }
                             live.contents = Contents::Complete(file.into());
                         }
-                        // Preserve streaming when an offline copy won't fit.
-                        Err(e)
-                            if Cache::allocation_failed(&e)
-                                || e.is::<crate::cache::DownloadLimit>() => {}
                         // Fail this read even if its first bytes were cached.
                         // Leave check_pin set for an immediate reopen before
                         // the kernel releases the previous file handle.
@@ -743,6 +739,10 @@ impl Reader {
                         {
                             return Err(e);
                         }
+                        // Preserve streaming when an offline copy won't fit.
+                        Err(e)
+                            if Cache::allocation_failed(&e)
+                                || e.is::<crate::cache::DownloadLimit>() => {}
                         // Still serve matching cached extents. Never issue a
                         // second network request after a failed full GET.
                         Err(e) => download_error = Some(e),
