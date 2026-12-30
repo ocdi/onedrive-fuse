@@ -315,7 +315,7 @@ impl Drive for Drives {
         self.download(path, version, file)
     }
     fn download(&self, path: &str, version: &Version, file: &mut File) -> Result<()> {
-        assert_eq!(path, "/clip.mp4");
+        assert!(matches!(path, "/clip.mp4" | "/mine-temp"));
         self.access.full.fetch_add(1, Ordering::Relaxed);
         self.mine.download(path, version, file)
     }
@@ -356,8 +356,15 @@ impl Drive for Drives {
     fn mkdir(&self, _: &str) -> Result<()> {
         panic!("unexpected mkdir")
     }
-    fn rename(&self, _: &str, _: &str, _: &Version, _: Option<Replacement<'_>>) -> Result<Item> {
-        panic!("unexpected rename")
+    fn rename(
+        &self,
+        from: &str,
+        to: &str,
+        version: &Version,
+        replacement: Option<Replacement<'_>>,
+    ) -> Result<Item> {
+        assert_eq!((from, to), ("/mine-temp", "/clip.mp4"));
+        self.mine.rename(from, to, version, replacement)
     }
     fn remove_file(&self, path: &str, version: &Version) -> Result<()> {
         assert!(
@@ -1516,6 +1523,52 @@ fn video_first_read_downloads_once_and_photos_stay_ranged() -> Result<()> {
         session.umount_and_join()?;
     }
     assert_eq!(access.full.load(Ordering::Relaxed), 2);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires /dev/fuse and fusermount3"]
+fn replacement_preserves_ranged_reader_without_offering_cancel() -> Result<()> {
+    let (tmp, access) = fixture()?;
+    let home = tmp.path();
+    let state = home.join("state");
+    let m = home.join("mnt");
+    fs::write(home.join("mine/clip.mp4"), b"original")?;
+    fs::write(home.join("mine/mine-temp"), b"updated")?;
+    let drive = Mount::new(
+        Box::new(Drives {
+            mine: Local(home.join("mine")),
+            owner: Local(home.join("owner")),
+            access: access.clone(),
+        }),
+        Cache::open(&state, 1 << 20)?,
+        true,
+        Duration::from_secs(60),
+    )?;
+    let _stats = activity::Server::start(&state, &drive)?;
+    let session = fuser::Session::new(drive, &m, &fuser::Config::default())?.spawn()?;
+    let old = File::open(m.join("clip.mp4"))?;
+    *access.block.lock() = true;
+    let writer = thread::spawn(move || fs::rename(m.join("mine-temp"), m.join("clip.mp4")));
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let stream = std::os::unix::net::UnixStream::connect(state.join("transfers.sock"))?;
+        stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+        let rows: Vec<serde_json::Value> = serde_json::from_reader(stream)?;
+        if let Some(row) = rows.first() {
+            assert!(row["download_id"].is_null() && row["full_download_ms"].is_null());
+            break;
+        }
+        assert!(Instant::now() < deadline);
+    }
+    *access.block.lock() = false;
+    writer.join().unwrap()?;
+    let mut buf = [0; 8];
+    old.read_exact_at(&mut buf, 0)?;
+    assert_eq!(&buf, b"original");
+    assert_eq!(fs::read(home.join("mine/clip.mp4"))?, b"updated");
+    drop(old);
+    session.umount_and_join()?;
     Ok(())
 }
 

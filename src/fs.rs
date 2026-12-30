@@ -1535,20 +1535,25 @@ impl Mount {
             bail!(error(libc::EBUSY));
         }
         let acquire = |item: Option<&Item>| {
+            if let Some(file) = self.cache.cached(&n.path, item, true)? {
+                return Ok(file);
+            }
             let recent = self.reads.recent();
             if !truncate && caller.is_some_and(|(ino, pid)| recent.blocked(ino, pid)) {
-                if let Some(file) = self.cache.cached(&n.path, item, true)? {
-                    return Ok(file);
-                }
                 bail!(error(libc::ECANCELED));
             }
-            let result = self
-                .cache
-                .acquire(&*self.drive, &n.path, item, truncate, true);
+            let result = self.cache.stage_checked(
+                &*self.drive,
+                &n.path,
+                item,
+                truncate,
+                crate::cache::Admission::WritableOpen,
+                &|| Ok(()),
+            );
             if let Some((ino, pid)) = caller {
                 recent.record(ino, pid, &result);
             }
-            result
+            self.cache.install(&n.path, item, truncate, result?)
         };
         if let Some(l) = guard.as_mut() {
             if create {
