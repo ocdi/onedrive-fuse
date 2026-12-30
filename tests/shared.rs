@@ -1413,7 +1413,7 @@ fn sequential_sidecar_probes_only_fetch_the_prefix() -> Result<()> {
     let file = File::open(dir.join("0.sidecar"))?;
     file.read_exact_at(&mut prefix, 0)?;
     file.read_exact_at(&mut prefix, 4096)?;
-    assert_eq!(access.bytes.load(Ordering::Relaxed), 8 * 4096 + data.len());
+    assert_eq!(access.bytes.load(Ordering::Relaxed), 7 * 4096 + data.len());
     drop(file);
     session.umount_and_join()?;
     Ok(())
@@ -1421,7 +1421,7 @@ fn sequential_sidecar_probes_only_fetch_the_prefix() -> Result<()> {
 
 #[test]
 #[ignore = "requires /dev/fuse and fusermount3"]
-fn shared_video_index_skips_reuse_verified_bytes_until_rewind() -> Result<()> {
+fn shared_video_index_survives_rewind_and_reopen_until_access_failure() -> Result<()> {
     let (tmp, access) = fixture()?;
     let home = tmp.path();
     let m = home.join("mnt");
@@ -1439,7 +1439,17 @@ fn shared_video_index_skips_reuse_verified_bytes_until_rewind() -> Result<()> {
         assert_eq!(buf, data[start..start + buf.len()]);
     }
     assert_eq!(access.bytes.load(Ordering::Relaxed), 2987);
+    drop(file);
+    let file = File::open(m.join("Projects/video.mp4"))?;
     access.revoked.store(true, Ordering::Release);
+    // No shortcut check or transfer on a cache hit, even after close.
+    file.read_exact_at(&mut buf, (tail + 32) as u64)?;
+    assert_eq!(buf, data[tail + 32..tail + 40]);
+    assert_eq!(access.bytes.load(Ordering::Relaxed), 2987);
+    assert_eq!(
+        file.read_at(&mut buf, 0).unwrap_err().raw_os_error(),
+        Some(libc::EACCES)
+    );
     let err = file.read_at(&mut buf, (tail + 32) as u64).unwrap_err();
     assert_eq!(err.raw_os_error(), Some(libc::EACCES));
     drop(file);
@@ -1449,7 +1459,42 @@ fn shared_video_index_skips_reuse_verified_bytes_until_rewind() -> Result<()> {
 
 #[test]
 #[ignore = "requires /dev/fuse and fusermount3"]
-fn sequential_shared_reads_are_buffered_only_on_the_same_open_handle() -> Result<()> {
+fn reopened_shared_range_fetches_only_the_gap_and_checks_replacements() -> Result<()> {
+    let (tmp, access) = fixture()?;
+    let home = tmp.path();
+    let m = home.join("mnt");
+    let data: Vec<_> = (0..200_000).map(|i| (i % 251) as u8).collect();
+    let source = home.join("owner/a/movie");
+    fs::write(&source, &data)?;
+    let mount = mount(home, &access, Duration::from_secs(15))?;
+    let session = fuser::Session::new(mount, &m, &fuser::Config::default())?.spawn()?;
+    let path = m.join("Projects/movie");
+    let mut buf = [0; 4096];
+    let first = File::open(&path)?;
+    first.read_exact_at(&mut buf, 0)?;
+    first.read_exact_at(&mut buf, 67000)?;
+    drop(first);
+    let before = access.bytes.load(Ordering::Relaxed);
+    let second = File::open(&path)?;
+    second.read_exact_at(&mut buf, 65000)?;
+    assert_eq!(buf, data[65000..69096]);
+    assert_eq!(access.bytes.load(Ordering::Relaxed) - before, 67000 - 65536);
+    second.read_exact_at(&mut buf, 65000)?;
+    assert_eq!(access.bytes.load(Ordering::Relaxed) - before, 67000 - 65536);
+    fs::write(home.join("owner/a/replacement"), b"changed")?;
+    fs::rename(home.join("owner/a/replacement"), source)?;
+    // An uncached read discovers the remote replacement. Even the old
+    // handle must no longer return the previously cached prefix.
+    assert!(second.read_at(&mut buf, 170000).is_err());
+    assert!(second.read_at(&mut buf, 0).is_err());
+    drop(second);
+    session.umount_and_join()?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires /dev/fuse and fusermount3"]
+fn shared_ranges_are_reused_across_handles_and_invalidated_together() -> Result<()> {
     let (tmp, access) = fixture()?;
     let home = tmp.path();
     let m = home.join("mnt");
@@ -1475,17 +1520,19 @@ fn sequential_shared_reads_are_buffered_only_on_the_same_open_handle() -> Result
     assert_eq!(buf, data[65536..65536 + buf.len()]);
     assert_eq!(fetched(), 65536 + 262144);
     second.read_exact_at(&mut buf, 69632)?;
-    assert_eq!(fetched(), 65536 + 262144 + 65536);
+    second.read_exact_at(&mut buf, 65530)?;
+    assert_eq!(buf, data[65530..65530 + buf.len()]);
+    assert_eq!(fetched(), 65536 + 262144);
     assert_eq!(first.read_at(&mut buf, 399_995)?, 5);
     assert_eq!(&buf[..5], &data[399_995..]);
     assert_eq!(first.read_at(&mut buf, 400_000)?, 0);
-    assert_eq!(fetched(), 65536 + 262144 + 65536 + 5);
+    assert_eq!(fetched(), 65536 + 262144 + 5);
     let third = File::open(&path)?;
     third.read_exact_at(&mut buf, 0)?;
     access.revoked.store(true, Ordering::Release);
-    // A rewind into an already consumed range must check access again.
+    // A missing range must check access again.
     assert_eq!(
-        second.read_at(&mut buf, 69632).unwrap_err().raw_os_error(),
+        second.read_at(&mut buf, 340000).unwrap_err().raw_os_error(),
         Some(libc::EACCES)
     );
     // The refusal through one handle also invalidates the others' buffers.

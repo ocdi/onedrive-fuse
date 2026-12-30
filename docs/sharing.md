@@ -178,11 +178,16 @@ conflict review leave these copies alone. See [ADR 0013](adr/0013-shared-writes.
   downloads. [Shared listings](#browsing-during-previews) are due for a
   check on access after 15 seconds or a shorter `ttl`. Recent names and
   counts can appear immediately, including after a remount.
-  A file can use [verified read-ahead](adr/0011-shared-reads.md) for up to
-  five seconds while the same handle continues reading forward. A player
-  can skip between index entries in that buffer. Reading skipped or
-  previously returned bytes requires a fresh access check. Set
-  `ttl = 0` to disable this buffering and directory reuse. The owner's
+  Verified ranges stay in memory across seeks, closes and reopens until
+  unmount, eviction or invalidation. The mount retains up to 64 MiB or
+  256 ranges, evicting the least recently used first. Reads fully covered
+  by these ranges make no content or permission requests. Directory
+  lookups can still contact OneDrive.
+
+  **A remote revocation or edit can go unnoticed until unmount.** Known
+  access failures, changes detected by shared listings or delta, and
+  local shared writes invalidate cached ranges. Set `ttl = 0` to disable
+  this buffering and directory reuse. The owner's
   file bytes stay out of the persistent drive cache. **Sync status** shows
   active downloads and records partial and completed downloads under a verified
   shortcut path. Read-ahead counts toward completion on that handle, even
