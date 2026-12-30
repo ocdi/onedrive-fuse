@@ -65,7 +65,21 @@ impl PreviewFolder {
     pub(super) fn fetch(&self, drive: &dyn Drive, path: &str, item: &Item) -> Result<Vec<u8>> {
         let verify = || {
             self.check(path)?;
-            drive.verify_thumbnail_shortcut(&self.alias, &self.owner.link)?;
+            drive
+                .verify_thumbnail_shortcut(&self.alias, &self.owner.link)
+                .inspect_err(|e| {
+                    if e.downcast_ref::<std::io::Error>()
+                        .and_then(std::io::Error::raw_os_error)
+                        .is_some_and(|code| {
+                            matches!(
+                                code,
+                                libc::EACCES | libc::EPERM | libc::ENOENT | libc::ESTALE
+                            )
+                        })
+                    {
+                        self.shared.invalidate_access(&self.owner.key);
+                    }
+                })?;
             self.check(path)
         };
         verify()?;
@@ -119,6 +133,26 @@ struct Registry {
 }
 
 #[test]
+fn repeated_listing_retires_a_deleted_sibling_only_once() {
+    let mut reg = Registry::default();
+    let item = Shared::placeholder(SystemTime::now(), false);
+    let clip = reg.register(CATALOG, "key", "/clip.mp4", None, item.clone());
+    let removed = reg.register(CATALOG, "key", "/gone", None, item.clone());
+    let listing = Listing::from([("clip.mp4".into(), item.clone())]);
+    assert!(reg.retire_changed(CATALOG, &listing));
+    assert!(!reg.retire_changed(CATALOG, &listing));
+    assert_eq!(
+        reg.register(CATALOG, "key", "/clip.mp4", None, item.clone())
+            .ino,
+        clip.ino
+    );
+    assert_ne!(
+        reg.register(CATALOG, "key", "/gone", None, item).ino,
+        removed.ino
+    );
+}
+
+#[test]
 fn refreshed_thumbnail_keeps_shared_inode() {
     let mut reg = Registry::default();
     let mut item = Shared::placeholder(SystemTime::now(), false);
@@ -131,6 +165,22 @@ fn refreshed_thumbnail_keeps_shared_inode() {
 }
 
 impl Registry {
+    // Retire stale name mappings once. Open handles still own their
+    // original entries, and an unchanged relisting won't invalidate again.
+    fn retire_changed(&mut self, parent: INodeNo, listing: &Listing) -> bool {
+        let before = self.index.len();
+        self.index.retain(|(dir, name), ino| {
+            if *dir != parent {
+                return true;
+            }
+            let old = &self.entries[(ino.0 - FIRST - 1) as usize];
+            listing
+                .get(name)
+                .is_some_and(|new| new.version == old.item.version && new.folder == old.item.folder)
+        });
+        self.index.len() != before
+    }
+
     fn revision(&self, key: &str) -> u64 {
         self.revisions.get(key).copied().unwrap_or_default()
     }
@@ -673,15 +723,8 @@ impl Shared {
             .inspect(|listing| {
                 // A background listing may learn of a replacement or removal
                 // before the next lookup assigns a new inode.
-                let reg = self.registry.read();
-                if reg.index.iter().any(|((parent, name), ino)| {
-                    *parent == entry.ino && {
-                        let old = &reg.entries[(ino.0 - FIRST - 1) as usize];
-                        listing.get(name).is_none_or(|new| {
-                            new.version != old.item.version || new.folder != old.item.folder
-                        })
-                    }
-                }) {
+                let mut reg = self.registry.write();
+                if reg.retire_changed(entry.ino, listing) {
                     self.invalidate_reads(&entry.key);
                 }
             })
