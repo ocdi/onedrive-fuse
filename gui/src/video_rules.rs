@@ -21,6 +21,12 @@ fn append(body: &gtk::Box, dir: std::path::PathBuf) {
     note.set_wrap(true);
     note.set_max_width_chars(48);
     body.append(&note);
+    let busy = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    let spinner = gtk::Spinner::new();
+    busy.append(&spinner);
+    busy.append(&gtk::Label::new(Some("Updating desktop file types…")));
+    busy.set_visible(false);
+    body.append(&busy);
     let error = crate::window::label("", "error");
     error.set_wrap(true);
     error.set_visible(false);
@@ -43,6 +49,8 @@ fn append(body: &gtk::Box, dir: std::path::PathBuf) {
             }
             check.set_sensitive(false);
             error.set_visible(false);
+            busy.set_visible(true);
+            spinner.start();
             // Keep Settings open until both the package and cache are updated.
             let window = check.root().and_downcast::<gtk::Window>();
             if let Some(w) = &window {
@@ -51,16 +59,32 @@ fn append(body: &gtk::Box, dir: std::path::PathBuf) {
             }
             let check = check.clone();
             let error = error.clone();
+            let busy = busy.clone();
+            let spinner = spinner.clone();
             let path = dir.clone();
             let enabled = check.is_active();
             glib::spawn_future_local(async move {
-                let saved = gio::spawn_blocking(move || apply(&path, enabled, refresh)).await;
-                if let Err(e) = saved.unwrap_or_else(|_| anyhow::bail!("Video rules unavailable")) {
-                    check.set_active(!enabled);
+                let (saved, actual) =
+                    gio::spawn_blocking(move || (apply(&path, enabled, refresh), installed(&path)))
+                        .await
+                        .unwrap_or_else(|_| {
+                            (
+                                Err(anyhow::anyhow!("Video rules unavailable")),
+                                Err(anyhow::anyhow!("Unknown state")),
+                            )
+                        });
+                spinner.stop();
+                busy.set_visible(false);
+                if let Ok(active) = &actual {
+                    check.set_active(*active);
+                    check.set_sensitive(true);
+                } else {
+                    check.set_inconsistent(true);
+                }
+                if let Err(e) = saved.and(actual) {
                     error.set_text(&format!("Cannot update video rules: {e:#}"));
                     error.set_visible(true);
                 }
-                check.set_sensitive(true);
                 if let Some(w) = window {
                     w.set_sensitive(true);
                     w.set_deletable(true);
@@ -92,6 +116,9 @@ fn installed(dir: &Path) -> Result<bool> {
 }
 
 fn set_package(dir: &Path, enabled: bool) -> Result<()> {
+    if installed(dir)? == enabled {
+        return Ok(());
+    }
     let path = dir.join(PACKAGE);
     if enabled {
         let packages = dir.join("packages");
@@ -99,13 +126,40 @@ fn set_package(dir: &Path, enabled: bool) -> Result<()> {
         let mut file = tempfile::NamedTempFile::new_in(packages)?;
         file.write_all(RULES)?;
         file.persist_noclobber(path)?;
-    } else if installed(dir)? {
+    } else {
         fs::remove_file(path)?;
     }
     Ok(())
 }
 
+// The updater removes obsolete XML and writes temporary files throughout
+// the database. Check generated paths as well as the source package.
+fn check_tree(dir: &Path) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    ensure!(
+        dir.symlink_metadata()?.is_dir(),
+        "Expected a regular MIME directory"
+    );
+    let mut pending = vec![dir.to_owned()];
+    while let Some(parent) = pending.pop() {
+        for entry in fs::read_dir(parent)? {
+            let entry = entry?;
+            let meta = entry.metadata()?;
+            if meta.is_dir() {
+                pending.push(entry.path());
+            } else {
+                ensure!(
+                    meta.is_file() && meta.nlink() == 1,
+                    "Cannot safely update a MIME database containing links or special files"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 fn refresh(dir: &Path) -> Result<()> {
+    check_tree(dir)?;
     let updater = glib::find_program_in_path("update-mime-database")
         .context("Install shared-mime-info to update video rules")?;
     let output = Command::new("timeout")
@@ -148,6 +202,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().join("mime");
         let body = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let window = gtk::Window::builder().child(&body).build();
         append(&body, dir.clone());
         let check = body
             .first_child()
@@ -164,10 +219,36 @@ mod tests {
         assert!(!dir.exists());
         for enabled in [true, false] {
             check.set_active(enabled);
+            assert!(!window.is_deletable());
+            assert!(!window.is_sensitive());
             wait();
+            assert!(window.is_deletable());
             assert_eq!(check.is_active(), enabled);
             assert_eq!(installed(&dir).unwrap(), enabled);
         }
+        window.destroy();
+    }
+
+    #[test]
+    fn refuses_linked_generated_outputs() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path().join("mime");
+        fs::create_dir(&dir)?;
+        let outside = tmp.path().join("outside.xml");
+        fs::write(&outside, b"unrelated")?;
+        for (name, target) in [
+            ("application", tmp.path()),
+            ("mime.cache.new", outside.as_path()),
+        ] {
+            let link = dir.join(name);
+            std::os::unix::fs::symlink(target, &link)?;
+            assert!(check_tree(&dir).is_err());
+            assert!(apply(&dir, true, refresh).is_err());
+            assert!(!installed(&dir)?);
+            assert_eq!(fs::read(&outside)?, b"unrelated");
+            fs::remove_file(link)?;
+        }
+        Ok(())
     }
 
     #[test]
@@ -206,6 +287,33 @@ mod tests {
         std::os::unix::fs::symlink(dir.join("target"), &path)?;
         assert!(apply(dir, false, |_| Ok(())).is_err());
         assert!(path.is_symlink());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires shared-mime-info, gio and strace"]
+    fn gio_skips_content_inspection_until_removal() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path().join("mime");
+        let path = tmp.path().join("00001.MtS.IdX");
+        fs::write(&path, b"sample text")?;
+        let opened = || -> Result<bool> {
+            let out = Command::new("strace")
+                .env("XDG_DATA_HOME", tmp.path())
+                .env("GIO_USE_VFS", "local")
+                .args(["-f", "-e", "open,openat,openat2", "-P"])
+                .arg(&path)
+                .args(["gio", "info", "-a", "standard::content-type"])
+                .arg(&path)
+                .output()?;
+            ensure!(out.status.success());
+            Ok(String::from_utf8_lossy(&out.stderr).contains("00001.MtS.IdX"))
+        };
+        assert!(opened()?);
+        apply(&dir, true, refresh)?;
+        assert!(!opened()?);
+        apply(&dir, false, refresh)?;
+        assert!(opened()?);
         Ok(())
     }
 
