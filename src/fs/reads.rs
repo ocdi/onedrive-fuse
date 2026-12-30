@@ -601,11 +601,11 @@ impl Queue {
             } = state.pending.remove(i);
             state.running.insert(ino, request);
             drop(state);
-            let mut buf = vec![0; size];
-            let mut claimed = None;
             // Sample once under the live lock. A different transfer cancelled
             // later must not interrupt an already admitted download.
             let blocked = std::cell::OnceCell::new();
+            let mut buf = vec![0; size];
+            let mut claimed = None;
             let result = reader.read_at(
                 ino,
                 offset,

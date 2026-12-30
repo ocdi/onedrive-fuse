@@ -418,9 +418,6 @@ impl Queue {
             .upgrade()
             .filter(|cache| buffered && cache.limit > 0);
         let mut verified = self.state.lock().verified.get(&read.entry.ino) == Some(&epoch);
-        if paused && !verified {
-            bail!(error(libc::ECANCELED));
-        }
         if !verified
             && let Some(cache) = &cache
             && cache.video(&read.entry.path, &read.entry.item)
@@ -479,6 +476,9 @@ impl Queue {
                     bytes
                 };
                 if !verified {
+                    if paused {
+                        bail!(error(libc::ECANCELED));
+                    }
                     self.check(shared, &part)?;
                     let link = shared.verified(drive, &part.entry)?;
                     self.check(shared, &part)?;
@@ -527,6 +527,9 @@ impl Queue {
     ) -> Result<bool> {
         use crate::cache::{Cache, video::Request};
         let entry = &read.entry;
+        if shared.recent.blocked(entry.ino, read.pid) {
+            bail!(error(libc::ECANCELED));
+        }
         let key = Cache::shared_key(&entry.key, &entry.path, &entry.item)?;
         let transfer = std::cell::OnceCell::new();
         let progress = |relative: &str| {
