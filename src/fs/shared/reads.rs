@@ -68,6 +68,7 @@ impl Window {
 }
 
 struct Response {
+    epoch: u64,
     attempted_video: bool,
     bytes: Arc<Vec<u8>>,
     fetched: Vec<(Window, Option<String>)>,
@@ -378,6 +379,7 @@ impl Queue {
             let Some(reply) = running.reply else { continue };
             match result {
                 Ok(Response {
+                    epoch,
                     bytes,
                     fetched,
                     attempted_video,
@@ -434,7 +436,7 @@ impl Queue {
         shared: &Shared,
         drive: &dyn Drive,
         read: &Read,
-        epoch: u64,
+        mut epoch: u64,
         buffered: bool,
         partial: bool,
     ) -> Result<Response> {
@@ -455,7 +457,7 @@ impl Queue {
             && !drive.disconnected()
         {
             attempted_video = true;
-            match self.video(shared, drive, read, cache, epoch) {
+            match self.video(shared, drive, read, cache, &mut epoch) {
                 Ok(installed) => verified |= installed,
                 Err(e)
                     if crate::cache::Cache::allocation_failed(&e)
@@ -532,6 +534,7 @@ impl Queue {
             };
             if out.is_empty() && index == 0 && bytes.len() >= read.count {
                 return Ok(Response {
+                    epoch,
                     bytes,
                     fetched,
                     attempted_video,
@@ -541,6 +544,7 @@ impl Queue {
             out.extend_from_slice(&bytes[index..index + n]);
         }
         Ok(Response {
+            epoch,
             attempted_video,
             bytes: Arc::new(out),
             fetched,
@@ -553,18 +557,12 @@ impl Queue {
         drive: &dyn Drive,
         read: &Read,
         cache: &crate::cache::Cache,
-        epoch: u64,
+        epoch: &mut u64,
     ) -> Result<bool> {
         use crate::cache::{Cache, video::Request};
         let entry = &read.entry;
         let key = Cache::shared_key(&entry.key, &entry.path, &entry.item)?;
-        let check = || {
-            self.check(shared, read)?;
-            if shared.read_epoch(&entry.key) != epoch {
-                bail!(error(libc::ESTALE));
-            }
-            Ok(())
-        };
+        let check = || self.check(shared, read);
         let mut path = None;
         let mut transfer = None;
         let staged = cache.stage_video(&key, &entry.item, &check, |request| {
@@ -587,16 +585,24 @@ impl Queue {
                     .prepared_shared_range(prepared, &entry.path, &entry.item, pos, bytes, &check)
                     .map(|_| ()),
             }
-            .inspect_err(|e| {
-                if shared.read_epoch(&entry.key) == epoch {
-                    Self::invalidate_denied(shared, entry, e);
-                }
-            })
+            .inspect_err(|e| shared.invalidate_denied(&entry.key, e))
         })?;
-        let Some((tmp, retrieved)) = staged else {
-            return Ok(false);
-        };
         check()?;
+        // A sibling edit may have invalidated this destination while the
+        // transfer was in flight. Recheck the exact file before publishing.
+        let current = shared.read_epoch(&entry.key);
+        let changed = current != *epoch;
+        if changed {
+            let link = shared.verified(drive, entry)?;
+            drive
+                .verify_shared_file(&link, &entry.path, &entry.item)
+                .inspect_err(|_| shared.invalidate_access(&entry.key))?;
+            check()?;
+            *epoch = current;
+        }
+        let Some((tmp, retrieved)) = staged else {
+            return Ok(changed);
+        };
         cache.install_shared_video(
             &key,
             &path.ok_or_else(|| error(libc::EIO))?,
@@ -605,20 +611,6 @@ impl Queue {
             retrieved,
         )?;
         Ok(true)
-    }
-
-    fn invalidate_denied(shared: &Shared, entry: &Entry, e: &anyhow::Error) {
-        if e.downcast_ref::<std::io::Error>()
-            .and_then(std::io::Error::raw_os_error)
-            .is_some_and(|code| {
-                matches!(
-                    code,
-                    libc::EACCES | libc::EPERM | libc::ESTALE | libc::ENOENT
-                )
-            })
-        {
-            shared.invalidate_access(&entry.key);
-        }
     }
 
     fn check(&self, shared: &Shared, read: &Read) -> Result<()> {
@@ -664,7 +656,7 @@ impl Queue {
                 bytes,
                 &check,
             )
-            .inspect_err(|e| Self::invalidate_denied(shared, entry, e))?;
+            .inspect_err(|e| shared.invalidate_denied(&entry.key, e))?;
         check()?;
         let absolute = cache
             .as_ref()
