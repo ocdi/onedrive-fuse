@@ -3,7 +3,7 @@ use crate::profiles::{config_home, private_file, valid_name};
 use crate::setup_protocol::{Account, Indexing, Options};
 use anyhow::{Context, Result, ensure};
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use tempfile::NamedTempFile;
 use toml_edit::{DocumentMut, Item, Value};
 
@@ -36,10 +36,31 @@ pub struct ProfileFile {
     original: String,
 }
 
-// The installed login service has its own copy of the CLI. Check that copy
-// before adding settings a previous release might reject on its next start.
-pub fn check_service(binary: &std::path::Path, saved: &Options, options: &Options) -> Result<()> {
+fn service_client<'a>(binary: &'a Path, package: &'a Path) -> Result<&'a Path> {
     use std::os::unix::fs::MetadataExt;
+    let meta = binary.symlink_metadata()?;
+    let user = rustix::process::getuid().as_raw();
+    ensure!(meta.uid() == user, "Unexpected login service owner");
+    let (client, meta, owner) = if meta.is_symlink() {
+        ensure!(
+            binary.read_link()?.as_os_str() == package.as_os_str(),
+            "Unexpected login service link"
+        );
+        // Query the package directly so changing the service link cannot
+        // redirect the capability check after validation.
+        (package, package.symlink_metadata()?, 0)
+    } else {
+        (binary, meta, user)
+    };
+    ensure!(
+        meta.is_file() && meta.uid() == owner && meta.mode() & 0o022 == 0,
+        "Unsafe login service executable"
+    );
+    Ok(client)
+}
+
+// Check the installed service before adding settings an older client might reject.
+pub fn check_service(binary: &Path, saved: &Options, options: &Options) -> Result<()> {
     let required = [
         (saved.indexing != options.indexing, "--index-selected"),
         (
@@ -62,13 +83,7 @@ pub fn check_service(binary: &std::path::Path, saved: &Options, options: &Option
     }
     const UPDATE: &str =
         "Update this profile’s installed login service before saving these settings.";
-    let meta = binary.symlink_metadata().context(UPDATE)?;
-    ensure!(
-        meta.is_file()
-            && meta.uid() == rustix::process::getuid().as_raw()
-            && meta.mode() & 0o022 == 0,
-        UPDATE
-    );
+    let binary = service_client(binary, Path::new(crate::profiles::PACKAGE)).context(UPDATE)?;
     let output = std::process::Command::new(binary)
         .args(["mount", "--help"])
         .output()
@@ -210,6 +225,34 @@ mod tests {
         assert!(check_service(&binary, &saved, &options).is_err());
         fs::write(&binary, "#!/bin/sh\necho --index-selected\n")?;
         check_service(&binary, &saved, &options)
+    }
+
+    #[test]
+    fn service_link_requires_the_exact_safe_root_owned_package() -> Result<()> {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir()?;
+        let link = dir.path().join("service");
+        let package = dir.path().join("package");
+        symlink(&package, &link)?;
+        assert!(service_client(&link, &package).is_err());
+        fs::write(&package, "#!/bin/sh\necho --index-selected\n")?;
+        fs::set_permissions(&package, fs::Permissions::from_mode(0o755))?;
+        if rustix::process::getuid().is_root() {
+            assert_eq!(service_client(&link, &package)?, package);
+        } else {
+            assert!(service_client(&link, &package).is_err());
+        }
+        let other = dir.path().join("other");
+        fs::hard_link(&package, &other)?;
+        assert!(service_client(&link, &other).is_err());
+        fs::set_permissions(&package, fs::Permissions::from_mode(0o775))?;
+        assert!(service_client(&link, &package).is_err());
+        assert!(service_client(&package, &other).is_err());
+        fs::set_permissions(&other, fs::Permissions::from_mode(0o755))?;
+        fs::remove_file(&package)?;
+        symlink(&other, &package)?;
+        assert!(service_client(&link, &package).is_err());
+        Ok(())
     }
 
     #[test]
