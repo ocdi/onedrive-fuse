@@ -96,7 +96,7 @@ struct State {
     pending: Vec<Job>,
     running: HashMap<FileHandle, Running>,
     verified: HashMap<INodeNo, Verification>,
-    streaming: HashMap<FileHandle, (INodeNo, u64)>,
+    streaming: HashMap<FileHandle, INodeNo>,
     windows: VecDeque<Window>,
     hits: u64,
     cancelled: u64,
@@ -104,25 +104,28 @@ struct State {
 }
 
 impl State {
-    fn promotion(&self, read: &Read, epoch: u64) -> Option<Promotion> {
+    fn promotion(&self, read: &Read, epoch: u64) -> (bool, Promotion) {
         let ino = read.entry.ino;
-        let verified = self.verified.get(&ino).filter(|v| v.epoch == epoch)?;
-        Some(if self.streaming.get(&read.fh) == Some(&(ino, epoch)) {
+        let verified = self.verified.get(&ino).filter(|v| v.epoch == epoch);
+        // An unrelated write invalidates access checks, but does not
+        // restore staging space for a handle already streaming.
+        let promotion = if self.streaming.get(&read.fh) == Some(&ino) {
             Promotion::Streaming
         } else {
-            verified.promotion
-        })
+            verified.map_or(Promotion::Pending, |v| v.promotion)
+        };
+        (verified.is_some(), promotion)
     }
 
     fn mark_verified(&mut self, read: &Read, epoch: u64, promotion: Promotion) {
         let ino = read.entry.ino;
         let promotion = match promotion {
             Promotion::Streaming => {
-                self.streaming.insert(read.fh, (ino, epoch));
+                self.streaming.insert(read.fh, ino);
                 Promotion::Pending
             }
             Promotion::Done => {
-                self.streaming.retain(|_, (node, _)| *node != ino);
+                self.streaming.retain(|_, node| *node != ino);
                 Promotion::Done
             }
             Promotion::Pending => Promotion::Pending,
@@ -164,7 +167,8 @@ impl State {
         let epoch = shared.read_epoch.load(Ordering::Acquire);
         // Probe windows can satisfy other probes. A player must first
         // stage the remaining gaps, even if its header is already here.
-        if self.promotion(read, epoch).is_some_and(|p| p.needed(read)) {
+        let (verified, promotion) = self.promotion(read, epoch);
+        if verified && promotion.needed(read) {
             return None;
         }
         self.cached(read, epoch, read.count)
@@ -477,9 +481,7 @@ impl Queue {
             .cache
             .upgrade()
             .filter(|cache| buffered && cache.limit > 0);
-        let previous = self.state.lock().promotion(read, epoch);
-        let mut verified = previous.is_some();
-        let mut promotion = previous.unwrap_or(Promotion::Pending);
+        let (mut verified, mut promotion) = self.state.lock().promotion(read, epoch);
         if promotion.needed(read)
             && let Some(cache) = &cache
         {
@@ -749,7 +751,10 @@ mod tests {
         for handle in [1, 2, 1, 2] {
             read.fh = FileHandle(handle);
             assert!(state.hit(&read, &shared).is_some());
-            assert!(!state.promotion(&read, 0).unwrap().needed(&read));
+            assert!(!state.promotion(&read, 0).1.needed(&read));
+            let (verified, promotion) = state.promotion(&read, 1);
+            assert!(!verified);
+            assert!(!promotion.needed(&read));
         }
         read.fh = FileHandle(3);
         assert!(state.hit(&read, &shared).is_none());
