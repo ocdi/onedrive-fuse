@@ -847,12 +847,10 @@ impl Actions {
             }
             downloading = Some(self.cache.downloads.start(path));
             *staged = Some(
-                self.cache
+                fetch
                     .stage_checked(
+                        &self.cache,
                         &*self.drive,
-                        path,
-                        Some(item),
-                        false,
                         if mode == Download::Cached {
                             crate::cache::Admission::SpareSpace
                         } else {
@@ -860,15 +858,6 @@ impl Actions {
                         },
                         &|| Ok(()),
                     )
-                    .inspect_err(|err| {
-                        if err
-                            .downcast_ref::<std::io::Error>()
-                            .and_then(std::io::Error::raw_os_error)
-                            == Some(libc::ECANCELED)
-                        {
-                            *fetch.failure.lock() = Some(super::FetchFailure::Cancelled);
-                        }
-                    })
                     .inspect_err(|err| {
                         if Cache::allocation_failed(err) || err.is::<crate::cache::DownloadLimit>()
                         {

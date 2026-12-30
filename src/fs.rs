@@ -162,6 +162,35 @@ enum FetchFailure {
 }
 
 impl PinFetch {
+    fn stage_checked(
+        &self,
+        cache: &Cache,
+        drive: &dyn Drive,
+        admission: crate::cache::Admission,
+        wanted: &dyn Fn() -> Result<()>,
+    ) -> Result<tempfile::NamedTempFile> {
+        cache
+            .stage_checked(
+                drive,
+                &self.path,
+                Some(&self.item),
+                false,
+                admission,
+                wanted,
+            )
+            .inspect_err(|err| {
+                if err
+                    .downcast_ref::<std::io::Error>()
+                    .and_then(std::io::Error::raw_os_error)
+                    == Some(libc::ECANCELED)
+                {
+                    *self.failure.lock() = Some(FetchFailure::Cancelled);
+                }
+            })
+    }
+}
+
+impl PinFetch {
     fn release_budget(&self) {
         if let Some(budget) = self.budget.lock().take() {
             budget.fetch_sub(self.item.size, Ordering::Relaxed);
