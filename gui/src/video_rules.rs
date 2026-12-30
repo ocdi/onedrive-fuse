@@ -172,7 +172,7 @@ fn apply(dir: &Path, enabled: bool, rebuild: impl Fn(&Path) -> Result<()>) -> Re
         return Ok(());
     }
     let path = dir.join(PACKAGE);
-    let backup = path.with_extension("xml.disabled");
+    let mut backup = path.with_extension("xml.disabled");
     let packages = dir.join("packages");
     fs::create_dir_all(&packages)?;
     check_tree(dir)?;
@@ -182,7 +182,16 @@ fn apply(dir: &Path, enabled: bool, rebuild: impl Fn(&Path) -> Result<()>) -> Re
         file.persist_noclobber(&path)?;
     } else {
         // Keep the original inode for rollback, even on a full filesystem.
-        renameat_with(CWD, &path, CWD, &backup, RenameFlags::NOREPLACE)?;
+        // An interrupted removal may have left a backup. Never overwrite it.
+        for index in 1_u64.. {
+            match renameat_with(CWD, &path, CWD, &backup, RenameFlags::NOREPLACE) {
+                Ok(()) => break,
+                Err(rustix::io::Errno::EXIST) => {
+                    backup = path.with_extension(format!("xml.disabled.{index}"));
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
     }
     if let Err(e) = rebuild(dir) {
         let restore = || -> Result<()> {
@@ -273,6 +282,24 @@ mod tests {
             assert_eq!(fs::read(&outside)?, b"unrelated");
             fs::remove_file(link)?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn interrupted_removal_does_not_block_reinstallation_or_removal() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path();
+        let path = dir.join(PACKAGE);
+        let stale = path.with_extension("xml.disabled");
+        let other = path.with_extension("xml.disabled.1");
+        apply(dir, true, |_| Ok(()))?;
+        fs::rename(&path, &stale)?;
+        fs::write(&other, b"unrelated")?;
+        apply(dir, true, |_| Ok(()))?;
+        apply(dir, false, |_| Ok(()))?;
+        assert!(!installed(dir)?);
+        assert_eq!(fs::read(stale)?, RULES);
+        assert_eq!(fs::read(other)?, b"unrelated");
         Ok(())
     }
 
