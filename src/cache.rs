@@ -4,18 +4,56 @@ use crate::scope;
 use anyhow::{Context, Result, bail, ensure};
 use parking_lot::Mutex;
 use rusqlite::{Connection, OptionalExtension, Row, params};
+use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::Relaxed;
-use std::sync::{Arc, atomic::AtomicUsize};
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, AtomicUsize},
+};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tempfile::{NamedTempFile, TempPath};
 
 mod capacity;
+
+pub(crate) enum Admission {
+    Save,
+    Download,
+    SpareSpace,
+}
+
+#[derive(Default)]
+pub(crate) struct RangeReaders(Mutex<HashMap<String, usize>>);
+
+pub(crate) struct RangeReader(Arc<RangeReaders>, String);
+
+impl Drop for RangeReader {
+    fn drop(&mut self) {
+        let mut readers = self.0.0.lock();
+        if let Some(count) = readers.get_mut(&self.1) {
+            *count -= 1;
+            if *count == 0 {
+                readers.remove(&self.1);
+            }
+        }
+    }
+}
+
+impl RangeReaders {
+    pub(crate) fn watch(self: &Arc<Self>, id: &str) -> RangeReader {
+        *self.0.lock().entry(id.to_owned()).or_default() += 1;
+        RangeReader(self.clone(), id.to_owned())
+    }
+
+    pub(crate) fn active(&self) -> bool {
+        !self.0.lock().is_empty()
+    }
+}
 mod history;
-pub(crate) use capacity::DownloadLimit;
+pub(crate) use capacity::{DiscardUpdate, DownloadLimit};
 pub(crate) use history::{DownloadEvent, DownloadSender};
 mod inventory;
 mod space;
@@ -48,7 +86,7 @@ pub(crate) struct DownloadCoverage {
 }
 
 #[derive(Default)]
-struct Ranges {
+pub(crate) struct Ranges {
     read_through: u64,
     ahead: Vec<std::ops::Range<u64>>,
 }
@@ -100,7 +138,11 @@ impl DownloadCoverage {
 }
 
 impl Ranges {
-    fn insert(&mut self, offset: u64, count: usize) {
+    pub(crate) fn complete(&self, size: u64) -> bool {
+        size > 0 && self.read_through == size
+    }
+
+    pub(crate) fn insert(&mut self, offset: u64, count: usize) {
         if count == 0 {
             return;
         }
@@ -319,12 +361,14 @@ pub struct Cache {
     pub(crate) deferred_space: Mutex<std::collections::HashSet<String>>,
     pub(crate) downloads: std::sync::Arc<crate::badges::Downloads>,
     pub(crate) pin_publish: Mutex<()>,
+    pub(crate) staged_updates: Arc<AtomicU64>,
+    pub(crate) range_readers: Arc<RangeReaders>,
     pub(crate) scope: std::sync::OnceLock<String>,
     pub(crate) profile_path: Option<PathBuf>,
     pub(crate) db: Mutex<Connection>,
     pub(crate) lookup: Mutex<Connection>,
     pub(crate) blobs: PathBuf,
-    limit: u64,
+    pub(crate) limit: u64,
     capacity: capacity::Capacity,
     // Fields drop in declaration order. Keep exclusive ownership through
     // both SQLite closes and any final WAL checkpoint.
@@ -555,6 +599,8 @@ impl Cache {
             downloads: Default::default(),
             live: Default::default(),
             pin_publish: Mutex::default(),
+            staged_updates: Arc::default(),
+            range_readers: Arc::default(),
             scope: Default::default(),
             profile_path: None,
             use_listing_ids: true,
@@ -1351,6 +1397,7 @@ impl Cache {
         self.install(path, remote, truncate, tmp)
     }
 
+    #[cfg(test)]
     pub(crate) fn stage(
         &self,
         drive: &dyn Drive,
@@ -1369,6 +1416,23 @@ impl Cache {
         truncate: bool,
         write: bool,
     ) -> Result<NamedTempFile> {
+        let admission = if write {
+            Admission::Save
+        } else {
+            Admission::Download
+        };
+        self.stage_checked(drive, path, remote, truncate, admission, &|| Ok(()))
+    }
+
+    pub(crate) fn stage_checked(
+        &self,
+        drive: &dyn Drive,
+        path: &str,
+        remote: Option<&Item>,
+        truncate: bool,
+        admission: Admission,
+        wanted: &dyn Fn() -> Result<()>,
+    ) -> Result<NamedTempFile> {
         let editing = remote.is_none() || truncate;
         // Reserving a full download may evict other locally readable files.
         // Offline cache misses cannot be satisfied regardless of free space.
@@ -1380,17 +1444,24 @@ impl Cache {
         event!("cache miss download={}", !editing);
         if !editing {
             let total = remote.context("Missing remote metadata")?.size;
-            let _reservation = self.reserve(total, write, Some(tmp.as_file()))?;
+            let _reservation = self.reserve_with_reclaim(
+                total,
+                matches!(admission, Admission::Save),
+                Some(tmp.as_file()),
+                !matches!(admission, Admission::SpareSpace),
+            )?;
             activity::MISSES.fetch_add(1, Relaxed);
             let source = self.move_source(path)?;
             let _transfer = self
                 .live
                 .start(self.relative(path)?, false, total, 0, false);
-            drive.download(
+            drive.download_checked(
                 self.relative(source.as_deref().unwrap_or(path))?,
                 version.context("Missing version")?,
                 tmp.as_file_mut(),
+                wanted,
             )?;
+            wanted()?;
             ensure!(
                 Some(tmp.as_file().metadata()?.len()) == remote.map(|r| r.size),
                 "Incomplete download"
@@ -1443,7 +1514,12 @@ impl Cache {
             old.as_ref().is_none_or(|e| e.state == "clean"),
             "Outstanding edit"
         );
-        self.clear_ranges(&db, path)?;
+        // Keep the old extents readable if SQLite rolls back the install.
+        let obsolete = db
+            .prepare("SELECT blob FROM ranges WHERE path=?")?
+            .query_map([path], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        db.execute("DELETE FROM ranges WHERE path=?", [path])?;
         db.execute(
             "INSERT OR REPLACE INTO files VALUES (?,?,?,?,?,?,?,?,1)",
             params![
@@ -1465,6 +1541,9 @@ impl Cache {
         }
         db.commit()?;
         let (file, _) = tmp.keep()?;
+        for blob in obsolete {
+            let _ = fs::remove_file(self.blobs.join(blob));
+        }
         if let Some(item) = remote.filter(|_| !editing) {
             DownloadEvent::new(path, item, item.size, item.size).record(&conn);
         }
@@ -1663,6 +1742,23 @@ impl Cache {
         let name = tmp.path().file_name().unwrap().to_str().unwrap();
         let file = {
             let db = self.db.lock();
+            // While staged updates protect open ranges, avoid growing the
+            // protected set past the fixed budget. Serialize with insertion.
+            let staged = self.staged_updates.load(Relaxed);
+            if staged > 0
+                && self.limit != i64::MAX as u64
+                && self.range_readers.active()
+                && Self::disposable_bytes_in(&db)?
+                    .saturating_add(staged)
+                    .saturating_add(size)
+                    > self.limit
+            {
+                return Ok(Extent {
+                    start,
+                    size,
+                    data: self.memory_preview(bytes),
+                });
+            }
             let insertion = db.execute(
                 "INSERT INTO ranges(path,id,etag,start,size,blob,touched,total) VALUES (?,?,?,?,?,?,?,?)",
                 params![
@@ -1958,31 +2054,49 @@ impl Cache {
         Ok(())
     }
 
-    pub fn evict(&self) -> Result<()> {
-        let _eviction = self.capacity.eviction.lock();
-        let pressure = self.pressure()?;
-        if self.limit == i64::MAX as u64 {
-            return self.reclaim_pressure(pressure).map(drop);
-        }
-        let db = self.db.lock();
+    pub(crate) fn disposable_bytes(&self) -> Result<u64> {
+        Self::disposable_bytes_in(&self.db.lock())
+    }
+
+    fn disposable_bytes_in(db: &Connection) -> Result<u64> {
         let total: i64 = db.query_row(
             "SELECT (SELECT coalesce(sum(size),0) FROM disposable_files)
                   + (SELECT coalesce(sum(size),0) FROM disposable_ranges)",
             [],
             |r| r.get(0),
         )?;
-        drop(db);
-        let mut excess = u64::try_from(total)?.saturating_sub(self.limit);
+        Ok(u64::try_from(total)?)
+    }
+
+    pub fn evict(&self) -> Result<()> {
+        self.evict_after_update(false)
+    }
+
+    // Publication releases the staging budget before eviction to avoid
+    // counting the installed file twice. Keep open ranges protected even
+    // if their reader arrived between admission and publication.
+    pub(crate) fn evict_after_update(&self, published: bool) -> Result<()> {
+        let _eviction = self.capacity.eviction.lock();
+        let pressure = self.pressure()?;
+        let staged = self.staged_updates.load(Relaxed);
+        let protect = published || staged > 0;
+        if self.limit == i64::MAX as u64 {
+            return self.remove_batch(pressure, true, protect).map(drop);
+        }
+        let mut excess = self
+            .disposable_bytes()?
+            .saturating_add(staged)
+            .saturating_sub(self.limit);
         if excess > 0 {
             while excess > 0 {
-                let Some(removed) = self.remove_batch(excess, false)? else {
+                let Some(removed) = self.remove_batch(excess, false, protect)? else {
                     break;
                 };
                 excess = excess.saturating_sub(removed);
             }
             Ok(())
         } else {
-            self.reclaim_pressure(pressure).map(drop)
+            self.remove_batch(pressure, true, protect).map(drop)
         }
     }
 
@@ -1990,34 +2104,50 @@ impl Cache {
         let Some(_eviction) = self.capacity.eviction.try_lock() else {
             return Ok(());
         };
-        self.reclaim_pressure(self.pressure()?).map(drop)
+        self.remove_batch(
+            self.pressure()?,
+            true,
+            self.staged_updates.load(Relaxed) > 0,
+        )
+        .map(drop)
     }
 
-    fn reclaim_pressure(&self, bytes: u64) -> Result<bool> {
-        Ok(self.remove_batch(bytes, true)?.is_some())
-    }
-
-    fn remove_batch(&self, mut bytes: u64, physical: bool) -> Result<Option<u64>> {
+    fn remove_batch(&self, mut bytes: u64, physical: bool, protect: bool) -> Result<Option<u64>> {
         let mut removed = 0u64;
         if bytes == 0 {
             return Ok(None);
         }
         let mut db = self.db.lock();
         let tx = db.transaction()?;
+        // Pressure can arrive after a refresh has staged its replacement.
+        // Until publication, don't charge that space to an open snapshot.
+        let protected = if protect {
+            self.range_readers.0.lock().clone()
+        } else {
+            HashMap::new()
+        };
         let victims = tx
             .prepare(
-                "SELECT blob,size,partial FROM (
-                   SELECT blob,size,touched,0 AS partial FROM disposable_files
-                   UNION ALL SELECT blob,size,touched,1 FROM disposable_ranges
-                 ) ORDER BY touched LIMIT 32",
+                "SELECT blob,size,partial,id FROM (
+                   SELECT blob,size,touched,0 AS partial,NULL AS id FROM disposable_files
+                   UNION ALL SELECT blob,size,touched,1,id FROM disposable_ranges
+                 ) ORDER BY touched LIMIT ?",
             )?
-            .query_map([], |r| {
-                Ok((
+            .query_map([if protected.is_empty() { 32 } else { -1 }], |r| {
+                if !protected.is_empty()
+                    && r.get::<_, Option<String>>(3)?
+                        .is_some_and(|id| protected.contains_key(&id))
+                {
+                    return Ok(None);
+                }
+                Ok(Some((
                     r.get::<_, String>(0)?,
                     r.get::<_, i64>(1)?,
                     r.get::<_, bool>(2)?,
-                ))
+                )))
             })?
+            .filter_map(Result::transpose)
+            .take(32)
             .collect::<rusqlite::Result<Vec<_>>>()?;
         if victims.is_empty() {
             return Ok(None);

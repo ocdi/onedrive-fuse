@@ -63,6 +63,7 @@ struct View {
     gate: Option<(mpsc::Sender<()>, Mutex<mpsc::Receiver<()>>)>,
     rename_gate: Option<RenameGate>,
     delta_gate: Option<(mpsc::Sender<()>, Mutex<mpsc::Receiver<()>>)>,
+    watch_file: Option<&'static str>,
     discovery: Option<mpsc::Sender<()>>,
     offline: bool,
     locked: Option<Arc<AtomicBool>>,
@@ -82,6 +83,7 @@ impl View {
             gate: None,
             rename_gate: None,
             delta_gate: None,
+            watch_file: None,
             discovery: None,
             offline: false,
             locked: None,
@@ -112,9 +114,30 @@ impl Drive for View {
         "test/root".into()
     }
     fn delta_root(&self) -> Result<Option<String>> {
-        Ok(self.delta_gate.as_ref().map(|_| "root".into()))
+        Ok((self.delta_gate.is_some() || self.watch_file.is_some()).then(|| "root".into()))
     }
     fn delta_page(&self, link: Option<&str>) -> Result<DeltaPage> {
+        if let Some(name) = self.watch_file {
+            let item = self.list("/")?.remove(name).unwrap();
+            let version = item.version.as_ref().unwrap();
+            let cursor = format!("{}:{}", version.id, version.etag);
+            let changes = if link.is_some_and(|previous| previous != cursor) {
+                vec![onedrive_fuse::drive::Change {
+                    id: version.id.clone(),
+                    parent: Some("root".into()),
+                    name: Some(name.into()),
+                    deleted: false,
+                    file: Some(item),
+                }]
+            } else {
+                Vec::new()
+            };
+            return Ok(DeltaPage {
+                changes,
+                link: cursor,
+                more: false,
+            });
+        }
         let (started, resume) = self.delta_gate.as_ref().unwrap();
         started.send(())?;
         if link.is_some() || self.discovery.is_some() {
@@ -242,6 +265,88 @@ impl Drive for View {
     fn remove_dir(&self, path: &str, v: &Version) -> Result<()> {
         self.local.remove_dir(path, v)
     }
+}
+
+#[test]
+#[ignore = "requires FUSE and keepassxc-cli"]
+fn keepassxc_two_mounts_refresh_before_reopen() -> Result<()> {
+    const NAME: &str = "fixture.kdbx";
+    let tmp = tempfile::tempdir()?;
+    let home = tmp.path();
+    let remote = home.join("remote");
+    fs::create_dir(&remote)?;
+    let key = home.join("fixture.key");
+    fs::write(&key, [42; 32])?;
+    let run = |dir: &Path, action: &str, args: &[&str]| -> Result<String> {
+        let mut cmd = std::process::Command::new("keepassxc-cli");
+        cmd.env("HOME", home)
+            .env("XDG_CONFIG_HOME", home.join("config"))
+            .arg(action);
+        if action == "db-create" {
+            cmd.arg("--set-key-file");
+        } else {
+            cmd.args(["--no-password", "-k"]);
+        }
+        let output = cmd.arg(&key).arg(dir.join(NAME)).args(args).output()?;
+        ensure!(
+            output.status.success(),
+            "KeePassXC {action} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(String::from_utf8(output.stdout)?)
+    };
+    run(&remote, "db-create", &[])?;
+    let start = |name: &str| -> Result<_> {
+        let m = home.join(name);
+        fs::create_dir(&m)?;
+        let state = home.join(format!("{name}-state"));
+        let mut drive = View::new(&remote, "/");
+        drive.watch_file = Some(NAME);
+        let mount = Mount::new(
+            Box::new(drive),
+            Cache::open(&state, LIMIT)?,
+            true,
+            Duration::from_secs(60),
+        )?
+        .with_delta_options(Duration::from_secs(1), true)?
+        .with_write_back()?;
+        let session = fuser::Session::new(mount, &m, &fuser::Config::default())?.spawn()?;
+        let db = Connection::open(state.join("index.sqlite"))?;
+        run(&m, "ls", &[])?;
+        Ok((m, session, db))
+    };
+    let (a, first, db_a) = start("a")?;
+    let (b, second, db_b) = start("b")?;
+    for (writer, reader, db, entry) in [(&a, &b, &db_b, "first"), (&b, &a, &db_a, "second")] {
+        let revision = || -> Result<_> {
+            Ok(Local(remote.clone()).list("/")?[NAME]
+                .version
+                .clone()
+                .unwrap())
+        };
+        let before = revision()?;
+        run(writer, "add", &[entry])?;
+        let start = Instant::now();
+        loop {
+            let current = revision()?;
+            if current != before && db.prepare("SELECT 1 FROM files WHERE path='/fixture.kdbx' AND state='clean' AND id=? AND etag=?")?
+                .exists([&current.id, &current.etag])? {
+                break;
+            }
+            ensure!(
+                start.elapsed() < Duration::from_secs(12),
+                "No automatic refresh after {entry} save, remote changed={}",
+                current != before
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(!db.prepare("SELECT 1 FROM pins")?.exists([])?);
+        let entries = run(reader, "ls", &[])?;
+        assert!(entries.contains("first") && entries.contains(entry));
+    }
+    first.umount_and_join()?;
+    second.umount_and_join()?;
+    Ok(())
 }
 
 #[test]
