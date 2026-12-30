@@ -29,6 +29,7 @@ struct Read {
     offset: u64,
     count: usize,
     pid: u32,
+    paused: bool,
 }
 
 struct Job {
@@ -226,6 +227,7 @@ impl Pool {
             offset,
             count,
             pid: req.pid(),
+            paused: false,
         };
         let mut state = self.queue.state.lock();
         if let Some((bytes, start)) = state.hit(&read, &self.shared) {
@@ -346,9 +348,12 @@ impl Queue {
             drop(state);
 
             let epoch = shared.read_epoch.load(Ordering::Acquire);
-            let paused = shared.recent.blocked(read.entry.ino, read.pid);
-            let result = self.assemble(shared, drive, &read, epoch, buffered, partial, paused);
-            if !paused {
+            let read = Read {
+                paused: shared.recent.blocked(read.entry.ino, read.pid),
+                ..read
+            };
+            let result = self.assemble(shared, drive, &read, epoch, buffered, partial);
+            if !read.paused {
                 shared.recent.record(read.entry.ino, read.pid, &result);
             }
             let mut state = self.state.lock();
@@ -409,7 +414,6 @@ impl Queue {
         epoch: u64,
         buffered: bool,
         partial: bool,
-        paused: bool,
     ) -> Result<Response> {
         let mut fetched = Vec::new();
         let mut out = Vec::new();
@@ -439,6 +443,7 @@ impl Queue {
                 offset: read.offset + out.len() as u64,
                 count: read.count - out.len(),
                 pid: read.pid,
+                paused: read.paused,
             };
             let mut state = self.state.lock();
             let (bytes, index) = if let Some(hit) = state.cached(&part, epoch, 1) {
@@ -454,7 +459,7 @@ impl Queue {
                 let mut path = None;
                 let mut full = None;
                 let mut download = |start, bytes: &mut [u8]| {
-                    if paused {
+                    if read.paused {
                         bail!(error(libc::ECANCELED));
                     }
                     debug_assert_eq!(start, part.offset);
@@ -476,7 +481,7 @@ impl Queue {
                     bytes
                 };
                 if !verified {
-                    if paused {
+                    if read.paused {
                         bail!(error(libc::ECANCELED));
                     }
                     self.check(shared, &part)?;
@@ -527,7 +532,7 @@ impl Queue {
     ) -> Result<bool> {
         use crate::cache::{Cache, video::Request};
         let entry = &read.entry;
-        if shared.recent.blocked(entry.ino, read.pid) {
+        if read.paused {
             bail!(error(libc::ECANCELED));
         }
         let key = Cache::shared_key(&entry.key, &entry.path, &entry.item)?;
@@ -677,6 +682,7 @@ mod tests {
             offset: 4096,
             count: 4096,
             pid: std::process::id(),
+            paused: false,
         };
         let mut state = State::default();
         state.windows.push_back(Window {

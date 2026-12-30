@@ -1655,7 +1655,7 @@ fn check_cancel(write: bool) -> Result<()> {
     let home = tmp.path();
     let state = home.join("state");
     let m = home.join("mnt");
-    let content = vec![42; 400_000];
+    let content = vec![42; 5 << 20];
     fs::write(home.join("mine/clip.mp4"), &content)?;
     fs::write(home.join("owner/a/clip.MTS"), &content)?;
     let fs = Mount::new(
@@ -1664,7 +1664,7 @@ fn check_cancel(write: bool) -> Result<()> {
             owner: Local(home.join("owner")),
             access: access.clone(),
         }),
-        Cache::open(&state, 1 << 20)?,
+        Cache::open(&state, 16 << 20)?,
         write,
         Duration::from_secs(60),
     )?
@@ -1740,7 +1740,9 @@ fn check_cancel(write: bool) -> Result<()> {
             // The other process verified the entire download but buffered
             // only the beginning. Seek into a disk-only range during the pause.
             let mut tail = [0; 8];
-            retry.read_exact_at(&mut tail, 399_992)?;
+            let network_bytes = access.bytes.load(Ordering::Relaxed);
+            retry.read_exact_at(&mut tail, content.len() as u64 - 8)?;
+            assert_eq!(access.bytes.load(Ordering::Relaxed), network_bytes);
             assert_eq!(tail, [42; 8]);
             continue;
         }
