@@ -78,7 +78,15 @@ pub fn initialize() -> Result<()> {
 }
 
 fn apply(path: &Path, change: Option<bool>) -> Result<bool> {
-    apply_for(path, &std::env::current_exe()?, change)
+    let exe = std::env::current_exe()?;
+    // Linux may report a deleted inode while a package upgrade is running.
+    if change != Some(false) {
+        ensure!(
+            exe.is_file() && rustix::fs::access(&exe, rustix::fs::Access::EXEC_OK).is_ok(),
+            "The tray executable changed. Restart OneDrive Activity and try again."
+        );
+    }
+    apply_for(path, &exe, change)
 }
 
 fn apply_for(path: &Path, exe: &Path, change: Option<bool>) -> Result<bool> {
@@ -104,7 +112,9 @@ fn apply_for(path: &Path, exe: &Path, change: Option<bool>) -> Result<bool> {
     } else if entry.string(GROUP, "Exec").is_ok_and(|old| old == exec) {
         return Ok(true);
     }
-    entry.set_string(GROUP, "Exec", &exec);
+    if !replace || change != Some(false) {
+        entry.set_string(GROUP, "Exec", &exec);
+    }
     save(path, &entry, replace)?;
     Ok(enabled(&entry))
 }
@@ -145,6 +155,13 @@ fn append(body: &gtk::Box, path: Result<PathBuf>) {
                 return;
             }
             check.set_sensitive(false);
+            // Quit already waits for Settings to close. Keep it open and
+            // prevent navigation until the write finishes or reports an error.
+            let window = check.root().and_downcast::<gtk::Window>();
+            if let Some(window) = &window {
+                window.set_deletable(false);
+                window.set_sensitive(false);
+            }
             error.set_visible(false);
             let check = check.clone();
             let error = error.clone();
@@ -159,6 +176,10 @@ fn append(body: &gtk::Box, path: Result<PathBuf>) {
                     error.set_visible(true);
                 }
                 check.set_sensitive(true);
+                if let Some(window) = window {
+                    window.set_sensitive(true);
+                    window.set_deletable(true);
+                }
             });
         });
     });
@@ -175,6 +196,7 @@ mod tests {
         let path = dir.path().join("autostart/tray.desktop");
         assert!(apply(&path, None).unwrap());
         let body = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let window = gtk::Window::builder().child(&body).build();
         append(&body, Ok(path.clone()));
         let check = body
             .first_child()
@@ -189,11 +211,15 @@ mod tests {
         wait();
         assert!(check.is_active());
         check.set_active(false);
+        assert!(!window.is_deletable());
+        assert!(!window.is_sensitive());
         wait();
+        assert!(window.is_deletable());
         assert!(!apply(&path, None).unwrap());
         check.set_active(true);
         wait();
         assert!(apply(&path, None).unwrap());
+        window.destroy();
     }
 
     #[test]
