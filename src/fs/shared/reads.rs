@@ -117,13 +117,16 @@ impl State {
         (verified.is_some(), promotion)
     }
 
-    fn mark_verified(&mut self, read: &Read, epoch: u64, promotion: Promotion) {
+    fn record_promotion(&mut self, read: &Read, current_epoch: Option<u64>, promotion: Promotion) {
         let ino = read.entry.ino;
+        // Space fallback belongs to the open even if access was invalidated
+        // during the range GET. Only current reads can publish verification.
+        if matches!(promotion, Promotion::Streaming) {
+            self.streaming.insert(read.fh, ino);
+        }
+        let Some(epoch) = current_epoch else { return };
         let promotion = match promotion {
-            Promotion::Streaming => {
-                self.streaming.insert(read.fh, ino);
-                Promotion::Pending
-            }
+            Promotion::Streaming => Promotion::Pending,
             Promotion::Done => {
                 self.streaming.retain(|_, node| *node != ino);
                 Promotion::Done
@@ -432,8 +435,8 @@ impl Queue {
                         reply.error(Errno::ESTALE);
                         continue;
                     }
-                    if current && buffered {
-                        state.mark_verified(&read, epoch, promotion);
+                    if buffered {
+                        state.record_promotion(&read, current.then_some(epoch), promotion);
                     }
                     for (window, path) in fetched {
                         if let Some(path) = path {
@@ -746,7 +749,7 @@ mod tests {
         let (shared, mut state, mut read) = probe();
         for handle in [1, 2] {
             read.fh = FileHandle(handle);
-            state.mark_verified(&read, 0, Promotion::Streaming);
+            state.record_promotion(&read, Some(0), Promotion::Streaming);
         }
         for handle in [1, 2, 1, 2] {
             read.fh = FileHandle(handle);
@@ -758,9 +761,21 @@ mod tests {
         }
         read.fh = FileHandle(3);
         assert!(state.hit(&read, &shared).is_none());
-        state.mark_verified(&read, 0, Promotion::Done);
+        state.record_promotion(&read, Some(0), Promotion::Done);
         assert!(state.streaming.is_empty());
         assert!(state.hit(&read, &shared).is_some());
+    }
+
+    #[test]
+    fn invalidation_during_fallback_get_keeps_only_the_streaming_decision() {
+        let (shared, mut state, read) = probe();
+        let epoch = shared.read_epoch.fetch_add(1, Ordering::Release);
+        let current = epoch == shared.read_epoch.load(Ordering::Acquire);
+        state.record_promotion(&read, current.then_some(epoch), Promotion::Streaming);
+        let (verified, promotion) = state.promotion(&read, epoch + 1);
+        assert!(!verified);
+        assert!(!promotion.needed(&read));
+        assert!(state.hit(&read, &shared).is_none());
     }
 
     #[test]
