@@ -68,7 +68,7 @@ fn onlyoffice_requires_a_complete_rewrite_and_preserves_conflicts() -> Result<()
     let uploads = mount.uploads.as_ref().unwrap();
     let save = |data: &[u8]| -> Result<()> {
         mount.write_at(&node, 0, data)?;
-        mount.resize(&node, Some(writer), data.len() as u64)
+        mount.resize(&node, Some(writer), data.len() as u64, None)
     };
     let edit = docx("edited")?;
     save(&edit)?; // No lock.
@@ -76,7 +76,7 @@ fn onlyoffice_requires_a_complete_rewrite_and_preserves_conflicts() -> Result<()
     uploads.office_changed("/.~lock.test.docx#", OfficeLock::Created);
     // Rewriting just a prefix leaves a valid old archive on disk.
     mount.write_at(&node, 0, &edit[..10])?;
-    mount.resize(&node, Some(writer), edit.len() as u64)?;
+    mount.resize(&node, Some(writer), edit.len() as u64, None)?;
     assert_eq!(uploads.sync_now()(), 0);
     let other = fixture::docx_from("other editor", "OtherEditor/1")?;
     save(&other)?;
@@ -150,7 +150,7 @@ fn onlyoffice_edit_during_first_upload_uses_published_version() -> Result<()> {
     mount.write_at(&node, 0, &first[..25])?;
     mount.write_at(&node, 25, &first[25..])?;
     assert_eq!(uploads.sync_now()(), 0);
-    mount.resize(&node, Some(writer), first.len() as u64)?;
+    mount.resize(&node, Some(writer), first.len() as u64, None)?;
     assert_eq!(uploads.sync_now()(), 1);
     reached.recv_timeout(TIMEOUT)?;
     thread::scope(|scope| -> Result<()> {
@@ -164,7 +164,7 @@ fn onlyoffice_edit_during_first_upload_uses_published_version() -> Result<()> {
         edit.join().unwrap()
     })?;
     assert_eq!(fs::read(root.join("new.docx"))?, first);
-    mount.resize(&node, Some(writer), second.len() as u64)?;
+    mount.resize(&node, Some(writer), second.len() as u64, None)?;
     assert_eq!(uploads.sync_now()(), 1);
     reached.recv_timeout(TIMEOUT)?;
     resume.send(())?;

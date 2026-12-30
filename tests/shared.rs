@@ -57,6 +57,19 @@ struct Access {
 }
 
 impl Access {
+    fn video_checkpoint(&self, check: &dyn Fn() -> Result<()>) -> Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while *self.block.lock() {
+            // Simulate a transport failure racing an acknowledged cancellation.
+            if check().is_err() {
+                return Err(std::io::Error::from_raw_os_error(libc::ETIMEDOUT).into());
+            }
+            anyhow::ensure!(Instant::now() < deadline, "Download was not cancelled");
+            thread::sleep(Duration::from_millis(10));
+        }
+        check()
+    }
+
     fn add(&self, path: &str, id: &str, target: &str) {
         self.aliases.lock().unwrap().insert(
             path.into(),
@@ -251,6 +264,13 @@ impl Drive for Drives {
         }
         if path == "/" {
             assert_eq!(folder_id, link.folder);
+            if root.0.join("clip.MTS").exists() && *self.access.block.lock() {
+                return Ok(Box::new(Drives {
+                    mine: root,
+                    owner: Local(self.owner.0.clone()),
+                    access: self.access.clone(),
+                }));
+            }
             return Ok(Box::new(root));
         }
         let local_id = root.existing_folder(path)?.version.unwrap().id;
@@ -330,6 +350,7 @@ impl Drive for Drives {
     ) -> Result<()> {
         check()?;
         assert_eq!(path, "/clip.MTS");
+        self.access.video_checkpoint(check)?;
         self.access.full.fetch_add(1, Ordering::Relaxed);
         if self.access.reset_video.load(Ordering::Relaxed) {
             dest.write_all_at(&[42; 4096], 0)?;
@@ -350,8 +371,18 @@ impl Drive for Drives {
         }
         check()
     }
+    fn download_checked(
+        &self,
+        path: &str,
+        version: &Version,
+        file: &mut File,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<()> {
+        self.access.video_checkpoint(check)?;
+        self.download(path, version, file)
+    }
     fn download(&self, path: &str, version: &Version, file: &mut File) -> Result<()> {
-        assert_eq!(path, "/clip.mp4");
+        assert!(matches!(path, "/clip.mp4" | "/mine-temp"));
         self.access.full.fetch_add(1, Ordering::Relaxed);
         if self
             .access
@@ -399,8 +430,15 @@ impl Drive for Drives {
     fn mkdir(&self, _: &str) -> Result<()> {
         panic!("unexpected mkdir")
     }
-    fn rename(&self, _: &str, _: &str, _: &Version, _: Option<Replacement<'_>>) -> Result<Item> {
-        panic!("unexpected rename")
+    fn rename(
+        &self,
+        from: &str,
+        to: &str,
+        version: &Version,
+        replacement: Option<Replacement<'_>>,
+    ) -> Result<Item> {
+        assert_eq!((from, to), ("/mine-temp", "/clip.mp4"));
+        self.mine.rename(from, to, version, replacement)
     }
     fn remove_file(&self, path: &str, version: &Version) -> Result<()> {
         assert!(
@@ -1725,6 +1763,238 @@ fn video_first_read_downloads_once_and_photos_stay_ranged() -> Result<()> {
         session.umount_and_join()?;
     }
     assert_eq!(access.full.load(Ordering::Relaxed), 2);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires /dev/fuse and fusermount3"]
+fn cancelling_writer_does_not_cancel_an_admitted_reader() -> Result<()> {
+    use std::{
+        io::{Read, Write},
+        os::unix::net::UnixStream,
+    };
+    let (tmp, access) = fixture()?;
+    let home = tmp.path();
+    let state = home.join("state");
+    let m = home.join("mnt");
+    fs::write(home.join("mine/clip.mp4"), vec![42; 400_000])?;
+    let drive = Mount::new(
+        Box::new(Drives {
+            mine: Local(home.join("mine")),
+            owner: Local(home.join("owner")),
+            access: access.clone(),
+        }),
+        Cache::open(&state, 1 << 20)?,
+        true,
+        Duration::from_secs(60),
+    )?;
+    let _stats = activity::Server::start(&state, &drive)?;
+    let session = fuser::Session::new(drive, &m, &fuser::Config::default())?.spawn()?;
+    let file = File::open(m.join("clip.mp4"))?;
+    *access.block.lock() = true;
+    let reader = thread::spawn(move || file.read_at(&mut [0; 8], 0));
+    let next = |exclude: &str| -> Result<String> {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let stream = UnixStream::connect(state.join("transfers.sock"))?;
+            stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+            let rows: Vec<serde_json::Value> = serde_json::from_reader(stream)?;
+            if let Some(id) = rows
+                .iter()
+                .filter_map(|r| r["download_id"].as_str())
+                .find(|id| *id != exclude)
+            {
+                return Ok(id.into());
+            }
+            anyhow::ensure!(Instant::now() < deadline, "missing transfer");
+        }
+    };
+    let first = next("")?;
+    let writer = thread::spawn(move || {
+        File::options()
+            .read(true)
+            .write(true)
+            .open(m.join("clip.mp4"))
+    });
+    let second = next(&first)?;
+    let mut cancel = UnixStream::connect(state.join("cancel-download.sock"))?;
+    cancel.set_read_timeout(Some(Duration::from_secs(2)))?;
+    cancel.write_all(second.as_bytes())?;
+    let mut ack = [0];
+    cancel.read_exact(&mut ack)?;
+    assert_eq!(ack, [1]);
+    assert_eq!(
+        writer.join().unwrap().unwrap_err().raw_os_error(),
+        Some(libc::ECANCELED)
+    );
+    *access.block.lock() = false;
+    assert_eq!(reader.join().unwrap()?, 8);
+    session.umount_and_join()?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires /dev/fuse and fusermount3"]
+fn replacement_preserves_ranged_reader_without_offering_cancel() -> Result<()> {
+    let (tmp, access) = fixture()?;
+    let home = tmp.path();
+    let state = home.join("state");
+    let m = home.join("mnt");
+    fs::write(home.join("mine/clip.mp4"), b"original")?;
+    fs::write(home.join("mine/mine-temp"), b"updated")?;
+    let drive = Mount::new(
+        Box::new(Drives {
+            mine: Local(home.join("mine")),
+            owner: Local(home.join("owner")),
+            access: access.clone(),
+        }),
+        Cache::open(&state, 1 << 20)?,
+        true,
+        Duration::from_secs(60),
+    )?;
+    let _stats = activity::Server::start(&state, &drive)?;
+    let session = fuser::Session::new(drive, &m, &fuser::Config::default())?.spawn()?;
+    let old = File::open(m.join("clip.mp4"))?;
+    *access.block.lock() = true;
+    let writer = thread::spawn(move || fs::rename(m.join("mine-temp"), m.join("clip.mp4")));
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let stream = std::os::unix::net::UnixStream::connect(state.join("transfers.sock"))?;
+        stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+        let rows: Vec<serde_json::Value> = serde_json::from_reader(stream)?;
+        if let Some(row) = rows.first() {
+            assert!(row["download_id"].is_null() && row["full_download_ms"].is_null());
+            break;
+        }
+        assert!(Instant::now() < deadline);
+    }
+    *access.block.lock() = false;
+    writer.join().unwrap()?;
+    let mut buf = [0; 8];
+    old.read_exact_at(&mut buf, 0)?;
+    assert_eq!(&buf, b"original");
+    assert_eq!(fs::read(home.join("mine/clip.mp4"))?, b"updated");
+    drop(old);
+    session.umount_and_join()?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires /dev/fuse and fusermount3"]
+fn cancel_active_video_and_retry_without_publishing_incomplete_content() -> Result<()> {
+    check_cancel(false)?;
+    check_cancel(true)
+}
+
+fn check_cancel(write: bool) -> Result<()> {
+    use std::{
+        io::{Read, Write},
+        os::unix::net::UnixStream,
+    };
+    let (tmp, access) = fixture()?;
+    let home = tmp.path();
+    let state = home.join("state");
+    let m = home.join("mnt");
+    let content = vec![42; 5 << 20];
+    fs::write(home.join("mine/clip.mp4"), &content)?;
+    fs::write(home.join("owner/a/clip.MTS"), &content)?;
+    let fs = Mount::new(
+        Box::new(Drives {
+            mine: Local(home.join("mine")),
+            owner: Local(home.join("owner")),
+            access: access.clone(),
+        }),
+        Cache::open(&state, 16 << 20)?,
+        write,
+        Duration::from_secs(60),
+    )?
+    .with_shared_folders(true)?;
+    let _stats = activity::Server::start(&state, &fs)?;
+    let session = fuser::Session::new(fs, &m, &fuser::Config::default())?.spawn()?;
+    for path in ["clip.mp4", "Projects/clip.MTS"] {
+        *access.block.lock() = true;
+        let file = m.join(path);
+        let reader = thread::spawn(move || {
+            File::options()
+                .read(true)
+                .write(write)
+                .open(file)?
+                .read_at(&mut [0; 8], 0)
+        });
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let id = loop {
+            let stream = UnixStream::connect(state.join("transfers.sock"))?;
+            stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+            let rows: Vec<serde_json::Value> = serde_json::from_reader(stream)?;
+            if let Some(id) = rows.first().and_then(|row| row["download_id"].as_str()) {
+                break id.to_owned();
+            }
+            assert!(Instant::now() < deadline);
+        };
+        let mut cancel = UnixStream::connect(state.join("cancel-download.sock"))?;
+        cancel.set_read_timeout(Some(Duration::from_secs(2)))?;
+        cancel.write_all(id.as_bytes())?;
+        let mut ack = [0];
+        cancel.read_exact(&mut ack)?;
+        assert_eq!(ack, [1]);
+        assert_eq!(
+            reader.join().unwrap().unwrap_err().raw_os_error(),
+            Some(libc::ECANCELED)
+        );
+        *access.block.lock() = false;
+        if write {
+            assert_eq!(
+                File::options()
+                    .read(true)
+                    .write(true)
+                    .open(m.join(path))
+                    .unwrap_err()
+                    .raw_os_error(),
+                Some(libc::ECANCELED)
+            );
+            let other = Command::new("sh")
+                .args(["-c", "cat 0<>\"$1\"", "retry"])
+                .arg(m.join(path))
+                .output()?;
+            assert!(other.status.success());
+            assert_eq!(other.stdout, content);
+            continue;
+        }
+        // VLC probes again on another descriptor and thread after an error.
+        let retry = File::open(m.join(path))?;
+        assert_eq!(
+            retry
+                .read_at(&mut [0; 6], 32769)
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::ECANCELED)
+        );
+        // A different application can still open the file immediately.
+        if path.starts_with("Projects/") {
+            let other = Command::new("head")
+                .args(["-c", "8"])
+                .arg(m.join(path))
+                .output()?;
+            assert!(other.status.success());
+            assert_eq!(other.stdout, content[..8]);
+            // The other process verified the entire download but buffered
+            // only the beginning. Seek into a disk-only range during the pause.
+            let mut tail = [0; 8];
+            let network_bytes = access.bytes.load(Ordering::Relaxed);
+            retry.read_exact_at(&mut tail, content.len() as u64 - 8)?;
+            assert_eq!(access.bytes.load(Ordering::Relaxed), network_bytes);
+            assert_eq!(tail, [42; 8]);
+            continue;
+        }
+        let other = Command::new("cat").arg(m.join(path)).output()?;
+        assert!(other.status.success());
+        assert_eq!(other.stdout, content);
+    }
+    assert_eq!(
+        access.full.load(Ordering::Relaxed),
+        if write { 1 } else { 2 }
+    );
+    session.umount_and_join()?;
     Ok(())
 }
 

@@ -123,6 +123,77 @@ struct Registry {
 }
 
 #[test]
+fn incoming_badges_require_complete_current_ranges_and_a_valid_listing() -> Result<()> {
+    let shared = Shared::default();
+    let mut reg = shared.registry.write();
+    reg.aliases.insert(
+        "/Team".into(),
+        Alias {
+            key: "key".into(),
+            link: Shortcut {
+                id: "alias".into(),
+                drive: "drive".into(),
+                folder: "folder".into(),
+                destination: "Team".into(),
+                owner: None,
+            },
+        },
+    );
+    let root = reg.register(
+        CATALOG,
+        "key",
+        "/",
+        None,
+        Shared::placeholder(SystemTime::now(), true),
+    );
+    let folder = reg.register(
+        root.ino,
+        "key",
+        "/Videos",
+        None,
+        Shared::placeholder(SystemTime::now(), true),
+    );
+    drop(reg);
+    let mut item = Shared::placeholder(SystemTime::now(), false);
+    item.size = 12;
+    item.version = Some(crate::drive::Version {
+        id: "file".into(),
+        etag: "current".into(),
+    });
+    let key = crate::cache::Cache::shared_key("key", "/Videos/clip", &item)?;
+    *folder.children.lock() = Some(browse::Snapshot::new(
+        Listing::from([("clip".into(), item)]),
+        0,
+    ));
+    let db = rusqlite::Connection::open_in_memory()?;
+    let blobs = tempfile::tempdir()?;
+    std::fs::write(blobs.path().join("first"), [0; 5])?;
+    db.execute_batch(
+        "CREATE TABLE ranges(path TEXT,id TEXT,etag TEXT,start INTEGER,size INTEGER,blob TEXT)",
+    )?;
+    db.execute(
+        "INSERT INTO ranges VALUES (?1,'file','old',0,12,'old'),(?1,'file','current',0,5,'first')",
+        [&key],
+    )?;
+    let names = |dir| -> Result<_> { Ok(shared.hints(dir, &db, blobs.path())?["cached"].clone()) };
+    assert_eq!(names("/Team/Videos")?, serde_json::json!([]));
+    db.execute(
+        "INSERT INTO ranges VALUES (?,'file','current',5,7,'last')",
+        [&key],
+    )?;
+    assert_eq!(names("/Team/Videos")?, serde_json::json!([]));
+    std::fs::write(blobs.path().join("last"), [0; 6])?;
+    assert_eq!(names("/Team/Videos")?, serde_json::json!([]));
+    std::fs::write(blobs.path().join("last"), [0; 7])?;
+    for path in ["/Team/Videos", "/.shared-dest/key/Videos"] {
+        assert_eq!(names(path)?, serde_json::json!(["clip"]));
+    }
+    shared.invalidate_access("key");
+    assert_eq!(names("/Team/Videos")?, serde_json::json!([]));
+    Ok(())
+}
+
+#[test]
 fn repeated_listing_retires_a_deleted_sibling_only_once() {
     let mut reg = Registry::default();
     let item = Shared::placeholder(SystemTime::now(), false);
@@ -178,6 +249,15 @@ fn refreshed_thumbnail_keeps_shared_inode() {
 }
 
 impl Registry {
+    fn badge_folder(&self, key: &str, relative: &str) -> Option<Arc<Entry>> {
+        let mut ino = CATALOG;
+        for name in std::iter::once(key).chain(relative.split('/').filter(|n| !n.is_empty())) {
+            ino = *self.index.get(&(ino, name.to_owned()))?;
+        }
+        let entry = self.entries.get((ino.0 - FIRST - 1) as usize)?;
+        (entry.key == key && entry.item.folder).then(|| entry.clone())
+    }
+
     // Retire stale name mappings once. Open handles still own their
     // original entries, and an unchanged relisting won't invalidate again.
     fn retire_changed(&mut self, key: &str, parent: &str, listing: &Listing) -> bool {
@@ -274,6 +354,7 @@ impl Registry {
 
 #[derive(Default)]
 pub(crate) struct Shared {
+    recent: super::cancelled::Recent,
     registry: RwLock<Registry>,
     cache: std::sync::Weak<crate::cache::Cache>,
     writable: bool,
@@ -380,10 +461,15 @@ impl Shared {
 
     // Desktop requests only see the last published metadata. Never reveal
     // Graph IDs, credentials or transfer URLs, or fetch anything from here.
-    pub(crate) fn hints(&self, dir: &str) -> serde_json::Value {
+    pub(crate) fn hints(
+        &self,
+        dir: &str,
+        db: &rusqlite::Connection,
+        blobs: &std::path::Path,
+    ) -> Result<serde_json::Value> {
         let reg = self.registry.read();
         if reg.aliases.is_empty() {
-            return serde_json::Value::Null;
+            return Ok(serde_json::Value::Null);
         }
         let info = |a: &Alias| {
             serde_json::json!({
@@ -396,22 +482,97 @@ impl Shared {
             for a in reg.aliases.values() {
                 links.insert(&a.key, info(a));
             }
-            return serde_json::json!({"links": links, "catalog":true});
+            return Ok(serde_json::json!({"links": links, "catalog":true}));
         }
         let key = dir
             .strip_prefix("/.shared-dest/")
             .and_then(|s| s.split('/').next());
         let mut children = BTreeMap::new();
         for (path, a) in &reg.aliases {
-            if key == Some(a.key.as_str()) || std::path::Path::new(dir).starts_with(path) {
-                return serde_json::json!({"inside":info(a)});
+            let relative = if key == Some(a.key.as_str()) {
+                dir.strip_prefix(&format!("{BASE}/{}", a.key))
+            } else if std::path::Path::new(dir).starts_with(path) {
+                dir.strip_prefix(path)
+            } else {
+                None
+            };
+            if let Some(relative) = relative {
+                let inside = info(a);
+                let folder = reg.badge_folder(&a.key, relative);
+                let revision = reg.revision(&a.key);
+                drop(reg);
+                let cached = match folder {
+                    Some(folder) => self.cached_names(db, blobs, &folder, revision)?,
+                    None => Vec::new(),
+                };
+                return Ok(serde_json::json!({"inside":inside, "cached":cached}));
             }
             let (parent, name) = split(path);
             if parent == dir {
                 children.insert(name, info(a));
             }
         }
-        serde_json::json!({"links":children, "root":dir == "/"})
+        Ok(serde_json::json!({"links":children, "root":dir == "/"}))
+    }
+
+    fn cached_names(
+        &self,
+        db: &rusqlite::Connection,
+        blobs: &std::path::Path,
+        folder: &Entry,
+        revision: u64,
+    ) -> Result<Vec<String>> {
+        // Never wait behind an owner listing or hold its lock over SQL.
+        let Some(children) = folder.children.try_lock() else {
+            self.revision.fetch_add(1, Ordering::Release);
+            return Ok(Vec::new());
+        };
+        let Some(snapshot) = children
+            .as_ref()
+            .filter(|s| s.revision == revision && !s.restored)
+        else {
+            return Ok(Vec::new());
+        };
+        let files: Vec<_> = snapshot
+            .listing
+            .iter()
+            .filter(|(_, item)| !item.folder && item.size > 0 && item.version.is_some())
+            .map(|(name, item)| (name.clone(), item.clone()))
+            .collect();
+        drop(children);
+        let mut coverage = db.prepare_cached(
+            "SELECT start,size,blob FROM ranges WHERE path=? AND id=? AND etag=? ORDER BY start",
+        )?;
+        let mut cached = Vec::new();
+        for (name, item) in files {
+            let path = join(&folder.path, &name);
+            let key = crate::cache::Cache::shared_key(&folder.key, &path, &item)?;
+            let version = item.version.unwrap();
+            let mut rows = coverage.query(rusqlite::params![key, version.id, version.etag])?;
+            let mut bytes = 0u64;
+            while let Some(row) = rows.next()? {
+                let start = row.get::<_, i64>(0)?;
+                let len = row.get::<_, i64>(1)?;
+                let blob = row.get::<_, String>(2)?;
+                if u64::try_from(start).ok() != Some(bytes)
+                    || len <= 0
+                    || len as u64 > item.size - bytes
+                    || !crate::drive::valid_name(&blob)
+                    || !blobs
+                        .join(blob)
+                        .symlink_metadata()
+                        .is_ok_and(|m| m.is_file() && m.len() == len as u64)
+                {
+                    bytes = 0;
+                    break;
+                }
+                bytes += len as u64;
+            }
+            if bytes == item.size {
+                cached.push(name);
+            }
+        }
+        Ok(cached)
     }
 
     // Do not hold the registry across network operations. Multiple shortcuts
@@ -439,6 +600,7 @@ impl Shared {
         *reg.revisions.entry(key.into()).or_default() += 1;
         self.invalidate_reads(key);
         drop(reg);
+        self.revision.fetch_add(1, Ordering::Release);
         self.purge(key, None);
     }
 
@@ -468,9 +630,11 @@ impl Shared {
                 Ok(value) if self.registry.read().current(entry) => return Ok((path, value)),
                 Ok(_) => break,
                 Err(e)
-                    if e.downcast_ref::<std::io::Error>()
-                        .and_then(std::io::Error::raw_os_error)
-                        == Some(libc::EINTR) =>
+                    if matches!(
+                        e.downcast_ref::<std::io::Error>()
+                            .and_then(std::io::Error::raw_os_error),
+                        Some(libc::EINTR | libc::ECANCELED)
+                    ) =>
                 {
                     return Err(e);
                 }
@@ -485,7 +649,7 @@ impl Shared {
         Err(failure)
     }
 
-    pub(super) fn publish(
+    pub(crate) fn publish(
         &self,
         cache: &crate::cache::Cache,
         dir: &str,
@@ -872,6 +1036,7 @@ impl Shared {
                 snapshot.persist(self, &mount.cache, &entry)?;
             }
             *cached = Some(snapshot);
+            self.revision.fetch_add(1, Ordering::Release);
         }
         let listing = &cached.as_ref().unwrap().listing;
         let mut reg = self.registry.write();
@@ -941,9 +1106,15 @@ impl Shared {
         }))
     }
 
-    pub(super) fn open(&self, mount: &Mount, ino: INodeNo, flags: OpenFlags) -> Result<FileHandle> {
+    pub(super) fn open(
+        &self,
+        mount: &Mount,
+        ino: INodeNo,
+        flags: OpenFlags,
+        pid: u32,
+    ) -> Result<FileHandle> {
         if flags.0 & (libc::O_ACCMODE | libc::O_TRUNC) != libc::O_RDONLY {
-            return self.open_writer(mount, ino, flags.0 & libc::O_TRUNC != 0);
+            return self.open_writer(mount, ino, flags.0 & libc::O_TRUNC != 0, pid);
         }
         let entry = self.entry(ino)?;
         if entry.kind() != FileType::RegularFile {

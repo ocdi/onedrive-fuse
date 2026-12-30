@@ -279,7 +279,7 @@ fn truncation_and_replacement_snapshot_use_one_save_budget() -> Result<()> {
     let reader = mount.begin(&dest, OpenFlags(libc::O_RDONLY), false)?;
     mount.cache.simulate_space(2000 << 20, 64 << 20);
     assert_eq!(
-        errno(mount.resize(&edit, None, 0).unwrap_err()),
+        errno(mount.resize(&edit, None, 0, None).unwrap_err()),
         Errno::ENOSPC
     );
     assert!(mount.cache.unsynced("/edit")?.is_none());
@@ -294,7 +294,7 @@ fn truncation_and_replacement_snapshot_use_one_save_budget() -> Result<()> {
         file.read_exact_at(&mut buf, 0)?;
         assert_eq!(&buf, b"original");
     }
-    mount.resize(&edit, None, 0)?;
+    mount.resize(&edit, None, 0, None)?;
     mount.finish(&dest, reader, true)?;
     Ok(())
 }

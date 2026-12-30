@@ -23,6 +23,7 @@ struct Request {
 }
 
 struct Job {
+    pid: u32,
     ino: INodeNo,
     offset: u64,
     size: usize,
@@ -39,6 +40,7 @@ struct State {
 
 #[derive(Default)]
 struct Queue {
+    recent: super::cancelled::Recent,
     state: Mutex<State>,
     ready: Condvar,
 }
@@ -64,12 +66,13 @@ struct Reader {
 fn first_read_of_changed_pin_fetches_one_complete_copy() -> Result<()> {
     use crate::drive::Local;
     use std::{ffi::OsStr, fs, time::Duration};
-    for (pin, low_space, already_fetching) in [
-        ("/notes", false, false),
-        ("/", false, false),
-        ("/notes", true, false),
-        ("/notes", false, true),
-        ("/notes", true, true),
+    for (pin, low_space, already_fetching, cancelled) in [
+        ("/notes", false, false, false),
+        ("/", false, false, false),
+        ("/notes", true, false, false),
+        ("/notes", false, true, false),
+        ("/notes", true, true, false),
+        ("/notes", false, true, true),
     ] {
         let tmp = tempfile::tempdir()?;
         let drive = Local(tmp.path().join("remote"));
@@ -113,8 +116,15 @@ fn first_read_of_changed_pin_fetches_one_complete_copy() -> Result<()> {
             node.live.lock().as_ref().unwrap().contents,
             Contents::Ranged(..)
         ));
+        if cancelled {
+            // An idle descriptor held the refresh across cancellation.
+            // The next reader must be able to fetch the current file.
+            let fetch = fetch.as_ref().unwrap();
+            fetch.staged.lock().take();
+            *fetch.failure.lock() = Some(super::FetchFailure::Cancelled);
+        }
         drop(fetch);
-        if already_fetching && !low_space {
+        if already_fetching && !low_space && !cancelled {
             fs::remove_file(drive.0.join("notes"))?;
         }
         if low_space && !already_fetching {
@@ -337,6 +347,49 @@ fn read_matching_ranges(pressure: bool) -> Result<()> {
 }
 
 #[test]
+fn retry_pause_allows_queued_reads_after_truncating_reopen() -> Result<()> {
+    use crate::drive::Local;
+    use std::{ffi::OsStr, fs, time::Duration};
+    let tmp = tempfile::tempdir()?;
+    let remote = tmp.path().join("remote");
+    fs::create_dir(&remote)?;
+    fs::write(remote.join("notes"), b"original")?;
+    let mount = Mount::new(
+        Box::new(Local(remote)),
+        Cache::open(&tmp.path().join("state"), 0)?,
+        true,
+        Duration::from_secs(60),
+    )?;
+    let node = mount.child(INodeNo(1), OsStr::new("notes"))?;
+    let pid = std::process::id();
+    let recent = mount.reads.recent();
+    recent.record(node.ino, pid, &Err::<(), _>(error(libc::ECANCELED)));
+    let fh = mount.open_existing(
+        node.ino,
+        fuser::OpenFlags(libc::O_RDWR | libc::O_TRUNC),
+        pid,
+    )?;
+    let guard = node.live.lock();
+    assert!(mount.local_read(node.ino, 0, 8)?.is_none());
+    drop(guard);
+    let (history, _) = std::sync::mpsc::sync_channel(1);
+    let reader = Reader {
+        history,
+        namespace: mount.namespace.clone(),
+        index: mount.index.clone(),
+        cache: mount.cache.clone(),
+        drive: mount.drive.clone(),
+        uploads: None,
+    };
+    assert!(recent.blocked(node.ino, pid));
+    assert_eq!(
+        reader.read_at(node.ino, 0, &mut [0; 8], &|| Err(paused()), || true)?,
+        0
+    );
+    mount.finish(&node, fh, true)
+}
+
+#[test]
 fn cancelled_final_range_does_not_enter_history() -> Result<()> {
     use crate::drive::Local;
     use std::{ffi::OsStr, fs, time::Duration};
@@ -346,7 +399,7 @@ fn cancelled_final_range_does_not_enter_history() -> Result<()> {
     fs::write(remote.join("notes"), vec![0; 512 * 1024])?;
     let mount = Mount::new(
         Box::new(Local(remote)),
-        Cache::open(&tmp.path().join("state"), 0)?,
+        Cache::open(&tmp.path().join("state"), 1 << 20)?,
         false,
         Duration::from_secs(60),
     )?;
@@ -370,6 +423,17 @@ fn cancelled_final_range_does_not_enter_history() -> Result<()> {
     let event = completed.try_recv()?;
     assert!(event.full);
     assert_eq!(event.path, "/notes");
+    mount.finish(&node, fh, true)?;
+    // Reopen with an empty window. The persisted range remains readable
+    // during a retry pause, without reporting another transfer.
+    let fh = mount.begin(&node, fuser::OpenFlags(libc::O_RDONLY), false)?;
+    head.fill(1);
+    assert_eq!(
+        reader.read_at(node.ino, 0, &mut head, &|| Err(paused()), || false)?,
+        head.len()
+    );
+    assert!(head.iter().all(|&b| b == 0));
+    assert!(completed.try_recv().is_err());
     mount.finish(&node, fh, true)
 }
 
@@ -454,7 +518,7 @@ impl Mount {
 
     pub(super) fn read_file(
         &self,
-        id: RequestId,
+        req: &fuser::Request,
         ino: INodeNo,
         fh: FileHandle,
         offset: u64,
@@ -473,11 +537,12 @@ impl Mount {
             return reply.error(Errno::EAGAIN);
         }
         state.pending.push(Job {
+            pid: req.pid(),
             ino,
             offset,
             size,
             request: Request {
-                id,
+                id: req.request_id(),
                 fh,
                 reply: Some(reply),
             },
@@ -487,6 +552,10 @@ impl Mount {
 }
 
 impl Pool {
+    pub(super) fn recent(&self) -> &super::cancelled::Recent {
+        &self.queue.recent
+    }
+
     pub(super) fn finish_download(&self, window: &mut crate::cache::Window) {
         if let Some(history) = &self.history {
             window.download.finish(history);
@@ -552,6 +621,19 @@ impl Drop for Pool {
     }
 }
 
+#[derive(Debug)]
+struct RetryPaused;
+
+impl std::fmt::Display for RetryPaused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Download retry paused")
+    }
+}
+
+fn paused() -> anyhow::Error {
+    error(libc::ECANCELED).context(RetryPaused)
+}
+
 impl Queue {
     fn run(&self, reader: &Reader) {
         loop {
@@ -570,6 +652,7 @@ impl Queue {
                 self.ready.wait(&mut state);
             };
             let Job {
+                pid,
                 ino,
                 offset,
                 size,
@@ -577,6 +660,9 @@ impl Queue {
             } = state.pending.remove(i);
             state.running.insert(ino, request);
             drop(state);
+            // Sample once under the live lock. A different transfer cancelled
+            // later must not interrupt an already admitted download.
+            let blocked = std::cell::OnceCell::new();
             let mut buf = vec![0; size];
             let mut claimed = None;
             let result = reader.read_at(
@@ -586,6 +672,9 @@ impl Queue {
                 &|| {
                     if self.state.lock().running[&ino].reply.is_none() {
                         return Err(error(libc::EINTR));
+                    }
+                    if *blocked.get_or_init(|| self.recent.blocked(ino, pid)) {
+                        return Err(paused());
                     }
                     Ok(())
                 },
@@ -601,6 +690,9 @@ impl Queue {
                     claimed.is_some()
                 },
             );
+            if !result.as_ref().is_err_and(|e| e.is::<RetryPaused>()) {
+                self.recent.record(ino, pid, &result);
+            }
             let request = self.state.lock().running.remove(&ino).unwrap();
             self.ready.notify_one();
             if let Some(reply) = claimed.or(request.reply) {
@@ -629,12 +721,21 @@ impl Reader {
             let mut guard = n.live.lock();
             // Relocation takes live too. Never hold the namespace over a GET.
             drop(names);
-            wanted()?;
+            // A writable open can be cancelled while this read waits for
+            // the live lock. Allow complete files and verified disk ranges.
+            let pause = match wanted() {
+                Err(e) if e.is::<RetryPaused>() => Some(e),
+                other => {
+                    other?;
+                    None
+                }
+            };
             let live = guard.as_mut().ok_or_else(|| error(libc::EBADF))?;
-            let mut download_error = live
-                .retry_until
-                .filter(|until| *until > std::time::Instant::now())
-                .map(|_| error(libc::EAGAIN));
+            let mut download_error = pause.or_else(|| {
+                live.retry_until
+                    .filter(|until| *until > std::time::Instant::now())
+                    .map(|_| error(libc::EAGAIN))
+            });
             // Wait for actual I/O before staging a pin or video. Opening
             // and inspecting file attributes alone cost no content bytes.
             if live.check_pin
@@ -644,7 +745,12 @@ impl Reader {
                 && !buf.is_empty()
             {
                 let shared = live.refresh.clone().filter(|f| {
-                    f.path == n.path && f.item.version == item.version && f.item.size == item.size
+                    // Only propagate cancellation to a reader that joined
+                    // before it happened, never to a later first read.
+                    f.path == n.path
+                        && f.item.version == item.version
+                        && f.item.size == item.size
+                        && !matches!(*f.failure.lock(), Some(super::FetchFailure::Cancelled))
                 });
                 let video = self.cache.video(&n.path, item);
                 if !n.unlinked
@@ -676,32 +782,40 @@ impl Reader {
                     } else if video && !self.cache.covered_by_pin(&n.path)? {
                         use crate::cache::video::Request;
                         let path = self.cache.relative(&n.path)?;
-                        let mut transfer = None;
-                        Some(
-                            self.cache
-                                .stage_video(&n.path, &item, wanted, |request| {
-                                    transfer.get_or_insert_with(|| {
-                                        self.cache.live.start(path, false, item.size, 0, false)
-                                    });
-                                    match request {
-                                        Request::Full(file) => self.drive.download_checked(
-                                            path,
-                                            item.version.as_ref().unwrap(),
-                                            file,
-                                            wanted,
-                                        ),
-                                        Request::Gap(pos, bytes) => self
-                                            .drive
-                                            .read_range_checked(path, &item, pos, bytes, wanted),
-                                    }
-                                })
-                                .map(|staged| {
-                                    staged.map(|(tmp, bytes)| {
-                                        retrieved = Some(bytes);
-                                        tmp
-                                    })
-                                }),
-                        )
+                        let transfer = std::cell::OnceCell::new();
+                        let progress =
+                            || transfer.get_or_init(|| self.cache.live.download(path, item.size));
+                        let check = || {
+                            if let Some(download) = transfer.get() {
+                                download.check()?;
+                            }
+                            wanted()
+                        };
+                        let staged = self.cache.stage_video(&n.path, &item, &check, |request| {
+                            let progress = progress();
+                            match request {
+                                Request::Full(file) => self.drive.download_checked(
+                                    path,
+                                    item.version.as_ref().unwrap(),
+                                    file,
+                                    &check,
+                                ),
+                                Request::Gap(pos, bytes) => {
+                                    progress.resume_at(pos);
+                                    self.drive
+                                        .read_range_checked(path, &item, pos, bytes, &check)
+                                }
+                            }
+                        });
+                        if let Some(download) = transfer.into_inner() {
+                            download.finish()?;
+                        }
+                        Some(staged.map(|staged| {
+                            staged.map(|(tmp, bytes)| {
+                                retrieved = Some(bytes);
+                                tmp
+                            })
+                        }))
                     } else {
                         Some(
                             self.cache
@@ -716,6 +830,19 @@ impl Reader {
                                 .map(Some),
                         )
                     };
+                    // A rename can replace the node while staging. Honor
+                    // acknowledged cancellation before any relocation retry.
+                    if own.as_ref().is_some_and(|result| {
+                        result.as_ref().is_err_and(|e| {
+                            e.downcast_ref::<io::Error>()
+                                .and_then(io::Error::raw_os_error)
+                                == Some(libc::ECANCELED)
+                        })
+                    }) || shared.as_ref().is_some_and(|fetch| {
+                        matches!(*fetch.failure.lock(), Some(super::FetchFailure::Cancelled))
+                    }) {
+                        return Err(error(libc::ECANCELED));
+                    }
                     wanted()?;
                     let names = self.namespace.read();
                     if !Arc::ptr_eq(&n, &self.index.lock().node(ino)?) {
@@ -742,6 +869,7 @@ impl Reader {
                             .failure
                             .lock()
                         {
+                            Some(super::FetchFailure::Cancelled) => error(libc::ECANCELED),
                             Some(super::FetchFailure::Space) => error(libc::ENOSPC),
                             Some(super::FetchFailure::Throttled(until)) => error(libc::EAGAIN)
                                 .context(crate::drive::RetryAfter(
@@ -779,6 +907,16 @@ impl Reader {
                                 live.next_copy = None;
                             }
                             live.contents = Contents::Complete(file.into());
+                        }
+                        // Fail this read even if its first bytes were cached.
+                        // Leave check_pin set for an immediate reopen before
+                        // the kernel releases the previous file handle.
+                        Err(e)
+                            if e.downcast_ref::<std::io::Error>()
+                                .and_then(std::io::Error::raw_os_error)
+                                == Some(libc::ECANCELED) =>
+                        {
+                            return Err(e);
                         }
                         // Preserve streaming when an offline copy won't fit.
                         Err(e)

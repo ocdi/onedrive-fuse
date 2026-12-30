@@ -2336,7 +2336,7 @@ impl Drive for Graph {
         check: &dyn Fn() -> Result<()>,
     ) -> Result<Option<Vec<u8>>> {
         let (link, row) = self.shared_download_metadata(read, remote, check)?;
-        let full = self.fetch_range(&row, remote.size, offset, dest, true)?;
+        let full = self.fetch_range(&row, remote.size, offset, dest, true, check)?;
         check()?;
         self.verify_shared_content(&link, path, remote, check)?;
         Ok(full)
@@ -2379,7 +2379,7 @@ impl Drive for Graph {
         let row = self.get("range_metadata", &self.by_id(&version.id))?;
         check(Some(&item(&row)?), Some(version))?;
         wanted()?;
-        self.fetch_range(&row, remote.size, offset, dest, false)?;
+        self.fetch_range(&row, remote.size, offset, dest, false, wanted)?;
         wanted()?;
         let after = self.get("verify_range", &endpoint(&self.root, path, ""))?;
         check(Some(&item(&after)?), Some(version))
@@ -2979,6 +2979,7 @@ impl Graph {
         offset: u64,
         dest: &mut [u8],
         shared: bool,
+        wanted: &dyn Fn() -> Result<()>,
     ) -> Result<Option<Vec<u8>>> {
         ensure!(
             !dest.is_empty() && dest.len() as u64 <= size.saturating_sub(offset),
@@ -3027,6 +3028,7 @@ impl Graph {
             size,
         )?;
         for chunk in dest.chunks_mut(64 * 1024) {
+            wanted()?;
             response
                 .read_exact(chunk)
                 .context("Incomplete OneDrive range")?;

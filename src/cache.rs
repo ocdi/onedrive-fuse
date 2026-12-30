@@ -21,7 +21,9 @@ mod capacity;
 pub(crate) mod video;
 
 pub(crate) enum Admission {
+    /// Internal mutation, e.g. preserving a reader during replacement.
     Save,
+    WritableOpen,
     Download,
     SpareSpace,
 }
@@ -1452,21 +1454,28 @@ impl Cache {
             let total = remote.context("Missing remote metadata")?.size;
             let _reservation = self.reserve_with_reclaim(
                 total,
-                matches!(admission, Admission::Save),
+                matches!(admission, Admission::Save | Admission::WritableOpen),
                 Some(tmp.as_file()),
                 !matches!(admission, Admission::SpareSpace),
             )?;
             activity::MISSES.fetch_add(1, Relaxed);
             let source = self.move_source(path)?;
-            let _transfer = self
-                .live
-                .start(self.relative(path)?, false, total, 0, false);
-            drive.download_checked(
+            let relative = self.relative(path)?;
+            let transfer = match admission {
+                Admission::Save => self.live.start(relative, false, total, 0, false),
+                _ => self.live.download(relative, total),
+            };
+            let result = drive.download_checked(
                 self.relative(source.as_deref().unwrap_or(path))?,
                 version.context("Missing version")?,
                 tmp.as_file_mut(),
-                wanted,
-            )?;
+                &|| {
+                    transfer.check()?;
+                    wanted()
+                },
+            );
+            transfer.finish()?;
+            result?;
             wanted()?;
             ensure!(
                 Some(tmp.as_file().metadata()?.len()) == remote.map(|r| r.size),

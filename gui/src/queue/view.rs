@@ -584,6 +584,9 @@ mod tests {
             ..pending
         });
         let transfer = |path: &str, at, upload, partial, total| Transfer {
+            full_download_ms: None,
+            download_id: None,
+            cancelling: false,
             path: path.into(),
             at,
             upload,

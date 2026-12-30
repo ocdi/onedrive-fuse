@@ -238,10 +238,11 @@ From a source checkout, run one of these commands as your regular user:
 ./update.sh                  # default service and existing desktop components
 ./update.sh --profile work   # work service and the same desktop components
 ./update.sh --release        # optimized builds
-./update.sh --service-only   # skip the tray and Nautilus
-./update.sh --desktop-only   # update the tray and install/refresh Nautilus, no remount
+./update.sh --service-only   # skip the tray and extensions
+./update.sh --desktop-only   # update the tray, Nautilus and GNOME Shell extensions
 ./update.sh --tray-only      # update the tray and its CLI, no remount
-./update.sh --nautilus-only  # install or refresh the extension without remounting
+./update.sh --nautilus-only  # install or refresh the Nautilus extension
+./update.sh --gnome-only     # install or refresh GNOME download placement
 ```
 
 The script builds the selected components before updating the service.
@@ -251,6 +252,8 @@ Both use the same GTK build. A running tray restarts when safe. A stopped
 tray stays stopped. Files stays open: after transfers finish, run
 `nautilus -q` and reopen Files to load the extension. Desktop updates apply
 to all profiles. Use `--profile work --service-only` for just one service.
+The updater also refreshes existing user copies of the optional
+[GNOME Shell extension](../gui/README.md#position-the-download-window-on-gnome).
 
 The script leaves Git and system packages alone.
 

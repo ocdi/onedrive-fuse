@@ -50,6 +50,8 @@ struct Read {
     entry: Arc<Entry>,
     offset: u64,
     count: usize,
+    pid: u32,
+    paused: bool,
 }
 
 struct Job {
@@ -245,7 +247,7 @@ impl Pool {
 
     pub(crate) fn submit(
         &self,
-        id: RequestId,
+        req: &fuser::Request,
         ino: INodeNo,
         fh: FileHandle,
         offset: u64,
@@ -272,6 +274,8 @@ impl Pool {
             entry,
             offset,
             count,
+            pid: req.pid(),
+            paused: false,
         };
         let mut state = self.queue.state.lock();
         if let Some((bytes, start)) = state.hit(&read, &self.shared) {
@@ -283,7 +287,11 @@ impl Pool {
             drop(state);
             return reply.error(Errno::EAGAIN);
         }
-        state.pending.push(Job { id, read, reply });
+        state.pending.push(Job {
+            id: req.request_id(),
+            read,
+            reply,
+        });
         self.queue.ready.notify_one();
     }
 
@@ -393,7 +401,14 @@ impl Queue {
             drop(state);
 
             let epoch = shared.read_epoch(&read.entry.key);
+            let read = Read {
+                paused: shared.recent.blocked(read.entry.ino, read.pid),
+                ..read
+            };
             let result = self.assemble(shared, drive, &read, epoch, buffered, partial);
+            if !read.paused {
+                shared.recent.record(read.entry.ino, read.pid, &result);
+            }
             let mut state = self.state.lock();
             let running = state.running.remove(&read.fh).unwrap();
             self.ready.notify_one();
@@ -470,7 +485,7 @@ impl Queue {
         let state = self.state.lock();
         let mut verified = state.verified.get(&read.entry.ino) == Some(&epoch);
         let mut attempted_video = false;
-        let stage = read.stage_video && !state.attempted.contains(&read.fh);
+        let stage = !read.paused && read.stage_video && !state.attempted.contains(&read.fh);
         drop(state);
         if stage
             && let Some(cache) = &cache
@@ -503,6 +518,8 @@ impl Queue {
                 entry: read.entry.clone(),
                 offset: read.offset + out.len() as u64,
                 count: read.count - out.len(),
+                pid: read.pid,
+                paused: read.paused,
             };
             let mut state = self.state.lock();
             let (bytes, index) = if let Some(hit) = state.cached(&part, epoch, 1) {
@@ -518,6 +535,9 @@ impl Queue {
                 let mut path = None;
                 let mut full = None;
                 let mut download = |start, bytes: &mut [u8]| {
+                    if read.paused {
+                        bail!(error(libc::ECANCELED));
+                    }
                     debug_assert_eq!(start, part.offset);
                     (path, full) = self.fetch(shared, drive, &part, bytes, partial)?;
                     verified = true;
@@ -537,7 +557,10 @@ impl Queue {
                     bytes
                 };
                 if !verified {
-                    self.verify_cached(shared, drive, &part)?;
+                    if read.paused {
+                        bail!(error(libc::ECANCELED));
+                    }
+                    self.verify_cached(shared, drive, &part, &|| self.check(shared, &part))?;
                     verified = true;
                 }
                 // A CDN can ignore Range for a small file. The verified
@@ -576,16 +599,21 @@ impl Queue {
         })
     }
 
-    fn verify_cached(&self, shared: &Shared, drive: &dyn Drive, read: &Read) -> Result<()> {
+    fn verify_cached(
+        &self,
+        shared: &Shared,
+        drive: &dyn Drive,
+        read: &Read,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<()> {
         let entry = &read.entry;
-        let check = || self.check(shared, read);
         check()?;
         let (_, prepared) = shared.check_aliases(entry, |alias, link| {
-            drive.prepare_shared_read(alias, link, None, &check)
+            drive.prepare_shared_read(alias, link, None, check)
         })?;
         check()?;
         drive
-            .verify_shared_file(&prepared.link, &entry.path, &entry.item, &check)
+            .verify_shared_file(&prepared.link, &entry.path, &entry.item, check)
             .inspect_err(|e| shared.invalidate_denied(&entry.key, e))?;
         check()
     }
@@ -601,9 +629,17 @@ impl Queue {
         use crate::cache::{Cache, video::Request};
         let entry = &read.entry;
         let key = Cache::shared_key(&entry.key, &entry.path, &entry.item)?;
-        let check = || self.check(shared, read);
+        let transfer = std::cell::OnceCell::new();
+        let progress = |relative: &str| {
+            transfer.get_or_init(|| cache.live.download(relative, entry.item.size))
+        };
+        let check = || {
+            if let Some(download) = transfer.get() {
+                download.check()?;
+            }
+            self.check(shared, read)
+        };
         let mut path = None;
-        let mut transfer = None;
         let mut extra_bytes = 0;
         let staged = cache.stage_video(&key, &entry.item, &check, |request| {
             let (alias, prepared) = shared.check_aliases(entry, |path, link| {
@@ -612,35 +648,48 @@ impl Queue {
             check()?;
             let relative = format!("{alias}{}", entry.path);
             path = Some(crate::scope::absolute(cache.root(), &relative)?);
-            transfer.get_or_insert_with(|| {
-                cache
-                    .live
-                    .start(&relative, false, entry.item.size, 0, false)
-            });
+            let progress = progress(&relative);
             match request {
                 Request::Full(file) => {
                     drive.download_shared(prepared, &entry.path, &entry.item, file, &check)
                 }
-                Request::Gap(pos, bytes) => drive
-                    .prepared_shared_range(prepared, &entry.path, &entry.item, pos, bytes, &check)
-                    .map(|full| {
-                        // stage_video already counts the requested gap.
-                        if let Some(full) = full {
-                            extra_bytes += full.len().saturating_sub(bytes.len()) as u64;
-                        }
-                    }),
+                Request::Gap(pos, bytes) => {
+                    progress.resume_at(pos);
+                    drive
+                        .prepared_shared_range(
+                            prepared,
+                            &entry.path,
+                            &entry.item,
+                            pos,
+                            bytes,
+                            &check,
+                        )
+                        .map(|full| {
+                            // stage_video already counts the requested gap.
+                            if let Some(full) = full {
+                                extra_bytes += full.len().saturating_sub(bytes.len()) as u64;
+                            }
+                        })
+                }
             }
             .inspect_err(|e| shared.invalidate_denied(&entry.key, e))
-        })?;
-        check()?;
-        // A sibling edit may have invalidated this destination while the
-        // transfer was in flight. Recheck the exact file before publishing.
-        let current = shared.read_epoch(&entry.key);
-        let changed = current != *epoch;
-        if changed {
-            self.verify_cached(shared, drive, read)?;
-            *epoch = current;
+        });
+        let staged = staged.and_then(|staged| {
+            check()?;
+            // A sibling edit may have invalidated this destination while the
+            // transfer was in flight. Recheck the exact file before publishing.
+            let current = shared.read_epoch(&entry.key);
+            let changed = current != *epoch;
+            if changed {
+                self.verify_cached(shared, drive, read, &check)?;
+                *epoch = current;
+            }
+            Ok((staged, changed))
+        });
+        if let Some(download) = transfer.into_inner() {
+            download.finish()?;
         }
+        let (staged, changed) = staged?;
         let Some((tmp, retrieved)) = staged else {
             return Ok(changed);
         };
@@ -744,6 +793,8 @@ mod tests {
             entry,
             offset: 4096,
             count: 4096,
+            pid: std::process::id(),
+            paused: false,
         };
         let mut state = State::default();
         state.windows.push_back(Window {

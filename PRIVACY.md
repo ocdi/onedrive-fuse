@@ -58,8 +58,19 @@ Work and school accounts may also be subject to your organization's policies.
   in history along with byte counts for reads and transfers. File sizes
   and a fingerprint of the file ID and version
   let the client match a partial download with its completion.
-  While Sync status is open, the tray requests active file names and byte
-  counts over a local socket restricted to your user. Live progress stays in memory.
+  While download progress is enabled (the default) or Sync status is open,
+  the tray requests active file names and byte counts over a local socket
+  restricted to your user. Live progress stays in memory. Full downloads
+  lasting over two seconds can show the filename without its folder on
+  your desktop, including during screen sharing. Disable this window in
+  **Settings → General → Show download progress after two seconds**.
+  Cancel sends a temporary transfer ID over a separate same-user socket.
+  Other processes running as your user can also request cancellation.
+  To suppress automatic retries for three seconds, the mount reads the
+  requesting thread's process ID from `/proc` and keeps recent cancellation
+  times, process IDs and file inode numbers in memory.
+  The optional GNOME Shell extension matches the application and the
+  fixed window title to position the popup. It doesn't request transfer data.
   Entries older than 24 hours are hidden and removed the next time the
   client opens the cache or records a completion.
   **The client does not encrypt the cache or write journal.**

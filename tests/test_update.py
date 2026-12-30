@@ -1,5 +1,6 @@
 """Exercise update.sh without using a desktop, a mount or an installed client."""
 
+import json
 from pathlib import Path
 import shutil
 import subprocess
@@ -9,6 +10,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 TRAY = "onedrive-fuse-tray"
+UUID = "onedrive-download@ocdi.github.io"
 
 
 class Update(unittest.TestCase):
@@ -20,12 +22,14 @@ class Update(unittest.TestCase):
         self.bin.mkdir(parents=True)
         self.data = self.home / "user data"
         self.extension = self.data / "nautilus-python/extensions/onedrive_fuse.py"
+        self.placement = self.data / "gnome-shell/extensions" / UUID
         self.calls = self.home / "calls"
         self.checkout = self.home / "checkout"
         self.checkout.mkdir()
         shutil.copy(ROOT / "update.sh", self.checkout)
         shutil.copytree(ROOT / "nautilus", self.checkout / "nautilus")
         (self.checkout / "gui").mkdir()
+        shutil.copytree(ROOT / "gui/gnome", self.checkout / "gui/gnome")
         (self.checkout / "gui/restart_tray.py").write_text(
             'import os,sys\nwith open(os.environ["HOME"]+"/calls","a") as f:\n'
             '    print("restart", *sys.argv[1:], file=f)\n'
@@ -89,8 +93,19 @@ chmod +x "$out"
         self.assertNotIn("gui/", log)
         self.assertNotIn("restart ", log)
         self.assertFalse(self.extension.exists())
+        self.assertFalse(self.placement.exists())
         self.assertTrue((self.bin / TRAY).is_symlink())
         self.assertEqual(wrapper.read_text(), "#!/bin/sh\n")
+
+    def test_gnome_only_and_automatic_refresh(self):
+        self.assertEqual(self.update("--gnome-only"), "")
+        self.assertFalse(self.extension.exists())
+        metadata = json.loads((self.placement / "metadata.json").read_text())
+        self.assertEqual(metadata["uuid"], UUID)
+        script = self.placement / "extension.js"
+        script.write_text("old")
+        self.update()
+        self.assertEqual(script.read_bytes(), (ROOT / "gui/gnome" / UUID / "extension.js").read_bytes())
 
     def test_independent_updates(self):
         for option, service, tray, extension in [
@@ -102,10 +117,13 @@ chmod +x "$out"
             with self.subTest(option=option):
                 self.calls.unlink(missing_ok=True)
                 self.extension.unlink(missing_ok=True)
+                if self.placement.exists():
+                    shutil.rmtree(self.placement)
                 log = self.update(option)
                 self.assertEqual("service update" in log, service)
                 self.assertEqual("restart " in log, tray)
                 self.assertEqual(self.extension.exists(), extension)
+                self.assertEqual(self.placement.exists(), option == "--desktop-only")
                 self.assertEqual("gui/Cargo.toml" in log, tray or extension)
 
     def test_failure_before_installation(self):

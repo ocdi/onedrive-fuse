@@ -17,6 +17,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 pub(crate) mod actions;
 mod browse;
+mod cancelled;
 #[cfg(test)]
 mod capacity_tests;
 mod conflicts;
@@ -156,8 +157,38 @@ struct PinFetch {
     failure: Mutex<Option<FetchFailure>>,
 }
 
+impl PinFetch {
+    fn stage_checked(
+        &self,
+        cache: &Cache,
+        drive: &dyn Drive,
+        admission: crate::cache::Admission,
+        wanted: &dyn Fn() -> Result<()>,
+    ) -> Result<tempfile::NamedTempFile> {
+        cache
+            .stage_checked(
+                drive,
+                &self.path,
+                Some(&self.item),
+                false,
+                admission,
+                wanted,
+            )
+            .inspect_err(|err| {
+                if err
+                    .downcast_ref::<std::io::Error>()
+                    .and_then(std::io::Error::raw_os_error)
+                    == Some(libc::ECANCELED)
+                {
+                    *self.failure.lock() = Some(FetchFailure::Cancelled);
+                }
+            })
+    }
+}
+
 #[derive(Clone, Copy)]
 enum FetchFailure {
+    Cancelled,
     Space,
     Throttled(Instant),
 }
@@ -1373,11 +1404,11 @@ impl Mount {
         }
     }
 
-    fn open_existing(&self, ino: INodeNo, flags: OpenFlags) -> Result<FileHandle> {
+    fn open_existing(&self, ino: INodeNo, flags: OpenFlags, pid: u32) -> Result<FileHandle> {
         if let Some(shared) = &self.shared
             && shared::virtual_ino(ino)
         {
-            return shared.open(self, ino, flags);
+            return shared.open(self, ino, flags, pid);
         }
         let write = flags.0 & (libc::O_ACCMODE | libc::O_TRUNC) != libc::O_RDONLY;
         if ino == TRACKER_MARKER && self.tracker_ignore {
@@ -1406,7 +1437,7 @@ impl Mount {
                     continue;
                 }
             }
-            return self.begin(&node, flags, false);
+            return self.begin_for(&node, flags, false, Some((ino, pid)));
         }
     }
 
@@ -1466,6 +1497,16 @@ impl Mount {
     }
 
     fn begin(&self, n: &Node, flags: OpenFlags, create: bool) -> Result<FileHandle> {
+        self.begin_for(n, flags, create, None)
+    }
+
+    fn begin_for(
+        &self,
+        n: &Node,
+        flags: OpenFlags,
+        create: bool,
+        caller: Option<(INodeNo, u32)>,
+    ) -> Result<FileHandle> {
         if n.unlinked {
             bail!(error(libc::ESTALE));
         }
@@ -1509,6 +1550,27 @@ impl Mount {
         {
             bail!(error(libc::EBUSY));
         }
+        let acquire = |item: Option<&Item>| {
+            if let Some(file) = self.cache.cached(&n.path, item, true)? {
+                return Ok(file);
+            }
+            let recent = self.reads.recent();
+            if !truncate && caller.is_some_and(|(ino, pid)| recent.blocked(ino, pid)) {
+                bail!(error(libc::ECANCELED));
+            }
+            let result = self.cache.stage_checked(
+                &*self.drive,
+                &n.path,
+                item,
+                truncate,
+                crate::cache::Admission::WritableOpen,
+                &|| Ok(()),
+            );
+            if let Some((ino, pid)) = caller {
+                recent.record(ino, pid, &result);
+            }
+            self.cache.install(&n.path, item, truncate, result?)
+        };
         if let Some(l) = guard.as_mut() {
             if create {
                 bail!(error(libc::EEXIST));
@@ -1519,9 +1581,7 @@ impl Mount {
             // An existing reader must see subsequent writes through the same file.
             // Keep its window intact if downloading the full version fails.
             if write && let Contents::Ranged(item, _) = &l.contents {
-                let file = self
-                    .cache
-                    .acquire(&*self.drive, &n.path, Some(item), truncate, true)?;
+                let file = acquire(Some(item))?;
                 l.contents = Contents::Complete(file.into());
                 l.refresh = None;
             }
@@ -1595,13 +1655,7 @@ impl Mount {
                     parent_id.as_deref(),
                 )?))
             } else if write {
-                Contents::Complete(Arc::new(self.cache.acquire(
-                    &*self.drive,
-                    &n.path,
-                    item.as_ref(),
-                    truncate,
-                    true,
-                )?))
+                Contents::Complete(Arc::new(acquire(item.as_ref())?))
             } else if let Some(file) = self.cache.cached(&n.path, item.as_ref(), false)? {
                 Contents::Complete(file.into())
             } else {
@@ -2449,10 +2503,16 @@ impl Mount {
         Ok(())
     }
 
-    fn resize(&self, n: &Node, fh: Option<FileHandle>, size: u64) -> Result<()> {
+    fn resize(
+        &self,
+        n: &Node,
+        fh: Option<FileHandle>,
+        size: u64,
+        caller: Option<(INodeNo, u32)>,
+    ) -> Result<()> {
         if fh.is_none() {
             let flags = libc::O_WRONLY | if size == 0 { libc::O_TRUNC } else { 0 };
-            self.begin(n, OpenFlags(flags), false)?;
+            self.begin_for(n, OpenFlags(flags), false, caller)?;
             if size == 0 {
                 return self.finish(n, WRITER, true);
             }
@@ -2804,7 +2864,7 @@ impl Filesystem for Mount {
 
     fn setattr(
         &self,
-        _: &Request,
+        req: &Request,
         ino: INodeNo,
         changes: SetAttr,
         fh: Option<FileHandle>,
@@ -2815,7 +2875,7 @@ impl Filesystem for Mount {
         if let Some(shared) = &self.shared
             && shared::virtual_ino(ino)
         {
-            return match shared.setattr(self, ino, changes, fh) {
+            return match shared.setattr(self, ino, changes, fh, req.pid()) {
                 Ok(attr) => reply.attr(&Duration::ZERO, &attr),
                 Err(e) => reply.error(self.save_errno(e)),
             };
@@ -2845,7 +2905,7 @@ impl Filesystem for Mount {
                 bail!(error(libc::EOPNOTSUPP));
             }
             if let Some(size) = changes.size {
-                self.resize(&n, fh, size)?;
+                self.resize(&n, fh, size, Some((ino, req.pid())))?;
             }
             if let Some(t) = modified {
                 self.set_modified(&n, t)?;
@@ -2962,9 +3022,9 @@ impl Filesystem for Mount {
         }
     }
 
-    fn open(&self, _: &Request, ino: INodeNo, flags: OpenFlags, _: bool, reply: ReplyOpen) {
+    fn open(&self, req: &Request, ino: INodeNo, flags: OpenFlags, _: bool, reply: ReplyOpen) {
         self.request_activity();
-        match self.open_existing(ino, flags) {
+        match self.open_existing(ino, flags, req.pid()) {
             Ok(fh) => reply.opened(fh, DIRECT),
             Err(e) => reply.error(self.save_errno(e)),
         }
@@ -3168,9 +3228,9 @@ impl Filesystem for Mount {
                     Err(e) => reply.error(errno(e)),
                 };
             }
-            return reads.submit(req.request_id(), ino, fh, offset, size, reply);
+            return reads.submit(req, ino, fh, offset, size, reply);
         }
-        self.read_file(req.request_id(), ino, fh, offset, size, reply);
+        self.read_file(req, ino, fh, offset, size, reply);
     }
 
     fn write(

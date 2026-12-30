@@ -34,6 +34,40 @@ Stay at the top to follow new entries. Scroll down to browse older activity
 without jumping back to the top when a download arrives.
 Files of 1 MiB or more show a thin progress bar during sequential transfers.
 Seeking into a file shows a partial read without a percentage.
+
+When a full download takes more than two seconds, a small window shows
+the filename, percentage and byte counts. Choose **Sync status** to see
+that profile's activity. The window follows the oldest qualifying download
+and disappears when none remain. Range reads and cloud thumbnail requests
+stay quiet. A video preview that triggers a full download can still appear.
+Choose **×** to dismiss just that download and let it continue. **Cancel**
+stops the current transfer at the next download checkpoint. A pending
+network request may take time to return. The app opening the file may
+report a read error. To prevent automatic retries, the mount blocks new
+downloads of that file by the same process for three seconds. Other apps
+can still open it immediately. Later opens and offline sync can start new
+downloads. Cancellation leaves the cloud file and existing verified ranges
+intact. Older mounts don't offer **Cancel**.
+Turn this off in **Settings → General → Show download progress after two seconds**.
+Both the mount and tray need to be updated for this feature.
+
+### Position the download window on GNOME
+
+The optional **OneDrive Download Placement** extension places the window
+below the top-right panel on the primary monitor. On Wayland, GNOME Shell
+controls the position of desktop windows. Without the extension the popup
+still works, and the desktop chooses its position.
+
+Debian, RPM and Arch packages install the extension system-wide. For a
+source checkout, run `./update.sh --gnome-only` to install it for your
+user without rebuilding or restarting anything. A user copy takes
+precedence over the system package.
+
+Sign out and back in, then run `gnome-extensions enable onedrive-download@ocdi.github.io`.
+Disable it with `gnome-extensions disable onedrive-download@ocdi.github.io`.
+
+### Sync status history
+
 Pending rows show when the current state began. **All activity** shows
 partial downloads with a half-filled circle. Once the ranges fetched or
 read from cache cover the whole version, Sync status replaces its partial row
@@ -236,7 +270,8 @@ and keeps `common` for the saved sign-in.
   for manual recovery and terminal commands.
 
 The app discovers default and named profiles using the CLI's configuration
-and state directories. While Sync status is open, it requests live transfer
+and state directories. While download progress is enabled or Sync status
+is open, it requests live transfer
 names and byte counts from the mount's private `transfers.sock`. It reads
 `activity.sock` for aggregate counters and counts unsynced edits in
 the SQLite journal with a read-only connection. Counts include files, moves
@@ -261,9 +296,9 @@ User services use their saved settings regardless of that environment variable.
 
 Run `./update.sh` from the repository root to update the selected
 [mount service](../docs/profiles.md#upgrade-an-installed-service), tray and
-existing user Nautilus extension. Use `./update.sh --desktop-only` to build
-the tray and install or refresh the extension without touching any mounts.
-`./update.sh --tray-only` skips Nautilus too.
+existing user Nautilus and GNOME Shell extensions. Use `./update.sh --desktop-only`
+to build the tray and install or refresh both extensions without touching
+any mounts. `./update.sh --tray-only` skips both extensions.
 
 The updater builds the tray and CLI in the checkout. It also replaces existing
 tray binaries and their adjacent CLI in `~/.local/bin` and Cargo's install

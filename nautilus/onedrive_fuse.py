@@ -80,6 +80,9 @@ def decode(data, mount, previous):
         raise ValueError("Unexpected menu state")
     if extra:
         extra[0]["shared"] = frozenset(extra[0].get("shared", []))
+        shortcuts = extra[0].get("shortcuts")
+        if shortcuts and "cached" in shortcuts:
+            shortcuts["cached"] = frozenset(shortcuts["cached"])
     return (mount, version, {k: v for k, v in badges.items()
                              if isinstance(v, str) and v in STATES}, *extra)
 
@@ -518,7 +521,12 @@ def shortcut(current, name):
 
 
 def availability(current, name):
-    state = "online" if shortcut(current, name) else current and current[2].get(name)
+    if shortcut(current, name):
+        hints = current[3]
+        if hints.get("offline"):
+            return "unavailable"
+        return "cached" if name in hints["shortcuts"].get("cached", ()) else "online"
+    state = current and current[2].get(name)
     if state == "online" and len(current) == 4 and current[3].get("offline"):
         return "unavailable"
     return state
@@ -528,6 +536,8 @@ def sharing(current, name):
     info = shortcut(current, name)
     if info:
         if info.get("writable"):
+            if availability(current, name) == "cached":
+                return "Shared with me"
             return "Shared with me · Online only"
         return "Shared with me · Read-only"
     if current and len(current) == 4:
@@ -573,6 +583,8 @@ class OneDriveStatus(GObject.GObject, Nautilus.InfoProvider, Nautilus.ColumnProv
             if info.get("writable"):
                 rows.append(Nautilus.PropertiesItem.new("Editing", "Subject to owner permissions"))
             label = "Unavailable offline" if current[3].get("offline") else "Online only"
+            if availability(current, name) == "cached":
+                label = "Fully downloaded · Online access required"
             rows.append(Nautilus.PropertiesItem.new("Availability", label))
         return [Nautilus.PropertiesModel.new("OneDrive", rows)]
 

@@ -252,6 +252,7 @@ fn changes(db: &Connection, dir: &str) -> Result<Badges> {
 }
 
 pub(crate) struct Source {
+    started: std::time::Instant,
     pub(crate) connectivity: Option<std::sync::Arc<crate::drive::Connectivity>>,
     pub(crate) folder_indexing: bool,
     pub(crate) sharing: bool,
@@ -293,6 +294,7 @@ fn pin_membership(db: &Connection) -> Result<BTreeMap<String, PinCoverage>> {
 impl Source {
     pub(crate) fn new(cache: &Cache, offline: bool, snapshots: bool) -> Self {
         Self {
+            started: std::time::Instant::now(),
             connectivity: None,
             downloads: cache.downloads.clone(),
             folder_indexing: false,
@@ -391,6 +393,11 @@ impl Source {
         );
         if let Some(s) = &self.shortcuts {
             version = version.wrapping_add(s.revision.load(std::sync::atomic::Ordering::Acquire));
+            // Recheck blobs even without SQLite changes. Keep the tick after
+            // alias removal so it cannot cancel the shortcut revision bump.
+            if menu {
+                version = version.wrapping_add((self.started.elapsed().as_secs() / 30) as i64);
+            }
         }
         // Link changes need no SQLite write. Use the same sample for the
         // revision and menu, without relaxing snapshot checks on live mounts.
@@ -443,7 +450,7 @@ impl Source {
             "recycle_bin": self.recycle_bin,
             "pins": pins, "blocked_pins": blocked, "inherited": inherited, "shared": shared,
             "retry_pins": retry, "replacements": replacements, "protected_by_pin": protected,
-            "shortcuts": self.shortcuts.as_ref().map(|s| s.hints(&path)),
+            "shortcuts": self.shortcuts.as_ref().map(|s| s.hints(&path, &tx, &self.database.with_file_name("files"))).transpose()?,
         });
         if self.folder_indexing && !local {
             let mut excluded = Vec::new();
@@ -797,6 +804,60 @@ mod tests {
         cache.store_directory("/", &local.list("/")?)?;
         assert_eq!(source.directory(&cache.lookup.lock(), "/")?["A"], "unknown");
         assert!(cache.directory("/A/empty", Duration::MAX)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn removing_a_shortcut_after_one_timer_tick_refreshes_its_hints() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let cache = Cache::open(&tmp.path().join("state"), 0)?;
+        let local = Local(tmp.path().join("remote"));
+        fs::create_dir(&local.0)?;
+        let mount = crate::fs::Mount::new(Box::new(local), cache, false, Duration::ZERO)?
+            .with_shared_folders(true)?;
+        let cache = &mount.cache;
+        let mut source = mount.badges();
+        source.started -= Duration::from_secs(30);
+        let shared = source.shortcuts.as_ref().unwrap();
+        let link = crate::drive::Shortcut {
+            id: "alias".into(),
+            drive: "drive".into(),
+            folder: "folder".into(),
+            destination: "Team".into(),
+            owner: None,
+        };
+        let links = crate::drive::Shortcuts::from([("Team".into(), link)]);
+        shared.publish(cache, "/", &Default::default(), &links)?;
+        let ask = |previous: &Value| -> Result<Value> {
+            let request = serde_json::to_vec(&json!(["/Team", previous, true]))?;
+            Ok(serde_json::from_slice(
+                &source.reply(&mut cache.lookup.lock(), &request)?,
+            )?)
+        };
+        let before = ask(&Value::Null)?;
+        assert_eq!(before[2]["shortcuts"]["inside"]["destination"], "Team");
+        shared.publish(cache, "/", &Default::default(), &Default::default())?;
+        let after = ask(&before[0])?;
+        assert_ne!(before[0], after[0]);
+        assert!(after[2]["shortcuts"].is_null());
+        Ok(())
+    }
+
+    #[test]
+    fn incoming_badges_recheck_disk_even_without_sql_changes() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let cache = Cache::open(&tmp.path().join("state"), 0)?;
+        let mut source = Source::new(&cache, false, true);
+        source.shortcuts = Some(Default::default());
+        let mut db = cache.lookup.lock();
+        let mut ask = |source: &Source, previous: &Value| -> Result<Value> {
+            let request = serde_json::to_vec(&json!(["/.shared-dest/key", previous, true]))?;
+            Ok(serde_json::from_slice(&source.reply(&mut db, &request)?)?)
+        };
+        let initial = ask(&source, &Value::Null)?;
+        assert!(ask(&source, &initial[0])?[1].is_null());
+        source.started -= Duration::from_secs(30);
+        assert!(ask(&source, &initial[0])?[1].is_object());
         Ok(())
     }
 

@@ -16,6 +16,7 @@ use tempfile::NamedTempFile;
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Defaults {
+    pub download_popup: bool,
     pub client_id: Option<String>,
     pub cache_mib: u32,
     #[serde(default)]
@@ -27,6 +28,7 @@ pub struct Defaults {
 impl Default for Defaults {
     fn default() -> Self {
         Self {
+            download_popup: true,
             client_id: None,
             cache_mib: 1024,
             cache_free_percent: Some(10),
@@ -151,6 +153,14 @@ fn read(path: &Path) -> Result<Option<String>> {
 }
 
 impl Preferences {
+    pub async fn set_download_popup(enabled: bool) -> Result<()> {
+        let mut prefs = Self::current().await?;
+        prefs.saved.download_popup = enabled;
+        gio::spawn_blocking(move || prefs.save(&prefs.saved))
+            .await
+            .map_err(|_| anyhow::anyhow!("Could not save download settings"))?
+    }
+
     fn load(dir: &Path, env_id: Option<String>) -> Result<Self> {
         let path = dir.join("gui.toml");
         let original = read(&path).with_context(|| format!("Cannot read {}", path.display()))?;
@@ -283,6 +293,7 @@ impl Preferences {
                 let (cache_mib, cache_free_percent) = cache.values();
                 let id = client.text().trim().to_owned();
                 let defaults = Defaults {
+                    download_popup: prefs.saved.download_popup,
                     client_id: (!id.is_empty()).then_some(id),
                     cache_mib,
                     cache_free_percent,
@@ -361,6 +372,7 @@ mod tests {
             Some(WORK)
         );
         let custom = Defaults {
+            download_popup: false,
             client_id: Some(WORK.into()),
             cache_mib: 512,
             cache_free_percent: None,
@@ -370,6 +382,7 @@ mod tests {
         prefs.save(&custom)?;
         assert_eq!(prefs.path.metadata()?.permissions().mode() & 0o777, 0o600);
         let edited = Preferences::load(root, Some(PERSONAL.into()))?;
+        assert!(!edited.defaults().download_popup);
         assert_eq!(edited.defaults().client_id.as_deref(), Some(WORK));
         assert!(!edited.defaults().remember);
         assert!(edited.defaults().no_trash);

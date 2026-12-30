@@ -848,12 +848,10 @@ impl Actions {
             }
             downloading = Some(self.cache.downloads.start(path));
             *staged = Some(
-                self.cache
+                fetch
                     .stage_checked(
+                        &self.cache,
                         &*self.drive,
-                        path,
-                        Some(item),
-                        false,
                         if mode == Download::Cached {
                             crate::cache::Admission::SpareSpace
                         } else {
