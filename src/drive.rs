@@ -198,6 +198,8 @@ pub struct Shortcut {
 
 pub type Shortcuts = BTreeMap<String, Shortcut>;
 
+pub(crate) const SMALL_SHARED_FILE: usize = 64 * 1024;
+
 /// Single-use result of a shortcut check. Never persist or log the Graph
 /// metadata: it can contain a signed download URL.
 pub struct SharedRead {
@@ -409,7 +411,9 @@ pub trait Drive: Send + Sync {
         alias: &str,
         link: &Shortcut,
         _probe: Option<&Item>,
+        check: &dyn Fn() -> Result<()>,
     ) -> Result<SharedRead> {
+        check()?;
         self.verify_shortcut(alias, link)?;
         Ok(SharedRead {
             link: link.clone(),
@@ -437,6 +441,8 @@ pub trait Drive: Send + Sync {
     ) -> Result<Box<dyn Drive>> {
         bail!(error(libc::EROFS))
     }
+    /// Fill `dest`. If the server ignored Range for a small shared file,
+    /// also return the verified complete file for read-ahead and accounting.
     fn prepared_shared_range(
         &self,
         read: SharedRead,
@@ -445,8 +451,9 @@ pub trait Drive: Send + Sync {
         offset: u64,
         dest: &mut [u8],
         check: &dyn Fn() -> Result<()>,
-    ) -> Result<()> {
-        self.shared_range(&read.link, path, item, offset, dest, check)
+    ) -> Result<Option<Vec<u8>>> {
+        self.shared_range(&read.link, path, item, offset, dest, check)?;
+        Ok(None)
     }
     /// Fill a verified range. Check that the caller still wants the data
     /// between network operations, especially before starting the download.

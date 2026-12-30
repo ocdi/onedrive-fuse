@@ -53,6 +53,7 @@ fn sequential_probes_keep_both_checks_and_save_one_round_trip_each() -> Result<(
                         "/Team Files",
                         &link,
                         batched.then_some(&item),
+                        &|| Ok(()),
                     )?;
                     let mut bytes = vec![0; 4096];
                     graph.prepared_shared_range(
@@ -122,7 +123,9 @@ fn unsupported_batch_falls_back_once_and_rechecks_each_alias() -> Result<()> {
         let worker = s.spawn(move || -> Result<()> {
             LOOPBACK.set(Some(addr));
             let expected = item(&row)?;
-            let prepare = || graph.prepare_shared_read("/Team Files", &shortcut(), Some(&expected));
+            let prepare = || {
+                graph.prepare_shared_read("/Team Files", &shortcut(), Some(&expected), &|| Ok(()))
+            };
             assert!(prepare()?.metadata.is_none());
             assert!(prepare().is_err());
             Ok(())
@@ -144,6 +147,133 @@ fn unsupported_batch_falls_back_once_and_rechecks_each_alias() -> Result<()> {
 }
 
 #[test]
+fn temporary_batch_errors_allow_retry_and_interruptible_fallback() -> Result<()> {
+    let (server, graph, row) = upload_fixture()?;
+    let addr = server.local_addr()?;
+    std::thread::scope(|s| -> Result<()> {
+        let worker = s.spawn(|| -> Result<()> {
+            LOOPBACK.set(Some(addr));
+            let expected = item(&row)?;
+            let prepare = |check: &dyn Fn() -> Result<()>| {
+                graph.prepare_shared_read("/Team Files", &shortcut(), Some(&expected), check)
+            };
+            assert!(prepare(&|| Ok(()))?.metadata.is_none());
+            let calls = std::cell::Cell::new(0);
+            let cancelled = prepare(&|| {
+                calls.set(calls.get() + 1);
+                ensure!(calls.get() < 3, error(libc::EINTR));
+                Ok(())
+            });
+            assert_eq!(
+                cancelled
+                    .err()
+                    .unwrap()
+                    .downcast_ref::<io::Error>()
+                    .unwrap()
+                    .raw_os_error(),
+                Some(libc::EINTR)
+            );
+            assert!(prepare(&|| Ok(()))?.metadata.is_some());
+            Ok(())
+        });
+        let post = || receive(&server, "POST /v1.0/$batch", Some("old"));
+        let mut response = batch(&row);
+        response["responses"][0]["status"] = json!(401);
+        reply(post()?, 200, &response.to_string())?;
+        reply(
+            receive(
+                &server,
+                "GET /v1.0/drives/test/root:/Team%20Files",
+                Some("old"),
+            )?,
+            200,
+            &alias().to_string(),
+        )?;
+        response["responses"][0]["status"] = json!(429);
+        response["responses"][0]["headers"] = json!({"Retry-After":"15"});
+        reply(post()?, 200, &response.to_string())?;
+        reply(post()?, 200, &batch(&row).to_string())?;
+        worker.join().unwrap()
+    })
+}
+
+#[test]
+fn ignored_range_requires_a_complete_verified_small_shared_file() -> Result<()> {
+    for case in [
+        "prefix", "offset", "short", "oversize", "bad_hash", "large", "changed",
+    ] {
+        let (server, graph, mut row) = upload_fixture()?;
+        let addr = server.local_addr()?;
+        row["parentReference"] = json!({"driveId":"other"});
+        row["@microsoft.graph.downloadUrl"] = json!("https://cdn.example.org/content");
+        if case == "bad_hash" {
+            row["file"]["hashes"]["sha1Hash"] = json!("invalid");
+        }
+        if case == "large" {
+            row["size"] = json!(65537);
+        }
+        let expected = item(&row)?;
+        std::thread::scope(|s| -> Result<()> {
+            let worker = s.spawn(move || -> Result<()> {
+                LOOPBACK.set(Some(addr));
+                let read = graph.prepare_shared_read(
+                    "/Team Files",
+                    &shortcut(),
+                    Some(&expected),
+                    &|| Ok(()),
+                )?;
+                let mut bytes = [0; 2];
+                let offset = u64::from(case == "offset");
+                let full = graph.prepared_shared_range(
+                    read,
+                    "/notes",
+                    &expected,
+                    offset,
+                    &mut bytes,
+                    &|| Ok(()),
+                )?;
+                assert_eq!(full.unwrap(), b"abc");
+                assert_eq!(&bytes, if offset == 0 { b"ab" } else { b"bc" });
+                Ok(())
+            });
+            reply(
+                receive(&server, "POST /v1.0/$batch", Some("old"))?,
+                200,
+                &batch(&row).to_string(),
+            )?;
+            let body = match case {
+                "short" => "ab",
+                "oversize" => "abcd",
+                _ => "abc",
+            };
+            reply(receive(&server, "GET /content", None)?, 200, body)?;
+            if matches!(case, "prefix" | "offset" | "changed") {
+                if case == "changed" {
+                    row["eTag"] = json!("new");
+                }
+                reply(
+                    receive(
+                        &server,
+                        "GET /v1.0/drives/other/items/rootid:/notes",
+                        Some("old"),
+                    )?,
+                    200,
+                    &row.to_string(),
+                )?;
+            }
+            let result = worker.join().unwrap();
+            if matches!(case, "prefix" | "offset") {
+                result?;
+            } else {
+                assert!(result.is_err(), "{case}");
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
 fn shared_batch_fails_closed_before_and_after_transfer() -> Result<()> {
     for case in [
         "revoked",
@@ -162,12 +292,18 @@ fn shared_batch_fails_closed_before_and_after_transfer() -> Result<()> {
         std::thread::scope(|s| -> Result<()> {
             let worker = s.spawn(move || -> Result<()> {
                 LOOPBACK.set(Some(addr));
-                let read =
-                    graph.prepare_shared_read("/Team Files", &shortcut(), Some(&expected))?;
-                graph.prepared_shared_range(read, "/notes", &expected, 0, &mut [0; 3], &|| {
-                    ensure!(case != "cancel", error(libc::EINTR));
-                    Ok(())
-                })
+                let read = graph.prepare_shared_read(
+                    "/Team Files",
+                    &shortcut(),
+                    Some(&expected),
+                    &|| Ok(()),
+                )?;
+                graph
+                    .prepared_shared_range(read, "/notes", &expected, 0, &mut [0; 3], &|| {
+                        ensure!(case != "cancel", error(libc::EINTR));
+                        Ok(())
+                    })
+                    .map(|_| ())
             });
             let mut response = batch(&row);
             let rows = &mut response["responses"];
