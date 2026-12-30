@@ -80,7 +80,7 @@ GNOME Keyring:
 cargo test --locked --test mount -- --ignored
 cargo test --locked --test scope -- --ignored
 cargo test --locked --lib fs::thumbnails -- --include-ignored  # also needs gio, xvfb-run, xauth, dbus-run-session and nautilus
-cargo test --locked --lib secret_service_profiles -- --ignored
+cargo test --locked --lib secret_service_profiles -- --ignored  # also needs secret-tool (libsecret-tools)
 ```
 
 ## Live Graph delta test

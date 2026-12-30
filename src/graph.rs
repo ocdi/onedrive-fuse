@@ -17,6 +17,10 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant, SystemTime};
+use time::{
+    OffsetDateTime,
+    format_description::well_known::{Rfc2822, Rfc3339},
+};
 use url::Url;
 
 mod browser;
@@ -637,14 +641,14 @@ fn web_url(row: &Value) -> Option<String> {
 }
 
 fn file_times(modified: SystemTime) -> Value {
-    let time = chrono::DateTime::<chrono::Utc>::from(modified);
-    json!({"lastModifiedDateTime":time.to_rfc3339_opts(chrono::SecondsFormat::Millis,true)})
+    let time = crate::utc_millis(modified);
+    json!({"lastModifiedDateTime":time})
 }
 
 fn item(row: &Value) -> Result<Item> {
     let modified = row["fileSystemInfo"]["lastModifiedDateTime"]
         .as_str()
-        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok());
+        .and_then(|s| OffsetDateTime::parse(s, &Rfc3339).ok());
     Ok(Item {
         has_thumbnail: row
             .get("thumbnails")
@@ -657,9 +661,7 @@ fn item(row: &Value) -> Result<Item> {
         size: row["size"].as_u64().context("Missing file size")?,
         modified: match modified.filter(|_| !row["folder"].is_object()) {
             Some(time) => time.into(),
-            None => {
-                chrono::DateTime::parse_from_rfc3339(text(row, "lastModifiedDateTime")?)?.into()
-            }
+            None => OffsetDateTime::parse(text(row, "lastModifiedDateTime")?, &Rfc3339)?.into(),
         },
         folder: row["folder"].is_object(),
     })
@@ -803,8 +805,8 @@ fn graph_error(status: StatusCode, body: &Value) -> anyhow::Error {
 
 pub(crate) fn retry_after(s: &str) -> Option<u64> {
     s.trim().parse::<u64>().ok().or_else(|| {
-        let deadline = chrono::DateTime::parse_from_rfc2822(s).ok()?.timestamp();
-        let now = chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now()).timestamp();
+        let deadline = OffsetDateTime::parse(s, &Rfc2822).ok()?.unix_timestamp();
+        let now = OffsetDateTime::now_utc().unix_timestamp();
         Some((deadline - now).max(0) as u64)
     })
 }
@@ -2505,8 +2507,8 @@ impl Drive for Graph {
             let url = text(&session, "uploadUrl")?.to_owned();
             if let Some(store) = sessions {
                 let expiry =
-                    chrono::DateTime::parse_from_rfc3339(text(&session, "expirationDateTime")?)?
-                        .timestamp();
+                    OffsetDateTime::parse(text(&session, "expirationDateTime")?, &Rfc3339)?
+                        .unix_timestamp();
                 store.update(&key, Some((url.clone(), expiry)))?;
             } else if memory {
                 let mut entries = self.memory_sessions.lock();
@@ -3152,6 +3154,21 @@ mod tests {
             parse_delta(&json!({"value":[],"@odata.nextLink":"https://example.com/"})).is_err()
         );
     }
+    #[test]
+    fn timestamps_preserve_offsets_and_subsecond_precision() -> Result<()> {
+        let row = json!({"id":"id","eTag":"v","size":1,
+            "lastModifiedDateTime":"2026-01-02T04:04:05.1234567+01:00"});
+        let file = item(&row)?;
+        assert_eq!(
+            file_times(file.modified)["lastModifiedDateTime"],
+            "2026-01-02T03:04:05.123Z"
+        );
+        let cached: Item = serde_json::from_value(serde_json::to_value(&file)?)?;
+        assert_eq!(cached.modified, file.modified);
+        assert_eq!(retry_after("Sun, 06 Nov 1994 08:49:37 GMT"), Some(0));
+        Ok(())
+    }
+
     #[test]
     fn delta_only_supplies_complete_ordinary_files() -> Result<()> {
         let full = json!({"id":"id","name":"note","parentReference":{"id":"parent"},
