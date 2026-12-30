@@ -13,27 +13,36 @@ fn path() -> Result<PathBuf> {
     Ok(crate::profiles::config_home()?.join("autostart/io.github.ocdi.OneDriveFuse.desktop"))
 }
 
-fn read(path: &Path) -> Result<Option<bool>> {
+fn load(path: &Path) -> Result<Option<glib::KeyFile>> {
     match path.symlink_metadata() {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.into()),
         Ok(meta) => ensure!(meta.is_file(), "Expected a regular autostart file"),
     }
     let entry = glib::KeyFile::new();
-    entry.load_from_file(path, glib::KeyFileFlags::NONE)?;
+    entry.load_from_file(
+        path,
+        glib::KeyFileFlags::KEEP_COMMENTS | glib::KeyFileFlags::KEEP_TRANSLATIONS,
+    )?;
     ensure!(
         entry.boolean(GROUP, OWNER).unwrap_or(false),
         "An existing login entry is managed outside OneDrive"
     );
-    Ok(Some(
-        !entry.boolean(GROUP, "Hidden").unwrap_or(false)
-            && entry
-                .boolean(GROUP, "X-GNOME-Autostart-enabled")
-                .unwrap_or(true),
-    ))
+    Ok(Some(entry))
 }
 
-fn write(path: &Path, exe: &Path, enabled: bool, replace: bool) -> Result<()> {
+fn enabled(entry: &glib::KeyFile) -> bool {
+    !entry.boolean(GROUP, "Hidden").unwrap_or(false)
+        && entry
+            .boolean(GROUP, "X-GNOME-Autostart-enabled")
+            .unwrap_or(true)
+}
+
+fn read(path: &Path) -> Result<Option<bool>> {
+    Ok(load(path)?.as_ref().map(enabled))
+}
+
+fn command(exe: &Path) -> Result<String> {
     let exe = exe.to_str().context("Tray path is not UTF-8")?;
     ensure!(!exe.contains(char::is_control), "Invalid tray path");
     // Exec has its own quoting rules beneath the desktop file string escaping.
@@ -47,12 +56,10 @@ fn write(path: &Path, exe: &Path, enabled: bool, replace: bool) -> Result<()> {
         command.push(ch);
     }
     command.push_str("\" --autostart");
-    let entry = glib::KeyFile::new();
-    entry.set_string(GROUP, "Type", "Application");
-    entry.set_string(GROUP, "Name", "OneDrive Activity");
-    entry.set_string(GROUP, "Exec", &command);
-    entry.set_boolean(GROUP, OWNER, true);
-    entry.set_boolean(GROUP, "Hidden", !enabled);
+    Ok(command)
+}
+
+fn save(path: &Path, entry: &glib::KeyFile, replace: bool) -> Result<()> {
     let dir = path.parent().context("Missing autostart directory")?;
     fs::create_dir_all(dir)?;
     let mut file = NamedTempFile::new_in(dir)?;
@@ -71,13 +78,35 @@ pub fn initialize() -> Result<()> {
 }
 
 fn apply(path: &Path, change: Option<bool>) -> Result<bool> {
-    let current = read(path)?;
-    if let (Some(enabled), None) = (current, change) {
-        return Ok(enabled);
+    apply_for(path, &std::env::current_exe()?, change)
+}
+
+fn apply_for(path: &Path, exe: &Path, change: Option<bool>) -> Result<bool> {
+    let current = load(path)?;
+    let replace = current.is_some();
+    let entry = current.unwrap_or_else(|| {
+        let entry = glib::KeyFile::new();
+        entry.set_string(GROUP, "Type", "Application");
+        entry.set_string(GROUP, "Name", "OneDrive Activity");
+        entry.set_boolean(GROUP, OWNER, true);
+        entry.set_boolean(GROUP, "Hidden", false);
+        entry
+    });
+    if change.is_none() && !enabled(&entry) {
+        return Ok(false);
     }
-    let enabled = change.unwrap_or(true);
-    write(path, &std::env::current_exe()?, enabled, current.is_some())?;
-    Ok(enabled)
+    let exec = command(exe)?;
+    if let Some(on) = change {
+        entry.set_boolean(GROUP, "Hidden", !on);
+        if on && entry.has_key(GROUP, "X-GNOME-Autostart-enabled")? {
+            entry.set_boolean(GROUP, "X-GNOME-Autostart-enabled", true);
+        }
+    } else if entry.string(GROUP, "Exec").is_ok_and(|old| old == exec) {
+        return Ok(true);
+    }
+    entry.set_string(GROUP, "Exec", &exec);
+    save(path, &entry, replace)?;
+    Ok(enabled(&entry))
 }
 
 pub fn append_setting(body: &gtk::Box) {
@@ -173,7 +202,7 @@ mod tests {
         let path = dir.path().join("autostart/tray.desktop");
         let exe = Path::new("/opt/My $Tray/100%/bin/onedrive-fuse-tray");
         assert_eq!(read(&path)?, None);
-        write(&path, exe, true, false)?;
+        apply_for(&path, exe, None)?;
         assert_eq!(read(&path)?, Some(true));
         let entry = glib::KeyFile::new();
         entry.load_from_file(&path, glib::KeyFileFlags::NONE)?;
@@ -182,10 +211,19 @@ mod tests {
             exec,
             r#""/opt/My \$Tray/100%%/bin/onedrive-fuse-tray" --autostart"#
         );
-        write(&path, exe, false, true)?;
-        assert!(write(&path, exe, true, false).is_err());
+        let moved = Path::new("/opt/new/tray");
+        apply_for(&path, moved, None)?;
+        assert_eq!(
+            load(&path)?.unwrap().string(GROUP, "Exec")?,
+            command(moved)?
+        );
+        apply_for(&path, moved, Some(false))?;
+        assert!(save(&path, &entry, false).is_err());
+        let before = fs::read(&path)?;
+        assert!(!apply_for(&path, exe, None)?);
+        assert_eq!(fs::read(&path)?, before);
         assert_eq!(read(&path)?, Some(false));
-        write(&path, exe, true, true)?;
+        apply_for(&path, exe, Some(true))?;
         assert_eq!(read(&path)?, Some(true));
         Ok(())
     }

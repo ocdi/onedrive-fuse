@@ -118,13 +118,6 @@ fn main() -> gtk::glib::ExitCode {
             window.present();
             return;
         }
-        if !login {
-            gtk::gio::spawn_blocking(|| {
-                if let Err(e) = autostart::initialize() {
-                    eprintln!("Could not set up tray autostart: {e:#}");
-                }
-            });
-        }
         window::run(app, show, login);
     });
     let mut launch = vec!["onedrive-fuse-tray"];

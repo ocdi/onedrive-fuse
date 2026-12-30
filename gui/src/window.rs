@@ -384,6 +384,13 @@ impl View {
 }
 
 pub fn run(app: &gtk::Application, show: bool, login: bool) {
+    let mut initializing = (!login).then(|| {
+        gtk::gio::spawn_blocking(|| {
+            if let Err(e) = crate::autostart::initialize() {
+                eprintln!("Could not set up tray autostart: {e:#}");
+            }
+        })
+    });
     let (events, rx) = async_channel::unbounded();
     crate::conflicts::register(app, &events);
     crate::auth::register(app, &events);
@@ -705,6 +712,10 @@ pub fn run(app: &gtk::Application, show: bool, login: bool) {
                         continue;
                     }
                     if matches!(action, Action::Preferences) {
+                        // Read the checkbox only after the first-run entry is committed.
+                        if let Some(task) = initializing.take() {
+                            let _ = task.await;
+                        }
                         setup.set(Some(&settings(&window, &current, &events)));
                         continue;
                     }
