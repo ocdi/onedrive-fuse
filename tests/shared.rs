@@ -27,6 +27,7 @@ use std::{
 
 #[derive(Default)]
 struct Access {
+    disconnected: AtomicBool,
     revoked: AtomicBool,
     view_only: AtomicBool,
     locked: AtomicBool,
@@ -74,6 +75,9 @@ struct Drives {
 }
 
 impl Drive for Drives {
+    fn disconnected(&self) -> bool {
+        self.access.disconnected.load(Ordering::Relaxed)
+    }
     fn identity(&self) -> String {
         self.mine.identity()
     }
@@ -1505,6 +1509,13 @@ fn video_download_modes_for_probes_and_players() -> Result<()> {
                 }
             }
             let mut header = [0; 8];
+            if mode == Balanced {
+                access.disconnected.store(true, Ordering::Relaxed);
+                player.read_exact_at(&mut header, 0)?;
+                assert_eq!(header, content[..8]);
+                assert!(access.bytes.load(Ordering::Relaxed) - before <= 16384);
+                access.disconnected.store(false, Ordering::Relaxed);
+            }
             player.read_exact_at(&mut header, 0)?;
             assert_eq!(header, content[..8]);
             let ranged = access.bytes.load(Ordering::Relaxed) - before;

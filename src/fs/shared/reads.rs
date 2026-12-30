@@ -61,6 +61,7 @@ impl Window {
 struct Response {
     bytes: Arc<Vec<u8>>,
     fetched: Vec<(Window, Option<String>)>,
+    promotion: Promotion,
 }
 
 struct Download {
@@ -70,7 +71,27 @@ struct Download {
 
 struct Verification {
     epoch: u64,
-    probe_only: bool,
+    promotion: Promotion,
+}
+
+// Access verification survives a probe or failed staging attempt. A space
+// failure falls back to streaming for this open, but a reopen can retry.
+#[derive(Clone, Copy)]
+enum Promotion {
+    Pending,
+    Streaming(FileHandle),
+    Done,
+}
+
+impl Promotion {
+    fn needed(self, read: &Read) -> bool {
+        !read.video_probe
+            && match self {
+                Self::Pending => true,
+                Self::Streaming(fh) => fh != read.fh,
+                Self::Done => false,
+            }
+    }
 }
 
 #[derive(Default)]
@@ -121,11 +142,10 @@ impl State {
         let epoch = shared.read_epoch.load(Ordering::Acquire);
         // Probe windows can satisfy other probes. A player must first
         // stage the remaining gaps, even if its header is already here.
-        if !read.video_probe
-            && self
-                .verified
-                .get(&read.entry.ino)
-                .is_some_and(|v| v.epoch == epoch && v.probe_only)
+        if self
+            .verified
+            .get(&read.entry.ino)
+            .is_some_and(|v| v.epoch == epoch && v.promotion.needed(read))
         {
             return None;
         }
@@ -374,7 +394,11 @@ impl Queue {
             self.ready.notify_one();
             let Some(reply) = running.reply else { continue };
             match result {
-                Ok(Response { bytes, fetched }) => {
+                Ok(Response {
+                    bytes,
+                    fetched,
+                    promotion,
+                }) => {
                     let current = epoch == shared.read_epoch.load(Ordering::Acquire);
                     // A concurrent invalidation can affect cached fragments.
                     // A fully verified GET may still satisfy its own caller.
@@ -386,12 +410,9 @@ impl Queue {
                         continue;
                     }
                     if current && buffered {
-                        let previous = state.verified.get(&read.entry.ino);
-                        let probe_only = read.video_probe
-                            && previous.is_none_or(|v| v.epoch != epoch || v.probe_only);
                         state
                             .verified
-                            .insert(read.entry.ino, Verification { epoch, probe_only });
+                            .insert(read.entry.ino, Verification { epoch, promotion });
                     }
                     for (window, path) in fetched {
                         if let Some(path) = path {
@@ -439,26 +460,37 @@ impl Queue {
             .cache
             .upgrade()
             .filter(|cache| buffered && cache.limit > 0);
-        let mut verified = self
+        let previous = self
             .state
             .lock()
             .verified
             .get(&read.entry.ino)
-            .is_some_and(|v| v.epoch == epoch && (read.video_probe || !v.probe_only));
-        if !read.video_probe
-            && !verified
+            .filter(|v| v.epoch == epoch)
+            .map(|v| v.promotion);
+        let mut verified = previous.is_some();
+        let mut promotion = previous.unwrap_or(Promotion::Pending);
+        if promotion.needed(read)
             && let Some(cache) = &cache
-            && cache.video(&read.entry.path, &read.entry.item)
-            && !drive.offline()
-            && !drive.disconnected()
         {
-            match self.video(shared, drive, read, cache, epoch) {
-                Ok(installed) => verified = installed,
-                Err(e)
-                    if crate::cache::Cache::allocation_failed(&e)
-                        || e.is::<crate::cache::DownloadLimit>() => {}
-                Err(e) => return Err(e),
+            if !cache.video(&read.entry.path, &read.entry.item) {
+                promotion = Promotion::Done;
+            } else if !drive.offline() && !drive.disconnected() {
+                match self.video(shared, drive, read, cache, epoch) {
+                    Ok(installed) => {
+                        verified |= installed;
+                        promotion = Promotion::Done;
+                    }
+                    Err(e)
+                        if crate::cache::Cache::allocation_failed(&e)
+                            || e.is::<crate::cache::DownloadLimit>() =>
+                    {
+                        promotion = Promotion::Streaming(read.fh);
+                    }
+                    Err(e) => return Err(e),
+                }
             }
+        } else if cache.is_none() {
+            promotion = Promotion::Done;
         }
         while out.len() < read.count {
             let part = Read {
@@ -528,7 +560,11 @@ impl Queue {
                 (bytes, (part.offset - start) as usize)
             };
             if out.is_empty() && index == 0 && bytes.len() >= read.count {
-                return Ok(Response { bytes, fetched });
+                return Ok(Response {
+                    bytes,
+                    fetched,
+                    promotion,
+                });
             }
             let n = part.count.min(bytes.len() - index);
             out.extend_from_slice(&bytes[index..index + n]);
@@ -536,6 +572,7 @@ impl Queue {
         Ok(Response {
             bytes: Arc::new(out),
             fetched,
+            promotion,
         })
     }
 

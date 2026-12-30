@@ -259,16 +259,16 @@ fn read_matching_ranges(pressure: bool) -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let drive = Local(tmp.path().join("remote"));
     fs::create_dir(&drive.0)?;
-    fs::write(drive.0.join("notes"), b"old")?;
+    fs::write(drive.0.join("clip.mp4"), b"old")?;
     let cache = Cache::open(&tmp.path().join("state"), 1 << 20)?;
-    cache.pin(&drive, "/notes")?;
-    fs::write(drive.0.join("notes"), b"updated")?;
+    cache.pin(&drive, "/clip.mp4")?;
+    fs::write(drive.0.join("clip.mp4"), b"updated")?;
     let listing = drive.list("/")?;
     cache.store_directory("/", &listing)?;
     cache.read_range(
         &drive,
-        "/notes",
-        &listing["notes"],
+        "/clip.mp4",
+        &listing["clip.mp4"],
         &mut Default::default(),
         0,
         &mut [0; 7],
@@ -279,9 +279,9 @@ fn read_matching_ranges(pressure: bool) -> Result<()> {
         false,
         Duration::from_secs(60),
     )?;
-    let node = mount.child(INodeNo(1), OsStr::new("notes"))?;
+    let node = mount.child(INodeNo(1), OsStr::new("clip.mp4"))?;
     let fh = mount.begin(&node, fuser::OpenFlags(libc::O_RDONLY), false)?;
-    fs::remove_file(drive.0.join("notes"))?;
+    fs::remove_file(drive.0.join("clip.mp4"))?;
     if pressure {
         mount.cache.simulate_space(2000 << 20, 1 << 20);
     }
@@ -296,10 +296,11 @@ fn read_matching_ranges(pressure: bool) -> Result<()> {
     };
     let mut buf = [0; 7];
     assert_eq!(
-        reader.read_at(node.ino, 0, &mut buf, &|| Ok(()), || true)?,
+        reader.read_from(|| true, node.ino, 0, &mut buf, &|| Ok(()), || true)?,
         7
     );
     assert_eq!(&buf, b"updated");
+    assert!(!node.live.lock().as_ref().unwrap().check_pin);
     mount.finish(&node, fh, true)
 }
 
@@ -547,7 +548,7 @@ impl Queue {
             let mut buf = vec![0; size];
             let mut claimed = None;
             let result = reader.read_from(
-                pid,
+                || range_video(reader.cache.video_downloads, pid),
                 ino,
                 offset,
                 &mut buf,
@@ -591,12 +592,12 @@ impl Reader {
         wanted: &dyn Fn() -> Result<()>,
         claim: impl FnMut() -> bool,
     ) -> Result<usize> {
-        self.read_from(std::process::id(), ino, offset, buf, wanted, claim)
+        self.read_from(|| false, ino, offset, buf, wanted, claim)
     }
 
     fn read_from(
         &self,
-        pid: u32,
+        range_only: impl Fn() -> bool,
         ino: INodeNo,
         offset: u64,
         buf: &mut [u8],
@@ -629,7 +630,10 @@ impl Reader {
                     f.path == n.path && f.item.version == item.version && f.item.size == item.size
                 });
                 let video = self.cache.video(&n.path, item);
-                probe = video && range_video(self.cache.video_downloads, pid);
+                probe = video && range_only();
+                let mut deferred = video
+                    && (probe || self.drive.disconnected())
+                    && self.cache.video_downloads == VideoDownloads::Balanced;
                 if !n.unlinked
                     && !self.drive.offline()
                     && !self.drive.disconnected()
@@ -638,6 +642,9 @@ impl Reader {
                         || self.cache.covered_by_pin(&n.path)?)
                     && self.cache.move_source(&n.path)?.is_none()
                 {
+                    // A pin or shared refresh takes precedence over a probe.
+                    // If staging runs out of space, stream for this open.
+                    deferred = false;
                     // The read pool serializes requests per inode. Release
                     // live during network I/O so a rename can't block the
                     // entire namespace waiting for this download.
@@ -772,8 +779,7 @@ impl Reader {
                     }
                 }
                 let live = guard.as_mut().unwrap();
-                live.check_pin = (probe && self.cache.video_downloads == VideoDownloads::Balanced)
-                    || live.retry_until.is_some();
+                live.check_pin = deferred || live.retry_until.is_some();
             }
             let live = guard.as_mut().unwrap();
             let result = match &mut live.contents {
