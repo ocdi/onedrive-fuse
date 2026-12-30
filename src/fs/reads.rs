@@ -322,10 +322,7 @@ fn retry_pause_allows_queued_reads_after_truncating_reopen() -> Result<()> {
         uploads: None,
     };
     assert!(recent.blocked(node.ino, pid));
-    assert_eq!(
-        reader.read_for(node.ino, 0, &mut [0; 8], true, &|| Ok(()), || true)?,
-        0
-    );
+    assert!(reader.paused_read(node.ino, 0, 8)?.is_empty());
     mount.finish(&node, fh, true)
 }
 
@@ -411,7 +408,23 @@ impl Mount {
         let Some(mut guard) = n.live.try_lock() else {
             return Ok(None);
         };
-        let live = guard.as_mut().ok_or_else(|| error(libc::EBADF))?;
+        Self::read_local_contents(
+            &n,
+            guard.as_mut(),
+            offset,
+            size,
+            self.reads.history.as_ref(),
+        )
+    }
+
+    fn read_local_contents(
+        n: &super::Node,
+        live: Option<&mut super::Live>,
+        offset: u64,
+        size: usize,
+        history: Option<&DownloadSender>,
+    ) -> Result<Option<Vec<u8>>> {
+        let live = live.ok_or_else(|| error(libc::EBADF))?;
         match &mut live.contents {
             Contents::Complete(file) => {
                 let mut buf = vec![0; size];
@@ -429,7 +442,7 @@ impl Mount {
                 }
                 if hit.is_some()
                     && !n.unlinked
-                    && let Some(history) = &self.reads.history
+                    && let Some(history) = history
                 {
                     window.download.report(&n.path, item, history);
                 }
@@ -543,6 +556,18 @@ impl Drop for Pool {
     }
 }
 
+impl Reader {
+    // A contended local read also reaches the queue. Recheck the current
+    // contents under the lock before suppressing a retry.
+    fn paused_read(&self, ino: INodeNo, offset: u64, size: usize) -> Result<Vec<u8>> {
+        let _names = self.namespace.read();
+        let n = self.index.lock().node(ino)?;
+        let mut guard = n.live.lock();
+        Mount::read_local_contents(&n, guard.as_mut(), offset, size, Some(&self.history))?
+            .ok_or_else(|| error(libc::ECANCELED))
+    }
+}
+
 impl Queue {
     fn run(&self, reader: &Reader) {
         loop {
@@ -569,14 +594,24 @@ impl Queue {
             } = state.pending.remove(i);
             state.running.insert(ino, request);
             drop(state);
-            let blocked = self.recent.blocked(ino, pid);
+            if self.recent.blocked(ino, pid) {
+                let result = reader.paused_read(ino, offset, size);
+                let request = self.state.lock().running.remove(&ino).unwrap();
+                self.ready.notify_one();
+                if let Some(reply) = request.reply {
+                    match result {
+                        Ok(bytes) => reply.data(&bytes),
+                        Err(e) => reply.error(errno(e)),
+                    }
+                }
+                continue;
+            }
             let mut buf = vec![0; size];
             let mut claimed = None;
-            let result = reader.read_for(
+            let result = reader.read_at(
                 ino,
                 offset,
                 &mut buf,
-                blocked,
                 &|| {
                     if self.state.lock().running[&ino].reply.is_none() {
                         return Err(error(libc::EINTR));
@@ -595,9 +630,7 @@ impl Queue {
                     claimed.is_some()
                 },
             );
-            if !blocked {
-                self.recent.record(ino, pid, &result);
-            }
+            self.recent.record(ino, pid, &result);
             let request = self.state.lock().running.remove(&ino).unwrap();
             self.ready.notify_one();
             if let Some(reply) = claimed.or(request.reply) {
@@ -611,24 +644,11 @@ impl Queue {
 }
 
 impl Reader {
-    #[cfg(test)]
     fn read_at(
         &self,
         ino: INodeNo,
         offset: u64,
         buf: &mut [u8],
-        wanted: &dyn Fn() -> Result<()>,
-        claim: impl FnMut() -> bool,
-    ) -> Result<usize> {
-        self.read_for(ino, offset, buf, false, wanted, claim)
-    }
-
-    fn read_for(
-        &self,
-        ino: INodeNo,
-        offset: u64,
-        buf: &mut [u8],
-        blocked: bool,
         wanted: &dyn Fn() -> Result<()>,
         mut claim: impl FnMut() -> bool,
     ) -> Result<usize> {
@@ -647,8 +667,7 @@ impl Reader {
                 .map(|_| error(libc::EAGAIN));
             // Wait for actual I/O before staging a pin or video. Opening
             // and inspecting file attributes alone cost no content bytes.
-            if !blocked
-                && live.check_pin
+            if live.check_pin
                 && download_error.is_none()
                 && let Contents::Ranged(item, _) = &live.contents
                 && offset < item.size
@@ -838,9 +857,6 @@ impl Reader {
                         offset,
                         buf,
                         |path, start, bytes| {
-                            if blocked {
-                                return Err(error(libc::ECANCELED));
-                            }
                             if download_error.is_some() {
                                 return Err(error(libc::ENETDOWN));
                             }
