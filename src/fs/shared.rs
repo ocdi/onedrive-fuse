@@ -162,14 +162,25 @@ fn incoming_badges_require_complete_current_ranges_and_a_valid_listing() -> Resu
         0,
     ));
     let db = rusqlite::Connection::open_in_memory()?;
-    db.execute_batch("CREATE TABLE ranges(path TEXT,id TEXT,etag TEXT,size INTEGER)")?;
+    let blobs = tempfile::tempdir()?;
+    std::fs::write(blobs.path().join("first"), [0; 5])?;
+    db.execute_batch(
+        "CREATE TABLE ranges(path TEXT,id TEXT,etag TEXT,start INTEGER,size INTEGER,blob TEXT)",
+    )?;
     db.execute(
-        "INSERT INTO ranges VALUES (?1,'file','old',12),(?1,'file','current',5)",
+        "INSERT INTO ranges VALUES (?1,'file','old',0,12,'old'),(?1,'file','current',0,5,'first')",
         [&key],
     )?;
-    let names = |dir| -> Result<_> { Ok(shared.hints(dir, &db)?["cached"].clone()) };
+    let names = |dir| -> Result<_> { Ok(shared.hints(dir, &db, blobs.path())?["cached"].clone()) };
     assert_eq!(names("/Team/Videos")?, serde_json::json!([]));
-    db.execute("INSERT INTO ranges VALUES (?,'file','current',7)", [&key])?;
+    db.execute(
+        "INSERT INTO ranges VALUES (?,'file','current',5,7,'last')",
+        [&key],
+    )?;
+    assert_eq!(names("/Team/Videos")?, serde_json::json!([]));
+    std::fs::write(blobs.path().join("last"), [0; 6])?;
+    assert_eq!(names("/Team/Videos")?, serde_json::json!([]));
+    std::fs::write(blobs.path().join("last"), [0; 7])?;
     for path in ["/Team/Videos", "/.shared-dest/key/Videos"] {
         assert_eq!(names(path)?, serde_json::json!(["clip"]));
     }
@@ -361,7 +372,12 @@ impl Shared {
 
     // Desktop requests only see the last published metadata. Never reveal
     // Graph IDs, credentials or transfer URLs, or fetch anything from here.
-    pub(crate) fn hints(&self, dir: &str, db: &rusqlite::Connection) -> Result<serde_json::Value> {
+    pub(crate) fn hints(
+        &self,
+        dir: &str,
+        db: &rusqlite::Connection,
+        blobs: &std::path::Path,
+    ) -> Result<serde_json::Value> {
         let reg = self.registry.read();
         if reg.aliases.is_empty() {
             return Ok(serde_json::Value::Null);
@@ -397,7 +413,7 @@ impl Shared {
                 let revision = reg.revision(&a.key);
                 drop(reg);
                 let cached = match folder {
-                    Some(folder) => self.cached_names(db, &folder, revision)?,
+                    Some(folder) => self.cached_names(db, blobs, &folder, revision)?,
                     None => Vec::new(),
                 };
                 return Ok(serde_json::json!({"inside":inside, "cached":cached}));
@@ -413,6 +429,7 @@ impl Shared {
     fn cached_names(
         &self,
         db: &rusqlite::Connection,
+        blobs: &std::path::Path,
         folder: &Entry,
         revision: u64,
     ) -> Result<Vec<String>> {
@@ -434,18 +451,35 @@ impl Shared {
             .map(|(name, item)| (name.clone(), item.clone()))
             .collect();
         drop(children);
-        let mut coverage =
-            db.prepare_cached("SELECT sum(size) FROM ranges WHERE path=? AND id=? AND etag=?")?;
+        let mut coverage = db.prepare_cached(
+            "SELECT start,size,blob FROM ranges WHERE path=? AND id=? AND etag=? ORDER BY start",
+        )?;
         let mut cached = Vec::new();
         for (name, item) in files {
             let path = join(&folder.path, &name);
             let key = crate::cache::Cache::shared_key(&folder.key, &path, &item)?;
             let version = item.version.unwrap();
-            let bytes: Option<i64> = coverage
-                .query_row(rusqlite::params![key, version.id, version.etag], |r| {
-                    r.get(0)
-                })?;
-            if bytes.and_then(|n| u64::try_from(n).ok()) == Some(item.size) {
+            let mut rows = coverage.query(rusqlite::params![key, version.id, version.etag])?;
+            let mut bytes = 0u64;
+            while let Some(row) = rows.next()? {
+                let start = row.get::<_, i64>(0)?;
+                let len = row.get::<_, i64>(1)?;
+                let blob = row.get::<_, String>(2)?;
+                if u64::try_from(start).ok() != Some(bytes)
+                    || len <= 0
+                    || len as u64 > item.size - bytes
+                    || !crate::drive::valid_name(&blob)
+                    || !blobs
+                        .join(blob)
+                        .symlink_metadata()
+                        .is_ok_and(|m| m.is_file() && m.len() == len as u64)
+                {
+                    bytes = 0;
+                    break;
+                }
+                bytes += len as u64;
+            }
+            if bytes == item.size {
                 cached.push(name);
             }
         }
