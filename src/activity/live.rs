@@ -28,6 +28,7 @@ pub(crate) struct Live {
 }
 
 struct Entry {
+    full_download: Option<Instant>,
     path: String,
     upload: bool,
     at: u64,
@@ -57,6 +58,16 @@ pub(crate) struct Guard<'a> {
     _local: std::marker::PhantomData<std::rc::Rc<()>>,
 }
 
+impl Guard<'_> {
+    /// Include cached video spans before the next gap, without counting
+    /// them as network traffic in the mount's download statistics.
+    pub(crate) fn resume_at(&self, offset: u64) {
+        if let Some(entry) = self.live.files.lock().get(&self.id) {
+            entry.done.store(offset, Relaxed);
+        }
+    }
+}
+
 impl Drop for Guard<'_> {
     fn drop(&mut self) {
         CURRENT.replace(self.previous.take());
@@ -65,6 +76,10 @@ impl Drop for Guard<'_> {
 }
 
 impl Live {
+    pub(crate) fn download(&self, path: &str, total: u64) -> Guard<'_> {
+        self.register(path, false, total, 0, false, Some(Instant::now()))
+    }
+
     pub(crate) fn start(
         &self,
         path: &str,
@@ -72,6 +87,18 @@ impl Live {
         total: u64,
         offset: u64,
         partial: bool,
+    ) -> Guard<'_> {
+        self.register(path, upload, total, offset, partial, None)
+    }
+
+    fn register(
+        &self,
+        path: &str,
+        upload: bool,
+        total: u64,
+        offset: u64,
+        partial: bool,
+        full_download: Option<Instant>,
     ) -> Guard<'_> {
         let id = self.next.fetch_add(1, Relaxed);
         let done = Arc::new(AtomicU64::new(offset));
@@ -82,6 +109,7 @@ impl Live {
         self.files.lock().insert(
             id,
             Entry {
+                full_download,
                 path: path.into(),
                 upload,
                 at,
@@ -107,6 +135,7 @@ impl Live {
         let entries: Vec<_> = self.files.lock().values().rev().take(100).map(|e| {
             serde_json::json!({
                 "path": e.path, "upload": e.upload, "at": e.at,
+                "full_download_ms": e.full_download.map(|start| start.elapsed().as_millis() as u64),
                 "done": e.done.load(Relaxed).min(e.total), "total": e.total, "partial": e.partial,
             })
         }).collect();
@@ -144,6 +173,13 @@ mod tests {
             assert_eq!(rows.as_array().unwrap().len(), 1);
             assert_eq!(rows[0]["path"], "/private\nfile");
             assert_eq!(rows[0]["done"], 45);
+            assert!(rows[0]["full_download_ms"].is_null());
+            let full = live.download("/clip.mp4", 100);
+            full.resume_at(40);
+            advance(10);
+            let rows = snapshot(&live)?;
+            assert!(rows[0]["full_download_ms"].is_u64());
+            assert_eq!(rows[0]["done"], 50);
             assert!(!counters.summary().contains("private"));
             assert_eq!(snapshot(&other)?, serde_json::json!([]));
         }

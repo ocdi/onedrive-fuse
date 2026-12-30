@@ -526,18 +526,25 @@ impl Queue {
             check()?;
             let relative = format!("{alias}{}", entry.path);
             path = Some(crate::scope::absolute(cache.root(), &relative)?);
-            transfer.get_or_insert_with(|| {
-                cache
-                    .live
-                    .start(&relative, false, entry.item.size, 0, false)
-            });
+            let progress =
+                transfer.get_or_insert_with(|| cache.live.download(&relative, entry.item.size));
             match request {
                 Request::Full(file) => {
                     drive.download_shared(prepared, &entry.path, &entry.item, file, &check)
                 }
-                Request::Gap(pos, bytes) => drive
-                    .prepared_shared_range(prepared, &entry.path, &entry.item, pos, bytes, &check)
-                    .map(|_| ()),
+                Request::Gap(pos, bytes) => {
+                    progress.resume_at(pos);
+                    drive
+                        .prepared_shared_range(
+                            prepared,
+                            &entry.path,
+                            &entry.item,
+                            pos,
+                            bytes,
+                            &check,
+                        )
+                        .map(|_| ())
+                }
             }
             .inspect_err(|e| Self::invalidate_denied(shared, entry, e))
         })?;

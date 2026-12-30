@@ -52,6 +52,7 @@ fn settings(
     };
     body.append(&label("General", "title-3"));
     crate::autostart::append_setting(&body, initializing);
+    crate::queue::popup::append_setting(&body, events);
     crate::video_rules::append_setting(&body);
     body.append(&gtk::Separator::new(Orientation::Horizontal));
     body.append(&label("Profiles", "title-3"));
@@ -453,6 +454,12 @@ pub fn run(app: &gtk::Application, show: bool, login: bool) {
         };
         let stopping = crate::stopping::Registry::default();
         let mut status = None::<crate::queue::StatusWindow>;
+        let popup = crate::queue::popup::Popup::new(&events);
+        popup.enable(
+            Preferences::current()
+                .await
+                .is_ok_and(|p| p.defaults().download_popup),
+        );
         let mut initialized = false;
         let setup = glib::WeakRef::<gtk::Window>::new();
         loop {
@@ -467,6 +474,7 @@ pub fn run(app: &gtk::Application, show: bool, login: bool) {
             };
             let Ok(event) = next else { break };
             match event {
+                Event::DownloadPopup(enabled) => popup.enable(enabled),
                 Event::Update(mut state) => {
                     for profile in state.track_starts(&current, Instant::now()) {
                         let _ = events.try_send(Event::Error(format!(
@@ -500,6 +508,7 @@ pub fn run(app: &gtk::Application, show: bool, login: bool) {
                         }
                     }
                     initialized = true;
+                    popup.profiles(&state);
                     crate::conflicts::notify(&app, &current, &state);
                     crate::auth::notify(&app, &current, &state);
                     crate::queue::notify(&app, &current, &state);

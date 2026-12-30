@@ -11,6 +11,8 @@ use gtk::{gio, glib, prelude::*};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use std::{path::Path, time::Duration};
 
+pub mod popup;
+
 pub fn notify(app: &gtk::Application, old: &Snapshot, new: &Snapshot) {
     let disk_id = |name: Option<&str>| format!("disk-space:{}", name.unwrap_or(""));
     for p in &old.profiles {
@@ -94,6 +96,7 @@ fn read(dir: &Path) -> Result<Report> {
 
 #[derive(serde::Deserialize)]
 struct Transfer {
+    full_download_ms: Option<u64>,
     path: String,
     upload: bool,
     at: i64,

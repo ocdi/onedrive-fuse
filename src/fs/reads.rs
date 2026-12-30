@@ -621,8 +621,8 @@ impl Reader {
                         Some(
                             self.cache
                                 .stage_video(&n.path, &item, wanted, |request| {
-                                    transfer.get_or_insert_with(|| {
-                                        self.cache.live.start(path, false, item.size, 0, false)
+                                    let progress = transfer.get_or_insert_with(|| {
+                                        self.cache.live.download(path, item.size)
                                     });
                                     match request {
                                         Request::Full(file) => self.drive.download_checked(
@@ -631,9 +631,11 @@ impl Reader {
                                             file,
                                             wanted,
                                         ),
-                                        Request::Gap(pos, bytes) => self
-                                            .drive
-                                            .read_range_checked(path, &item, pos, bytes, wanted),
+                                        Request::Gap(pos, bytes) => {
+                                            progress.resume_at(pos);
+                                            self.drive
+                                                .read_range_checked(path, &item, pos, bytes, wanted)
+                                        }
                                     }
                                 })
                                 .map(|staged| {
