@@ -1528,6 +1528,73 @@ fn video_first_read_downloads_once_and_photos_stay_ranged() -> Result<()> {
 
 #[test]
 #[ignore = "requires /dev/fuse and fusermount3"]
+fn cancelling_writer_does_not_cancel_an_admitted_reader() -> Result<()> {
+    use std::{
+        io::{Read, Write},
+        os::unix::net::UnixStream,
+    };
+    let (tmp, access) = fixture()?;
+    let home = tmp.path();
+    let state = home.join("state");
+    let m = home.join("mnt");
+    fs::write(home.join("mine/clip.mp4"), vec![42; 400_000])?;
+    let drive = Mount::new(
+        Box::new(Drives {
+            mine: Local(home.join("mine")),
+            owner: Local(home.join("owner")),
+            access: access.clone(),
+        }),
+        Cache::open(&state, 1 << 20)?,
+        true,
+        Duration::from_secs(60),
+    )?;
+    let _stats = activity::Server::start(&state, &drive)?;
+    let session = fuser::Session::new(drive, &m, &fuser::Config::default())?.spawn()?;
+    let file = File::open(m.join("clip.mp4"))?;
+    *access.block.lock() = true;
+    let reader = thread::spawn(move || file.read_at(&mut [0; 8], 0));
+    let next = |exclude: &str| -> Result<String> {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let stream = UnixStream::connect(state.join("transfers.sock"))?;
+            stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+            let rows: Vec<serde_json::Value> = serde_json::from_reader(stream)?;
+            if let Some(id) = rows
+                .iter()
+                .filter_map(|r| r["download_id"].as_str())
+                .find(|id| *id != exclude)
+            {
+                return Ok(id.into());
+            }
+            anyhow::ensure!(Instant::now() < deadline, "missing transfer");
+        }
+    };
+    let first = next("")?;
+    let writer = thread::spawn(move || {
+        File::options()
+            .read(true)
+            .write(true)
+            .open(m.join("clip.mp4"))
+    });
+    let second = next(&first)?;
+    let mut cancel = UnixStream::connect(state.join("cancel-download.sock"))?;
+    cancel.set_read_timeout(Some(Duration::from_secs(2)))?;
+    cancel.write_all(second.as_bytes())?;
+    let mut ack = [0];
+    cancel.read_exact(&mut ack)?;
+    assert_eq!(ack, [1]);
+    assert_eq!(
+        writer.join().unwrap().unwrap_err().raw_os_error(),
+        Some(libc::ECANCELED)
+    );
+    *access.block.lock() = false;
+    assert_eq!(reader.join().unwrap()?, 8);
+    session.umount_and_join()?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires /dev/fuse and fusermount3"]
 fn replacement_preserves_ranged_reader_without_offering_cancel() -> Result<()> {
     let (tmp, access) = fixture()?;
     let home = tmp.path();
@@ -1663,6 +1730,20 @@ fn check_cancel(write: bool) -> Result<()> {
             Some(libc::ECANCELED)
         );
         // A different application can still open the file immediately.
+        if path.starts_with("Projects/") {
+            let other = Command::new("head")
+                .args(["-c", "8"])
+                .arg(m.join(path))
+                .output()?;
+            assert!(other.status.success());
+            assert_eq!(other.stdout, content[..8]);
+            // The other process verified the entire download but buffered
+            // only the beginning. Seek into a disk-only range during the pause.
+            let mut tail = [0; 8];
+            retry.read_exact_at(&mut tail, 399_992)?;
+            assert_eq!(tail, [42; 8]);
+            continue;
+        }
         let other = Command::new("cat").arg(m.join(path)).output()?;
         assert!(other.status.success());
         assert_eq!(other.stdout, content);

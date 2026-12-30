@@ -346,13 +346,11 @@ impl Queue {
             drop(state);
 
             let epoch = shared.read_epoch.load(Ordering::Acquire);
-            let result = if shared.recent.blocked(read.entry.ino, read.pid) {
-                Err(error(libc::ECANCELED))
-            } else {
-                let result = self.assemble(shared, drive, &read, epoch, buffered, partial);
+            let paused = shared.recent.blocked(read.entry.ino, read.pid);
+            let result = self.assemble(shared, drive, &read, epoch, buffered, partial, paused);
+            if !paused {
                 shared.recent.record(read.entry.ino, read.pid, &result);
-                result
-            };
+            }
             let mut state = self.state.lock();
             let running = state.running.remove(&read.fh).unwrap();
             self.ready.notify_one();
@@ -411,6 +409,7 @@ impl Queue {
         epoch: u64,
         buffered: bool,
         partial: bool,
+        paused: bool,
     ) -> Result<Response> {
         let mut fetched = Vec::new();
         let mut out = Vec::new();
@@ -419,6 +418,9 @@ impl Queue {
             .upgrade()
             .filter(|cache| buffered && cache.limit > 0);
         let mut verified = self.state.lock().verified.get(&read.entry.ino) == Some(&epoch);
+        if paused && !verified {
+            bail!(error(libc::ECANCELED));
+        }
         if !verified
             && let Some(cache) = &cache
             && cache.video(&read.entry.path, &read.entry.item)
@@ -455,6 +457,9 @@ impl Queue {
                 let mut path = None;
                 let mut full = None;
                 let mut download = |start, bytes: &mut [u8]| {
+                    if paused {
+                        bail!(error(libc::ECANCELED));
+                    }
                     debug_assert_eq!(start, part.offset);
                     (path, full) = self.fetch(shared, drive, &part, bytes, partial)?;
                     verified = true;

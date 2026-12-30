@@ -603,6 +603,9 @@ impl Queue {
             drop(state);
             let mut buf = vec![0; size];
             let mut claimed = None;
+            // Sample once under the live lock. A different transfer cancelled
+            // later must not interrupt an already admitted download.
+            let blocked = std::cell::OnceCell::new();
             let result = reader.read_at(
                 ino,
                 offset,
@@ -611,7 +614,7 @@ impl Queue {
                     if self.state.lock().running[&ino].reply.is_none() {
                         return Err(error(libc::EINTR));
                     }
-                    if self.recent.blocked(ino, pid) {
+                    if *blocked.get_or_init(|| self.recent.blocked(ino, pid)) {
                         return Err(paused());
                     }
                     Ok(())
