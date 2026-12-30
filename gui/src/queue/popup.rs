@@ -92,7 +92,6 @@ pub struct Popup {
     active: RefCell<HashMap<Profile, Vec<(Instant, Transfer)>>>,
     dismissed: RefCell<HashSet<Key>>,
     cancelling: RefCell<Option<String>>,
-    target: Rc<RefCell<Profile>>,
     enabled: Cell<bool>,
     sources: RefCell<Vec<Source>>,
 }
@@ -148,14 +147,6 @@ impl Popup {
         let status = gtk::Button::with_label("Sync status");
         status.add_css_class("flat");
         status.set_focusable(false);
-        let target = Rc::new(RefCell::new(None));
-        let profile = target.clone();
-        let tx = events.clone();
-        status.connect_clicked(move |_| {
-            let _ = tx.try_send(Event::Action(Action::ProfileStatus(
-                profile.borrow().clone(),
-            )));
-        });
         footer.append(&status);
         let cancel = gtk::Button::with_label("Cancel");
         cancel.set_focusable(false);
@@ -175,16 +166,15 @@ impl Popup {
             active: RefCell::default(),
             dismissed: RefCell::default(),
             cancelling: RefCell::default(),
-            target,
             enabled: Cell::new(false),
             sources: RefCell::default(),
         });
-        let weak = Rc::downgrade(&popup);
-        close.connect_clicked(move |_| {
-            if let Some(popup) = weak.upgrade() {
-                popup.window.close();
-            }
+        let tx = events.clone();
+        popup.on_click(&status, move |_, key| {
+            let (Key::Download(profile, _) | Key::Legacy(profile, ..)) = key;
+            let _ = tx.try_send(Event::Action(Action::ProfileStatus(profile)));
         });
+        popup.on_click(&close, |popup, _| popup.window.close());
         let weak = Rc::downgrade(&popup);
         popup.window.connect_close_request(move |_| {
             if let Some(popup) = weak.upgrade() {
@@ -195,24 +185,9 @@ impl Popup {
             }
             glib::Propagation::Stop
         });
-        let weak = Rc::downgrade(&popup);
-        let press = gtk::GestureClick::new();
-        press.set_propagation_phase(gtk::PropagationPhase::Capture);
-        press.connect_pressed(move |_, _, _, _| {
-            if let Some(popup) = weak.upgrade() {
-                popup.pressed.replace(popup.current.borrow().clone());
-            }
-        });
-        cancel.add_controller(press);
-        let weak = Rc::downgrade(&popup);
         let events = events.clone();
-        cancel.connect_clicked(move |_| {
-            let Some(popup) = weak.upgrade() else { return };
-            if let Some(pressed) = popup.pressed.take()
-                && Some(pressed) != *popup.current.borrow() {
-                return;
-            }
-            let Some(Key::Download(profile, id)) = popup.current.borrow().clone() else { return };
+        popup.on_click(&cancel, move |popup, key| {
+            let Key::Download(profile, id) = key else { return };
             let Some((_, dir)) = popup.sources.borrow().iter()
                 .find(|(p, _)| p == &profile).cloned() else { return };
             popup.cancelling.replace(Some(id.clone()));
@@ -263,6 +238,32 @@ impl Popup {
             }
         });
         popup
+    }
+
+    fn on_click(self: &Rc<Self>, button: &gtk::Button, action: impl Fn(Rc<Self>, Key) + 'static) {
+        let weak = Rc::downgrade(self);
+        let press = gtk::GestureClick::new();
+        press.set_propagation_phase(gtk::PropagationPhase::Capture);
+        press.connect_pressed(move |_, _, _, _| {
+            if let Some(popup) = weak.upgrade() {
+                popup.pressed.replace(popup.current.borrow().clone());
+            }
+        });
+        button.add_controller(press);
+        let weak = Rc::downgrade(self);
+        button.connect_clicked(move |_| {
+            let Some(popup) = weak.upgrade() else { return };
+            let Some(current) = popup.current.borrow().clone() else {
+                return;
+            };
+            if popup
+                .pressed
+                .take()
+                .is_none_or(|pressed| pressed == current)
+            {
+                action(popup, current);
+            }
+        });
     }
 
     fn update(&self, profile: Profile, at: Instant, rows: Option<Vec<Transfer>>) {
@@ -337,7 +338,6 @@ impl Popup {
         } else {
             "Cancel"
         });
-        self.target.replace(profile);
         self.filename.set_text(&super::display(
             t.path.rsplit('/').next().unwrap_or_default(),
         ));
@@ -425,6 +425,9 @@ mod tests {
         popup.pressed.replace(Some(key(&None, &row())));
         popup.update(None, Instant::now(), Some(vec![row(), next]));
         assert!(popup.window.is_visible());
+        close.emit_clicked();
+        assert!(popup.window.is_visible());
+        popup.pressed.replace(Some(key(&None, &row())));
         popup.cancel.emit_clicked();
         assert!(popup.cancel.is_sensitive());
         let server = std::thread::spawn(move || {
