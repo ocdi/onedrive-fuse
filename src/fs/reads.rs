@@ -66,12 +66,13 @@ struct Reader {
 fn first_read_of_changed_pin_fetches_one_complete_copy() -> Result<()> {
     use crate::drive::Local;
     use std::{ffi::OsStr, fs, time::Duration};
-    for (pin, low_space, already_fetching) in [
-        ("/notes", false, false),
-        ("/", false, false),
-        ("/notes", true, false),
-        ("/notes", false, true),
-        ("/notes", true, true),
+    for (pin, low_space, already_fetching, cancelled) in [
+        ("/notes", false, false, false),
+        ("/", false, false, false),
+        ("/notes", true, false, false),
+        ("/notes", false, true, false),
+        ("/notes", true, true, false),
+        ("/notes", false, true, true),
     ] {
         let tmp = tempfile::tempdir()?;
         let drive = Local(tmp.path().join("remote"));
@@ -114,8 +115,15 @@ fn first_read_of_changed_pin_fetches_one_complete_copy() -> Result<()> {
             node.live.lock().as_ref().unwrap().contents,
             Contents::Ranged(..)
         ));
+        if cancelled {
+            // An idle descriptor held the refresh across cancellation.
+            // The next reader must be able to fetch the current file.
+            let fetch = fetch.as_ref().unwrap();
+            fetch.staged.lock().take();
+            *fetch.failure.lock() = Some(super::FetchFailure::Cancelled);
+        }
         drop(fetch);
-        if already_fetching && !low_space {
+        if already_fetching && !low_space && !cancelled {
             fs::remove_file(drive.0.join("notes"))?;
         }
         if low_space && !already_fetching {
@@ -322,7 +330,10 @@ fn retry_pause_allows_queued_reads_after_truncating_reopen() -> Result<()> {
         uploads: None,
     };
     assert!(recent.blocked(node.ino, pid));
-    assert!(reader.paused_read(node.ino, 0, 8)?.is_empty());
+    assert_eq!(
+        reader.read_at(node.ino, 0, &mut [0; 8], &|| Err(paused()), || true)?,
+        0
+    );
     mount.finish(&node, fh, true)
 }
 
@@ -336,7 +347,7 @@ fn cancelled_final_range_does_not_enter_history() -> Result<()> {
     fs::write(remote.join("notes"), vec![0; 512 * 1024])?;
     let mount = Mount::new(
         Box::new(Local(remote)),
-        Cache::open(&tmp.path().join("state"), 0)?,
+        Cache::open(&tmp.path().join("state"), 1 << 20)?,
         false,
         Duration::from_secs(60),
     )?;
@@ -360,6 +371,17 @@ fn cancelled_final_range_does_not_enter_history() -> Result<()> {
     let event = completed.try_recv()?;
     assert!(event.full);
     assert_eq!(event.path, "/notes");
+    mount.finish(&node, fh, true)?;
+    // Reopen with an empty window. The persisted range remains readable
+    // during a retry pause, without reporting another transfer.
+    let fh = mount.begin(&node, fuser::OpenFlags(libc::O_RDONLY), false)?;
+    head.fill(1);
+    assert_eq!(
+        reader.read_at(node.ino, 0, &mut head, &|| Err(paused()), || false)?,
+        head.len()
+    );
+    assert!(head.iter().all(|&b| b == 0));
+    assert!(completed.try_recv().is_err());
     mount.finish(&node, fh, true)
 }
 
@@ -408,23 +430,7 @@ impl Mount {
         let Some(mut guard) = n.live.try_lock() else {
             return Ok(None);
         };
-        Self::read_local_contents(
-            &n,
-            guard.as_mut(),
-            offset,
-            size,
-            self.reads.history.as_ref(),
-        )
-    }
-
-    fn read_local_contents(
-        n: &super::Node,
-        live: Option<&mut super::Live>,
-        offset: u64,
-        size: usize,
-        history: Option<&DownloadSender>,
-    ) -> Result<Option<Vec<u8>>> {
-        let live = live.ok_or_else(|| error(libc::EBADF))?;
+        let live = guard.as_mut().ok_or_else(|| error(libc::EBADF))?;
         match &mut live.contents {
             Contents::Complete(file) => {
                 let mut buf = vec![0; size];
@@ -442,7 +448,7 @@ impl Mount {
                 }
                 if hit.is_some()
                     && !n.unlinked
-                    && let Some(history) = history
+                    && let Some(history) = &self.reads.history
                 {
                     window.download.report(&n.path, item, history);
                 }
@@ -556,16 +562,17 @@ impl Drop for Pool {
     }
 }
 
-impl Reader {
-    // A contended local read also reaches the queue. Recheck the current
-    // contents under the lock before suppressing a retry.
-    fn paused_read(&self, ino: INodeNo, offset: u64, size: usize) -> Result<Vec<u8>> {
-        let _names = self.namespace.read();
-        let n = self.index.lock().node(ino)?;
-        let mut guard = n.live.lock();
-        Mount::read_local_contents(&n, guard.as_mut(), offset, size, Some(&self.history))?
-            .ok_or_else(|| error(libc::ECANCELED))
+#[derive(Debug)]
+struct RetryPaused;
+
+impl std::fmt::Display for RetryPaused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Download retry paused")
     }
+}
+
+fn paused() -> anyhow::Error {
+    error(libc::ECANCELED).context(RetryPaused)
 }
 
 impl Queue {
@@ -594,18 +601,6 @@ impl Queue {
             } = state.pending.remove(i);
             state.running.insert(ino, request);
             drop(state);
-            if self.recent.blocked(ino, pid) {
-                let result = reader.paused_read(ino, offset, size);
-                let request = self.state.lock().running.remove(&ino).unwrap();
-                self.ready.notify_one();
-                if let Some(reply) = request.reply {
-                    match result {
-                        Ok(bytes) => reply.data(&bytes),
-                        Err(e) => reply.error(errno(e)),
-                    }
-                }
-                continue;
-            }
             let mut buf = vec![0; size];
             let mut claimed = None;
             let result = reader.read_at(
@@ -615,6 +610,9 @@ impl Queue {
                 &|| {
                     if self.state.lock().running[&ino].reply.is_none() {
                         return Err(error(libc::EINTR));
+                    }
+                    if self.recent.blocked(ino, pid) {
+                        return Err(paused());
                     }
                     Ok(())
                 },
@@ -630,7 +628,9 @@ impl Queue {
                     claimed.is_some()
                 },
             );
-            self.recent.record(ino, pid, &result);
+            if !result.as_ref().is_err_and(|e| e.is::<RetryPaused>()) {
+                self.recent.record(ino, pid, &result);
+            }
             let request = self.state.lock().running.remove(&ino).unwrap();
             self.ready.notify_one();
             if let Some(reply) = claimed.or(request.reply) {
@@ -659,12 +659,21 @@ impl Reader {
             let mut guard = n.live.lock();
             // Relocation takes live too. Never hold the namespace over a GET.
             drop(names);
-            wanted()?;
+            // A writable open can be cancelled while this read waits for
+            // the live lock. Allow complete files and verified disk ranges.
+            let pause = match wanted() {
+                Err(e) if e.is::<RetryPaused>() => Some(e),
+                other => {
+                    other?;
+                    None
+                }
+            };
             let live = guard.as_mut().ok_or_else(|| error(libc::EBADF))?;
-            let mut download_error = live
-                .retry_until
-                .filter(|until| *until > std::time::Instant::now())
-                .map(|_| error(libc::EAGAIN));
+            let mut download_error = pause.or_else(|| {
+                live.retry_until
+                    .filter(|until| *until > std::time::Instant::now())
+                    .map(|_| error(libc::EAGAIN))
+            });
             // Wait for actual I/O before staging a pin or video. Opening
             // and inspecting file attributes alone cost no content bytes.
             if live.check_pin
@@ -674,7 +683,12 @@ impl Reader {
                 && !buf.is_empty()
             {
                 let shared = live.refresh.clone().filter(|f| {
-                    f.path == n.path && f.item.version == item.version && f.item.size == item.size
+                    // Only propagate cancellation to a reader that joined
+                    // before it happened, never to a later first read.
+                    f.path == n.path
+                        && f.item.version == item.version
+                        && f.item.size == item.size
+                        && !matches!(*f.failure.lock(), Some(super::FetchFailure::Cancelled))
                 });
                 let video = self.cache.video(&n.path, item);
                 if !n.unlinked
@@ -754,6 +768,19 @@ impl Reader {
                                 .map(Some),
                         )
                     };
+                    // A rename can replace the node while staging. Honor
+                    // acknowledged cancellation before any relocation retry.
+                    if own.as_ref().is_some_and(|result| {
+                        result.as_ref().is_err_and(|e| {
+                            e.downcast_ref::<io::Error>()
+                                .and_then(io::Error::raw_os_error)
+                                == Some(libc::ECANCELED)
+                        })
+                    }) || shared.as_ref().is_some_and(|fetch| {
+                        matches!(*fetch.failure.lock(), Some(super::FetchFailure::Cancelled))
+                    }) {
+                        return Err(error(libc::ECANCELED));
+                    }
                     wanted()?;
                     let names = self.namespace.read();
                     if !Arc::ptr_eq(&n, &self.index.lock().node(ino)?) {
