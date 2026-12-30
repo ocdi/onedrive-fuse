@@ -2239,9 +2239,21 @@ impl Drive for Graph {
     }
 
     fn download(&self, path: &str, version: &Version, dest: &mut File) -> Result<()> {
+        self.download_checked(path, version, dest, &|| Ok(()))
+    }
+
+    fn download_checked(
+        &self,
+        path: &str,
+        version: &Version,
+        dest: &mut File,
+        wanted: &dyn Fn() -> Result<()>,
+    ) -> Result<()> {
+        wanted()?;
         let row = self.get("download_metadata", &self.by_id(&version.id))?;
         let remote = item(&row)?;
         check(Some(&remote), Some(version))?;
+        wanted()?;
         let response = self.transfer(
             "download",
             Method::GET,
@@ -2249,8 +2261,13 @@ impl Drive for Graph {
             |r| r,
         )?;
         let mut progress = activity::DOWNLOAD.start(remote.size);
-        integrity::copy_checked(response, dest, remote.size, &row, |n| progress.advance(n))
-            .context("Download verification failed")?;
+        wanted()?;
+        integrity::copy_checked(response, dest, remote.size, &row, |n| {
+            progress.advance(n);
+            wanted()
+        })
+        .context("Download verification failed")?;
+        wanted()?;
         let after = self.get("verify_download", &endpoint(&self.root, path, ""))?;
         check(Some(&item(&after)?), Some(version))
     }

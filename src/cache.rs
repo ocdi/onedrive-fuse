@@ -1373,6 +1373,18 @@ impl Cache {
         truncate: bool,
         write: bool,
     ) -> Result<NamedTempFile> {
+        self.stage_checked(drive, path, remote, truncate, write, &|| Ok(()))
+    }
+
+    pub(crate) fn stage_checked(
+        &self,
+        drive: &dyn Drive,
+        path: &str,
+        remote: Option<&Item>,
+        truncate: bool,
+        write: bool,
+        wanted: &dyn Fn() -> Result<()>,
+    ) -> Result<NamedTempFile> {
         let editing = remote.is_none() || truncate;
         // Reserving a full download may evict other locally readable files.
         // Offline cache misses cannot be satisfied regardless of free space.
@@ -1390,11 +1402,13 @@ impl Cache {
             let _transfer = self
                 .live
                 .start(self.relative(path)?, false, total, 0, false);
-            drive.download(
+            drive.download_checked(
                 self.relative(source.as_deref().unwrap_or(path))?,
                 version.context("Missing version")?,
                 tmp.as_file_mut(),
+                wanted,
             )?;
+            wanted()?;
             ensure!(
                 Some(tmp.as_file().metadata()?.len()) == remote.map(|r| r.size),
                 "Incomplete download"

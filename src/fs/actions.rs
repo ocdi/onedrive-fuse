@@ -735,7 +735,7 @@ impl Actions {
                     let mut index = self.index.lock();
                     (index.register(path.into()), index.register(dir.into()))
                 };
-                let mut live = node.live.try_lock().context("Busy")?;
+                let mut live = node.live.try_lock().context(ListingBusy)?;
                 ensure!(!self.cache.local_only(path)?, "Local only");
                 if let Some(reader) = live.as_ref() {
                     ensure!(
@@ -758,7 +758,7 @@ impl Actions {
                     }
                 }
                 self.cache.require_clean(path)?;
-                let listing = parent.listing.try_lock().context("Listing busy")?;
+                let listing = parent.listing.try_lock().context(ListingBusy)?;
                 // A delta may have cleared memory while a file was in flight.
                 // Accept only a current snapshot with the same ID, tag and size.
                 let disk = if listing.is_none() {

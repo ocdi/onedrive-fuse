@@ -155,6 +155,18 @@ struct ReadWatch {
     version: crate::drive::Version,
     size: u64,
     delivered: crate::cache::Ranges,
+    completed: Option<Instant>,
+}
+
+impl ReadWatch {
+    fn record(&mut self, offset: u64, count: usize) {
+        if self.completed.is_none() {
+            self.delivered.insert(offset, count);
+            if self.delivered.complete(self.size) {
+                self.completed = Some(Instant::now());
+            }
+        }
+    }
 }
 
 // We share one cached file among all readers and allow one writer per inode.
@@ -1475,6 +1487,7 @@ impl Mount {
                         version: item.version.clone()?,
                         size: item.size,
                         delivered: Default::default(),
+                        completed: None,
                     })
                 });
             let contents = if recreate {
@@ -1736,9 +1749,9 @@ impl Mount {
                 let native = live.native;
                 if !n.unlinked && !native {
                     if let Some(watch) = live.watch.take()
-                        && watch.delivered.complete(watch.size)
+                        && let Some(when) = watch.completed
                     {
-                        self.pin_queue.remember(&n.path, watch.version);
+                        self.pin_queue.remember(&n.path, watch.version, when);
                     }
                     if let Some(next) = live.next_copy.take()
                         && next.path == n.path

@@ -150,6 +150,54 @@ fn first_read_of_changed_pin_fetches_one_complete_copy() -> Result<()> {
 }
 
 #[test]
+fn failed_pin_download_can_still_read_matching_local_ranges() -> Result<()> {
+    use crate::drive::Local;
+    use std::{ffi::OsStr, fs, time::Duration};
+    let tmp = tempfile::tempdir()?;
+    let drive = Local(tmp.path().join("remote"));
+    fs::create_dir(&drive.0)?;
+    fs::write(drive.0.join("notes"), b"old")?;
+    let cache = Cache::open(&tmp.path().join("state"), 1 << 20)?;
+    cache.pin(&drive, "/notes")?;
+    fs::write(drive.0.join("notes"), b"updated")?;
+    let listing = drive.list("/")?;
+    cache.store_directory("/", &listing)?;
+    cache.read_range(
+        &drive,
+        "/notes",
+        &listing["notes"],
+        &mut Default::default(),
+        0,
+        &mut [0; 7],
+    )?;
+    let mount = Mount::new(
+        Box::new(Local(drive.0.clone())),
+        cache,
+        false,
+        Duration::from_secs(60),
+    )?;
+    let node = mount.child(INodeNo(1), OsStr::new("notes"))?;
+    let fh = mount.begin(&node, fuser::OpenFlags(libc::O_RDONLY), false)?;
+    fs::remove_file(drive.0.join("notes"))?;
+    let (history, _) = std::sync::mpsc::sync_channel(1);
+    let reader = Reader {
+        history,
+        namespace: mount.namespace.clone(),
+        index: mount.index.clone(),
+        cache: mount.cache.clone(),
+        drive: mount.drive.clone(),
+        uploads: None,
+    };
+    let mut buf = [0; 7];
+    assert_eq!(
+        reader.read_at(node.ino, 0, &mut buf, &|| Ok(()), || true)?,
+        7
+    );
+    assert_eq!(&buf, b"updated");
+    mount.finish(&node, fh, true)
+}
+
+#[test]
 fn cancelled_final_range_does_not_enter_history() -> Result<()> {
     use crate::drive::Local;
     use std::{ffi::OsStr, fs, time::Duration};
@@ -237,7 +285,7 @@ impl Mount {
                 let mut buf = vec![0; size];
                 let len = file.read_at(&mut buf, offset)?;
                 if let Some(watch) = &mut live.watch {
-                    watch.delivered.insert(offset, len);
+                    watch.record(offset, len);
                 }
                 buf.truncate(len);
                 Ok(Some(buf))
@@ -245,7 +293,7 @@ impl Mount {
             Contents::Ranged(item, window) => {
                 let hit = window.read_cached(offset, size, item.size)?;
                 if let (Some(bytes), Some(watch)) = (&hit, &mut live.watch) {
-                    watch.delivered.insert(offset, bytes.len());
+                    watch.record(offset, bytes.len());
                 }
                 if hit.is_some()
                     && !n.unlinked
@@ -437,6 +485,7 @@ impl Reader {
             drop(names);
             wanted()?;
             let live = guard.as_mut().ok_or_else(|| error(libc::EBADF))?;
+            let mut download_error = None;
             // A completed pin needs the whole revision anyway. Wait until
             // actual I/O so metadata probes never trigger a full download.
             if live.check_pin
@@ -455,9 +504,29 @@ impl Reader {
                     && self.cache.move_source(&n.path)?.is_none()
                 {
                     let _download = self.cache.downloads.start(&n.path);
-                    let staged = match shared.and_then(|f| f.staged.lock().take()) {
+                    let mut ready = None;
+                    if let Some(fetch) = shared {
+                        loop {
+                            wanted()?;
+                            if let Some(mut slot) = fetch
+                                .staged
+                                .try_lock_for(std::time::Duration::from_millis(50))
+                            {
+                                ready = slot.take();
+                                break;
+                            }
+                        }
+                    }
+                    let staged = match ready {
                         Some(tmp) => Ok(tmp),
-                        None => self.cache.stage(&*self.drive, &n.path, Some(item), false),
+                        None => self.cache.stage_checked(
+                            &*self.drive,
+                            &n.path,
+                            Some(item),
+                            false,
+                            false,
+                            wanted,
+                        ),
                     };
                     wanted()?;
                     match staged {
@@ -469,7 +538,9 @@ impl Reader {
                         Err(e)
                             if Cache::allocation_failed(&e)
                                 || e.is::<crate::cache::DownloadLimit>() => {}
-                        Err(e) => return Err(e),
+                        // Still serve matching cached extents. Never issue a
+                        // second network request after a failed full GET.
+                        Err(e) => download_error = Some(e),
                     }
                 }
             }
@@ -479,7 +550,7 @@ impl Reader {
                     if let Some(watch) = &mut live.watch
                         && claim()
                     {
-                        watch.delivered.insert(offset, count);
+                        watch.record(offset, count);
                     }
                     return Ok(count);
                 }
@@ -491,6 +562,9 @@ impl Reader {
                         offset,
                         buf,
                         |path, start, bytes| {
+                            if download_error.is_some() {
+                                return Err(error(libc::ENETDOWN));
+                            }
                             self.drive
                                 .read_range_checked(path, item, start, bytes, wanted)?;
                             wanted()
@@ -503,13 +577,13 @@ impl Reader {
                     {
                         window.download.delivered(offset, count);
                         if let Some(watch) = &mut live.watch {
-                            watch.delivered.insert(offset, count);
+                            watch.record(offset, count);
                         }
                         if !n.unlinked {
                             window.download.report(&n.path, item, &self.history);
                         }
                     }
-                    read
+                    read.map_err(|e| download_error.unwrap_or(e))
                 }
             };
             // The PATCH can land between a range GET and its verification.
