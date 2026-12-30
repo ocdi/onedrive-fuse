@@ -3,7 +3,6 @@ mod desktop_setup;
 mod mountpoint;
 mod service;
 mod settings;
-mod setup_protocol;
 mod share;
 
 use anyhow::{Context, Result, ensure};
@@ -15,6 +14,7 @@ use onedrive_fuse::{
     drive::{Drive, Local},
     fs::Mount,
     graph::{Graph, SignIn, Target},
+    setup_protocol::{self, VideoDownloads},
 };
 use settings::{Indexing, Mode, Settings};
 use std::path::{Path, PathBuf};
@@ -126,6 +126,9 @@ enum Command {
         /// Experimental: use OneDrive previews for supported files in GNOME Files and KDE Dolphin.
         #[arg(long, conflicts_with_all = ["offline", "local"])]
         cloud_thumbnails: bool,
+        /// How to download unpinned videos (profile default: balanced).
+        #[arg(long, value_enum)]
+        video_downloads: Option<VideoDownloads>,
         /// Maximum pending thumbnail links per mount when enabled (default 10000).
         #[arg(long, conflicts_with_all = ["offline", "local"])]
         thumbnail_limit: Option<std::num::NonZeroU16>,
@@ -815,6 +818,7 @@ fn main() -> Result<()> {
             trash,
             shared_folders,
             cloud_thumbnails,
+            video_downloads,
             thumbnail_limit,
             offline,
         } => {
@@ -853,7 +857,7 @@ fn main() -> Result<()> {
             };
             let fs = Mount::new(
                 drive,
-                cache,
+                cache.with_video_downloads(video_downloads.unwrap_or(settings.video_downloads)),
                 write,
                 if offline {
                     Duration::MAX

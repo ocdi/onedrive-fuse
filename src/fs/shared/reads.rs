@@ -45,6 +45,7 @@ fn interrupted_transfer(e: &anyhow::Error) -> bool {
 }
 
 struct Read {
+    video_probe: bool,
     stage_video: bool,
     fh: FileHandle,
     entry: Arc<Entry>,
@@ -173,7 +174,7 @@ impl State {
     // Read ahead only within the gap, even for a request spanning multiple ranges.
     fn span(&self, read: &Read, epoch: u64) -> usize {
         let mut end = read.entry.item.size;
-        let mut span = if read.offset == 0 && end <= FIRST as u64 {
+        let mut span = if read.video_probe || (read.offset == 0 && end <= FIRST as u64) {
             PROBE
         } else {
             FIRST
@@ -184,7 +185,7 @@ impl State {
             }
             if w.start > read.offset {
                 end = end.min(w.start);
-            } else if w.end() == read.offset {
+            } else if !read.video_probe && w.end() == read.offset {
                 span = span.max((w.bytes.len() * 4).min(MAX_SPAN));
             }
         }
@@ -263,13 +264,17 @@ impl Pool {
         if count == 0 {
             return reply.data(&[]);
         }
+        let video = self
+            .shared
+            .cache
+            .upgrade()
+            .filter(|cache| self.buffered && cache.video(&entry.path, &entry.item));
+        let video_probe = video
+            .as_ref()
+            .is_some_and(|cache| crate::fs::reads::range_video(cache.video_downloads, req.pid()));
         let read = Read {
-            stage_video: self.buffered
-                && self
-                    .shared
-                    .cache
-                    .upgrade()
-                    .is_some_and(|cache| cache.video(&entry.path, &entry.item)),
+            stage_video: video.is_some() && !video_probe,
+            video_probe,
             fh,
             entry,
             offset,
@@ -513,6 +518,7 @@ impl Queue {
         }
         while out.len() < read.count {
             let part = Read {
+                video_probe: read.video_probe,
                 stage_video: read.stage_video,
                 fh: read.fh,
                 entry: read.entry.clone(),
@@ -788,6 +794,7 @@ mod tests {
             .write()
             .register(INodeNo(1), "key", "/video", None, item);
         let read = Read {
+            video_probe: false,
             stage_video: false,
             fh: FileHandle(1),
             entry,
@@ -804,6 +811,16 @@ mod tests {
             bytes: Arc::new(vec![0; FIRST]),
         });
         (shared, state, read)
+    }
+
+    #[test]
+    fn video_probe_stops_at_the_next_buffered_window() {
+        let (_, mut state, mut read) = probe();
+        read.video_probe = true;
+        state.windows[0].start = read.offset + 2048;
+        assert_eq!(state.span(&read, 0), 2048);
+        read.offset = state.windows[0].end();
+        assert_eq!(state.span(&read, 0), PROBE);
     }
 
     #[test]

@@ -1,7 +1,18 @@
 //! Stage a complete video before the first read. Preserve previously
 //! verified data until the replacement has been published atomically.
 use super::*;
+use crate::setup_protocol::VideoDownloads;
 use std::io::Read;
+
+impl clap::ValueEnum for VideoDownloads {
+    fn value_variants<'a>() -> &'a [Self] {
+        &[Self::Conservative, Self::Balanced, Self::Aggressive]
+    }
+
+    fn to_possible_value(&self) -> Option<clap::builder::PossibleValue> {
+        Some(clap::builder::PossibleValue::new(self.as_str()))
+    }
+}
 
 pub(crate) enum Request<'a> {
     Full(&'a mut File),
@@ -108,6 +119,11 @@ fn reopening_recovers_interrupted_video_staging_and_deferred_unlinks() -> Result
 }
 
 impl Cache {
+    pub fn with_video_downloads(mut self, mode: VideoDownloads) -> Self {
+        self.video_downloads = mode;
+        self
+    }
+
     pub(crate) fn video(&self, path: &str, item: &Item) -> bool {
         item.size > 0
             && item.size <= self.limit

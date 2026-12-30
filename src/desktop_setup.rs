@@ -259,6 +259,7 @@ fn session(profile: Option<&str>, create: bool, override_state: Option<PathBuf>)
             settings::Indexing::ExcludeAll
         }),
         cloud_thumbnails: Some(settings.cloud_thumbnails),
+        video_downloads: Some(settings.video_downloads),
         thumbnail_limit: Some(settings.thumbnail_limit),
         pin: false,
         login: managed,
@@ -297,6 +298,7 @@ fn session(profile: Option<&str>, create: bool, override_state: Option<PathBuf>)
     let mut graph = sign_in(&mut settings, &state, account)?;
     reply(Reply::Connected {
         supports_indexing: true,
+        supports_video_downloads: true,
     })?;
     let unchanged = || -> Result<()> {
         ensure!(
@@ -356,6 +358,7 @@ fn session(profile: Option<&str>, create: bool, override_state: Option<PathBuf>)
         .cloud_thumbnails
         .unwrap_or(settings.cloud_thumbnails);
     settings.thumbnail_limit = options.thumbnail_limit.unwrap_or(settings.thumbnail_limit);
+    settings.video_downloads = options.video_downloads.unwrap_or(settings.video_downloads);
     // Preference-only remounts keep runtime overrides temporary. If the
     // destination or identity changes, retain the cache verified by setup.
     if exists
@@ -379,6 +382,7 @@ fn session(profile: Option<&str>, create: bool, override_state: Option<PathBuf>)
     let rules = settings.rules()?;
     onedrive_fuse::logging::init(settings.verbose, settings.log_file.as_deref())?;
     let cache = Cache::open(&state, u64::from(settings.cache_mib) * 1024 * 1024)?
+        .with_video_downloads(settings.video_downloads)
         .with_free_percent(settings.cache_free_percent)?
         .with_profile_path(&path);
     let state = state.canonicalize()?;

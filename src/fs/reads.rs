@@ -2,6 +2,7 @@
 //! window hits local even when every range worker is waiting for Graph.
 use super::{Cache, Contents, Drive, Index, Mount, WRITER, WriteBack, errno, error};
 use crate::cache::{DownloadEvent, DownloadSender};
+use crate::setup_protocol::VideoDownloads;
 use anyhow::Result;
 use fuser::{Errno, FileHandle, INodeNo, ReplyData, RequestId};
 use parking_lot::{Condvar, Mutex, RwLock};
@@ -28,6 +29,23 @@ struct Job {
     offset: u64,
     size: usize,
     request: Request,
+}
+
+// FUSE supplies the issuing thread's host PID even inside bubblewrap.
+// Worker thread names can differ from the executable. This is a cache
+// hint only; never use it for access control or log the executable path.
+pub(super) fn range_video(mode: VideoDownloads, pid: u32) -> bool {
+    match mode {
+        VideoDownloads::Conservative => return true,
+        VideoDownloads::Aggressive => return false,
+        VideoDownloads::Balanced => {}
+    }
+    std::fs::read_link(format!("/proc/{pid}/exe")).is_ok_and(|exe| {
+        matches!(
+            exe.file_name().and_then(|name| name.to_str()),
+            Some("gst-video-thumbnailer" | "totem-video-thumbnailer" | "ffmpegthumbnailer")
+        )
+    })
 }
 
 #[derive(Default)]
@@ -288,6 +306,141 @@ fn failed_shared_fetch(optional: bool, throttled: bool) -> Result<()> {
 }
 
 #[test]
+fn player_retries_video_staging_after_a_pending_move() -> Result<()> {
+    use crate::drive::Local;
+    use std::{ffi::OsStr, fs, time::Duration};
+
+    let root = tempfile::tempdir()?;
+    let drive = Local(root.path().join("remote"));
+    fs::create_dir_all(drive.0.join("dest"))?;
+    fs::write(drive.0.join("clip.mp4"), vec![42u8; 400_000])?;
+    let cache = Cache::open(&root.path().join("state"), 1 << 20)?
+        .with_video_downloads(VideoDownloads::Balanced);
+    let listing = drive.list("/")?;
+    cache.store_directory("/", &listing)?;
+    let mount = Mount::new(Box::new(drive), cache, false, Duration::from_secs(60))?;
+    let node = mount.child(INodeNo(1), OsStr::new("clip.mp4"))?;
+    let fh = mount.begin(&node, fuser::OpenFlags(libc::O_RDONLY), false)?;
+    let (history, _events) = std::sync::mpsc::sync_channel(4);
+    let reader = Reader {
+        history,
+        namespace: mount.namespace.clone(),
+        index: mount.index.clone(),
+        cache: mount.cache.clone(),
+        drive: mount.drive.clone(),
+        uploads: None,
+    };
+    let mut buf = [0; 8];
+    reader.read_from(|| true, node.ino, 0, &mut buf, &|| Ok(()), || true)?;
+    let target = "/dest/clip.mp4";
+    mount.cache.queue_move(
+        &node.path,
+        target,
+        &listing["clip.mp4"],
+        Some(&listing["dest"].version.as_ref().unwrap().id),
+    )?;
+    mount.index.lock().relocate(&node.path, Some(target));
+    let moved = mount.index.lock().node(node.ino)?;
+    let player = || false;
+    reader.read_from(player, moved.ino, 0, &mut buf, &|| Ok(()), || true)?;
+    assert!(matches!(
+        moved.live.lock().as_ref().unwrap().contents,
+        Contents::Ranged(..)
+    ));
+
+    let (_, _, item, confirmed) = mount.cache.transfer_move(&*mount.drive, target, false)?;
+    mount.cache.commit_move(target, &item, confirmed)?;
+    if let Contents::Ranged(current, _) = &mut moved.live.lock().as_mut().unwrap().contents {
+        *current = item;
+    }
+    assert!(mount.local_read(moved.ino, 0, 8, player)?.is_none());
+    reader.read_from(player, moved.ino, 0, &mut buf, &|| Ok(()), || true)?;
+    assert!(matches!(
+        moved.live.lock().as_ref().unwrap().contents,
+        Contents::Complete(_)
+    ));
+    mount.finish(&moved, fh, true)?;
+    Ok(())
+}
+
+#[test]
+fn video_probe_hits_stay_local_until_playback() -> Result<()> {
+    use crate::drive::Local;
+    use VideoDownloads::*;
+    use std::{ffi::OsStr, fs, time::Duration};
+    for (mode, pinned, low_space) in [
+        (Balanced, false, false),
+        (Balanced, false, true),
+        (Conservative, false, false),
+        (Conservative, true, false),
+        (Aggressive, false, false),
+    ] {
+        let root = tempfile::tempdir()?;
+        let drive = Local(root.path().join("remote"));
+        fs::create_dir(&drive.0)?;
+        let path = drive.0.join("clip.mp4");
+        let cache = Cache::open(&root.path().join("state"), 1 << 20)?.with_video_downloads(mode);
+        if pinned {
+            fs::write(&path, b"old")?;
+            cache.pin(&drive, "/clip.mp4")?;
+        }
+        fs::write(path, vec![42u8; 400_000])?;
+        cache.store_directory("/", &drive.list("/")?)?;
+        let mount = Mount::new(Box::new(drive), cache, false, Duration::from_secs(60))?;
+        let node = mount.child(INodeNo(1), OsStr::new("clip.mp4"))?;
+        let fh = mount.begin(&node, fuser::OpenFlags(libc::O_RDONLY), false)?;
+        let (history, _events) = std::sync::mpsc::sync_channel(4);
+        let reader = Reader {
+            history,
+            namespace: mount.namespace.clone(),
+            index: mount.index.clone(),
+            cache: mount.cache.clone(),
+            drive: mount.drive.clone(),
+            uploads: None,
+        };
+        let probe = || mode == Balanced || range_video(mode, 0);
+        let player = || range_video(mode, 0);
+        let complete = || {
+            matches!(
+                node.live.lock().as_ref().unwrap().contents,
+                Contents::Complete(_)
+            )
+        };
+        let mut buf = [0; 8];
+        assert_eq!(mount.local_read(node.ino, 0, 0, player)?, Some(vec![]));
+        assert_eq!(
+            mount.local_read(node.ino, 400_000, 8, player)?,
+            Some(vec![])
+        );
+        if low_space {
+            // A player falls back to streaming at the tail. A thumbnailer
+            // seeking back to zero must still skip the small-file shortcut.
+            mount.cache.simulate_space(2000 << 20, 1 << 20);
+            reader.read_from(player, node.ino, 399_992, &mut buf, &|| Ok(()), || true)?;
+            assert!(!node.live.lock().as_ref().unwrap().check_pin);
+            mount.cache.simulate_space(2000 << 20, 1000 << 20);
+            reader.read_from(probe, node.ino, 0, &mut buf, &|| Ok(()), || true)?;
+            assert_eq!(mount.local_read(node.ino, 0, 8, probe)?, Some(buf.to_vec()));
+            assert!(mount.local_read(node.ino, 16384, 8, probe)?.is_none());
+            mount.finish(&node, fh, true)?;
+            continue;
+        }
+        reader.read_from(probe, node.ino, 0, &mut buf, &|| Ok(()), || true)?;
+        assert_eq!(buf, [42; 8]);
+        assert_eq!(complete(), pinned || mode == Aggressive);
+        assert_eq!(mount.local_read(node.ino, 0, 8, probe)?, Some(buf.to_vec()));
+        let hit = mount.local_read(node.ino, 0, 8, player)?;
+        assert_eq!(hit.is_none(), mode == Balanced);
+        if hit.is_none() {
+            reader.read_from(player, node.ino, 0, &mut buf, &|| Ok(()), || true)?;
+        }
+        assert_eq!(complete(), pinned || mode != Conservative);
+        mount.finish(&node, fh, true)?;
+    }
+    Ok(())
+}
+
+#[test]
 fn failed_pin_download_can_still_read_matching_local_ranges() -> Result<()> {
     for pressure in [false, true] {
         read_matching_ranges(pressure)?;
@@ -302,16 +455,16 @@ fn read_matching_ranges(pressure: bool) -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let drive = Local(tmp.path().join("remote"));
     fs::create_dir(&drive.0)?;
-    fs::write(drive.0.join("notes"), b"old")?;
+    fs::write(drive.0.join("clip.mp4"), b"old")?;
     let cache = Cache::open(&tmp.path().join("state"), 1 << 20)?;
-    cache.pin(&drive, "/notes")?;
-    fs::write(drive.0.join("notes"), b"updated")?;
+    cache.pin(&drive, "/clip.mp4")?;
+    fs::write(drive.0.join("clip.mp4"), b"updated")?;
     let listing = drive.list("/")?;
     cache.store_directory("/", &listing)?;
     cache.read_range(
         &drive,
-        "/notes",
-        &listing["notes"],
+        "/clip.mp4",
+        &listing["clip.mp4"],
         &mut Default::default(),
         0,
         &mut [0; 7],
@@ -322,9 +475,9 @@ fn read_matching_ranges(pressure: bool) -> Result<()> {
         false,
         Duration::from_secs(60),
     )?;
-    let node = mount.child(INodeNo(1), OsStr::new("notes"))?;
+    let node = mount.child(INodeNo(1), OsStr::new("clip.mp4"))?;
     let fh = mount.begin(&node, fuser::OpenFlags(libc::O_RDONLY), false)?;
-    fs::remove_file(drive.0.join("notes"))?;
+    fs::remove_file(drive.0.join("clip.mp4"))?;
     if pressure {
         mount.cache.simulate_space(2000 << 20, 1 << 20);
     }
@@ -339,10 +492,11 @@ fn read_matching_ranges(pressure: bool) -> Result<()> {
     };
     let mut buf = [0; 7];
     assert_eq!(
-        reader.read_at(node.ino, 0, &mut buf, &|| Ok(()), || true)?,
+        reader.read_from(|| true, node.ino, 0, &mut buf, &|| Ok(()), || true)?,
         7
     );
     assert_eq!(&buf, b"updated");
+    assert!(!node.live.lock().as_ref().unwrap().check_pin);
     mount.finish(&node, fh, true)
 }
 
@@ -476,7 +630,13 @@ impl Mount {
         Ok(())
     }
 
-    fn local_read(&self, ino: INodeNo, offset: u64, size: usize) -> Result<Option<Vec<u8>>> {
+    fn local_read(
+        &self,
+        ino: INodeNo,
+        offset: u64,
+        size: usize,
+        range_only: impl FnOnce() -> bool,
+    ) -> Result<Option<Vec<u8>>> {
         let _names = self.namespace.read();
         let n = self.node(ino)?;
         let Some(mut guard) = n.live.try_lock() else {
@@ -494,10 +654,13 @@ impl Mount {
                 Ok(Some(buf))
             }
             Contents::Ranged(item, window) => {
+                // A previous probe may have populated the window while a
+                // player still needs to promote even this exact range.
                 if size > 0
                     && offset < item.size
                     && live.check_pin
                     && self.cache.video(&n.path, item)
+                    && !range_only()
                 {
                     return Ok(None);
                 }
@@ -526,7 +689,9 @@ impl Mount {
         reply: ReplyData,
     ) {
         let size = size as usize;
-        match self.local_read(ino, offset, size) {
+        match self.local_read(ino, offset, size, || {
+            range_video(self.cache.video_downloads, req.pid())
+        }) {
             Ok(Some(buf)) => return reply.data(&buf),
             Err(e) => return reply.error(errno(e)),
             Ok(None) => {}
@@ -665,7 +830,8 @@ impl Queue {
             let blocked = std::cell::OnceCell::new();
             let mut buf = vec![0; size];
             let mut claimed = None;
-            let result = reader.read_at(
+            let result = reader.read_from(
+                || range_video(reader.cache.video_downloads, pid),
                 ino,
                 offset,
                 &mut buf,
@@ -706,8 +872,21 @@ impl Queue {
 }
 
 impl Reader {
+    #[cfg(test)]
     fn read_at(
         &self,
+        ino: INodeNo,
+        offset: u64,
+        buf: &mut [u8],
+        wanted: &dyn Fn() -> Result<()>,
+        claim: impl FnMut() -> bool,
+    ) -> Result<usize> {
+        self.read_from(|| false, ino, offset, buf, wanted, claim)
+    }
+
+    fn read_from(
+        &self,
+        range_only: impl Fn() -> bool,
         ino: INodeNo,
         offset: u64,
         buf: &mut [u8],
@@ -738,6 +917,10 @@ impl Reader {
             });
             // Wait for actual I/O before staging a pin or video. Opening
             // and inspecting file attributes alone cost no content bytes.
+            // Staging eligibility belongs to the open inode. Read-ahead
+            // depends on the caller even after a player fell back to ranges.
+            let video = matches!(&live.contents, Contents::Ranged(item, _) if self.cache.video(&n.path, item));
+            let probe = video && range_only();
             if live.check_pin
                 && download_error.is_none()
                 && let Contents::Ranged(item, _) = &live.contents
@@ -752,13 +935,22 @@ impl Reader {
                         && f.item.size == item.size
                         && !matches!(*f.failure.lock(), Some(super::FetchFailure::Cancelled))
                 });
-                let video = self.cache.video(&n.path, item);
-                if !n.unlinked
-                    && !self.drive.offline()
-                    && !self.drive.disconnected()
-                    && (shared.is_some() || video || self.cache.covered_by_pin(&n.path)?)
+                let disconnected = self.drive.disconnected();
+                let online = !n.unlinked && !self.drive.offline();
+                // Probes, disconnections and queued moves can skip staging.
+                // Keep the next player read eligible until an attempt starts.
+                let mut deferred =
+                    online && video && self.cache.video_downloads != VideoDownloads::Conservative;
+                if online
+                    && !disconnected
+                    && (shared.is_some()
+                        || (video && !probe)
+                        || self.cache.covered_by_pin(&n.path)?)
                     && self.cache.move_source(&n.path)?.is_none()
                 {
+                    // A pin or shared refresh takes precedence over a probe.
+                    // If staging runs out of space, stream for this open.
+                    deferred = false;
                     // The read pool serializes requests per inode. Release
                     // live during network I/O so a rename can't block the
                     // entire namespace waiting for this download.
@@ -768,6 +960,7 @@ impl Reader {
                     // Leave a shared result in its slot until this request
                     // has survived cancellation and inode revalidation.
                     let mut retrieved = None;
+                    let mut staging_video = false;
                     let own = if let Some(fetch) = &shared {
                         loop {
                             wanted()?;
@@ -781,6 +974,7 @@ impl Reader {
                         }
                     } else if video && !self.cache.covered_by_pin(&n.path)? {
                         use crate::cache::video::Request;
+                        staging_video = true;
                         let path = self.cache.relative(&n.path)?;
                         let transfer = std::cell::OnceCell::new();
                         let progress =
@@ -926,11 +1120,17 @@ impl Reader {
                         // ordinary range GET. Honor server backoff and keep
                         // failed pin downloads limited to local extents.
                         Err(e) if refresh.is_some() && !e.is::<crate::drive::RetryAfter>() => {}
-                        Err(e) => download_error = Some(e),
+                        // Still serve matching cached extents. Never issue a
+                        // second network request after a failed full GET.
+                        Err(e) => {
+                            // The GET itself may be what detected the outage.
+                            deferred = staging_video && self.drive.disconnected();
+                            download_error = Some(e);
+                        }
                     }
                 }
                 let live = guard.as_mut().unwrap();
-                live.check_pin = live.retry_until.is_some();
+                live.check_pin = deferred || live.retry_until.is_some();
             }
             let live = guard.as_mut().unwrap();
             let result = match &mut live.contents {
@@ -950,6 +1150,7 @@ impl Reader {
                         window,
                         offset,
                         buf,
+                        probe,
                         |path, start, bytes| {
                             if download_error.is_some() {
                                 return Err(error(libc::ENETDOWN));

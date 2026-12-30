@@ -4,6 +4,7 @@ use crate::{
     profiles::valid_name,
     setup_protocol::{
         Account, DEFAULT_CLIENT_ID, DEFAULT_THUMBNAIL_LIMIT, Indexing, Mode, Options,
+        VideoDownloads,
     },
     window::label,
 };
@@ -61,6 +62,7 @@ pub struct Form {
     folder_slot: Box,
     pub customize: CheckButton,
     cache: CacheControls,
+    video_downloads: DropDown,
     pin: CheckButton,
     no_trash: CheckButton,
     pub(super) cloud_thumbnails: CheckButton,
@@ -302,6 +304,14 @@ impl Form {
         let pin = CheckButton::with_label("Download the selected folder for offline use");
         preferences.append(&pin);
         preferences.append(&note("Pinned files can exceed a fixed limit. Existing pins and unsynced edits are protected."));
+        let video_downloads = DropDown::from_strings(&[
+            "Conservative — download ranges as needed",
+            "Balanced — download full videos for playback",
+            "Aggressive — download full videos even for previews",
+        ]);
+        video_downloads.set_selected(VideoDownloads::default() as u32);
+        preferences.append(&field("Video downloads", &video_downloads));
+        preferences.append(&note("Balanced uses ranges for recognized thumbnailers. These settings apply to unpinned videos that fit in the cache."));
         let cloud_thumbnails =
             CheckButton::with_label("OneDrive thumbnails in Files and Dolphin (experimental)");
         preferences.append(&cloud_thumbnails);
@@ -346,6 +356,7 @@ impl Form {
         ));
         if create {
             let reset_cache = cache.clone();
+            let reset_videos = video_downloads.clone();
             let reset_pin = pin.clone();
             let reset_mount = mount.clone();
             let reset_trash = no_trash.clone();
@@ -363,6 +374,7 @@ impl Form {
                     reset_limit.set_value(f64::from(DEFAULT_THUMBNAIL_LIMIT.get()));
                     reset_indexing.set_selected(Indexing::ExcludeAll as u32);
                     reset_cache.load(defaults.cache_mib, defaults.cache_free_percent);
+                    reset_videos.set_selected(VideoDownloads::default() as u32);
                 }
             });
             login.set_sensitive(remember.is_active());
@@ -412,6 +424,7 @@ impl Form {
             folder_slot,
             customize,
             cache,
+            video_downloads,
             pin,
             no_trash,
             cloud_thumbnails,
@@ -537,6 +550,8 @@ impl Form {
         self.shared_folders
             .set_active(a.shared_folders == Some(true));
         self.no_trash.set_active(o.no_trash.unwrap_or(false));
+        self.video_downloads
+            .set_selected(o.video_downloads.unwrap_or_default() as u32);
         self.cloud_thumbnails
             .set_active(o.cloud_thumbnails.unwrap_or(false));
         self.thumbnail_limit.set_value(f64::from(
@@ -615,6 +630,11 @@ impl Form {
             cache_mib,
             cache_free_percent,
             fixed_cache: cache_free_percent.is_none(),
+            video_downloads: Some(match self.video_downloads.selected() {
+                0 => VideoDownloads::Conservative,
+                2 => VideoDownloads::Aggressive,
+                _ => VideoDownloads::Balanced,
+            }),
             no_trash: Some(self.no_trash.is_active()),
             cloud_thumbnails: Some(self.cloud_thumbnails.is_active()),
             thumbnail_limit: std::num::NonZeroU16::new(self.thumbnail_limit.value_as_int() as u16),
@@ -664,7 +684,7 @@ impl Form {
     pub fn review_values(&self, library: Option<String>, o: &Options) {
         let yes = |v| if v { "Yes" } else { "No" };
         let mut text = format!(
-            "Profile: {}\n\nRemote: {}\nLocal: {}\n\nAccess: {}\nCache: {}\nDownload for offline use: {}\nSearch: {}\n\nRemember sign-in: {}\nMount now: {}\nStart at login: {}",
+            "Profile: {}\n\nRemote: {}\nLocal: {}\n\nAccess: {}\nCache: {}\nVideo downloads: {}\nDownload for offline use: {}\nSearch: {}\n\nRemember sign-in: {}\nMount now: {}\nStart at login: {}",
             self.name.text(),
             o.folder,
             if o.mountpoint.as_os_str().is_empty() {
@@ -677,6 +697,7 @@ impl Form {
                 || format!("{} MiB", o.cache_mib),
                 |p| format!("keep {p}% free")
             ),
+            o.video_downloads.unwrap_or_default().as_str(),
             yes(o.pin),
             INDEXING[self.indexing.selected() as usize],
             yes(self.remember.is_active()),
@@ -868,6 +889,12 @@ mod tests {
         form.pin.set_active(true);
         form.no_trash.set_active(false);
         form.cloud_thumbnails.set_active(true);
+        form.video_downloads
+            .set_selected(VideoDownloads::Conservative as u32);
+        assert_eq!(
+            form.values().video_downloads,
+            Some(VideoDownloads::Conservative)
+        );
         form.thumbnail_limit.set_value(2345.);
         assert_eq!(form.options().unwrap().thumbnail_limit.unwrap().get(), 2345);
         assert_eq!(form.options().unwrap().cloud_thumbnails, Some(true));
@@ -879,6 +906,7 @@ mod tests {
         assert!(reset.mount && !reset.pin);
         assert_eq!(reset.no_trash, Some(true));
         assert_eq!(reset.cloud_thumbnails, Some(false));
+        assert_eq!(reset.video_downloads, Some(VideoDownloads::Balanced));
         assert_eq!(reset.thumbnail_limit.unwrap().get(), 10_000);
         assert!(reset.indexing == Some(Indexing::ExcludeAll));
         assert_eq!(form.cache.values(), (384, None));

@@ -64,6 +64,10 @@ pub fn check_service(binary: &Path, saved: &Options, options: &Options) -> Resul
     let required = [
         (saved.indexing != options.indexing, "--index-selected"),
         (
+            saved.video_downloads != options.video_downloads,
+            "--video-downloads",
+        ),
+        (
             saved.cloud_thumbnails != options.cloud_thumbnails,
             "--cloud-thumbnails",
         ),
@@ -138,6 +142,16 @@ impl ProfileFile {
         };
         if saved.cache_mib != options.cache_mib {
             set("cache_mib", i64::from(options.cache_mib).into());
+        }
+        if saved.video_downloads != options.video_downloads {
+            set(
+                "video_downloads",
+                options
+                    .video_downloads
+                    .context("Missing video download setting")?
+                    .as_str()
+                    .into(),
+            );
         }
         if saved.cloud_thumbnails != options.cloud_thumbnails {
             set(
@@ -284,6 +298,7 @@ mod tests {
         after.indexing = Some(Indexing::Selected);
         after.no_trash = Some(true);
         after.cloud_thumbnails = Some(true);
+        after.video_downloads = Some(crate::setup_protocol::VideoDownloads::Aggressive);
         after.thumbnail_limit = 1234u16.try_into().ok();
         let writer = fs::File::open(dir.path())?;
         writer.try_lock()?;
@@ -300,6 +315,7 @@ mod tests {
         assert_eq!(doc["indexing"].as_str(), Some("selected"));
         assert_eq!(doc["no_trash"].as_bool(), Some(true));
         assert_eq!(doc["cloud_thumbnails"].as_bool(), Some(true));
+        assert_eq!(doc["video_downloads"].as_str(), Some("aggressive"));
         assert_eq!(doc["thumbnail_limit"].as_integer(), Some(1234));
         Ok(())
     }

@@ -79,6 +79,7 @@ struct Wizard {
     install: bool,
     quick_mount: bool,
     supports_indexing: bool,
+    supports_video_downloads: bool,
     short_review: bool,
     open_folder: Option<Action>,
     managed: bool,
@@ -288,6 +289,7 @@ impl Wizard {
             install,
             quick_mount,
             supports_indexing: false,
+            supports_video_downloads: false,
             short_review: false,
             open_folder: None,
             managed: false,
@@ -440,7 +442,7 @@ impl Wizard {
             }
             Request::Finish(options) if self.edit.mounted() => {
                 ensure!(
-                    self.supports_indexing,
+                    self.supports_indexing && self.supports_video_downloads,
                     "Update onedrive-fuse to match the tray before restarting."
                 );
                 self.start_update(edit::Update::Stop(options))
@@ -464,6 +466,10 @@ impl Wizard {
         ensure!(
             self.supports_indexing,
             "Update onedrive-fuse to match the tray before saving search indexing settings."
+        );
+        ensure!(
+            self.supports_video_downloads,
+            "Update onedrive-fuse to match the tray before saving video download settings."
         );
         self.send(Request::Finish(options))?;
         self.show(Step::Saving);
@@ -556,8 +562,13 @@ impl Wizard {
                 return Ok(());
             }
         }
-        if let Reply::Connected { supports_indexing } = &event {
+        if let Reply::Connected {
+            supports_indexing,
+            supports_video_downloads,
+        } = &event
+        {
             self.supports_indexing = *supports_indexing;
+            self.supports_video_downloads = *supports_video_downloads;
         }
         match event {
             Reply::Profile {
@@ -1033,11 +1044,20 @@ mod tests {
         wizard.form.customize.set_active(true);
         wizard.show(Step::SigningIn);
         wizard
-            .message(Reply::Connected {
-                supports_indexing: true,
-            })
+            .message(
+                serde_json::from_str(r#"{"event":"connected","supports_indexing":true}"#).unwrap(),
+            )
             .unwrap();
         assert!(wizard.supports_indexing);
+        let mut options = wizard.form.options().unwrap();
+        options.video_downloads = Some(crate::setup_protocol::VideoDownloads::Conservative);
+        assert!(
+            wizard
+                .save(options)
+                .unwrap_err()
+                .to_string()
+                .contains("video download")
+        );
         assert!(wizard.step == Step::Folders);
         wizard.back();
         assert_eq!(wizard.form.mountpoint.text(), "~/Selected");
