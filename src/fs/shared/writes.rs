@@ -152,6 +152,7 @@ impl Shared {
         for dir in dirs {
             *dir.children.lock() = None;
         }
+        self.revision.fetch_add(1, Ordering::Release);
         self.purge(&parent.key, Some(&parent.path));
     }
 

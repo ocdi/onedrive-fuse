@@ -131,6 +131,7 @@ impl Refresh {
                         }
                     };
                     drop(cached);
+                    shared.revision.fetch_add(1, Ordering::Release);
                     if changed && let Some(notify) = notifier.get() {
                         let _ = notify.inval_inode(job.entry.ino, -1, 0);
                     }

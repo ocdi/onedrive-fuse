@@ -180,6 +180,31 @@ class StatusTests(unittest.TestCase):
             self.assertEqual([r.props.value for r in rows],
                              ["Shared with me · Read-only", "Research", "Alex", "Online only"])
 
+    def test_completed_incoming_download_updates_the_emblem_and_properties(self):
+        provider = status.OneDriveStatus()
+        file = File("/Work/Reports/clip.mp4")
+        mount = ("1", "0:1")
+        folder = "/Work/Reports"
+        def response(version, cached, offline=False):
+            hints = dict(directory="/Reports", offline=offline,
+                         shortcuts=dict(inside=dict(writable=True), cached=cached))
+            return status.decode(json.dumps([version, {}, hints]), mount, None)
+        provider.cache[folder] = response(1, [])
+        with patch.object(GLib, "timeout_add", return_value=1):
+            provider.update_file_info(file)
+            provider.inflight.add(folder)
+            provider._finish(folder, response(2, ["clip.mp4"]))
+            self.assertEqual(file.invalidations, 1)
+            file.emblems.clear()
+            provider.update_file_info(file)
+            self.assertEqual(file.emblems, ["onedrive-fuse-downloaded", status.INCOMING])
+            self.assertEqual(file.attributes[status.ATTRIBUTE], "Fully downloaded · Shared with me")
+            rows = provider.get_models([file])[0].props.model
+            self.assertEqual(list(rows)[-1].props.value, "Fully downloaded · Online access required")
+            self.assertFalse(provider.get_file_items([file]))
+            self.assertEqual(status.availability(response(3, ["clip.mp4"], True), "clip.mp4"), "unavailable")
+            self.assertEqual(status.availability(response(4, []), "clip.mp4"), "online")
+
     def test_people_emblem_supplements_availability_and_conflicts(self):
         provider = status.OneDriveStatus()
         doc = File("/Work/report")

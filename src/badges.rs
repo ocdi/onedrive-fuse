@@ -443,7 +443,7 @@ impl Source {
             "recycle_bin": self.recycle_bin,
             "pins": pins, "blocked_pins": blocked, "inherited": inherited, "shared": shared,
             "retry_pins": retry, "replacements": replacements, "protected_by_pin": protected,
-            "shortcuts": self.shortcuts.as_ref().map(|s| s.hints(&path)),
+            "shortcuts": self.shortcuts.as_ref().map(|s| s.hints(&path, &tx)).transpose()?,
         });
         if self.folder_indexing && !local {
             let mut excluded = Vec::new();

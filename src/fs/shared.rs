@@ -119,6 +119,66 @@ struct Registry {
 }
 
 #[test]
+fn incoming_badges_require_complete_current_ranges_and_a_valid_listing() -> Result<()> {
+    let shared = Shared::default();
+    let mut reg = shared.registry.write();
+    reg.aliases.insert(
+        "/Team".into(),
+        Alias {
+            key: "key".into(),
+            link: Shortcut {
+                id: "alias".into(),
+                drive: "drive".into(),
+                folder: "folder".into(),
+                destination: "Team".into(),
+                owner: None,
+            },
+        },
+    );
+    let root = reg.register(
+        CATALOG,
+        "key",
+        "/",
+        None,
+        Shared::placeholder(SystemTime::now(), true),
+    );
+    let folder = reg.register(
+        root.ino,
+        "key",
+        "/Videos",
+        None,
+        Shared::placeholder(SystemTime::now(), true),
+    );
+    drop(reg);
+    let mut item = Shared::placeholder(SystemTime::now(), false);
+    item.size = 12;
+    item.version = Some(crate::drive::Version {
+        id: "file".into(),
+        etag: "current".into(),
+    });
+    let key = crate::cache::Cache::shared_key("key", "/Videos/clip", &item)?;
+    *folder.children.lock() = Some(browse::Snapshot::new(
+        Listing::from([("clip".into(), item)]),
+        0,
+    ));
+    let db = rusqlite::Connection::open_in_memory()?;
+    db.execute_batch("CREATE TABLE ranges(path TEXT,id TEXT,etag TEXT,size INTEGER)")?;
+    db.execute(
+        "INSERT INTO ranges VALUES (?1,'file','old',12),(?1,'file','current',5)",
+        [&key],
+    )?;
+    let names = |dir| -> Result<_> { Ok(shared.hints(dir, &db)?["cached"].clone()) };
+    assert_eq!(names("/Team/Videos")?, serde_json::json!([]));
+    db.execute("INSERT INTO ranges VALUES (?,'file','current',7)", [&key])?;
+    for path in ["/Team/Videos", "/.shared-dest/key/Videos"] {
+        assert_eq!(names(path)?, serde_json::json!(["clip"]));
+    }
+    shared.invalidate_access("key");
+    assert_eq!(names("/Team/Videos")?, serde_json::json!([]));
+    Ok(())
+}
+
+#[test]
 fn refreshed_thumbnail_keeps_shared_inode() {
     let mut reg = Registry::default();
     let mut item = Shared::placeholder(SystemTime::now(), false);
@@ -131,6 +191,15 @@ fn refreshed_thumbnail_keeps_shared_inode() {
 }
 
 impl Registry {
+    fn badge_folder(&self, key: &str, relative: &str) -> Option<Arc<Entry>> {
+        let mut ino = CATALOG;
+        for name in std::iter::once(key).chain(relative.split('/').filter(|n| !n.is_empty())) {
+            ino = *self.index.get(&(ino, name.to_owned()))?;
+        }
+        let entry = self.entries.get((ino.0 - FIRST - 1) as usize)?;
+        (entry.key == key && entry.item.folder).then(|| entry.clone())
+    }
+
     fn revision(&self, key: &str) -> u64 {
         self.revisions.get(key).copied().unwrap_or_default()
     }
@@ -292,10 +361,10 @@ impl Shared {
 
     // Desktop requests only see the last published metadata. Never reveal
     // Graph IDs, credentials or transfer URLs, or fetch anything from here.
-    pub(crate) fn hints(&self, dir: &str) -> serde_json::Value {
+    pub(crate) fn hints(&self, dir: &str, db: &rusqlite::Connection) -> Result<serde_json::Value> {
         let reg = self.registry.read();
         if reg.aliases.is_empty() {
-            return serde_json::Value::Null;
+            return Ok(serde_json::Value::Null);
         }
         let info = |a: &Alias| {
             serde_json::json!({
@@ -308,22 +377,79 @@ impl Shared {
             for a in reg.aliases.values() {
                 links.insert(&a.key, info(a));
             }
-            return serde_json::json!({"links": links, "catalog":true});
+            return Ok(serde_json::json!({"links": links, "catalog":true}));
         }
         let key = dir
             .strip_prefix("/.shared-dest/")
             .and_then(|s| s.split('/').next());
         let mut children = BTreeMap::new();
         for (path, a) in &reg.aliases {
-            if key == Some(a.key.as_str()) || std::path::Path::new(dir).starts_with(path) {
-                return serde_json::json!({"inside":info(a)});
+            let relative = if key == Some(a.key.as_str()) {
+                dir.strip_prefix(&format!("{BASE}/{}", a.key))
+            } else if std::path::Path::new(dir).starts_with(path) {
+                dir.strip_prefix(path)
+            } else {
+                None
+            };
+            if let Some(relative) = relative {
+                let inside = info(a);
+                let folder = reg.badge_folder(&a.key, relative);
+                let revision = reg.revision(&a.key);
+                drop(reg);
+                let cached = match folder {
+                    Some(folder) => self.cached_names(db, &folder, revision)?,
+                    None => Vec::new(),
+                };
+                return Ok(serde_json::json!({"inside":inside, "cached":cached}));
             }
             let (parent, name) = split(path);
             if parent == dir {
                 children.insert(name, info(a));
             }
         }
-        serde_json::json!({"links":children, "root":dir == "/"})
+        Ok(serde_json::json!({"links":children, "root":dir == "/"}))
+    }
+
+    fn cached_names(
+        &self,
+        db: &rusqlite::Connection,
+        folder: &Entry,
+        revision: u64,
+    ) -> Result<Vec<String>> {
+        // Never wait behind an owner listing or hold its lock over SQL.
+        let Some(children) = folder.children.try_lock() else {
+            self.revision.fetch_add(1, Ordering::Release);
+            return Ok(Vec::new());
+        };
+        let Some(snapshot) = children
+            .as_ref()
+            .filter(|s| s.revision == revision && !s.restored)
+        else {
+            return Ok(Vec::new());
+        };
+        let files: Vec<_> = snapshot
+            .listing
+            .iter()
+            .filter(|(_, item)| !item.folder && item.size > 0 && item.version.is_some())
+            .map(|(name, item)| (name.clone(), item.clone()))
+            .collect();
+        drop(children);
+        let mut coverage =
+            db.prepare_cached("SELECT sum(size) FROM ranges WHERE path=? AND id=? AND etag=?")?;
+        let mut cached = Vec::new();
+        for (name, item) in files {
+            let path = join(&folder.path, &name);
+            let key = crate::cache::Cache::shared_key(&folder.key, &path, &item)?;
+            let version = item.version.unwrap();
+            let bytes: Option<i64> = coverage
+                .query_row(rusqlite::params![key, version.id, version.etag], |r| {
+                    r.get(0)
+                })?;
+            if bytes.and_then(|n| u64::try_from(n).ok()) == Some(item.size) {
+                cached.push(name);
+            }
+        }
+        Ok(cached)
     }
 
     // Do not hold the registry across network operations. Multiple shortcuts
@@ -340,6 +466,7 @@ impl Shared {
             .entry(key.into())
             .or_default() += 1;
         self.read_epoch.fetch_add(1, Ordering::Release);
+        self.revision.fetch_add(1, Ordering::Release);
         self.purge(key, None);
     }
 
@@ -780,6 +907,7 @@ impl Shared {
                 snapshot.persist(self, &mount.cache, &entry)?;
             }
             *cached = Some(snapshot);
+            self.revision.fetch_add(1, Ordering::Release);
         }
         let listing = &cached.as_ref().unwrap().listing;
         let mut reg = self.registry.write();

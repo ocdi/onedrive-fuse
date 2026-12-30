@@ -147,11 +147,13 @@ If the new name after **Keep both** hasn't appeared, press **F5**.
 Sharing also appears in **Properties → OneDrive** for a single item.
 The absence of an emblem does not establish that a file is private.
 The availability or sync emblem stays visible alongside the sharing emblem.
-Incoming items show a cloud (crossed out while offline) and **Shared with me · Read-only**
-on read-only mounts or **Shared with me · Online only** on writable mounts.
+Incoming files show a green check when all bytes of the current version are
+cached. **Fully downloaded** still requires online permission checks for
+shared files. Other incoming items show a cloud. While disconnected, the
+crossed-out cloud takes precedence. The sharing emblem stays visible.
 Properties shows the shared folder name and owner when known. Microsoft
 checks your permission to edit each item when you save. Cache
-actions are unavailable on these online-only items.
+actions are unavailable on incoming items.
 
 Folder badges summarize the [whole tree visible to the mount](adr/0003-folder-availability.md)
 using its last known listings. A green check includes all nested files.
