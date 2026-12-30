@@ -149,6 +149,8 @@ struct PinFetch {
     path: String,
     item: Item,
     staged: Mutex<Option<tempfile::NamedTempFile>>,
+    // Readers can outlive the staging reservation, including on failure.
+    optional: bool,
     budget: Mutex<Option<Arc<AtomicU64>>>,
     failure: Mutex<Option<FetchFailure>>,
 }
@@ -160,6 +162,17 @@ enum FetchFailure {
 }
 
 impl PinFetch {
+    fn stage_failed(&self, err: &anyhow::Error) {
+        self.release_budget();
+        if Cache::allocation_failed(err) || err.is::<crate::cache::DownloadLimit>() {
+            *self.failure.lock() = Some(FetchFailure::Space);
+        } else if let Some(delay) = err.downcast_ref::<crate::drive::RetryAfter>() {
+            *self.failure.lock() = Instant::now()
+                .checked_add(delay.0)
+                .map(FetchFailure::Throttled);
+        }
+    }
+
     fn release_budget(&self) {
         if let Some(budget) = self.budget.lock().take() {
             budget.fetch_sub(self.item.size, Ordering::Relaxed);

@@ -99,6 +99,7 @@ fn first_read_of_changed_pin_fetches_one_complete_copy() -> Result<()> {
                 path: "/notes".into(),
                 item: item.clone(),
                 staged: Mutex::new(tmp),
+                optional: false,
                 budget: Mutex::default(),
                 failure: Mutex::new(low_space.then_some(super::FetchFailure::Space)),
             });
@@ -188,11 +189,7 @@ fn only_optional_failed_fetch_streams_on_first_read() -> Result<()> {
 #[cfg(test)]
 fn failed_shared_fetch(optional: bool, throttled: bool) -> Result<()> {
     use crate::drive::Local;
-    use std::{
-        ffi::OsStr,
-        fs,
-        time::{Duration, Instant},
-    };
+    use std::{ffi::OsStr, fs, sync::atomic::Ordering::Relaxed, time::Duration};
     let tmp = tempfile::tempdir()?;
     let drive = Local(tmp.path().join("remote"));
     fs::create_dir(&drive.0)?;
@@ -205,17 +202,28 @@ fn failed_shared_fetch(optional: bool, throttled: bool) -> Result<()> {
         Duration::from_secs(60),
     )?;
     let node = mount.child(INodeNo(1), OsStr::new("notes"))?;
+    let budget = optional.then(|| {
+        mount.cache.staged_updates.fetch_add(item.size, Relaxed);
+        mount.cache.staged_updates.clone()
+    });
     let fetch = Arc::new(super::PinFetch {
         path: "/notes".into(),
         item,
         staged: Mutex::new(None),
-        budget: Mutex::new(optional.then(|| Arc::new(std::sync::atomic::AtomicU64::new(9)))),
-        failure: Mutex::new(throttled.then_some(super::FetchFailure::Throttled(
-            Instant::now() + Duration::from_secs(60),
-        ))),
+        optional,
+        budget: Mutex::new(budget),
+        failure: Mutex::default(),
     });
     *node.refresh.lock() = Arc::downgrade(&fetch);
     let fh = mount.begin(&node, fuser::OpenFlags(libc::O_RDONLY), false)?;
+    let mut failure = error(libc::EIO);
+    if throttled {
+        failure = failure.context(crate::drive::RetryAfter(Duration::from_secs(60)));
+    }
+    fetch.stage_failed(&failure);
+    drop(fetch);
+    // The idle handle still owns the failure, but no temporary file remains.
+    assert_eq!(mount.cache.staged_updates.load(Relaxed), 0);
     let (history, _) = std::sync::mpsc::sync_channel(1);
     let reader = Reader {
         history,
@@ -665,7 +673,7 @@ impl Reader {
                         continue;
                     }
                     live.refresh = None;
-                    let optional = shared.as_ref().is_some_and(|f| f.budget.lock().is_some());
+                    let optional = shared.as_ref().is_some_and(|f| f.optional);
                     let staged = match (own, shared) {
                         (Some(result), _) => result,
                         (_, Some(fetch)) => fetch.staged.lock().take().ok_or_else(|| match *fetch
