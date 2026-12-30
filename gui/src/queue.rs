@@ -111,13 +111,42 @@ struct Transfer {
 fn transfer_socket(dir: &Path, name: &str) -> Result<std::os::unix::net::UnixStream> {
     use std::os::{fd::AsRawFd, unix::net::UnixStream};
     let dir = std::fs::File::open(dir)?;
-    let stream = UnixStream::connect(format!("/proc/self/fd/{}/{name}.sock", dir.as_raw_fd()))?;
+    use rustix::net::{
+        AddressFamily, SocketAddrUnix, SocketFlags, SocketType, connect, socket_with,
+    };
+    let addr = SocketAddrUnix::new(format!("/proc/self/fd/{}/{name}.sock", dir.as_raw_fd()))?;
+    // Linux AF_UNIX connects immediately or returns EAGAIN for a full backlog.
+    let fd = socket_with(
+        AddressFamily::UNIX,
+        SocketType::STREAM,
+        SocketFlags::CLOEXEC | SocketFlags::NONBLOCK,
+        None,
+    )?;
+    connect(&fd, &addr)?;
+    let stream = UnixStream::from(fd);
+    stream.set_nonblocking(false)?;
     anyhow::ensure!(
         rustix::net::sockopt::socket_peercred(&stream)?.uid == rustix::process::getuid(),
         "Unexpected transfer socket owner"
     );
     stream.set_read_timeout(Some(Duration::from_secs(1)))?;
     Ok(stream)
+}
+
+#[test]
+fn saturated_transfer_listener_fails_promptly() -> Result<()> {
+    use std::os::unix::net::{UnixListener, UnixStream};
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("transfers.sock");
+    let listener = UnixListener::bind(&path)?;
+    rustix::net::listen(&listener, 0)?;
+    let _queued = UnixStream::connect(path)?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(transfer_socket(dir.path(), "transfers").is_err());
+    });
+    assert!(rx.recv_timeout(Duration::from_secs(2))?);
+    Ok(())
 }
 
 fn transfers(dir: &Path) -> Result<Vec<Transfer>> {
