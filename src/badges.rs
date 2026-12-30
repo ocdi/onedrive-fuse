@@ -252,6 +252,7 @@ fn changes(db: &Connection, dir: &str) -> Result<Badges> {
 }
 
 pub(crate) struct Source {
+    started: std::time::Instant,
     pub(crate) connectivity: Option<std::sync::Arc<crate::drive::Connectivity>>,
     pub(crate) folder_indexing: bool,
     pub(crate) sharing: bool,
@@ -293,6 +294,7 @@ fn pin_membership(db: &Connection) -> Result<BTreeMap<String, PinCoverage>> {
 impl Source {
     pub(crate) fn new(cache: &Cache, offline: bool, snapshots: bool) -> Self {
         Self {
+            started: std::time::Instant::now(),
             connectivity: None,
             downloads: cache.downloads.clone(),
             folder_indexing: false,
@@ -391,6 +393,10 @@ impl Source {
         );
         if let Some(s) = &self.shortcuts {
             version = version.wrapping_add(s.revision.load(std::sync::atomic::Ordering::Acquire));
+            // Out-of-band damage to a cache blob doesn't change SQLite.
+            if menu && s.incoming_directory(&path) {
+                version = version.wrapping_add((self.started.elapsed().as_secs() / 30) as i64);
+            }
         }
         // Link changes need no SQLite write. Use the same sample for the
         // revision and menu, without relaxing snapshot checks on live mounts.
@@ -797,6 +803,24 @@ mod tests {
         cache.store_directory("/", &local.list("/")?)?;
         assert_eq!(source.directory(&cache.lookup.lock(), "/")?["A"], "unknown");
         assert!(cache.directory("/A/empty", Duration::MAX)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn incoming_badges_recheck_disk_even_without_sql_changes() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let cache = Cache::open(&tmp.path().join("state"), 0)?;
+        let mut source = Source::new(&cache, false, true);
+        source.shortcuts = Some(Default::default());
+        let mut db = cache.lookup.lock();
+        let mut ask = |source: &Source, previous: &Value| -> Result<Value> {
+            let request = serde_json::to_vec(&json!(["/.shared-dest/key", previous, true]))?;
+            Ok(serde_json::from_slice(&source.reply(&mut db, &request)?)?)
+        };
+        let initial = ask(&source, &Value::Null)?;
+        assert!(ask(&source, &initial[0])?[1].is_null());
+        source.started -= Duration::from_secs(30);
+        assert!(ask(&source, &initial[0])?[1].is_object());
         Ok(())
     }
 
