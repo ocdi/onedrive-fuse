@@ -757,6 +757,10 @@ mod tests {
         assert!(!mount.pin_queue.recent.lock().contains_key("/expired"));
         let read_at = mount.pin_queue.recent.lock()["/recent"].0;
         let actions = Actions::new(&mount);
+        mount.cache.simulate_space(2000 << 20, 1 << 20);
+        actions.refresh_cached(&changed("/").dirs, &AtomicBool::new(false))?;
+        assert!(mount.cache.current_copy("/full", &old["full"])?);
+        mount.cache.simulate_space(2000 << 20, 500 << 20);
         for _ in 0..2 {
             actions.refresh_cached(&changed("/").dirs, &AtomicBool::new(false))?;
         }

@@ -19,6 +19,12 @@ use tempfile::{NamedTempFile, TempPath};
 
 mod capacity;
 
+pub(crate) enum Admission {
+    Save,
+    Download,
+    SpareSpace,
+}
+
 #[derive(Default)]
 pub(crate) struct RangeReaders(Mutex<HashMap<String, usize>>);
 
@@ -1409,7 +1415,12 @@ impl Cache {
         truncate: bool,
         write: bool,
     ) -> Result<NamedTempFile> {
-        self.stage_checked(drive, path, remote, truncate, write, &|| Ok(()))
+        let admission = if write {
+            Admission::Save
+        } else {
+            Admission::Download
+        };
+        self.stage_checked(drive, path, remote, truncate, admission, &|| Ok(()))
     }
 
     pub(crate) fn stage_checked(
@@ -1418,7 +1429,7 @@ impl Cache {
         path: &str,
         remote: Option<&Item>,
         truncate: bool,
-        write: bool,
+        admission: Admission,
         wanted: &dyn Fn() -> Result<()>,
     ) -> Result<NamedTempFile> {
         let editing = remote.is_none() || truncate;
@@ -1432,7 +1443,12 @@ impl Cache {
         event!("cache miss download={}", !editing);
         if !editing {
             let total = remote.context("Missing remote metadata")?.size;
-            let _reservation = self.reserve(total, write, Some(tmp.as_file()))?;
+            let _reservation = self.reserve_with_reclaim(
+                total,
+                matches!(admission, Admission::Save),
+                Some(tmp.as_file()),
+                !matches!(admission, Admission::SpareSpace),
+            )?;
             activity::MISSES.fetch_add(1, Relaxed);
             let source = self.move_source(path)?;
             let _transfer = self

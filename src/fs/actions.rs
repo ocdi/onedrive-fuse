@@ -826,7 +826,10 @@ impl Actions {
                 }
                 if downloading.is_some() {
                     if let Some(reader) = live.as_mut() {
-                        reader.next_copy = Some(fetch);
+                        // A joining reader may already have installed it.
+                        if fetch.staged.lock().is_some() {
+                            reader.next_copy = Some(fetch);
+                        }
                         return Ok(());
                     }
                     let tmp = fetch.staged.lock().take().context("Download claimed")?;
@@ -846,7 +849,18 @@ impl Actions {
             downloading = Some(self.cache.downloads.start(path));
             *staged = Some(
                 self.cache
-                    .stage(&*self.drive, path, Some(item), false)
+                    .stage_checked(
+                        &*self.drive,
+                        path,
+                        Some(item),
+                        false,
+                        if mode == Download::Cached {
+                            crate::cache::Admission::SpareSpace
+                        } else {
+                            crate::cache::Admission::Download
+                        },
+                        &|| Ok(()),
+                    )
                     .inspect_err(|err| {
                         if Cache::allocation_failed(err) || err.is::<crate::cache::DownloadLimit>()
                         {

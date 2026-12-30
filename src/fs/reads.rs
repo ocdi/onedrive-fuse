@@ -227,6 +227,14 @@ fn throttled_shared_fetch_does_not_start_another_download() -> Result<()> {
 
 #[test]
 fn failed_pin_download_can_still_read_matching_local_ranges() -> Result<()> {
+    for pressure in [false, true] {
+        read_matching_ranges(pressure)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn read_matching_ranges(pressure: bool) -> Result<()> {
     use crate::drive::Local;
     use std::{ffi::OsStr, fs, time::Duration};
     let tmp = tempfile::tempdir()?;
@@ -255,6 +263,9 @@ fn failed_pin_download_can_still_read_matching_local_ranges() -> Result<()> {
     let node = mount.child(INodeNo(1), OsStr::new("notes"))?;
     let fh = mount.begin(&node, fuser::OpenFlags(libc::O_RDONLY), false)?;
     fs::remove_file(drive.0.join("notes"))?;
+    if pressure {
+        mount.cache.simulate_space(2000 << 20, 1 << 20);
+    }
     let (history, _) = std::sync::mpsc::sync_channel(1);
     let reader = Reader {
         history,
@@ -607,7 +618,7 @@ impl Reader {
                             &n.path,
                             Some(&item),
                             false,
-                            false,
+                            crate::cache::Admission::SpareSpace,
                             wanted,
                         ))
                     };

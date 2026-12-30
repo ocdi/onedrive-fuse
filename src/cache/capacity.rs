@@ -189,6 +189,16 @@ impl Cache {
         save: bool,
         staged: Option<&File>,
     ) -> Result<Arc<Reservation>> {
+        self.reserve_with_reclaim(bytes, save, staged, true)
+    }
+
+    pub(super) fn reserve_with_reclaim(
+        &self,
+        bytes: u64,
+        save: bool,
+        staged: Option<&File>,
+        reclaim: bool,
+    ) -> Result<Arc<Reservation>> {
         #[cfg(test)]
         if !save
             && staged.is_some()
@@ -214,7 +224,7 @@ impl Cache {
                 return Ok(token);
             }
             drop(active);
-            if exhausted || bytes > s.total.saturating_sub(floor) {
+            if !reclaim || exhausted || bytes > s.total.saturating_sub(floor) {
                 if save {
                     *self.capacity.save_denied.lock() = Some(Instant::now());
                 }
