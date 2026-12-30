@@ -583,6 +583,9 @@ fn main() -> Result<()> {
         println!(
             "Skipped the delay for {saves} save(s). Uploads run in the background; check status for completion."
         );
+        println!(
+            "Unfinished writes can still delay uploads. If an open file stays queued or editing, save and close it, then check status again."
+        );
         return Ok(());
     }
     if let Command::Resolve {
@@ -694,8 +697,17 @@ fn main() -> Result<()> {
             for job in report.moves {
                 println!("move-{}\t{:?} -> {:?}", job.state, job.source, job.path);
             }
+            let may_be_open = report
+                .files
+                .iter()
+                .any(|entry| matches!(entry.state.as_str(), "editing" | "queued"));
             for entry in report.files {
                 println!("{}\t{:?}", entry.state, entry.path);
+            }
+            if may_be_open {
+                println!(
+                    "Unfinished writes can delay uploads. If an open file still shows “editing” or “queued”, save and close it, then check status again."
+                );
             }
             for job in report.deletes {
                 let kind = if job.folder { "folder" } else { "file" };

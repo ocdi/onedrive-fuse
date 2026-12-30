@@ -23,6 +23,27 @@ const FIRST: usize = crate::drive::SMALL_SHARED_FILE;
 const PROBE: usize = 4096;
 const MAX_SPAN: usize = 4 * 1024 * 1024;
 
+fn interrupted_transfer(e: &anyhow::Error) -> bool {
+    use std::io::ErrorKind;
+    !e.is::<crate::drive::RetryAfter>()
+        && (crate::drive::interrupted(e)
+            || e.chain().any(|cause| {
+                cause.downcast_ref::<std::io::Error>().is_some_and(|io| {
+                    matches!(
+                        io.kind(),
+                        ErrorKind::ConnectionReset
+                            | ErrorKind::ConnectionAborted
+                            | ErrorKind::BrokenPipe
+                            | ErrorKind::TimedOut
+                            | ErrorKind::UnexpectedEof
+                    ) || io
+                        .get_ref()
+                        .and_then(|inner| inner.downcast_ref::<reqwest::Error>())
+                        .is_some_and(|e| e.is_decode() || crate::connectivity::transport_failure(e))
+                })
+            }))
+}
+
 struct Read {
     video_probe: bool,
     stage_video: bool,
@@ -471,7 +492,17 @@ impl Queue {
                 Err(e)
                     if crate::cache::Cache::allocation_failed(&e)
                         || e.is::<crate::cache::DownloadLimit>() => {}
-                Err(e) => return Err(e),
+                Err(e) => {
+                    // Preserve the error for this request. After reconnect,
+                    // retry with bounded reads instead of restarting the GET.
+                    if interrupted_transfer(&e) {
+                        let mut state = self.state.lock();
+                        if state.running[&read.fh].reply.is_some() {
+                            state.attempted.insert(read.fh);
+                        }
+                    }
+                    return Err(e);
+                }
             }
         }
         while out.len() < read.count {
@@ -583,6 +614,7 @@ impl Queue {
         let check = || self.check(shared, read);
         let mut path = None;
         let mut transfer = None;
+        let mut extra_bytes = 0;
         let staged = cache.stage_video(&key, &entry.item, &check, |request| {
             let (alias, prepared) = shared.check_aliases(entry, |path, link| {
                 drive.prepare_shared_read(path, link, Some(&entry.item), &check)
@@ -601,7 +633,12 @@ impl Queue {
                 }
                 Request::Gap(pos, bytes) => drive
                     .prepared_shared_range(prepared, &entry.path, &entry.item, pos, bytes, &check)
-                    .map(|_| ()),
+                    .map(|full| {
+                        // stage_video already counts the requested gap.
+                        if let Some(full) = full {
+                            extra_bytes += full.len().saturating_sub(bytes.len()) as u64;
+                        }
+                    }),
             }
             .inspect_err(|e| shared.invalidate_denied(&entry.key, e))
         })?;
@@ -622,7 +659,7 @@ impl Queue {
             &path.ok_or_else(|| error(libc::EIO))?,
             &entry.item,
             tmp,
-            retrieved,
+            retrieved + extra_bytes,
         )?;
         Ok(true)
     }
@@ -683,6 +720,25 @@ impl Queue {
 mod tests {
     use super::*;
     use std::time::SystemTime;
+
+    #[test]
+    fn only_transport_interruptions_disable_video_staging() {
+        for code in [
+            libc::EACCES,
+            libc::EPERM,
+            libc::ESTALE,
+            libc::EINTR,
+            libc::EAGAIN,
+        ] {
+            assert!(!interrupted_transfer(&error(code)));
+        }
+        let throttled =
+            error(libc::ENETDOWN).context(crate::drive::RetryAfter(Duration::from_secs(5)));
+        assert!(!interrupted_transfer(&throttled));
+        assert!(interrupted_transfer(
+            &error(libc::ECONNRESET).context("download")
+        ));
+    }
 
     fn probe() -> (Shared, State, Read) {
         let shared = Shared::default();

@@ -6,7 +6,7 @@ use anyhow::{Result, bail, ensure};
 use fuser::{FileAttr, FileHandle, FileType, INodeNo, RenameFlags, SetAttr};
 use parking_lot::{Condvar, Mutex};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     ffi::OsStr,
     fs::{self, File},
     os::unix::fs::{FileExt, OpenOptionsExt},
@@ -138,21 +138,39 @@ impl Shared {
             .inspect_err(|_| self.invalidate_access(&parent.key))
     }
 
-    // Include any earlier incarnation of this directory or duplicate alias.
+    // A nested shortcut can expose the same owner directory at another
+    // relative path. Match its stable drive and folder IDs across roots.
     fn expire(&self, parent: &Entry) {
-        self.invalidate_reads(&parent.key);
-        let dirs: Vec<_> = self
-            .registry
-            .read()
-            .entries
-            .iter()
-            .filter(|e| e.key == parent.key && e.path == parent.path)
-            .cloned()
-            .collect();
+        let reg = self.registry.read();
+        let links: HashMap<_, _> = reg.aliases.values().map(|a| (&a.key, &a.link)).collect();
+        let target = links
+            .get(&parent.key)
+            .and_then(|link| Some((&link.drive, folder_id(parent, link).ok()?)));
+        let mut paths = HashSet::from([(parent.key.clone(), parent.path.clone())]);
+        let mut dirs = Vec::new();
+        for dir in &reg.entries {
+            if dir.kind() == FileType::Directory
+                && ((dir.key == parent.key && dir.path == parent.path)
+                    || target.is_some_and(|(drive, id)| {
+                        links.get(&dir.key).is_some_and(|link| {
+                            &link.drive == drive && folder_id(dir, link).ok() == Some(id)
+                        })
+                    }))
+            {
+                paths.insert((dir.key.clone(), dir.path.clone()));
+                dirs.push(dir.clone());
+            }
+        }
+        for (key, _) in &paths {
+            self.invalidate_reads(key);
+        }
+        drop(reg);
         for dir in dirs {
             *dir.children.lock() = None;
         }
-        self.purge(&parent.key, Some(&parent.path));
+        for (key, path) in paths {
+            self.purge(&key, Some(&path));
+        }
     }
 
     fn stage(

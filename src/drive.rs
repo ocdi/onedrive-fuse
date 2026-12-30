@@ -207,6 +207,13 @@ pub struct SharedRead {
     pub(crate) metadata: Option<Result<serde_json::Value>>,
 }
 
+impl SharedRead {
+    /// The verified shortcut for a Drive implementing prepared_shared_range.
+    pub fn shortcut(&self) -> &Shortcut {
+        &self.link
+    }
+}
+
 pub struct Change {
     pub id: String,
     pub parent: Option<String>,

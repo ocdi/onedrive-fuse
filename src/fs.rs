@@ -22,6 +22,7 @@ mod capacity_tests;
 mod conflicts;
 #[cfg(test)]
 mod office_lock_tests;
+mod onlyoffice;
 mod reads;
 #[cfg(test)]
 mod reconnect_tests;
@@ -242,6 +243,8 @@ fn read_watch_renews_only_on_another_complete_pass() {
 // We share one cached file among all readers and allow one writer per inode.
 // FUSE supplies the inode on every call, so the handle only needs the access mode.
 struct Live {
+    // End of consecutive successful writes starting at offset zero.
+    rewritten: Option<u64>,
     last_save: Option<Instant>,
     native: bool,
     contents: Contents,
@@ -1608,6 +1611,7 @@ impl Mount {
                 Contents::Ranged(item.ok_or_else(|| error(libc::ENOENT))?, Window::default())
             };
             *guard = Some(Live {
+                rewritten: None,
                 last_save: None,
                 native: native.is_some(),
                 check_pin: matches!(contents, Contents::Ranged(..)),
@@ -1743,6 +1747,7 @@ impl Mount {
             bail!(error(libc::EIO));
         }
         if live.dirty {
+            live.rewritten = None;
             if live.native {
                 let Contents::Complete(file) = &live.contents else {
                     unreachable!()
@@ -1806,6 +1811,7 @@ impl Mount {
             n.released.notify_all();
             if fh == WRITER {
                 live.writer = false;
+                live.rewritten = None;
                 if live.last_save.take().is_some()
                     && !n.unlinked
                     && let Some(uploads) = &self.uploads
@@ -2424,6 +2430,25 @@ impl Mount {
         Ok(())
     }
 
+    fn write_at(&self, n: &Node, offset: u64, data: &[u8]) -> Result<()> {
+        let _writer = n.writer.lock();
+        let mut guard = n.live.lock();
+        let live = guard.as_mut().ok_or_else(|| error(libc::EBADF))?;
+        self.modify(
+            n,
+            live,
+            false,
+            Some(Cache::write_span(offset, data.len())),
+            |f| f.write_all_at(data, offset),
+        )?;
+        live.rewritten = if offset == 0 || live.rewritten == Some(offset) {
+            offset.checked_add(data.len() as u64)
+        } else {
+            None
+        };
+        Ok(())
+    }
+
     fn resize(&self, n: &Node, fh: Option<FileHandle>, size: u64) -> Result<()> {
         if fh.is_none() {
             let flags = libc::O_WRONLY | if size == 0 { libc::O_TRUNC } else { 0 };
@@ -2434,12 +2459,30 @@ impl Mount {
         } else if fh != Some(WRITER) {
             bail!(error(libc::EBADF));
         }
-        let result = {
+        let result = (|| {
             let _writer = n.writer.lock();
             let mut guard = n.live.lock();
             let live = guard.as_mut().ok_or_else(|| error(libc::EBADF))?;
-            self.modify(n, live, size == 0, Some(4096), |f| f.set_len(size))
-        };
+            let rewritten = live.rewritten.take();
+            self.modify(n, live, size == 0, Some(4096), |f| f.set_len(size))?;
+            if fh == Some(WRITER)
+                && !live.native
+                && !n.unlinked
+                && rewritten == Some(size)
+                && n.path
+                    .rsplit_once('.')
+                    .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("docx"))
+                && self
+                    .uploads
+                    .as_ref()
+                    .is_some_and(|u| u.office_open(&n.path))
+                && let Contents::Complete(file) = &live.contents
+                && onlyoffice::complete(file, size).is_ok()
+            {
+                self.commit(n, &mut guard)?;
+            }
+            Ok(())
+        })();
         if fh.is_none() {
             return result.and(self.finish(n, WRITER, true));
         }
@@ -3156,16 +3199,7 @@ impl Filesystem for Mount {
             if fh != WRITER {
                 bail!(error(libc::EBADF));
             }
-            let _writer = n.writer.lock();
-            let mut guard = n.live.lock();
-            let live = guard.as_mut().ok_or_else(|| error(libc::EBADF))?;
-            self.modify(
-                &n,
-                live,
-                false,
-                Some(Cache::write_span(offset, data.len())),
-                |f| f.write_all_at(data, offset),
-            )
+            self.write_at(&n, offset, data)
         });
         match result {
             Ok(()) => reply.written(data.len() as u32),
