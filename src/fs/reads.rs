@@ -69,6 +69,7 @@ fn first_read_of_changed_pin_fetches_one_complete_copy() -> Result<()> {
         ("/", false, false),
         ("/notes", true, false),
         ("/notes", false, true),
+        ("/notes", true, true),
     ] {
         let tmp = tempfile::tempdir()?;
         let drive = Local(tmp.path().join("remote"));
@@ -89,13 +90,17 @@ fn first_read_of_changed_pin_fetches_one_complete_copy() -> Result<()> {
         let item = &listing["notes"];
         // Simulate an open between background staging and publication.
         let fetch = if already_fetching {
-            let tmp = mount.cache.stage(&drive, "/notes", Some(item), false)?;
+            let tmp = if low_space {
+                None
+            } else {
+                Some(mount.cache.stage(&drive, "/notes", Some(item), false)?)
+            };
             let fetch = Arc::new(super::PinFetch {
                 path: "/notes".into(),
                 item: item.clone(),
-                staged: Mutex::new(Some(tmp)),
+                staged: Mutex::new(tmp),
                 budget: None,
-                retry_after: Mutex::default(),
+                failure: Mutex::new(low_space.then_some(super::FetchFailure::Space)),
             });
             *node.refresh.lock() = Arc::downgrade(&fetch);
             Some(fetch)
@@ -108,10 +113,10 @@ fn first_read_of_changed_pin_fetches_one_complete_copy() -> Result<()> {
             Contents::Ranged(..)
         ));
         drop(fetch);
-        if already_fetching {
+        if already_fetching && !low_space {
             fs::remove_file(drive.0.join("notes"))?;
         }
-        if low_space {
+        if low_space && !already_fetching {
             mount.cache.fail_next_download(libc::ENOSPC);
         }
         let (history, completed) = std::sync::mpsc::sync_channel(1);
@@ -193,7 +198,9 @@ fn throttled_shared_fetch_does_not_start_another_download() -> Result<()> {
         item,
         staged: Mutex::new(None),
         budget: None,
-        retry_after: Mutex::new(Some(Instant::now() + Duration::from_secs(60))),
+        failure: Mutex::new(Some(super::FetchFailure::Throttled(
+            Instant::now() + Duration::from_secs(60),
+        ))),
     });
     *node.refresh.lock() = Arc::downgrade(&fetch);
     let fh = mount.begin(&node, fuser::OpenFlags(libc::O_RDONLY), false)?;
@@ -581,38 +588,28 @@ impl Reader {
                     let item = item.clone();
                     drop(guard);
                     let _download = self.cache.downloads.start(&n.path);
-                    let staged = if let Some(fetch) = shared {
+                    // Leave a shared result in its slot until this request
+                    // has survived cancellation and inode revalidation.
+                    let own = if let Some(fetch) = &shared {
                         loop {
                             wanted()?;
-                            if let Some(mut slot) = fetch
+                            if fetch
                                 .staged
                                 .try_lock_for(std::time::Duration::from_millis(50))
+                                .is_some()
                             {
-                                wanted()?;
-                                // An empty completed slot is a failed transfer,
-                                // never permission to repeat the same GET.
-                                break slot.take().ok_or_else(|| {
-                                    if let Some(until) = *fetch.retry_after.lock() {
-                                        error(libc::EAGAIN).context(crate::drive::RetryAfter(
-                                            until.saturating_duration_since(
-                                                std::time::Instant::now(),
-                                            ),
-                                        ))
-                                    } else {
-                                        error(libc::EIO)
-                                    }
-                                });
+                                break None;
                             }
                         }
                     } else {
-                        self.cache.stage_checked(
+                        Some(self.cache.stage_checked(
                             &*self.drive,
                             &n.path,
                             Some(&item),
                             false,
                             false,
                             wanted,
-                        )
+                        ))
                     };
                     wanted()?;
                     let names = self.namespace.read();
@@ -627,6 +624,21 @@ impl Reader {
                         continue;
                     }
                     live.refresh = None;
+                    let staged = match (own, shared) {
+                        (Some(result), _) => result,
+                        (_, Some(fetch)) => fetch.staged.lock().take().ok_or_else(|| match *fetch
+                            .failure
+                            .lock()
+                        {
+                            Some(super::FetchFailure::Space) => error(libc::ENOSPC),
+                            Some(super::FetchFailure::Throttled(until)) => error(libc::EAGAIN)
+                                .context(crate::drive::RetryAfter(
+                                    until.saturating_duration_since(std::time::Instant::now()),
+                                )),
+                            None => error(libc::EIO),
+                        }),
+                        _ => unreachable!(),
+                    };
                     live.retry_until = staged
                         .as_ref()
                         .err()

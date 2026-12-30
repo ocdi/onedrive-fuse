@@ -137,7 +137,9 @@ These copies remain eligible for normal eviction.
 The default limit is **5 MiB per updated file**. Set `cache_refresh_mib = 10`
 in the profile or use `onedrive-fuse mount --cache-refresh-mib 10` to raise
 it to 10 MiB. Set it to `0` to disable automatic refresh of unpinned files.
-The fixed cache limit also applies. Larger files remain available on demand.
+The fixed cache limit also applies. Refresh is best effort: when space is
+tight, the mount can skip an update to avoid evicting chunks needed by an
+open reader. Skipped updates and larger files remain available on demand.
 
 An open reader keeps its original view. The mount stages the update and
 checks it again when the last handle closes. It skips active writers and

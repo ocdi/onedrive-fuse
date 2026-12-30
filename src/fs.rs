@@ -150,7 +150,13 @@ struct PinFetch {
     item: Item,
     staged: Mutex<Option<tempfile::NamedTempFile>>,
     budget: Option<Arc<AtomicU64>>,
-    retry_after: Mutex<Option<Instant>>,
+    failure: Mutex<Option<FetchFailure>>,
+}
+
+#[derive(Clone, Copy)]
+enum FetchFailure {
+    Space,
+    Throttled(Instant),
 }
 
 impl Drop for PinFetch {
@@ -166,6 +172,7 @@ struct ReadWatch {
     size: u64,
     delivered: crate::cache::Ranges,
     completed: Option<Instant>,
+    _ranged: Option<Arc<()>>,
 }
 
 impl ReadWatch {
@@ -188,6 +195,7 @@ fn read_watch_renews_only_on_another_complete_pass() {
         size: 8,
         delivered: Default::default(),
         completed: None,
+        _ranged: None,
     };
     watch.record(0, 8);
     assert!(watch.completed.is_some());
@@ -1509,7 +1517,7 @@ impl Mount {
             if item.as_ref().is_some_and(|i| i.folder) {
                 bail!(error(libc::EISDIR));
             }
-            let watch = item
+            let mut watch = item
                 .as_ref()
                 .filter(|_| {
                     !write && native.is_none() && self.delta.is_some() && self.pin_queue.enabled()
@@ -1520,6 +1528,7 @@ impl Mount {
                         size: item.size,
                         delivered: Default::default(),
                         completed: None,
+                        _ranged: None,
                     })
                 });
             let contents = if recreate {
@@ -1560,6 +1569,9 @@ impl Mount {
             } else if let Some(file) = self.cache.cached(&n.path, item.as_ref(), false)? {
                 Contents::Complete(file.into())
             } else {
+                if let Some(watch) = &mut watch {
+                    watch._ranged = Some(self.pin_queue.ranged_readers.clone());
+                }
                 Contents::Ranged(item.ok_or_else(|| error(libc::ENOENT))?, Window::default())
             };
             *guard = Some(Live {

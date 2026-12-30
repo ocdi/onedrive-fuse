@@ -33,6 +33,8 @@ struct Work {
 
 #[derive(Default)]
 pub(in crate::fs) struct Queue {
+    // One strong reference per watched ranged reader, plus this sentinel.
+    pub(in crate::fs) ranged_readers: Arc<()>,
     limit: u64,
     recent: Mutex<BTreeMap<String, (Instant, Version)>>,
     pending: Mutex<(Option<Instant>, Work)>,
@@ -41,6 +43,10 @@ pub(in crate::fs) struct Queue {
 }
 
 impl Queue {
+    pub(super) fn has_ranged_readers(&self) -> bool {
+        Arc::strong_count(&self.ranged_readers) > 1
+    }
+
     pub(in crate::fs) fn new(mib: u32) -> Self {
         Self {
             limit: u64::from(mib) << 20,
@@ -776,6 +782,10 @@ mod tests {
             Mount::new(Box::new(Local(drive.0.clone())), cache, false, BATCH)?.with_delta(BATCH)?;
         let node = mount.index.lock().register("/open".into());
         let handle = mount.begin(&node, fuser::OpenFlags(libc::O_RDONLY), false)?;
+        mount
+            .pin_queue
+            .remember("/other", old.version.clone().unwrap(), Instant::now());
+        fs::write(drive.0.join("other"), vec![3; 1 << 18])?;
         fs::write(drive.0.join("open"), vec![2; 1 << 19])?;
         let latest = drive.list("/")?;
         mount.cache.store_directory("/", &latest)?;
@@ -784,6 +794,7 @@ mod tests {
         let stop = AtomicBool::new(false);
         actions.refresh_cached(&changed("/").dirs, &stop)?;
         assert!(node.live.lock().as_ref().unwrap().refresh_on_close);
+        assert!(!mount.cache.current_copy("/other", &latest["other"])?);
         for offset in [1 << 19, 0] {
             let mut bytes = [0; 8];
             mount.cache.read_range(
@@ -799,6 +810,7 @@ mod tests {
         mount.finish(&node, handle, true)?;
         actions.refresh_cached(&changed("/").dirs, &stop)?;
         assert!(mount.cache.current_copy("/open", &latest["open"])?);
+        assert!(mount.cache.current_copy("/other", &latest["other"])?);
         Ok(())
     }
 

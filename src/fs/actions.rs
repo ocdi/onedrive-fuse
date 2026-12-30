@@ -702,6 +702,30 @@ impl Actions {
         // Staged updates can outlive the worker while a reader holds the
         // previous revision. Count them together against the fixed limit.
         let budget = if mode == Download::Cached {
+            // A different file's update can evict a reader's old extents
+            // just as easily as replacing the open file itself. Check before
+            // counting this transfer against eviction or reserving space.
+            if self.pin_queue.has_ranged_readers()
+                && (self.cache.download_headroom()? < item.size.div_ceil(4096).max(1) * 4096
+                    || (self.cache.limit != i64::MAX as u64
+                        && self
+                            .cache
+                            .disposable_bytes()?
+                            .saturating_add(self.cache.staged_updates.load(Ordering::Relaxed))
+                            .saturating_add(item.size)
+                            > self.cache.limit))
+            {
+                let node = self.index.lock().paths.get(path).cloned();
+                if let Some(node) = node {
+                    let mut live = node.live.try_lock().context(ListingBusy)?;
+                    if let Some(reader) = live.as_mut()
+                        && reader.watch.is_some()
+                    {
+                        reader.refresh_on_close = true;
+                    }
+                }
+                return Ok(());
+            }
             let bytes = &self.cache.staged_updates;
             if bytes
                 .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
@@ -721,7 +745,7 @@ impl Actions {
             item: item.clone(),
             staged: Mutex::new(None),
             budget,
-            retry_after: Mutex::default(),
+            failure: Mutex::default(),
         });
         let mut downloading = None;
         loop {
@@ -776,21 +800,6 @@ impl Actions {
                     {
                         return Ok(());
                     }
-                    // A ranged reader may need to seek back into the old
-                    // revision after Graph has stopped serving it. Don't
-                    // evict its extents to make room for a speculative GET.
-                    if downloading.is_none()
-                        && matches!(reader.contents, super::Contents::Ranged(..))
-                        && (self.cache.download_headroom()?
-                            < item.size.div_ceil(4096).max(1) * 4096
-                            || (self.cache.limit != i64::MAX as u64
-                                && self.cache.disposable_bytes()?.saturating_add(
-                                    self.cache.staged_updates.load(Ordering::Relaxed),
-                                ) > self.cache.limit))
-                    {
-                        reader.refresh_on_close = true;
-                        return Ok(());
-                    }
                 }
                 self.cache.require_clean(path)?;
                 let listing = parent.listing.try_lock().context(ListingBusy)?;
@@ -837,8 +846,13 @@ impl Actions {
                 self.cache
                     .stage(&*self.drive, path, Some(item), false)
                     .inspect_err(|err| {
-                        if let Some(delay) = err.downcast_ref::<crate::drive::RetryAfter>() {
-                            *fetch.retry_after.lock() = Instant::now().checked_add(delay.0);
+                        if Cache::allocation_failed(err) || err.is::<crate::cache::DownloadLimit>()
+                        {
+                            *fetch.failure.lock() = Some(super::FetchFailure::Space);
+                        } else if let Some(delay) = err.downcast_ref::<crate::drive::RetryAfter>() {
+                            *fetch.failure.lock() = Instant::now()
+                                .checked_add(delay.0)
+                                .map(super::FetchFailure::Throttled);
                         }
                     })?,
             );
