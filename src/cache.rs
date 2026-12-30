@@ -1397,6 +1397,7 @@ impl Cache {
         self.install(path, remote, truncate, tmp)
     }
 
+    #[cfg(test)]
     pub(crate) fn stage(
         &self,
         drive: &dyn Drive,
