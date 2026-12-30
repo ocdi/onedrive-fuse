@@ -280,6 +280,7 @@ impl Registry {
 
 #[derive(Default)]
 pub(crate) struct Shared {
+    recent: super::cancelled::Recent,
     registry: RwLock<Registry>,
     cache: std::sync::Weak<crate::cache::Cache>,
     writable: bool,
@@ -292,6 +293,17 @@ pub(crate) struct Shared {
 }
 
 impl Shared {
+    pub(crate) fn incoming_directory(&self, dir: &str) -> bool {
+        let path = std::path::Path::new(dir);
+        path.starts_with(BASE)
+            || self
+                .registry
+                .read()
+                .aliases
+                .keys()
+                .any(|alias| path.starts_with(alias))
+    }
+
     fn entry(&self, ino: INodeNo) -> Result<Arc<Entry>> {
         let reg = self.registry.read();
         reg.entries
@@ -1011,9 +1023,15 @@ impl Shared {
         }))
     }
 
-    pub(super) fn open(&self, mount: &Mount, ino: INodeNo, flags: OpenFlags) -> Result<FileHandle> {
+    pub(super) fn open(
+        &self,
+        mount: &Mount,
+        ino: INodeNo,
+        flags: OpenFlags,
+        pid: u32,
+    ) -> Result<FileHandle> {
         if flags.0 & (libc::O_ACCMODE | libc::O_TRUNC) != libc::O_RDONLY {
-            return self.open_writer(mount, ino, flags.0 & libc::O_TRUNC != 0);
+            return self.open_writer(mount, ino, flags.0 & libc::O_TRUNC != 0, pid);
         }
         let entry = self.entry(ino)?;
         if entry.kind() != FileType::RegularFile {

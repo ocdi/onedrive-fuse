@@ -156,6 +156,7 @@ struct PinFetch {
 
 #[derive(Clone, Copy)]
 enum FetchFailure {
+    Cancelled,
     Space,
     Throttled(Instant),
 }
@@ -1362,7 +1363,7 @@ impl Mount {
         if let Some(shared) = &self.shared
             && shared::virtual_ino(ino)
         {
-            return shared.open(self, ino, flags);
+            return shared.open(self, ino, flags, pid);
         }
         let write = flags.0 & (libc::O_ACCMODE | libc::O_TRUNC) != libc::O_RDONLY;
         if ino == TRACKER_MARKER && self.tracker_ignore {
@@ -2421,10 +2422,16 @@ impl Mount {
         Ok(())
     }
 
-    fn resize(&self, n: &Node, fh: Option<FileHandle>, size: u64) -> Result<()> {
+    fn resize(
+        &self,
+        n: &Node,
+        fh: Option<FileHandle>,
+        size: u64,
+        caller: Option<(INodeNo, u32)>,
+    ) -> Result<()> {
         if fh.is_none() {
             let flags = libc::O_WRONLY | if size == 0 { libc::O_TRUNC } else { 0 };
-            self.begin(n, OpenFlags(flags), false)?;
+            self.begin_for(n, OpenFlags(flags), false, caller)?;
             if size == 0 {
                 return self.finish(n, WRITER, true);
             }
@@ -2758,7 +2765,7 @@ impl Filesystem for Mount {
 
     fn setattr(
         &self,
-        _: &Request,
+        req: &Request,
         ino: INodeNo,
         changes: SetAttr,
         fh: Option<FileHandle>,
@@ -2769,7 +2776,7 @@ impl Filesystem for Mount {
         if let Some(shared) = &self.shared
             && shared::virtual_ino(ino)
         {
-            return match shared.setattr(self, ino, changes, fh) {
+            return match shared.setattr(self, ino, changes, fh, req.pid()) {
                 Ok(attr) => reply.attr(&Duration::ZERO, &attr),
                 Err(e) => reply.error(self.save_errno(e)),
             };
@@ -2799,7 +2806,7 @@ impl Filesystem for Mount {
                 bail!(error(libc::EOPNOTSUPP));
             }
             if let Some(size) = changes.size {
-                self.resize(&n, fh, size)?;
+                self.resize(&n, fh, size, Some((ino, req.pid())))?;
             }
             if let Some(t) = modified {
                 self.set_modified(&n, t)?;

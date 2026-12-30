@@ -153,7 +153,6 @@ impl State {
 
 #[derive(Default)]
 struct Queue {
-    recent: crate::fs::cancelled::Recent,
     state: Mutex<State>,
     ready: Condvar,
 }
@@ -347,11 +346,11 @@ impl Queue {
             drop(state);
 
             let epoch = shared.read_epoch.load(Ordering::Acquire);
-            let result = if self.recent.blocked(read.entry.ino, read.pid) {
+            let result = if shared.recent.blocked(read.entry.ino, read.pid) {
                 Err(error(libc::ECANCELED))
             } else {
                 let result = self.assemble(shared, drive, &read, epoch, buffered, partial);
-                self.recent.record(read.entry.ino, read.pid, &result);
+                shared.recent.record(read.entry.ino, read.pid, &result);
                 result
             };
             let mut state = self.state.lock();

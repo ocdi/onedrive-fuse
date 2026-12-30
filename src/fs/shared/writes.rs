@@ -196,6 +196,7 @@ impl Shared {
         mount: &Mount,
         ino: INodeNo,
         truncate: bool,
+        pid: u32,
     ) -> Result<FileHandle> {
         mount.writable()?;
         let _mutation = self.writers.mutation.lock();
@@ -204,6 +205,9 @@ impl Shared {
             bail!(error(libc::EINVAL));
         }
         self.writers.available(&entry.key, &entry.path)?;
+        if !truncate && self.recent.blocked(ino, pid) {
+            bail!(error(libc::ECANCELED));
+        }
         let parent = self.parent_for_write(mount, entry.parent)?;
         let (alias, link) = self.verified_alias(&*mount.drive, &parent)?;
         let owner = self.owner(mount, &parent, &alias, &link)?;
@@ -214,7 +218,12 @@ impl Shared {
         let (dir, mut file) = self.stage(mount, &parent, &entry.path)?;
         if !truncate {
             let _reservation = mount.cache.reserve(current.size, true, Some(&file))?;
-            owner.download(&path, &version, &mut file)?;
+            let relative = format!("{alias}{}", entry.path);
+            let transfer = mount.cache.live.download(&relative, current.size);
+            let result = owner.download_checked(&path, &version, &mut file, &|| transfer.check());
+            let result = transfer.finish().and(result);
+            self.recent.record(ino, pid, &result);
+            result?;
             file.set_modified(current.modified)?;
             ensure!(
                 file.metadata()?.len() == current.size,
@@ -424,6 +433,7 @@ impl Shared {
         ino: INodeNo,
         changes: SetAttr,
         fh: Option<FileHandle>,
+        pid: u32,
     ) -> Result<FileAttr> {
         mount.writable()?;
         let current = self.attr(mount, ino)?;
@@ -436,7 +446,7 @@ impl Shared {
         if let Some(size) = changes.size {
             let handle = match fh {
                 Some(fh) => fh,
-                None => self.open_writer(mount, ino, size == 0)?,
+                None => self.open_writer(mount, ino, size == 0, pid)?,
             };
             let writer = self
                 .writers

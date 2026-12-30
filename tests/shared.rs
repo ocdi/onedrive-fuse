@@ -238,6 +238,13 @@ impl Drive for Drives {
         let root = Local(self.owner.0.join(&link.folder));
         if path == "/" {
             assert_eq!(folder_id, link.folder);
+            if root.0.join("clip.MTS").exists() && *self.access.block.lock() {
+                return Ok(Box::new(Drives {
+                    mine: root,
+                    owner: Local(self.owner.0.clone()),
+                    access: self.access.clone(),
+                }));
+            }
             return Ok(Box::new(root));
         }
         if root.existing_folder(path)?.version.unwrap().id != folder_id {
@@ -1544,10 +1551,7 @@ fn check_cancel(write: bool) -> Result<()> {
     .with_shared_folders(true)?;
     let _stats = activity::Server::start(&state, &fs)?;
     let session = fuser::Session::new(fs, &m, &fuser::Config::default())?.spawn()?;
-    for path in ["clip.mp4", "Projects/clip.MTS"]
-        .into_iter()
-        .take(if write { 1 } else { 2 })
-    {
+    for path in ["clip.mp4", "Projects/clip.MTS"] {
         *access.block.lock() = true;
         let file = m.join(path);
         let reader = thread::spawn(move || {
