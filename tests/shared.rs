@@ -28,6 +28,7 @@ use std::{
 #[derive(Default)]
 struct Access {
     disconnected: AtomicBool,
+    disconnect_on_range: AtomicBool,
     revoked: AtomicBool,
     view_only: AtomicBool,
     locked: AtomicBool,
@@ -316,6 +317,14 @@ impl Drive for Drives {
         drop(blocked);
         check()?;
         if path.starts_with("/preview") || path == "/clip.mp4" {
+            if self
+                .access
+                .disconnect_on_range
+                .swap(false, Ordering::Relaxed)
+            {
+                self.access.disconnected.store(true, Ordering::Relaxed);
+                bail!(error(libc::ENETDOWN));
+            }
             self.access.bytes.fetch_add(dest.len(), Ordering::Relaxed);
         }
         self.read_range(path, item, offset, dest)
@@ -1542,6 +1551,12 @@ fn video_download_modes_for_probes_and_players() -> Result<()> {
             }
             let mut header = [0; 8];
             if mode == Balanced {
+                if path == m.join("clip.mp4") {
+                    access.disconnect_on_range.store(true, Ordering::Relaxed);
+                    player.read_exact_at(&mut header, 0)?;
+                    assert!(access.disconnected.load(Ordering::Relaxed));
+                    assert_eq!(header, content[..8]);
+                }
                 access.disconnected.store(true, Ordering::Relaxed);
                 player.read_exact_at(&mut header, 0)?;
                 assert_eq!(header, content[..8]);

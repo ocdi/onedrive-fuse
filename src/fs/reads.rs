@@ -746,6 +746,7 @@ impl Reader {
                     // Leave a shared result in its slot until this request
                     // has survived cancellation and inode revalidation.
                     let mut retrieved = None;
+                    let mut staging_video = false;
                     let own = if let Some(fetch) = &shared {
                         loop {
                             wanted()?;
@@ -759,6 +760,7 @@ impl Reader {
                         }
                     } else if video && !self.cache.covered_by_pin(&n.path)? {
                         use crate::cache::video::Request;
+                        staging_video = true;
                         let path = self.cache.relative(&n.path)?;
                         let mut transfer = None;
                         Some(
@@ -867,7 +869,11 @@ impl Reader {
                                 || e.is::<crate::cache::DownloadLimit>() => {}
                         // Still serve matching cached extents. Never issue a
                         // second network request after a failed full GET.
-                        Err(e) => download_error = Some(e),
+                        Err(e) => {
+                            // The GET itself may be what detected the outage.
+                            deferred = staging_video && self.drive.disconnected();
+                            download_error = Some(e);
+                        }
                     }
                 }
                 let live = guard.as_mut().unwrap();
