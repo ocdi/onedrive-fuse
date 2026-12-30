@@ -223,6 +223,11 @@ The checkbox installs or removes a per-user MIME package immediately using
 shows the old type. Untick the box before uninstalling the app to remove
 the rules.
 
+The checkbox shows whether the rules file is installed. If the app exits
+while updating file types, the desktop cache may still use the previous
+rules. To finish removing them, enable the checkbox if needed, then
+disable it and wait for the update to finish before uninstalling.
+
 ## Experimental OneDrive thumbnails
 
 Open **Configure profile… → Storage and startup**, enable **OneDrive thumbnails

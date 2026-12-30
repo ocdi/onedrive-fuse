@@ -15,7 +15,7 @@ fn append(body: &gtk::Box, dir: std::path::PathBuf) {
     check.set_sensitive(false);
     body.append(&check);
     let note = crate::window::label(
-        "Helps Files recognise camera sidecar files without downloading them. Applies to matching names across your desktop, including outside OneDrive, and may change which app opens them.",
+        "Helps Files recognise camera sidecar files without downloading them. Applies across your desktop and may change which app opens them. If an update was interrupted, toggle this setting on and off again to fully remove the rules.",
         "dim-label",
     );
     note.set_wrap(true);
