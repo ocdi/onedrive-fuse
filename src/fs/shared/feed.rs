@@ -235,8 +235,7 @@ impl Shared {
             let tx = db.transaction()?;
             let changed = feed.cursor.is_none() || delta.as_ref().is_none_or(|d| d.changed);
             if delta.as_ref().is_some_and(|d| d.changed) && feed.cursor.is_some() {
-                self.read_epoch
-                    .fetch_add(1, std::sync::atomic::Ordering::Release);
+                self.invalidate_reads(&entry.key);
             }
             let generation = feed.generation + i64::from(changed);
             if changed {

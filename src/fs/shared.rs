@@ -207,11 +207,23 @@ pub(crate) struct Shared {
     next_handle: AtomicU64,
     // A failed access check invalidates read-ahead on other open handles,
     // including those reached through a different alias.
-    read_epoch: AtomicU64,
+    read_epochs: Mutex<HashMap<String, u64>>,
     pub(crate) revision: AtomicI64,
 }
 
 impl Shared {
+    fn read_epoch(&self, key: &str) -> u64 {
+        self.read_epochs
+            .lock()
+            .get(key)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    fn invalidate_reads(&self, key: &str) {
+        *self.read_epochs.lock().entry(key.to_owned()).or_default() += 1;
+    }
+
     fn entry(&self, ino: INodeNo) -> Result<Arc<Entry>> {
         let reg = self.registry.read();
         reg.entries
@@ -241,7 +253,9 @@ impl Shared {
             true
         });
         if reg.aliases.len() != before {
-            self.read_epoch.fetch_add(1, Ordering::Release);
+            for key in &removed {
+                self.invalidate_reads(key);
+            }
             self.revision.fetch_add(1, Ordering::Release);
         }
         drop(reg);
@@ -333,13 +347,10 @@ impl Shared {
     }
 
     fn invalidate_access(&self, key: &str) {
-        *self
-            .registry
-            .write()
-            .revisions
-            .entry(key.into())
-            .or_default() += 1;
-        self.read_epoch.fetch_add(1, Ordering::Release);
+        let mut reg = self.registry.write();
+        *reg.revisions.entry(key.into()).or_default() += 1;
+        self.invalidate_reads(key);
+        drop(reg);
         self.purge(key, None);
     }
 
@@ -429,7 +440,9 @@ impl Shared {
                 reg.disabled = true;
                 let keys: HashSet<_> = reg.aliases.values().map(|a| a.key.clone()).collect();
                 reg.aliases.clear();
-                self.read_epoch.fetch_add(1, Ordering::Release);
+                for key in &keys {
+                    self.invalidate_reads(key);
+                }
                 self.revision.fetch_add(1, Ordering::Release);
                 drop(reg);
                 for key in keys {
@@ -513,8 +526,8 @@ impl Shared {
         }
         reg.issued.extend(fresh.values().map(|a| a.key.clone()));
         reg.aliases.extend(fresh);
-        if !removed.is_empty() {
-            self.read_epoch.fetch_add(1, Ordering::Release);
+        for key in &removed {
+            self.invalidate_reads(key);
         }
         self.revision.fetch_add(1, Ordering::Release);
         drop(reg);
@@ -669,7 +682,7 @@ impl Shared {
                         })
                     }
                 }) {
-                    self.read_epoch.fetch_add(1, Ordering::Release);
+                    self.invalidate_reads(&entry.key);
                 }
             })
             .inspect_err(|e| {
