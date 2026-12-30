@@ -853,6 +853,52 @@ mod tests {
     }
 
     #[test]
+    fn reader_publication_advances_version_without_renewing_recent_read() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let drive = Local(tmp.path().join("remote"));
+        fs::create_dir(&drive.0)?;
+        fs::write(drive.0.join("notes"), b"old")?;
+        let old = drive.list("/")?["notes"].version.clone().unwrap();
+        fs::write(drive.0.join("notes"), b"new contents")?;
+        let listing = drive.list("/")?;
+        let item = &listing["notes"];
+        let cache = Cache::open(&tmp.path().join("state"), 1 << 20)?;
+        let mount =
+            Mount::new(Box::new(Local(drive.0.clone())), cache, false, BATCH)?.with_delta(BATCH)?;
+        let when = Instant::now() - Duration::from_secs(120);
+        mount.pin_queue.remember("/notes", old, when);
+        mount.cache.store_directory("/", &listing)?;
+        let node = mount.index.lock().register("/notes".into());
+        let staged = mount.cache.stage(&drive, "/notes", Some(item), false)?;
+        let fetch = Arc::new(crate::fs::PinFetch {
+            path: "/notes".into(),
+            item: item.clone(),
+            staged: Mutex::new(Some(staged)),
+            optional_refresh: Some(mount.pin_queue.clone()),
+            budget: Mutex::default(),
+            failure: Mutex::default(),
+        });
+        *node.refresh.lock() = Arc::downgrade(&fetch);
+        let handle = mount.begin(&node, fuser::OpenFlags(libc::O_RDONLY), false)?;
+        let mut prefix = [0; 3];
+        assert_eq!(
+            crate::fs::reads::read_prefix(&mount, node.ino, &mut prefix)?,
+            3
+        );
+        assert_eq!(&prefix, b"new");
+        assert!(fetch.staged.lock().is_none());
+        mount.finish(&node, handle, true)?;
+        assert_eq!(
+            mount.pin_queue.recent.lock()["/notes"],
+            (when, item.version.clone().unwrap())
+        );
+        mount.cache.discard("/notes")?;
+        Actions::new(&mount).refresh_cached(&changed("/").dirs, &AtomicBool::new(false))?;
+        assert!(!mount.cache.current_copy("/notes", item)?);
+        Ok(())
+    }
+
+    #[test]
     fn later_preview_does_not_displace_staged_readers_ranges() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let drive = Local(tmp.path().join("remote"));

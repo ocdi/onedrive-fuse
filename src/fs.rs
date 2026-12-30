@@ -150,7 +150,7 @@ struct PinFetch {
     item: Item,
     staged: Mutex<Option<tempfile::NamedTempFile>>,
     // Readers can outlive the staging reservation, including on failure.
-    optional: bool,
+    optional_refresh: Option<Arc<actions::PinQueue>>,
     budget: Mutex<Option<Arc<AtomicU64>>>,
     failure: Mutex<Option<FetchFailure>>,
 }

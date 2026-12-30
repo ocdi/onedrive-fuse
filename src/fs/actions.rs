@@ -744,7 +744,7 @@ impl Actions {
             path: path.into(),
             item: item.clone(),
             staged: Mutex::new(None),
-            optional: mode == Download::Cached,
+            optional_refresh: (mode == Download::Cached).then(|| self.pin_queue.clone()),
             budget: Mutex::new(budget),
             failure: Mutex::default(),
         });

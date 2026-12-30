@@ -99,7 +99,7 @@ fn first_read_of_changed_pin_fetches_one_complete_copy() -> Result<()> {
                 path: "/notes".into(),
                 item: item.clone(),
                 staged: Mutex::new(tmp),
-                optional: false,
+                optional_refresh: None,
                 budget: Mutex::default(),
                 failure: Mutex::new(low_space.then_some(super::FetchFailure::Space)),
             });
@@ -174,6 +174,20 @@ fn first_read_of_changed_pin_fetches_one_complete_copy() -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
+pub(super) fn read_prefix(mount: &Mount, ino: INodeNo, buf: &mut [u8]) -> Result<usize> {
+    let (history, _) = std::sync::mpsc::sync_channel(1);
+    Reader {
+        history,
+        namespace: mount.namespace.clone(),
+        index: mount.index.clone(),
+        cache: mount.cache.clone(),
+        drive: mount.drive.clone(),
+        uploads: None,
+    }
+    .read_at(ino, 0, buf, &|| Ok(()), || true)
+}
+
 #[test]
 fn throttled_shared_fetch_does_not_start_another_download() -> Result<()> {
     failed_shared_fetch(true, true)?;
@@ -210,7 +224,7 @@ fn failed_shared_fetch(optional: bool, throttled: bool) -> Result<()> {
         path: "/notes".into(),
         item,
         staged: Mutex::new(None),
-        optional,
+        optional_refresh: optional.then(|| mount.pin_queue.clone()),
         budget: Mutex::new(budget),
         failure: Mutex::default(),
     });
@@ -673,8 +687,8 @@ impl Reader {
                         continue;
                     }
                     live.refresh = None;
-                    let optional = shared.as_ref().is_some_and(|f| f.optional);
-                    let staged = match (own, shared) {
+                    let refresh = shared.as_ref().and_then(|f| f.optional_refresh.as_ref());
+                    let staged = match (own, shared.as_ref()) {
                         (Some(result), _) => result,
                         (_, Some(fetch)) => fetch.staged.lock().take().ok_or_else(|| match *fetch
                             .failure
@@ -698,7 +712,10 @@ impl Reader {
                         .and_then(|tmp| self.cache.install(&n.path, Some(&item), false, tmp))
                     {
                         Ok(file) => {
-                            live.installed_update = optional;
+                            if let Some(queue) = refresh {
+                                queue.refreshed(&n.path, &item);
+                                live.installed_update = true;
+                            }
                             if live
                                 .next_copy
                                 .as_ref()
@@ -715,7 +732,7 @@ impl Reader {
                         // A failed optional refresh can fall back to the
                         // ordinary range GET. Honor server backoff and keep
                         // failed pin downloads limited to local extents.
-                        Err(e) if optional && !e.is::<crate::drive::RetryAfter>() => {}
+                        Err(e) if refresh.is_some() && !e.is::<crate::drive::RetryAfter>() => {}
                         Err(e) => download_error = Some(e),
                     }
                 }
