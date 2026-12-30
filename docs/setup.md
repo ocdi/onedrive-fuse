@@ -25,9 +25,10 @@ For older clients that prompt for an ID, paste the public ID above.
 Keep the same OneDrive account or SharePoint library. To use a different
 drive, create a new profile. Stop the mount and its login service first.
 
-In **OneDrive Activity → Configure profile → Sign-in options**, change the
-application ID or tenant. Sign in again and choose **Finish**. Cancelling
-before Finish leaves the previous settings and remembered sign-in in place.
+In **Configure profile → Account → Sign-in options**, change the
+application ID or tenant. Choose **Review changes**, then **Save** and
+sign in when prompted. Cancelling before saving leaves the previous
+settings and remembered sign-in in place.
 
 For CLI setup, remove the old remembered sign-ins first. For example, to
 switch the `work` profile to an organization’s public app, replace the

@@ -1,5 +1,6 @@
 //! Graphical profile setup. All Microsoft, keyring and FUSE operations run
 //! in the client child. Replacing a session invalidates its outstanding replies.
+mod edit;
 mod form;
 
 use crate::{
@@ -8,7 +9,8 @@ use crate::{
     online::{PERSONAL_LOGIN, device_login_url},
     preferences::Defaults,
     profiles::Snapshot,
-    setup_protocol::{Reply, Request},
+    setup_protocol::{Account, Options, Reply, Request},
+    storage::Change,
     window::{label, padded},
 };
 use anyhow::{Context, Result, ensure};
@@ -17,6 +19,7 @@ use gtk::prelude::*;
 use gtk::{Align, Box, Button, Label, Orientation, glib};
 
 enum Input {
+    Applied(Result<edit::Outcome>),
     Next,
     Back,
     Cancel,
@@ -30,6 +33,7 @@ type Tx = async_channel::Sender<Input>;
 #[derive(PartialEq, Clone, Copy)]
 enum Step {
     Loading,
+    Settings,
     Account,
     SigningIn,
     Library,
@@ -47,6 +51,11 @@ struct Wizard {
     title: Label,
     step: Step,
     stack: gtk::Stack,
+    settings: Option<gtk::Stack>,
+    edit: edit::Editor,
+    original_profile: Option<Reply>,
+    connected_account: Option<Account>,
+    pending_edit: Option<Request>,
     progress: gtk::ProgressBar,
     status: Label,
     spinner: gtk::Spinner,
@@ -96,10 +105,12 @@ impl Wizard {
         let create = matches!(action, Action::Add);
         let install = matches!(action, Action::Service(_, "install"));
         let quick_mount = matches!(action, Action::Mount(_));
+        let editing = matches!(action, Action::Setup(_)) && defaults.is_none();
         let name = match action {
             Action::Setup(name) | Action::Service(name, _) | Action::Mount(name) => name,
             _ => None,
         };
+        let edit = edit::Editor::new(state.profiles.iter().find(|p| p.name == name && editing));
         let window = gtk::Window::builder()
             .transient_for(parent)
             .modal(true)
@@ -117,6 +128,7 @@ impl Wizard {
         let body = Box::new(Orientation::Vertical, 0);
         window.set_child(Some(&body));
         let progress = gtk::ProgressBar::new();
+        progress.set_visible(!editing);
         body.append(&progress);
         let header = padded(Orientation::Horizontal, 12, 20);
         let icon = gtk::Image::from_icon_name("folder-remote-symbolic");
@@ -132,6 +144,20 @@ impl Wizard {
         stack.set_margin_start(22);
         stack.set_margin_end(22);
         stack.set_margin_bottom(12);
+        let settings = editing.then(|| {
+            let tabs = gtk::Stack::builder().vhomogeneous(false).build();
+            let switcher = gtk::StackSwitcher::builder()
+                .stack(&tabs)
+                .halign(Align::Center)
+                .build();
+            switcher.set_margin_bottom(16);
+            body.append(&switcher);
+            stack.add_named(&tabs, Some("settings"));
+            stack.connect_visible_child_name_notify(move |stack| {
+                switcher.set_visible(stack.visible_child_name().as_deref() == Some("settings"));
+            });
+            tabs
+        });
         body.append(
             &gtk::ScrolledWindow::builder()
                 .vexpand(true)
@@ -140,6 +166,17 @@ impl Wizard {
                 .build(),
         );
         let form = Form::new(&window, &stack, &tx, create, defaults);
+        if let Some(tabs) = &settings {
+            for (id, title) in [
+                ("account", "Account"),
+                ("folders", "Folders"),
+                ("options", "Storage and startup"),
+            ] {
+                let child = stack.child_by_name(id).unwrap();
+                stack.remove(&child);
+                tabs.add_titled(&child, Some(id), title);
+            }
+        }
         let existing: Vec<_> = state
             .profiles
             .iter()
@@ -223,6 +260,11 @@ impl Wizard {
             title,
             step: Step::Loading,
             stack,
+            settings,
+            edit,
+            original_profile: None,
+            connected_account: None,
+            pending_edit: None,
             progress,
             status,
             spinner,
@@ -257,6 +299,7 @@ impl Wizard {
         use Step::*;
         let (id, title, next, index) = match step {
             Loading => ("waiting", "Opening profile", "", 1),
+            Settings => ("settings", "Profile settings", "Review changes", 1),
             Account if self.install => ("account", "Set up login startup", "Continue", 1),
             Account if !self.create => ("account", "Check your account", "Continue", 1),
             Account => (
@@ -269,8 +312,10 @@ impl Wizard {
             Library => ("library", "Choose a library", "Continue", 2),
             Folders => ("folders", "Choose folders", "Next", 3),
             Options => ("options", "Storage and startup", "Review", 4),
+            Review if self.settings.is_some() => ("review", "Review changes", "Save", 5),
             Review => ("review", "Review your profile", "Finish", 5),
             Saving if self.quick_mount => ("waiting", "Mounting folder", "", 5),
+            Saving if self.settings.is_some() => ("waiting", "Saving settings", "", 5),
             Saving => ("waiting", "Setting up your profile", "", 5),
             Downloading => (
                 "waiting",
@@ -283,7 +328,12 @@ impl Wizard {
             Failed => ("waiting", "Setup could not finish", "Close", 5),
         };
         self.step = step;
-        self.title.set_text(title);
+        if step == Settings {
+            self.title.set_text(&self.form.name.text());
+            self.title.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        } else {
+            self.title.set_text(title);
+        }
         self.progress.set_fraction(index as f64 / 5.);
         self.stack.set_visible_child_name(id);
         if self.create && matches!(step, Account | Folders) {
@@ -336,13 +386,8 @@ impl Wizard {
             .send(request)
     }
 
-    fn connect(&mut self) -> Result<()> {
-        if self.create {
-            self.name = Some(self.form.profile_name(&self.existing)?);
-            self.form.check_mountpoint()?;
-        }
-        let account = self.form.account(self.local)?;
-        if self.form.mountpoint.text().is_empty() {
+    fn suggest_destination(&self, account: &Account) {
+        if self.settings.is_none() && self.form.mountpoint.text().is_empty() {
             let kind = if account.site.is_some() {
                 "SharePoint"
             } else {
@@ -353,26 +398,88 @@ impl Wizard {
                 self.name.as_deref().unwrap_or("Default")
             ));
         }
+    }
+
+    fn connect(&mut self) -> Result<()> {
+        if self.create {
+            self.name = Some(self.form.profile_name(&self.existing)?);
+            self.form.check_mountpoint()?;
+        }
+        let account = self.form.account(self.local)?;
+        self.suggest_destination(&account);
         if self.session.is_none() {
             self.start()?;
         }
-        self.send(Request::Connect(account))?;
+        self.send(Request::Connect(account.clone()))?;
+        self.connected_account = Some(account);
         self.show(Step::SigningIn);
         Ok(())
     }
 
-    fn save(&mut self) -> Result<()> {
+    // Settings can be inspected without signing in. Browse and Save need
+    // a session authenticated with the current account and access mode.
+    fn apply_settings(&mut self, request: Request) -> Result<()> {
+        let account = self.form.account(false)?;
+        if self.connected_account.as_ref() != Some(&account) {
+            if self.connected_account.is_some() {
+                self.session = None;
+                self.connected_account = None;
+                self.form.folder_hint("Browse to choose a folder.");
+            }
+            self.pending_edit = Some(request);
+            return self.connect();
+        }
+        self.run_edit(request)
+    }
+
+    fn run_edit(&mut self, request: Request) -> Result<()> {
+        match request {
+            Request::Browse { folder } => {
+                self.show(Step::Settings);
+                self.browse(folder)
+            }
+            Request::Finish(options) if self.edit.mounted() => {
+                ensure!(
+                    self.supports_indexing,
+                    "Update onedrive-fuse to match the tray before restarting."
+                );
+                self.start_update(edit::Update::Stop(options))
+            }
+            Request::Finish(options) => self.save(options),
+            _ => anyhow::bail!("Unexpected profile settings request"),
+        }
+    }
+
+    fn browse(&mut self, folder: String) -> Result<()> {
+        self.form.remote.set_text(&folder);
+        self.form.folder_hint("Loading subfolders…");
+        self.send(Request::Browse { folder })?;
+        self.stack.set_sensitive(false);
+        self.next.set_sensitive(false);
+        self.error.set_visible(false);
+        Ok(())
+    }
+
+    fn save(&mut self, options: Options) -> Result<()> {
         ensure!(
             self.supports_indexing,
             "Update onedrive-fuse to match the tray before saving search indexing settings."
         );
-        let options = self.form.options()?;
         self.send(Request::Finish(options))?;
         self.show(Step::Saving);
         Ok(())
     }
 
     fn back(&mut self) {
+        if self.settings.is_some() {
+            if self.step == Step::SigningIn {
+                self.session = None;
+                self.connected_account = None;
+                self.pending_edit = None;
+            }
+            self.show(Step::Settings);
+            return;
+        }
         match self.step {
             Step::Review if !self.short_review => self.show(Step::Options),
             Step::Options => self.show(Step::Folders),
@@ -435,6 +542,20 @@ impl Wizard {
     }
 
     fn message(&mut self, event: Reply) -> Result<()> {
+        // A new sign-in helper reads the profile again. Do not let a retry
+        // overwrite changes made since this editor first loaded the profile.
+        if self.settings.is_some() && matches!(event, Reply::Profile { .. }) {
+            if self.step == Step::Loading {
+                self.original_profile = Some(event.clone());
+            } else if self.original_profile.as_ref() != Some(&event) {
+                self.session = None;
+                self.show(Step::Failed);
+                self.error
+                    .set_text("Profile changed. Reopen Settings before saving.");
+                self.error.set_visible(true);
+                return Ok(());
+            }
+        }
         if let Reply::Connected { supports_indexing } = &event {
             self.supports_indexing = *supports_indexing;
         }
@@ -452,8 +573,16 @@ impl Wizard {
                 }
                 self.local = local;
                 self.managed = managed;
+                self.edit.original_options = Some(options.clone());
                 self.form
                     .load(account, options, library, managed, self.install);
+                if self.settings.is_some() {
+                    ensure!(!local, "Local test profiles cannot be configured here.");
+                    self.form.edit_settings(managed, self.edit.mounted());
+                    self.edit.before = Some((self.form.account(true)?, self.form.values()));
+                    self.show(Step::Settings);
+                    return Ok(());
+                }
                 self.show(Step::Account);
                 if self.quick_mount || local {
                     self.connect()?;
@@ -484,6 +613,13 @@ impl Wizard {
                 self.send(Request::Mount)?;
                 self.show(Step::Saving);
             }
+            Reply::Connected { .. } if self.settings.is_some() => {
+                let request = self
+                    .pending_edit
+                    .take()
+                    .context("No pending settings request")?;
+                self.run_edit(request)?;
+            }
             Reply::Connected { .. } if self.local => {
                 self.form.review(None)?;
                 self.show(Step::Review);
@@ -511,6 +647,12 @@ impl Wizard {
                 if self.local {
                     self.failure(&message);
                     return Ok(());
+                } else if self.step == Step::Saving && self.settings.is_some() {
+                    self.settings
+                        .as_ref()
+                        .unwrap()
+                        .set_visible_child_name("folders");
+                    self.show(Step::Settings);
                 } else if self.step == Step::Saving {
                     self.quick_mount = false;
                     self.short_review = false;
@@ -522,7 +664,11 @@ impl Wizard {
                 }
                 self.stack.set_sensitive(true);
                 self.next.set_sensitive(true);
-                self.error.set_text(&message);
+                if self.edit.stopped {
+                    self.error.set_text(&format!("{message}\nThe mount is stopped. Correct the settings and save to mount again."));
+                } else {
+                    self.error.set_text(&message);
+                }
                 self.error.set_visible(true);
             }
             Reply::Progress { message } => {
@@ -551,16 +697,24 @@ impl Wizard {
     }
 
     fn failure(&mut self, message: &str) {
+        self.edit.release(&self.name);
         let signing_in = self.step == Step::SigningIn;
         self.session = None;
+        self.connected_account = None;
+        self.pending_edit = None;
         if matches!(self.step, Step::Loading | Step::Saving | Step::Downloading) || self.local {
             self.show(Step::Failed);
+        } else if let Some(tabs) = &self.settings {
+            tabs.set_visible_child_name("account");
+            self.show(Step::Settings);
         } else {
             self.quick_mount = false;
             self.show(Step::Account);
         }
         if self.create && signing_in {
             self.error.set_text(&format!("{message}\nRetry sign-in, ask your administrator if consent is blocked, or clear Remember sign-in if the keyring is unavailable."));
+        } else if self.edit.stopped {
+            self.error.set_text(&format!("{message}\nThe previous mount was stopped. Check Manage profiles before starting it again."));
         } else {
             self.error.set_text(message);
         }
@@ -575,10 +729,53 @@ impl Wizard {
 
     fn handle(&mut self, input: Input) -> Result<bool> {
         match input {
+            Input::Applied(result) => self.updated(result?)?,
             Input::Cancel => return Ok(self.step != Step::Saving),
+            _ if self.step == Step::Saving && !matches!(input, Input::Message(..)) => (),
             Input::OpenBrowser => self.open_browser(),
             Input::Back => self.back(),
             Input::Next => match self.step {
+                Step::Settings => {
+                    let tabs = self.settings.as_ref().unwrap();
+                    let account = self.form.account(true)?;
+                    let options = self.form.values();
+                    let change = self.edit.change(&account, &options)?;
+                    ensure!(change != Change::None, "There are no changes to apply.");
+                    if change == Change::Setup {
+                        self.form
+                            .account(false)
+                            .inspect_err(|_| tabs.set_visible_child_name("account"))?;
+                        self.form
+                            .options()
+                            .inspect_err(|_| tabs.set_visible_child_name("folders"))?;
+                    }
+                    self.form.review_values(None, &options);
+                    let previous = &self.edit.before.as_ref().unwrap().0;
+                    let changed_registration =
+                        !account.matches_registration(&previous.client_id, &previous.tenant);
+                    let yes = |value| if value { "Yes" } else { "No" };
+                    self.form.review.set_text(&format!(
+                        "{}\nSkip Trash: {}\nShared folder shortcuts: {}\nSign in again: {}",
+                        self.form.review.text(),
+                        yes(options.no_trash.unwrap_or_default()),
+                        yes(account.shared_folders.unwrap_or_default()),
+                        yes(account.browser || account.fresh || changed_registration)
+                    ));
+                    if changed_registration {
+                        self.form.review.set_text(&format!(
+                            "Application ID: {}\nTenant: {}\n\n{}",
+                            account.client_id,
+                            account.tenant,
+                            self.form.review.text()
+                        ));
+                    }
+                    self.show(Step::Review);
+                    if self.edit.mounted() {
+                        self.next.set_label("Apply changes…");
+                    } else if self.edit.stopped {
+                        self.next.set_label("Save and remount");
+                    }
+                }
                 Step::Account => self.connect()?,
                 Step::Library => {
                     self.send(Request::Select {
@@ -601,18 +798,29 @@ impl Wizard {
                     self.form.review(library)?;
                     self.show(Step::Review);
                 }
-                Step::Review => self.save()?,
+                Step::Review if self.settings.is_some() => {
+                    ensure!(
+                        !self.edit.mounted(),
+                        "Confirm the restart before applying changes."
+                    );
+                    self.commit_edit(false)?;
+                }
+                Step::Review => self.save(self.form.options()?)?,
                 Step::Downloading | Step::Done | Step::Failed => return Ok(true),
                 _ => (),
             },
             Input::Browse(folder) => {
+                if !matches!(self.step, Step::Settings | Step::Folders)
+                    || !self.stack.is_sensitive()
+                {
+                    return Ok(false);
+                }
                 form::check_folder(&folder)?;
-                self.form.remote.set_text(&folder);
-                self.form.folder_hint("Loading subfolders…");
-                self.send(Request::Browse { folder })?;
-                self.stack.set_sensitive(false);
-                self.next.set_sensitive(false);
-                self.error.set_visible(false);
+                if self.step == Step::Settings {
+                    self.apply_settings(Request::Browse { folder })?;
+                } else {
+                    self.browse(folder)?;
+                }
             }
             Input::Message(id, reply) => {
                 if self
@@ -634,33 +842,90 @@ pub fn open(
     state: &Snapshot,
     events: Sender,
     defaults: Option<Defaults>,
+    stopping: crate::stopping::Registry,
 ) -> gtk::Window {
     let (tx, rx) = async_channel::unbounded();
     let mut wizard = Wizard::new(parent, action, state, tx, defaults);
+    wizard.edit.registry = stopping;
     let window = wizard.window.clone();
     if wizard.create {
         wizard.show(Step::Account);
         wizard.form.kind.grab_focus();
     } else {
         wizard.show(Step::Loading);
-        if let Err(e) = wizard.start() {
-            wizard.failure(&format!("{e:#}"));
-        }
     }
     window.present();
     glib::spawn_future_local(async move {
+        if !wizard.create {
+            let result = if wizard.settings.is_some() {
+                wizard.edit.load(wizard.name.clone()).await
+            } else {
+                Ok(())
+            };
+            if let Err(e) = result.and_then(|_| wizard.start()) {
+                wizard.failure(&format!("{e:#}"));
+            }
+        }
         while let Ok(input) = rx.recv().await {
+            // Take ownership before checking the file so failure also releases it.
+            let remount = matches!(input, Input::Applied(Ok(edit::Outcome::Stopped(Ok(_)))));
+            if remount {
+                wizard.edit.reserved = true;
+            }
+            // The helper's profile reply omits the cache location and drive ID.
+            // Check the original file even across helper restarts and retries.
+            if wizard.settings.is_some()
+                && (remount
+                    || matches!(input, Input::Browse(_))
+                    || (matches!(input, Input::Next) && wizard.step == Step::Review)
+                    || matches!(&input, Input::Message(id, Reply::Profile { .. } | Reply::Connected { .. })
+                        if wizard.session.as_ref().is_some_and(|s| s.id == *id)))
+                && let Err(error) = wizard.edit.check_original().await
+            {
+                if remount {
+                    wizard.edit.stopped = true;
+                }
+                wizard.failure(&format!("{error:#}"));
+                continue;
+            }
             if matches!(input, Input::Next)
                 && wizard.step == Step::Done
                 && let Some(action) = wizard.open_folder.take()
             {
                 let _ = events.try_send(Event::Action(action));
             }
-            match wizard.handle(input) {
+            if wizard.settings.is_some()
+                && wizard.form.login.is_active()
+                && let Input::Message(
+                    id,
+                    Reply::Done {
+                        mountpoint: Some(path),
+                        state: Some(state),
+                    },
+                ) = &input
+                && wizard.session.as_ref().is_some_and(|s| s.id == *id)
+                && let Err(error) = wizard.edit.wait_ready(path.clone(), state.clone()).await
+            {
+                wizard.failure(&error.to_string());
+                let _ = events.try_send(Event::Action(Action::Refresh));
+                continue;
+            }
+            let result = if matches!(input, Input::Next)
+                && wizard.step == Step::Review
+                && wizard.edit.mounted()
+            {
+                wizard.confirm_edit().await.map(|_| false)
+            } else {
+                wizard.handle(input)
+            };
+            match result {
                 Ok(true) => break,
                 Ok(false) => (),
                 Err(e) => {
-                    if matches!(wizard.step, Step::Account | Step::Folders | Step::Options) {
+                    if matches!(
+                        wizard.step,
+                        Step::Settings | Step::Account | Step::Folders | Step::Options
+                    ) {
                         wizard.error.set_text(&format!("{e:#}"));
                         wizard.error.set_visible(true);
                     } else {
@@ -669,6 +934,7 @@ pub fn open(
                 }
             }
             if matches!(wizard.step, Step::Done | Step::Failed) {
+                wizard.edit.release(&wizard.name);
                 let _ = events.try_send(Event::Action(Action::Refresh));
             }
         }
@@ -678,18 +944,38 @@ pub fn open(
             // Release all widgets, but still report failures after the user
             // chooses to let the client finish downloading in the background.
             let id = wizard.session.as_ref().map(|s| s.id);
+            let mut edit = std::mem::take(&mut wizard.edit);
+            let name = wizard.name.clone();
             drop(wizard);
             while let Ok(input) = rx.recv().await {
                 match input {
-                    Input::Message(pid, Reply::Done { .. }) if Some(pid) == id => break,
+                    Input::Message(pid, Reply::Done { mountpoint, state }) if Some(pid) == id => {
+                        if edit.stopped
+                            && let Some((path, state)) = mountpoint.zip(state)
+                            && let Err(e) = edit.wait_ready(path, state).await
+                        {
+                            let _ = events.try_send(Event::Error(e.to_string()));
+                        }
+                        break;
+                    }
                     Input::Message(pid, Reply::Error { message }) if Some(pid) == id => {
+                        let message = if edit.stopped {
+                            format!(
+                                "{message}\nThe previous mount was stopped. Restart it in Manage profiles."
+                            )
+                        } else {
+                            message
+                        };
                         let _ = events.try_send(Event::Error(message));
                         break;
                     }
                     _ => (),
                 }
             }
+            edit.release(&name);
             let _ = events.try_send(Event::Action(Action::Refresh));
+        } else {
+            wizard.edit.release(&wizard.name);
         }
     });
     window
@@ -737,7 +1023,7 @@ mod tests {
         assert!(wizard.step == Step::Review);
         assert!(
             wizard
-                .save()
+                .save(wizard.form.options().unwrap())
                 .unwrap_err()
                 .to_string()
                 .contains("Update onedrive-fuse")
@@ -769,6 +1055,70 @@ mod tests {
 
     #[gtk::test]
     #[ignore = "needs a GTK display"]
+    fn settings_review_preserves_edits_and_checks_for_concurrent_changes() {
+        let parent = gtk::Window::new();
+        let (tx, _) = async_channel::unbounded();
+        let mut editor = Wizard::new(
+            &parent,
+            Action::Setup(Some("work".into())),
+            &Snapshot::default(),
+            tx,
+            None,
+        );
+        let profile = |cache| {
+            serde_json::from_value::<Reply>(serde_json::json!({
+                "event":"profile", "library":false, "managed":false, "local":false,
+                "account":{"client_id":"00001111-aaaa-2222-bbbb-3333cccc4444","tenant":"common",
+                    "mode":"write-back","remember":true,"fresh":false},
+                "options":{"folder":"/Docs","mountpoint":"~/Drive","cache_mib":cache,
+                    "mount":true,"login":false,"pin":false},
+            }))
+            .unwrap()
+        };
+        editor.show(Step::Loading);
+        editor.message(profile(256)).unwrap();
+        assert!(editor.step == Step::Settings);
+        assert!(!editor.progress.is_visible());
+        let tabs = editor.settings.clone().unwrap();
+        assert_eq!(tabs.visible_child_name().as_deref(), Some("account"));
+        tabs.set_visible_child_name("folders");
+        assert_eq!(editor.form.remote.text(), "/Docs");
+        editor.form.tenant.set_text("organizations");
+        editor.handle(Input::Next).unwrap();
+        assert!(editor.form.review.text().contains("Tenant: organizations"));
+        assert!(editor.form.review.text().contains("Skip Trash: No"));
+        assert!(
+            editor
+                .form
+                .review
+                .text()
+                .contains("Shared folder shortcuts: No")
+        );
+        assert!(editor.form.review.text().contains("Sign in again: Yes"));
+        editor.back();
+        editor.form.tenant.set_text("common");
+        editor.form.mountpoint.set_text("~/Work");
+        tabs.set_visible_child_name("options");
+        editor.handle(Input::Next).unwrap();
+        assert!(editor.step == Step::Review);
+        assert_eq!(editor.next.label().as_deref(), Some("Save"));
+        assert!(editor.form.review.text().contains("Sign in again: No"));
+        assert!(editor.session.is_none());
+        editor.back();
+        assert_eq!(tabs.visible_child_name().as_deref(), Some("options"));
+        let options = editor.form.options().unwrap();
+        assert!(!options.mount);
+        assert_eq!(options.cache_mib, 256);
+        assert_eq!(options.mountpoint.to_str(), Some("~/Work"));
+        editor.show(Step::SigningIn);
+        editor.message(profile(512)).unwrap();
+        assert!(editor.step == Step::Failed);
+        editor.window.destroy();
+        parent.destroy();
+    }
+
+    #[gtk::test]
+    #[ignore = "needs a GTK display"]
     fn editing_profile_uses_the_current_code_page_for_both_browser_and_button() {
         let parent = gtk::Window::new();
         let (tx, _) = async_channel::unbounded();
@@ -794,7 +1144,7 @@ mod tests {
         ] {
             wizard.show(Step::Loading);
             wizard.message(profile(tenant, library)).unwrap();
-            assert_eq!(wizard.next.label().as_deref(), Some("Continue"));
+            assert_eq!(wizard.next.label().as_deref(), Some("Review changes"));
             let account = wizard.form.account(false).unwrap();
             assert_eq!(account.tenant, tenant);
             assert_eq!(account.client_id, "00001111-aaaa-2222-bbbb-3333cccc4444");
@@ -839,7 +1189,7 @@ mod tests {
                 message: "Different OneDrive ID".into(),
             })
             .unwrap();
-        assert!(wizard.step == Step::Account);
+        assert!(wizard.step == Step::Settings);
         assert!(wizard.error.is_visible());
         assert_eq!(wizard.error.text(), "Different OneDrive ID");
         assert!(wizard.form.browser.is_active());

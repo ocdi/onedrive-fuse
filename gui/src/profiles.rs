@@ -149,6 +149,7 @@ pub struct Profile {
     pub update_service: bool,
     pub starting: Option<Instant>,
     pub stopping: bool,
+    pub applying: bool,
     pub can_install: bool,
     pub kind: &'static str,
     pub mount: Option<PathBuf>,
@@ -327,7 +328,7 @@ impl DiskSpace {
 
 #[derive(Clone, Default, PartialEq)]
 pub struct Activity {
-    peer_pid: Option<i32>,
+    pub(crate) peer_pid: Option<i32>,
     pub thumbnail_bytes: u64,
     pub space: Option<DiskSpace>,
     auth: Option<Issue>,
@@ -335,7 +336,7 @@ pub struct Activity {
     downloads: u64,
     disconnected: bool,
     reconnecting: bool,
-    offline: bool,
+    pub(crate) offline: bool,
     pub sent: u64,
     pub received: u64,
     pub delta: Option<String>,
@@ -492,11 +493,15 @@ impl Activity {
         live.peer_pid = Some(peer.pid.as_raw_pid());
         // The socket's "no requests" also occurs before the first online read.
         // Only report explicit offline mode if the serving process requested it.
-        if let Ok(args) = fs::read(format!("/proc/{}/cmdline", peer.pid.as_raw_pid())) {
-            live.offline = args.split(|b| *b == 0).any(|arg| arg == b"--offline");
-        }
+        live.offline = process_offline(peer.pid.as_raw_pid()).unwrap_or_default();
         Ok(Some(live))
     }
+}
+
+pub(crate) fn process_offline(pid: i32) -> Result<bool> {
+    let args = fs::read(format!("/proc/{pid}/cmdline")).context("Cannot verify mount mode.")?;
+    ensure!(!args.is_empty(), "Cannot verify mount mode.");
+    Ok(args.split(|b| *b == 0).any(|arg| arg == b"--offline"))
 }
 
 pub const PACKAGE: &str = "/usr/bin/onedrive-fuse";
@@ -906,6 +911,10 @@ pub fn mounted_folders() -> Vec<PathBuf> {
 // Like CLI sharing, match the profile socket to the FUSE device's desktop
 // listener. The activity socket alone can exist before the mount is ready.
 pub fn setup_mount_ready(path: &Path, state: &Path) -> Result<bool> {
+    Ok(verified_mount(path, state)?.is_some())
+}
+
+pub(crate) fn verified_mount(path: &Path, state: &Path) -> Result<Option<(u64, i32)>> {
     let uid = getuid();
     let owner = format!("user_id={}", uid.as_raw());
     let table = fs::read("/proc/self/mountinfo")?;
@@ -934,16 +943,17 @@ pub fn setup_mount_ready(path: &Path, state: &Path) -> Result<bool> {
         let profile = socket_peercred(&activity)?;
         let mounted = socket_peercred(&actions)?;
         // Check the visible mount again after both socket connections.
-        return Ok(profile.uid == uid
+        let verified = profile.uid == uid
             && mounted.uid == uid
             && same_setup_mount(
                 id,
                 profile.pid.as_raw_pid(),
                 mounted.pid.as_raw_pid(),
                 crate::stopping::mount_id(path),
-            ));
+            );
+        return Ok(verified.then_some((id, mounted.pid.as_raw_pid())));
     }
-    Ok(false)
+    Ok(None)
 }
 
 fn same_setup_mount(id: u64, profile_pid: i32, device_pid: i32, visible: Option<u64>) -> bool {

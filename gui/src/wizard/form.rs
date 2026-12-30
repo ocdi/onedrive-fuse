@@ -47,7 +47,7 @@ pub struct Form {
     pub site: Entry,
     client: Entry,
     advanced: gtk::Expander,
-    tenant: Entry,
+    pub(super) tenant: Entry,
     mode: DropDown,
     shared_folders: CheckButton,
     remember: CheckButton,
@@ -63,9 +63,9 @@ pub struct Form {
     cache: CacheControls,
     pin: CheckButton,
     no_trash: CheckButton,
-    cloud_thumbnails: CheckButton,
+    pub(super) cloud_thumbnails: CheckButton,
     thumbnail_limit: gtk::SpinButton,
-    indexing: DropDown,
+    pub(super) indexing: DropDown,
     pub login: CheckButton,
     mount: CheckButton,
     pub review: Label,
@@ -161,7 +161,7 @@ impl Form {
             account.append(&shared_folders);
             account.append(&shared_note);
             account.append(&remember);
-            account.append(&note("Read-only and writable access use separate sign-ins. Changing the application ID or tenant requires a new sign-in. Microsoft may ask you to approve new permissions."));
+            account.append(&note("Browsing or saving reuses a matching remembered sign-in. Read-only and writable access use separate sign-ins. Changing the application ID or tenant requires a new sign-in. Microsoft may ask you to approve new permissions."));
         }
         let fresh = CheckButton::with_label("Sign in again instead of using the saved account");
         fresh.set_visible(!create);
@@ -487,7 +487,7 @@ impl Form {
 
     pub fn folder_list(&self, names: &[String], tx: Tx) {
         if names.is_empty() {
-            self.folder_hint("No subfolders. Choose Next to use this folder.");
+            self.folder_hint("No subfolders. This folder is selected.");
             return;
         }
         // Keep widget count bounded even for libraries with thousands of folders.
@@ -601,13 +601,17 @@ impl Form {
     }
 
     pub fn options(&self) -> Result<Options> {
-        let folder = self.remote.text().to_string();
-        check_folder(&folder)?;
-        let mountpoint = self.check_mountpoint()?;
+        check_folder(&self.remote.text())?;
+        self.check_mountpoint()?;
+        Ok(self.values())
+    }
+
+    pub fn values(&self) -> Options {
+        self.thumbnail_limit.update();
         let (cache_mib, cache_free_percent) = self.cache.values();
-        Ok(Options {
-            folder,
-            mountpoint,
+        Options {
+            folder: self.remote.text().to_string(),
+            mountpoint: PathBuf::from(self.mountpoint.text().as_str()),
             cache_mib,
             cache_free_percent,
             fixed_cache: cache_free_percent.is_none(),
@@ -622,7 +626,24 @@ impl Form {
             pin: self.pin.is_active(),
             login: self.login.is_active(),
             mount: self.mount.is_active(),
-        })
+        }
+    }
+
+    pub fn edit_settings(&self, managed: bool, mounted: bool) {
+        self.mount.set_active(mounted);
+        self.mount.set_visible(!mounted);
+        self.preferences(managed);
+        let trash = self.no_trash.clone();
+        self.mode.connect_selected_notify(move |mode| {
+            trash.set_sensitive(mode.selected() != 0);
+        });
+        let login = self.login.clone();
+        self.remember.connect_toggled(move |remember| {
+            if !remember.is_active() {
+                login.set_active(false);
+            }
+            login.set_sensitive(!managed && remember.is_active());
+        });
     }
 
     pub fn preferences(&self, managed: bool) {
@@ -636,12 +657,21 @@ impl Form {
 
     pub fn review(&self, library: Option<String>) -> Result<()> {
         let o = self.options()?;
+        self.review_values(library, &o);
+        Ok(())
+    }
+
+    pub fn review_values(&self, library: Option<String>, o: &Options) {
         let yes = |v| if v { "Yes" } else { "No" };
         let mut text = format!(
             "Profile: {}\n\nRemote: {}\nLocal: {}\n\nAccess: {}\nCache: {}\nDownload for offline use: {}\nSearch: {}\n\nRemember sign-in: {}\nMount now: {}\nStart at login: {}",
             self.name.text(),
             o.folder,
-            o.mountpoint.display(),
+            if o.mountpoint.as_os_str().is_empty() {
+                "Not configured".into()
+            } else {
+                o.mountpoint.to_string_lossy()
+            },
             ACCESS[self.mode.selected() as usize],
             o.cache_free_percent.map_or_else(
                 || format!("{} MiB", o.cache_mib),
@@ -693,11 +723,10 @@ impl Form {
         if !self.remember.is_active() && !self.name.is_sensitive() {
             warning.push_str("Any previously saved sign-in will remain in the keyring.\n");
         }
-        if o.login {
+        if o.login && self.login.is_sensitive() {
             warning.push_str("A systemd service will be installed for this profile.");
         }
         self.warning.set_text(warning.trim());
-        Ok(())
     }
 }
 
