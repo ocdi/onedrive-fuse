@@ -867,8 +867,10 @@ impl Actions {
                             == Some(libc::ECANCELED)
                         {
                             *fetch.failure.lock() = Some(super::FetchFailure::Cancelled);
-                        } else if Cache::allocation_failed(err)
-                            || err.is::<crate::cache::DownloadLimit>()
+                        }
+                    })
+                    .inspect_err(|err| {
+                        if Cache::allocation_failed(err) || err.is::<crate::cache::DownloadLimit>()
                         {
                             *fetch.failure.lock() = Some(super::FetchFailure::Space);
                         } else if let Some(delay) = err.downcast_ref::<crate::drive::RetryAfter>() {

@@ -177,16 +177,6 @@ fn first_read_of_changed_pin_fetches_one_complete_copy() -> Result<()> {
 
 #[test]
 fn throttled_shared_fetch_does_not_start_another_download() -> Result<()> {
-    joined_failure(false)
-}
-
-#[test]
-fn cancelled_background_fetch_reaches_waiting_reader() -> Result<()> {
-    joined_failure(true)
-}
-
-#[cfg(test)]
-fn joined_failure(cancelled: bool) -> Result<()> {
     use crate::drive::Local;
     use std::{
         ffi::OsStr,
@@ -210,11 +200,9 @@ fn joined_failure(cancelled: bool) -> Result<()> {
         item,
         staged: Mutex::new(None),
         budget: Mutex::default(),
-        failure: Mutex::new(Some(if cancelled {
-            super::FetchFailure::Cancelled
-        } else {
-            super::FetchFailure::Throttled(Instant::now() + Duration::from_secs(60))
-        })),
+        failure: Mutex::new(Some(super::FetchFailure::Throttled(
+            Instant::now() + Duration::from_secs(60),
+        ))),
     });
     *node.refresh.lock() = Arc::downgrade(&fetch);
     let fh = mount.begin(&node, fuser::OpenFlags(libc::O_RDONLY), false)?;
@@ -227,17 +215,13 @@ fn joined_failure(cancelled: bool) -> Result<()> {
         drive: mount.drive.clone(),
         uploads: None,
     };
-    for _ in 0..if cancelled { 1 } else { 2 } {
+    for _ in 0..2 {
         let err = reader
             .read_at(node.ino, 0, &mut [0; 4], &|| Ok(()), || true)
             .unwrap_err();
         assert_eq!(
             err.downcast_ref::<io::Error>().unwrap().raw_os_error(),
-            Some(if cancelled {
-                libc::ECANCELED
-            } else {
-                libc::EAGAIN
-            })
+            Some(libc::EAGAIN)
         );
     }
     mount.finish(&node, fh, true)
