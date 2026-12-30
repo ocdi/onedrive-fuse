@@ -9,8 +9,8 @@ use anyhow::{Result, bail};
 use fuser::{Errno, FileHandle, FileType, INodeNo, ReplyData, RequestId};
 use parking_lot::{Condvar, Mutex};
 use std::{
-    collections::{HashMap, VecDeque},
-    sync::{Arc, atomic::Ordering},
+    collections::{HashMap, HashSet, VecDeque},
+    sync::Arc,
     thread::{self, JoinHandle},
     time::Duration,
 };
@@ -25,6 +25,7 @@ const MAX_SPAN: usize = 4 * 1024 * 1024;
 
 struct Read {
     video_probe: bool,
+    stage_video: bool,
     fh: FileHandle,
     entry: Arc<Entry>,
     offset: u64,
@@ -38,11 +39,20 @@ struct Job {
 }
 
 struct Running {
-    ino: INodeNo,
+    entry: Arc<Entry>,
     id: RequestId,
     // Cancellation takes the reply. Keep the handle busy until the worker
     // returns; the kernel may already be reusing the request ID by then.
     reply: Option<ReplyData>,
+}
+
+// A parent revision can give the same persistent range key another inode.
+fn same_content(a: &Entry, b: &Entry) -> bool {
+    a.ino == b.ino
+        || (a.key == b.key
+            && a.path == b.path
+            && a.item.version == b.item.version
+            && a.item.size == b.item.size)
 }
 
 struct Window {
@@ -59,34 +69,14 @@ impl Window {
 }
 
 struct Response {
+    attempted_video: bool,
     bytes: Arc<Vec<u8>>,
     fetched: Vec<(Window, Option<String>)>,
-    promotion: Promotion,
 }
 
 struct Download {
     path: String,
     coverage: DownloadCoverage,
-}
-
-struct Verification {
-    epoch: u64,
-    promotion: Promotion,
-}
-
-// Access verification survives a probe or failed staging attempt. A space
-// failure falls back to streaming for this open, but a reopen can retry.
-#[derive(Clone, Copy)]
-enum Promotion {
-    Pending,
-    Streaming,
-    Done,
-}
-
-impl Promotion {
-    fn needed(self, read: &Read) -> bool {
-        !read.video_probe && matches!(self, Self::Pending)
-    }
 }
 
 #[derive(Default)]
@@ -95,8 +85,10 @@ struct State {
     downloads: HashMap<FileHandle, Download>,
     pending: Vec<Job>,
     running: HashMap<FileHandle, Running>,
-    verified: HashMap<INodeNo, Verification>,
-    streaming: HashMap<FileHandle, INodeNo>,
+    verified: HashMap<INodeNo, u64>,
+    // Staging and low-space fallback last for this open only. A new
+    // handle must check the disk cache again even on a memory hit.
+    attempted: HashSet<FileHandle>,
     windows: VecDeque<Window>,
     hits: u64,
     cancelled: u64,
@@ -104,38 +96,6 @@ struct State {
 }
 
 impl State {
-    fn promotion(&self, read: &Read, epoch: u64) -> (bool, Promotion) {
-        let ino = read.entry.ino;
-        let verified = self.verified.get(&ino).filter(|v| v.epoch == epoch);
-        // An unrelated write invalidates access checks, but does not
-        // restore staging space for a handle already streaming.
-        let promotion = if self.streaming.get(&read.fh) == Some(&ino) {
-            Promotion::Streaming
-        } else {
-            verified.map_or(Promotion::Pending, |v| v.promotion)
-        };
-        (verified.is_some(), promotion)
-    }
-
-    fn record_promotion(&mut self, read: &Read, current_epoch: Option<u64>, promotion: Promotion) {
-        let ino = read.entry.ino;
-        // Space fallback belongs to the open even if access was invalidated
-        // during the range GET. Only current reads can publish verification.
-        if matches!(promotion, Promotion::Streaming) {
-            self.streaming.insert(read.fh, ino);
-        }
-        let Some(epoch) = current_epoch else { return };
-        let promotion = match promotion {
-            Promotion::Streaming => Promotion::Pending,
-            Promotion::Done => {
-                self.streaming.retain(|_, node| *node != ino);
-                Promotion::Done
-            }
-            Promotion::Pending => Promotion::Pending,
-        };
-        self.verified.insert(ino, Verification { epoch, promotion });
-    }
-
     // Coverage lives as long as the handle, even at zero TTL or after
     // eviction of a read-ahead window. Count only bytes sent to the caller.
     fn delivered(&mut self, read: &Read) {
@@ -167,21 +127,18 @@ impl State {
     }
 
     fn hit(&mut self, read: &Read, shared: &Shared) -> Option<(Arc<Vec<u8>>, usize)> {
-        let epoch = shared.read_epoch.load(Ordering::Acquire);
-        // Probe windows can satisfy other probes. A player must first
-        // stage the remaining gaps, even if its header is already here.
-        let (verified, promotion) = self.promotion(read, epoch);
-        if verified && promotion.needed(read) {
+        if read.stage_video && !self.attempted.contains(&read.fh) {
             return None;
         }
-        self.cached(read, epoch, read.count)
+        self.cached(read, shared.read_epoch(&read.entry.key), read.count)
     }
 
     fn remember(&mut self, window: Window) {
         if window.bytes.len() > MAX_SPAN {
             return;
         }
-        self.windows.retain(|w| w.epoch == window.epoch);
+        self.windows
+            .retain(|w| w.ino != window.ino || w.epoch == window.epoch);
         let mut total =
             self.windows.iter().map(|w| w.bytes.len()).sum::<usize>() + window.bytes.len();
         while self.windows.len() >= MAX_WINDOWS || total > CACHE_BYTES {
@@ -219,6 +176,7 @@ struct Queue {
 }
 
 pub(crate) struct Pool {
+    buffered: bool,
     shared: Arc<Shared>,
     queue: Arc<Queue>,
     workers: Vec<JoinHandle<()>>,
@@ -231,6 +189,7 @@ impl Pool {
 
     pub(super) fn start(shared: Arc<Shared>, drive: Arc<dyn Drive>, ttl: Duration) -> Result<Self> {
         let mut pool = Self {
+            buffered: !ttl.is_zero(),
             shared,
             queue: Arc::default(),
             workers: Vec::new(),
@@ -281,11 +240,17 @@ impl Pool {
         if count == 0 {
             return reply.data(&[]);
         }
+        let video = self
+            .shared
+            .cache
+            .upgrade()
+            .filter(|cache| self.buffered && cache.video(&entry.path, &entry.item));
+        let video_probe = video
+            .as_ref()
+            .is_some_and(|cache| crate::fs::reads::range_video(cache.video_downloads, req.pid()));
         let read = Read {
-            video_probe: self.shared.cache.upgrade().is_some_and(|cache| {
-                cache.video(&entry.path, &entry.item)
-                    && crate::fs::reads::range_video(cache.video_downloads, req.pid())
-            }),
+            stage_video: video.is_some() && !video_probe,
+            video_probe,
             fh,
             entry,
             offset,
@@ -320,7 +285,7 @@ impl Pool {
     fn cancel(&self, matches: impl Fn(RequestId, FileHandle) -> bool, closed: Option<FileHandle>) {
         let mut state = self.queue.state.lock();
         if let Some(fh) = closed {
-            state.streaming.remove(&fh);
+            state.attempted.remove(&fh);
             if let Some(mut download) = state.downloads.remove(&fh)
                 && let Some(history) = &state.history
             {
@@ -370,7 +335,7 @@ impl Queue {
     fn run(&self, shared: &Shared, drive: &dyn Drive, buffered: bool) {
         loop {
             let mut state = self.state.lock();
-            // One producer per cached inode, including across simultaneous
+            // One producer per cached version, including across simultaneous
             // opens. Recheck for a hit after the previous worker publishes.
             let i = loop {
                 if state.stopping {
@@ -378,7 +343,11 @@ impl Queue {
                 }
                 if let Some(i) = state.pending.iter().position(|j| {
                     !state.running.contains_key(&j.read.fh)
-                        && (!buffered || !state.running.values().any(|r| r.ino == j.read.entry.ino))
+                        && (!buffered
+                            || !state
+                                .running
+                                .values()
+                                .any(|r| same_content(&r.entry, &j.read.entry)))
                 }) {
                     break i;
                 }
@@ -403,14 +372,14 @@ impl Queue {
             state.running.insert(
                 read.fh,
                 Running {
-                    ino: read.entry.ino,
+                    entry: read.entry.clone(),
                     id,
                     reply: Some(reply),
                 },
             );
             drop(state);
 
-            let epoch = shared.read_epoch.load(Ordering::Acquire);
+            let epoch = shared.read_epoch(&read.entry.key);
             let result = self.assemble(shared, drive, &read, epoch, buffered, partial);
             let mut state = self.state.lock();
             let running = state.running.remove(&read.fh).unwrap();
@@ -420,9 +389,9 @@ impl Queue {
                 Ok(Response {
                     bytes,
                     fetched,
-                    promotion,
+                    attempted_video,
                 }) => {
-                    let current = epoch == shared.read_epoch.load(Ordering::Acquire);
+                    let current = epoch == shared.read_epoch(&read.entry.key);
                     // A concurrent invalidation can affect cached fragments.
                     // A fully verified GET may still satisfy its own caller.
                     if !current
@@ -432,8 +401,11 @@ impl Queue {
                         reply.error(Errno::ESTALE);
                         continue;
                     }
-                    if buffered {
-                        state.record_promotion(&read, current.then_some(epoch), promotion);
+                    if attempted_video {
+                        state.attempted.insert(read.fh);
+                    }
+                    if current && buffered && !fetched.is_empty() {
+                        state.verified.insert(read.entry.ino, epoch);
                     }
                     for (window, path) in fetched {
                         if let Some(path) = path {
@@ -481,33 +453,29 @@ impl Queue {
             .cache
             .upgrade()
             .filter(|cache| buffered && cache.limit > 0);
-        let (mut verified, mut promotion) = self.state.lock().promotion(read, epoch);
-        if promotion.needed(read)
+        let state = self.state.lock();
+        let mut verified = state.verified.get(&read.entry.ino) == Some(&epoch);
+        let mut attempted_video = false;
+        let stage = read.stage_video && !state.attempted.contains(&read.fh);
+        drop(state);
+        if stage
             && let Some(cache) = &cache
+            && !drive.offline()
+            && !drive.disconnected()
         {
-            if !cache.video(&read.entry.path, &read.entry.item) {
-                promotion = Promotion::Done;
-            } else if !drive.offline() && !drive.disconnected() {
-                match self.video(shared, drive, read, cache, epoch) {
-                    Ok(installed) => {
-                        verified |= installed;
-                        promotion = Promotion::Done;
-                    }
-                    Err(e)
-                        if crate::cache::Cache::allocation_failed(&e)
-                            || e.is::<crate::cache::DownloadLimit>() =>
-                    {
-                        promotion = Promotion::Streaming;
-                    }
-                    Err(e) => return Err(e),
-                }
+            attempted_video = true;
+            match self.video(shared, drive, read, cache, epoch) {
+                Ok(installed) => verified |= installed,
+                Err(e)
+                    if crate::cache::Cache::allocation_failed(&e)
+                        || e.is::<crate::cache::DownloadLimit>() => {}
+                Err(e) => return Err(e),
             }
-        } else if cache.is_none() {
-            promotion = Promotion::Done;
         }
         while out.len() < read.count {
             let part = Read {
                 video_probe: read.video_probe,
+                stage_video: read.stage_video,
                 fh: read.fh,
                 entry: read.entry.clone(),
                 offset: read.offset + out.len() as u64,
@@ -576,16 +544,16 @@ impl Queue {
                 return Ok(Response {
                     bytes,
                     fetched,
-                    promotion,
+                    attempted_video,
                 });
             }
             let n = part.count.min(bytes.len() - index);
             out.extend_from_slice(&bytes[index..index + n]);
         }
         Ok(Response {
+            attempted_video,
             bytes: Arc::new(out),
             fetched,
-            promotion,
         })
     }
 
@@ -602,7 +570,7 @@ impl Queue {
         let key = Cache::shared_key(&entry.key, &entry.path, &entry.item)?;
         let check = || {
             self.check(shared, read)?;
-            if shared.read_epoch.load(Ordering::Acquire) != epoch {
+            if shared.read_epoch(&entry.key) != epoch {
                 bail!(error(libc::ESTALE));
             }
             Ok(())
@@ -629,7 +597,11 @@ impl Queue {
                     .prepared_shared_range(prepared, &entry.path, &entry.item, pos, bytes, &check)
                     .map(|_| ()),
             }
-            .inspect_err(|e| Self::invalidate_denied(shared, entry, e))
+            .inspect_err(|e| {
+                if shared.read_epoch(&entry.key) == epoch {
+                    Self::invalidate_denied(shared, entry, e);
+                }
+            })
         })?;
         let Some((tmp, retrieved)) = staged else {
             return Ok(false);
@@ -726,6 +698,7 @@ mod tests {
             .register(INodeNo(1), "key", "/video", None, item);
         let read = Read {
             video_probe: false,
+            stage_video: false,
             fh: FileHandle(1),
             entry,
             offset: 4096,
@@ -742,28 +715,6 @@ mod tests {
     }
 
     #[test]
-    fn low_space_streams_each_open_until_another_handle_promotes() {
-        let (shared, mut state, mut read) = probe();
-        for handle in [1, 2] {
-            read.fh = FileHandle(handle);
-            state.record_promotion(&read, Some(0), Promotion::Streaming);
-        }
-        for handle in [1, 2, 1, 2] {
-            read.fh = FileHandle(handle);
-            assert!(state.hit(&read, &shared).is_some());
-            assert!(!state.promotion(&read, 0).1.needed(&read));
-            let (verified, promotion) = state.promotion(&read, 1);
-            assert!(!verified);
-            assert!(!promotion.needed(&read));
-        }
-        read.fh = FileHandle(3);
-        assert!(state.hit(&read, &shared).is_none());
-        state.record_promotion(&read, Some(0), Promotion::Done);
-        assert!(state.streaming.is_empty());
-        assert!(state.hit(&read, &shared).is_some());
-    }
-
-    #[test]
     fn video_probe_stops_at_the_next_buffered_window() {
         let (_, mut state, mut read) = probe();
         read.video_probe = true;
@@ -774,15 +725,18 @@ mod tests {
     }
 
     #[test]
-    fn invalidation_during_fallback_get_keeps_only_the_streaming_decision() {
-        let (shared, mut state, read) = probe();
-        let epoch = shared.read_epoch.fetch_add(1, Ordering::Release);
-        let current = epoch == shared.read_epoch.load(Ordering::Acquire);
-        state.record_promotion(&read, current.then_some(epoch), Promotion::Streaming);
-        let (verified, promotion) = state.promotion(&read, epoch + 1);
-        assert!(!verified);
-        assert!(!promotion.needed(&read));
-        assert!(state.hit(&read, &shared).is_none());
+    fn parent_revision_does_not_create_a_second_range_producer() {
+        let (shared, _, read) = probe();
+        let entry = &read.entry;
+        let reopened = shared.registry.write().register(
+            INodeNo(2),
+            &entry.key,
+            &entry.path,
+            None,
+            entry.item.clone(),
+        );
+        assert_ne!(entry.ino, reopened.ino);
+        assert!(same_content(entry, &reopened));
     }
 
     #[test]
@@ -826,7 +780,7 @@ mod tests {
         read.fh = FileHandle(2);
         read.offset = 0;
         assert_eq!(state.hit(&read, &shared).unwrap().1, 0);
-        shared.read_epoch.fetch_add(1, Ordering::Release);
+        shared.invalidate_reads(&read.entry.key);
         assert!(state.hit(&read, &shared).is_none());
     }
 

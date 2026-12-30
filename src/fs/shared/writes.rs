@@ -140,7 +140,7 @@ impl Shared {
 
     // Include any earlier incarnation of this directory or duplicate alias.
     fn expire(&self, parent: &Entry) {
-        self.read_epoch.fetch_add(1, Ordering::Release);
+        self.invalidate_reads(&parent.key);
         let dirs: Vec<_> = self
             .registry
             .read()

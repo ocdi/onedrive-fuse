@@ -29,6 +29,8 @@ use std::{
 struct Access {
     disconnected: AtomicBool,
     disconnect_on_range: AtomicBool,
+    video_gate: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
+    video_space_failure: AtomicBool,
     revoked: AtomicBool,
     view_only: AtomicBool,
     locked: AtomicBool,
@@ -285,8 +287,19 @@ impl Drive for Drives {
         check()?;
         assert_eq!(path, "/clip.MTS");
         self.access.full.fetch_add(1, Ordering::Relaxed);
+        if self
+            .access
+            .video_space_failure
+            .swap(false, Ordering::Relaxed)
+        {
+            bail!(error(libc::ENOSPC));
+        }
         self.owner
             .download("/a/clip.MTS", item.version.as_ref().unwrap(), dest)?;
+        if let Some((started, resume)) = self.access.video_gate.lock().unwrap().take() {
+            started.send(())?;
+            resume.recv_timeout(Duration::from_secs(5))?;
+        }
         check()
     }
     fn download(&self, path: &str, version: &Version, file: &mut File) -> Result<()> {
@@ -1507,6 +1520,31 @@ fn aggressive_video_retries_on_the_same_open_after_reconnect() -> Result<()> {
 
 #[test]
 #[ignore = "requires /dev/fuse and fusermount3"]
+fn shared_video_survives_a_write_in_another_destination() -> Result<()> {
+    let (tmp, access) = fixture()?;
+    let home = tmp.path();
+    access.add("/Second", "ref3", "b");
+    fs::write(home.join("owner/a/clip.MTS"), vec![42; 400_000])?;
+    let session = writable(home, &access, false)?;
+    let (started, wait) = mpsc::channel();
+    let (resume, gate) = mpsc::channel();
+    *access.video_gate.lock().unwrap() = Some((started, gate));
+    let file = File::open(home.join("mnt/Projects/clip.MTS"))?;
+    let reader = thread::spawn(move || {
+        let mut header = [0; 8];
+        file.read_exact_at(&mut header, 0).map(|_| header)
+    });
+    wait.recv_timeout(Duration::from_secs(5))?;
+    fs::write(home.join("mnt/Second/new"), "other destination")?;
+    resume.send(())?;
+    assert_eq!(reader.join().unwrap()?, [42; 8]);
+    assert_eq!(access.full.load(Ordering::Relaxed), 1);
+    session.umount_and_join()?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires /dev/fuse and fusermount3"]
 fn video_download_modes_for_probes_and_players() -> Result<()> {
     const TEST: &str = "video_download_modes_for_probes_and_players";
     use VideoDownloads::*;
@@ -1583,6 +1621,31 @@ fn video_download_modes_for_probes_and_players() -> Result<()> {
         }
         session.umount_and_join()?;
     }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires /dev/fuse and fusermount3"]
+fn shared_video_reopens_after_space_failure_even_on_a_buffered_hit() -> Result<()> {
+    let (tmp, access) = fixture()?;
+    let home = tmp.path();
+    let m = home.join("mnt");
+    fs::write(home.join("owner/a/clip.MTS"), vec![42; 400_000])?;
+    access.video_space_failure.store(true, Ordering::Relaxed);
+    let fs = mount(home, &access, Duration::from_secs(60))?;
+    let session = fuser::Session::new(fs, &m, &fuser::Config::default())?.spawn()?;
+    let path = m.join("Projects/clip.MTS");
+    let mut header = [0; 8];
+    let first = File::open(&path)?;
+    first.read_exact_at(&mut header, 0)?;
+    first.read_exact_at(&mut header, 0)?;
+    assert_eq!(access.bytes.load(Ordering::Relaxed), 65536);
+    drop(first);
+    File::open(path)?.read_exact_at(&mut header, 0)?;
+    assert_eq!(header, [42; 8]);
+    assert_eq!(access.bytes.load(Ordering::Relaxed), 400_000);
+    assert_eq!(access.full.load(Ordering::Relaxed), 1);
+    session.umount_and_join()?;
     Ok(())
 }
 
