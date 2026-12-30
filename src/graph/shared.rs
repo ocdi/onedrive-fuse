@@ -6,6 +6,118 @@ use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;
 use std::collections::HashSet;
 
+pub(super) struct ReadBatch {
+    pub alias: Value,
+    pub file: Result<Value>,
+}
+
+impl super::Graph {
+    // Only fetch metadata in parallel. The signed URL must not be used until
+    // both responses pass the same checks as the individual GETs.
+    fn read_batch_request(&self, alias: &str, file: &str) -> Result<super::RequestBuilder> {
+        ensure!(graph_url(alias) && graph_url(file), "Unexpected Graph URL");
+        Ok(self
+            .request(reqwest::Method::POST, &format!("{GRAPH}/$batch"))?
+            .json(&serde_json::json!({"requests":[
+                {"id":"alias","method":"GET","url":&alias[GRAPH.len()..]},
+                {"id":"file","method":"GET","url":&file[GRAPH.len()..]}
+            ]})))
+    }
+
+    pub(super) fn shared_read_batch(&self, alias: &str, file: &str) -> Result<Option<ReadBatch>> {
+        let request = self.read_batch_request(alias, file)?;
+        let response = match self.send("shared_read_batch", request) {
+            Ok(response) => response,
+            // Some endpoints reject the batch envelope. Fall back to the
+            // ordinary authenticated GETs, never to cached authorization.
+            Err(e)
+                if matches!(
+                    e.downcast_ref::<std::io::Error>()
+                        .and_then(std::io::Error::raw_os_error),
+                    Some(libc::EINVAL | libc::ENOENT | libc::EOPNOTSUPP)
+                ) =>
+            {
+                return Ok(None);
+            }
+            Err(e) => return Err(e),
+        };
+        let mut body: Value = response.json().map_err(reqwest::Error::without_url)?;
+        let rows = body["responses"]
+            .as_array_mut()
+            .context("Missing batch responses")?;
+        ensure!(rows.len() == 2, "Unexpected batch size");
+        if rows[0]["id"] == "file" {
+            rows.swap(0, 1);
+        }
+        ensure!(
+            rows[0]["id"] == "alias" && rows[1]["id"] == "file",
+            "Unexpected batch IDs"
+        );
+        // Keep owner errors separate: only a shortcut failure should try
+        // the next alias. Another alias cannot fix a missing or throttled file.
+        let result = |row: &mut Value| -> Result<Value> {
+            let status = row["status"]
+                .as_u64()
+                .and_then(|n| u16::try_from(n).ok())
+                .and_then(|n| reqwest::StatusCode::from_u16(n).ok())
+                .context("Missing batch status")?;
+            if status.as_u16() != 200 {
+                return Err(super::graph_error(status, &row["body"]));
+            }
+            Ok(row["body"].take())
+        };
+        if let Some(delay) = fallback_delay(rows) {
+            std::thread::sleep(delay);
+            return Ok(None);
+        }
+        Ok(Some(ReadBatch {
+            alias: result(&mut rows[0])?,
+            file: result(&mut rows[1]),
+        }))
+    }
+}
+
+// Graph can return HTTP 200 with throttled subrequests. Respect the longest
+// delay before reverting to individual GETs and their normal retry/renewal
+// policy. Never retry a denial as an unsupported route.
+fn fallback_delay(rows: &[Value]) -> Option<std::time::Duration> {
+    let mut delay = None;
+    for row in rows {
+        let wait = match row["status"].as_u64()? {
+            200 => continue,
+            400 | 401 | 405 | 501 => std::time::Duration::ZERO,
+            408 | 429 | 500 | 502 | 503 | 504 => {
+                let after = row["headers"].as_object().and_then(|headers| {
+                    headers
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("retry-after"))
+                        .and_then(|(_, value)| value.as_str())
+                });
+                super::retry_delay(0, after)?
+            }
+            _ => return None,
+        };
+        delay = delay.max(Some(wait));
+    }
+    delay
+}
+
+#[test]
+fn batch_fallback_respects_throttling_and_denials() {
+    use serde_json::json;
+    let slow = json!({"status":429,"headers":{"Retry-After":"12"}});
+    let busy = json!({"status":503,"headers":{"retry-after":"3"}});
+    assert_eq!(
+        fallback_delay(&[slow.clone(), busy]),
+        Some(std::time::Duration::from_secs(12))
+    );
+    assert_eq!(fallback_delay(&[slow, json!({"status":403})]), None);
+    assert_eq!(
+        fallback_delay(&[json!({"status":429,"headers":{"retry-after":"90"}})]),
+        None
+    );
+}
+
 fn valid_id(id: &str) -> bool {
     valid_name(id) && id.len() <= 512 && !id.contains(['\\', ':']) && !id.contains(char::is_control)
 }
