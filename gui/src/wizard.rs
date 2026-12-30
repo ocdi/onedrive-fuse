@@ -750,17 +750,18 @@ impl Wizard {
                             .inspect_err(|_| tabs.set_visible_child_name("folders"))?;
                     }
                     self.form.review_values(None, &options);
+                    let previous = &self.edit.before.as_ref().unwrap().0;
+                    let changed_registration =
+                        !account.matches_registration(&previous.client_id, &previous.tenant);
                     let yes = |value| if value { "Yes" } else { "No" };
                     self.form.review.set_text(&format!(
                         "{}\nSkip Trash: {}\nShared folder shortcuts: {}\nSign in again: {}",
                         self.form.review.text(),
                         yes(options.no_trash.unwrap_or_default()),
                         yes(account.shared_folders.unwrap_or_default()),
-                        yes(account.browser || account.fresh)
+                        yes(account.browser || account.fresh || changed_registration)
                     ));
-                    let previous = &self.edit.before.as_ref().unwrap().0;
-                    if account.client_id != previous.client_id || account.tenant != previous.tenant
-                    {
+                    if changed_registration {
                         self.form.review.set_text(&format!(
                             "Application ID: {}\nTenant: {}\n\n{}",
                             account.client_id,
@@ -1093,7 +1094,7 @@ mod tests {
                 .text()
                 .contains("Shared folder shortcuts: No")
         );
-        assert!(editor.form.review.text().contains("Sign in again: No"));
+        assert!(editor.form.review.text().contains("Sign in again: Yes"));
         editor.back();
         editor.form.tenant.set_text("common");
         editor.form.mountpoint.set_text("~/Work");
@@ -1101,6 +1102,7 @@ mod tests {
         editor.handle(Input::Next).unwrap();
         assert!(editor.step == Step::Review);
         assert_eq!(editor.next.label().as_deref(), Some("Save"));
+        assert!(editor.form.review.text().contains("Sign in again: No"));
         assert!(editor.session.is_none());
         editor.back();
         assert_eq!(tabs.visible_child_name().as_deref(), Some("options"));
@@ -1143,7 +1145,9 @@ mod tests {
             wizard.show(Step::Loading);
             wizard.message(profile(tenant, library)).unwrap();
             assert_eq!(wizard.next.label().as_deref(), Some("Review changes"));
-            assert_eq!(wizard.form.account(false).unwrap().tenant, tenant);
+            let account = wizard.form.account(false).unwrap();
+            assert_eq!(account.tenant, tenant);
+            assert_eq!(account.client_id, "00001111-aaaa-2222-bbbb-3333cccc4444");
             wizard.show(Step::SigningIn);
             let browser = wizard.show_code("TEST-CODE", Some(url)).unwrap();
             assert_eq!(browser, url);

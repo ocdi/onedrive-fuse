@@ -68,6 +68,28 @@ fn setup_creates_private_named_profile_and_keeps_existing_settings_on_cancel() -
 }
 
 #[test]
+fn fresh_setup_saves_the_builtin_registration_without_overrides() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let mut setup = client(tmp.path())
+        .arg("setup")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()?;
+    setup.stdin.take().unwrap().write_all(b"\n\nn\n")?;
+    assert!(setup.wait()?.success());
+    let config: toml::Value = toml::from_str(&fs::read_to_string(
+        tmp.path()
+            .join("config/onedrive-fuse/profiles/personal.toml"),
+    )?)?;
+    assert_eq!(
+        config["client_id"].as_str(),
+        Some("9643f2f6-6b3c-42c3-a52e-5e00d5bd2f96")
+    );
+    assert_eq!(config["tenant"].as_str(), Some("common"));
+    Ok(())
+}
+
+#[test]
 fn simple_setup_skips_registration_prompts_and_rejects_occupied_folders() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let home = tmp.path();

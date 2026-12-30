@@ -668,6 +668,97 @@ fn verify_uses_listing_hashes_without_downloading_or_repairing() -> Result<()> {
 }
 
 #[test]
+fn desktop_refreshes_matching_custom_registration_without_saving_before_finish() -> Result<()> {
+    let (server, http, _) = setup()?;
+    let addr = server.local_addr()?;
+    let app = "00000000-0000-0000-0000-000000000001";
+    let store = Credential::mock();
+    store.store(app, &authority("example.org")?, "original")?;
+    std::thread::scope(|s| -> Result<()> {
+        let worker = s.spawn(|| {
+            LOOPBACK.set(Some(addr));
+            Auth::login(
+                &http,
+                app.into(),
+                "example.org",
+                true,
+                &Target::OneDrive,
+                |write| {
+                    assert!(write);
+                    Ok(Some(store))
+                },
+                SignIn::Desktop {
+                    prompt: |_, _| panic!("unexpected device code"),
+                    browser: None,
+                    fresh: false,
+                    personal: false,
+                },
+            )
+        });
+        let (stream, _, data) = read_request(&server, "POST /example.org/oauth2/v2.0/token", None)?;
+        let form: std::collections::HashMap<_, _> = url::form_urlencoded::parse(&data).collect();
+        assert_eq!(form["client_id"], app);
+        assert_eq!(form["refresh_token"], "original");
+        reply(stream, 200, RENEWED)?;
+        let auth = worker.join().unwrap()?;
+        assert_eq!(auth.tokens.refresh_token.as_deref(), Some("rotated"));
+        assert!(auth.credential.is_none());
+        Ok(())
+    })
+}
+
+#[test]
+fn desktop_registration_switch_prompts_instead_of_refreshing() -> Result<()> {
+    const APP: &str = "00000000-0000-0000-0000-000000000001";
+    let (server, http, _) = setup()?;
+    let addr = server.local_addr()?;
+    for (old_app, old_tenant, fresh) in [
+        ("00000000-0000-0000-0000-000000000002", "example.org", false),
+        (APP, "common", false),
+        (APP, "example.org", true),
+    ] {
+        let store = Credential::mock();
+        store.store(old_app, &authority(old_tenant)?, "original")?;
+        let result = std::thread::scope(|s| {
+            s.spawn(|| {
+                LOOPBACK.set(Some(addr));
+                Auth::login(
+                    &http,
+                    APP.into(),
+                    "example.org",
+                    false,
+                    &Target::OneDrive,
+                    |_| Ok(Some(store)),
+                    SignIn::Desktop {
+                        prompt: |_, _| panic!("unexpected device code"),
+                        browser: Some(|url| {
+                            let url = Url::parse(url)?;
+                            assert_eq!(url.path(), "/example.org/oauth2/v2.0/authorize");
+                            assert!(url.query_pairs().any(|(k, v)| k == "client_id" && v == APP));
+                            bail!("cancelled by test")
+                        }),
+                        fresh,
+                        personal: false,
+                    },
+                )
+            })
+            .join()
+            .unwrap()
+        });
+        assert_eq!(
+            result.err().context("expected cancellation")?.to_string(),
+            "cancelled by test"
+        );
+    }
+    server.set_nonblocking(true)?;
+    assert_eq!(
+        server.accept().unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    Ok(())
+}
+
+#[test]
 fn verify_missing_login_preserves_saved_sessions_in_recovery_advice() -> Result<()> {
     let (_, http, _) = setup()?;
     let other = Credential::mock();
