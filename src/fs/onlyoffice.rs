@@ -66,7 +66,7 @@ pub(super) fn complete(file: &File, size: u64) -> Result<()> {
         let len = entry.size();
         ensure!(len <= remaining);
         remaining -= len;
-        if entry.name() == "docProps/app.xml" {
+        if entry.name()? == "docProps/app.xml" {
             ensure!(len <= 64 * 1024);
             let mut app = String::new();
             entry.take(len + 1).read_to_string(&mut app)?;
