@@ -1043,7 +1043,13 @@ fn send_checked(
                 delay.as_secs()
             );
             drop(result);
-            if operation == "shared_read_batch" {
+            if matches!(
+                operation,
+                "shared_read_batch"
+                    | "shared_read_alias"
+                    | "shared_range_metadata"
+                    | "verify_shared_range"
+            ) {
                 shared::wait_for_retry(delay, &before_replay)?;
             } else {
                 std::thread::sleep(delay);
@@ -2143,10 +2149,10 @@ impl Drive for Graph {
         check: &dyn Fn() -> Result<()>,
     ) -> Result<crate::drive::SharedRead> {
         check()?;
+        let alias_url = endpoint(&self.root, alias, "") + "?$select=id,name,remoteItem,deleted";
         if !self.no_read_batch.load(Relaxed)
             && let Some(version) = probe.and_then(|item| item.version.as_ref())
         {
-            let alias_url = endpoint(&self.root, alias, "") + "?$select=id,name,remoteItem,deleted";
             let file_url = shared::address(&link.drive, &version.id)?;
             if let Some(batch) = self.shared_read_batch(&alias_url, &file_url, check)? {
                 shared::verify(&batch.alias, &self.drive_id, alias, link)?;
@@ -2157,7 +2163,8 @@ impl Drive for Graph {
             }
             check()?;
         }
-        self.verify_shortcut(alias, link)?;
+        let row = self.shared_read_get("shared_read_alias", &alias_url, check)?;
+        shared::verify(&row, &self.drive_id, alias, link)?;
         Ok(crate::drive::SharedRead {
             link: link.clone(),
             metadata: None,
@@ -2316,16 +2323,17 @@ impl Drive for Graph {
             Some(row) if row["@microsoft.graph.downloadUrl"].is_null() => {
                 shared::check_file(&row, &link.drive, remote)?;
                 check()?;
-                self.get("shared_range_metadata", &url)?
+                self.shared_read_get("shared_range_metadata", &url, check)?
             }
             Some(row) => row,
-            None => self.get("shared_range_metadata", &url)?,
+            None => self.shared_read_get("shared_range_metadata", &url, check)?,
         };
         shared::check_file(&row, &link.drive, remote)?;
         check()?;
         let full = self.fetch_range(&row, remote.size, offset, dest, true)?;
         check()?;
-        let after = self.get("verify_shared_range", &endpoint(&root, path, ""))?;
+        let after =
+            self.shared_read_get("verify_shared_range", &endpoint(&root, path, ""), check)?;
         shared::check_file(&after, &link.drive, remote)?;
         Ok(full)
     }

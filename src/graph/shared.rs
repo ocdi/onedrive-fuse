@@ -22,6 +22,19 @@ pub(super) struct ReadBatch {
 }
 
 impl super::Graph {
+    pub(super) fn shared_read_get(
+        &self,
+        operation: &'static str,
+        url: &str,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<Value> {
+        let request = self.request(reqwest::Method::GET, url)?;
+        Ok(self
+            .send_checked(operation, request, check)?
+            .json()
+            .map_err(reqwest::Error::without_url)?)
+    }
+
     // Only fetch metadata in parallel. The signed URL must not be used until
     // both responses pass the same checks as the individual GETs.
     fn read_batch_request(&self, alias: &str, file: &str) -> Result<super::RequestBuilder> {
