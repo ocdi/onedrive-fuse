@@ -10,7 +10,7 @@ use std::{
     path::Path,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -35,7 +35,7 @@ struct Work {
 pub(in crate::fs) struct Queue {
     // One strong reference per watched ranged reader, plus this sentinel.
     pub(in crate::fs) ranged_readers: Arc<()>,
-    limit: u64,
+    limit: AtomicU64,
     recent: Mutex<BTreeMap<String, (Instant, Version)>>,
     pending: Mutex<(Option<Instant>, Work)>,
     changed: Condvar,
@@ -49,13 +49,17 @@ impl Queue {
 
     pub(in crate::fs) fn new(mib: u32) -> Self {
         Self {
-            limit: u64::from(mib) << 20,
+            limit: AtomicU64::new(u64::from(mib) << 20),
             ..Self::default()
         }
     }
 
     pub(in crate::fs) fn enabled(&self) -> bool {
-        self.limit != 0
+        self.limit.load(Ordering::Relaxed) != 0
+    }
+
+    pub(in crate::fs) fn set_limit(&self, mib: u32) {
+        self.limit.store(u64::from(mib) << 20, Ordering::Relaxed);
     }
 
     pub(in crate::fs) fn remember(&self, path: &str, version: Version, when: Instant) {
@@ -365,7 +369,11 @@ impl Actions {
         stop: &AtomicBool,
     ) -> Result<BTreeSet<String>> {
         let mut busy = BTreeSet::new();
-        let limit = self.pin_queue.limit.min(self.cache.limit);
+        let limit = self
+            .pin_queue
+            .limit
+            .load(Ordering::Relaxed)
+            .min(self.cache.limit);
         if limit == 0 {
             return Ok(busy);
         }
@@ -448,7 +456,7 @@ impl Actions {
                     continue;
                 }
                 match self.pin_file(&path, item, stop, Download::Cached) {
-                    Ok(()) => self.cache.evict()?,
+                    Ok(()) => {}
                     Err(e) if e.is::<RetryAfter>() || e.is::<reqwest::Error>() => return Err(e),
                     Err(e) if e.is::<super::ListingBusy>() => {
                         busy.insert(dir.clone());
@@ -604,6 +612,26 @@ mod tests {
             dirs: BTreeSet::from([dir.to_owned()]),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn disabling_refresh_keeps_the_worker_queue() -> Result<()> {
+        for delta_first in [true, false] {
+            let tmp = tempfile::tempdir()?;
+            let drive = Local(tmp.path().join("remote"));
+            fs::create_dir(&drive.0)?;
+            let cache = Cache::open(&tmp.path().join("state"), 1 << 20)?;
+            let mount = Mount::new(Box::new(drive), cache, false, BATCH)?;
+            let queue = mount.pin_queue.clone();
+            let mount = if delta_first {
+                mount.with_delta(BATCH)?.with_cache_refresh_mib(0)
+            } else {
+                mount.with_cache_refresh_mib(0).with_delta(BATCH)?
+            };
+            assert!(Arc::ptr_eq(&queue, &mount.pin_queue));
+            assert!(!queue.enabled());
+        }
+        Ok(())
     }
 
     #[test]
@@ -795,6 +823,9 @@ mod tests {
         actions.refresh_cached(&changed("/").dirs, &stop)?;
         assert!(node.live.lock().as_ref().unwrap().refresh_on_close);
         assert!(!mount.cache.current_copy("/other", &latest["other"])?);
+        mount.cache.simulate_space(2000 << 20, 1 << 20);
+        actions.refresh_cached(&changed("/").dirs, &stop)?;
+        mount.cache.simulate_space(2000 << 20, 500 << 20);
         for offset in [1 << 19, 0] {
             let mut bytes = [0; 8];
             mount.cache.read_range(

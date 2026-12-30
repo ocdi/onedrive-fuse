@@ -567,8 +567,8 @@ impl Mount {
         self
     }
 
-    pub fn with_cache_refresh_mib(mut self, mib: u32) -> Self {
-        self.pin_queue = Arc::new(actions::PinQueue::new(mib));
+    pub fn with_cache_refresh_mib(self, mib: u32) -> Self {
+        self.pin_queue.set_limit(mib);
         self
     }
 

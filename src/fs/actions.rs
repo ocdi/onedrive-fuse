@@ -831,10 +831,12 @@ impl Actions {
                     }
                     let tmp = fetch.staged.lock().take().context("Download claimed")?;
                     self.cache.install(path, Some(item), false, tmp)?;
+                    self.cache.release_handle(path)?;
                     if mode == Download::Cached {
                         self.pin_queue.refreshed(path, item);
+                        break;
                     }
-                    return self.cache.release_handle(path);
+                    return Ok(());
                 }
                 staged = fetch.staged.lock();
                 if mode != Download::Pin {
@@ -857,6 +859,10 @@ impl Actions {
                     })?,
             );
         }
+        // Only an installed update needs eviction. Skips under disk
+        // pressure must leave the open reader's ranges alone.
+        drop(fetch);
+        self.cache.evict()
     }
 
     fn free(

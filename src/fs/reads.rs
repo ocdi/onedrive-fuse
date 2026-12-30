@@ -644,9 +644,10 @@ impl Reader {
                         .err()
                         .and_then(|e| e.downcast_ref::<crate::drive::RetryAfter>())
                         .and_then(|delay| std::time::Instant::now().checked_add(delay.0));
-                    match staged {
-                        Ok(tmp) => {
-                            let file = self.cache.install(&n.path, Some(&item), false, tmp)?;
+                    match staged
+                        .and_then(|tmp| self.cache.install(&n.path, Some(&item), false, tmp))
+                    {
+                        Ok(file) => {
                             if live
                                 .next_copy
                                 .as_ref()

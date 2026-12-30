@@ -1466,7 +1466,12 @@ impl Cache {
             old.as_ref().is_none_or(|e| e.state == "clean"),
             "Outstanding edit"
         );
-        self.clear_ranges(&db, path)?;
+        // Keep the old extents readable if SQLite rolls back the install.
+        let obsolete = db
+            .prepare("SELECT blob FROM ranges WHERE path=?")?
+            .query_map([path], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        db.execute("DELETE FROM ranges WHERE path=?", [path])?;
         db.execute(
             "INSERT OR REPLACE INTO files VALUES (?,?,?,?,?,?,?,?,1)",
             params![
@@ -1488,6 +1493,9 @@ impl Cache {
         }
         db.commit()?;
         let (file, _) = tmp.keep()?;
+        for blob in obsolete {
+            let _ = fs::remove_file(self.blobs.join(blob));
+        }
         if let Some(item) = remote.filter(|_| !editing) {
             DownloadEvent::new(path, item, item.size, item.size).record(&conn);
         }
