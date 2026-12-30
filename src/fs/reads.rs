@@ -287,6 +287,49 @@ fn read_matching_ranges(pressure: bool) -> Result<()> {
 }
 
 #[test]
+fn retry_pause_allows_queued_reads_after_truncating_reopen() -> Result<()> {
+    use crate::drive::Local;
+    use std::{ffi::OsStr, fs, time::Duration};
+    let tmp = tempfile::tempdir()?;
+    let remote = tmp.path().join("remote");
+    fs::create_dir(&remote)?;
+    fs::write(remote.join("notes"), b"original")?;
+    let mount = Mount::new(
+        Box::new(Local(remote)),
+        Cache::open(&tmp.path().join("state"), 0)?,
+        true,
+        Duration::from_secs(60),
+    )?;
+    let node = mount.child(INodeNo(1), OsStr::new("notes"))?;
+    let pid = std::process::id();
+    let recent = mount.reads.recent();
+    recent.record(node.ino, pid, &Err::<(), _>(error(libc::ECANCELED)));
+    let fh = mount.open_existing(
+        node.ino,
+        fuser::OpenFlags(libc::O_RDWR | libc::O_TRUNC),
+        pid,
+    )?;
+    let guard = node.live.lock();
+    assert!(mount.local_read(node.ino, 0, 8)?.is_none());
+    drop(guard);
+    let (history, _) = std::sync::mpsc::sync_channel(1);
+    let reader = Reader {
+        history,
+        namespace: mount.namespace.clone(),
+        index: mount.index.clone(),
+        cache: mount.cache.clone(),
+        drive: mount.drive.clone(),
+        uploads: None,
+    };
+    assert!(recent.blocked(node.ino, pid));
+    assert_eq!(
+        reader.read_for(node.ino, 0, &mut [0; 8], true, &|| Ok(()), || true)?,
+        0
+    );
+    mount.finish(&node, fh, true)
+}
+
+#[test]
 fn cancelled_final_range_does_not_enter_history() -> Result<()> {
     use crate::drive::Local;
     use std::{ffi::OsStr, fs, time::Duration};
@@ -526,20 +569,14 @@ impl Queue {
             } = state.pending.remove(i);
             state.running.insert(ino, request);
             drop(state);
-            if self.recent.blocked(ino, pid) {
-                let request = self.state.lock().running.remove(&ino).unwrap();
-                self.ready.notify_one();
-                if let Some(reply) = request.reply {
-                    reply.error(Errno::ECANCELED);
-                }
-                continue;
-            }
+            let blocked = self.recent.blocked(ino, pid);
             let mut buf = vec![0; size];
             let mut claimed = None;
-            let result = reader.read_at(
+            let result = reader.read_for(
                 ino,
                 offset,
                 &mut buf,
+                blocked,
                 &|| {
                     if self.state.lock().running[&ino].reply.is_none() {
                         return Err(error(libc::EINTR));
@@ -558,7 +595,9 @@ impl Queue {
                     claimed.is_some()
                 },
             );
-            self.recent.record(ino, pid, &result);
+            if !blocked {
+                self.recent.record(ino, pid, &result);
+            }
             let request = self.state.lock().running.remove(&ino).unwrap();
             self.ready.notify_one();
             if let Some(reply) = claimed.or(request.reply) {
@@ -572,11 +611,24 @@ impl Queue {
 }
 
 impl Reader {
+    #[cfg(test)]
     fn read_at(
         &self,
         ino: INodeNo,
         offset: u64,
         buf: &mut [u8],
+        wanted: &dyn Fn() -> Result<()>,
+        claim: impl FnMut() -> bool,
+    ) -> Result<usize> {
+        self.read_for(ino, offset, buf, false, wanted, claim)
+    }
+
+    fn read_for(
+        &self,
+        ino: INodeNo,
+        offset: u64,
+        buf: &mut [u8],
+        blocked: bool,
         wanted: &dyn Fn() -> Result<()>,
         mut claim: impl FnMut() -> bool,
     ) -> Result<usize> {
@@ -595,7 +647,8 @@ impl Reader {
                 .map(|_| error(libc::EAGAIN));
             // Wait for actual I/O before staging a pin or video. Opening
             // and inspecting file attributes alone cost no content bytes.
-            if live.check_pin
+            if !blocked
+                && live.check_pin
                 && download_error.is_none()
                 && let Contents::Ranged(item, _) = &live.contents
                 && offset < item.size
@@ -785,6 +838,9 @@ impl Reader {
                         offset,
                         buf,
                         |path, start, bytes| {
+                            if blocked {
+                                return Err(error(libc::ECANCELED));
+                            }
                             if download_error.is_some() {
                                 return Err(error(libc::ENETDOWN));
                             }
