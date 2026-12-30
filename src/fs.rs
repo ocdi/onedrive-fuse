@@ -154,13 +154,6 @@ struct PinFetch {
     failure: Mutex<Option<FetchFailure>>,
 }
 
-#[derive(Clone, Copy)]
-enum FetchFailure {
-    Cancelled,
-    Space,
-    Throttled(Instant),
-}
-
 impl PinFetch {
     fn stage_checked(
         &self,
@@ -188,6 +181,13 @@ impl PinFetch {
                 }
             })
     }
+}
+
+#[derive(Clone, Copy)]
+enum FetchFailure {
+    Cancelled,
+    Space,
+    Throttled(Instant),
 }
 
 impl PinFetch {
