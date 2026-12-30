@@ -524,7 +524,7 @@ fn retry_pause_allows_queued_reads_after_truncating_reopen() -> Result<()> {
         pid,
     )?;
     let guard = node.live.lock();
-    assert!(mount.local_read(node.ino, 0, 8)?.is_none());
+    assert!(mount.local_read(node.ino, 0, 8, || false)?.is_none());
     drop(guard);
     let (history, _) = std::sync::mpsc::sync_channel(1);
     let reader = Reader {
