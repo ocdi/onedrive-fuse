@@ -241,6 +241,7 @@ impl Shared {
             true
         });
         if reg.aliases.len() != before {
+            self.read_epoch.fetch_add(1, Ordering::Release);
             self.revision.fetch_add(1, Ordering::Release);
         }
         drop(reg);
@@ -428,6 +429,7 @@ impl Shared {
                 reg.disabled = true;
                 let keys: HashSet<_> = reg.aliases.values().map(|a| a.key.clone()).collect();
                 reg.aliases.clear();
+                self.read_epoch.fetch_add(1, Ordering::Release);
                 self.revision.fetch_add(1, Ordering::Release);
                 drop(reg);
                 for key in keys {
@@ -511,6 +513,9 @@ impl Shared {
         }
         reg.issued.extend(fresh.values().map(|a| a.key.clone()));
         reg.aliases.extend(fresh);
+        if !removed.is_empty() {
+            self.read_epoch.fetch_add(1, Ordering::Release);
+        }
         self.revision.fetch_add(1, Ordering::Release);
         drop(reg);
         for key in removed {
@@ -652,6 +657,21 @@ impl Shared {
             .map_or(link.folder.as_str(), |v| v.id.as_str());
         drive
             .shared_children(link, &entry.path, folder_id)
+            .inspect(|listing| {
+                // A background listing may learn of a replacement or removal
+                // before the next lookup assigns a new inode.
+                let reg = self.registry.read();
+                if reg.index.iter().any(|((parent, name), ino)| {
+                    *parent == entry.ino && {
+                        let old = &reg.entries[(ino.0 - FIRST - 1) as usize];
+                        listing.get(name).is_none_or(|new| {
+                            new.version != old.item.version || new.folder != old.item.folder
+                        })
+                    }
+                }) {
+                    self.read_epoch.fetch_add(1, Ordering::Release);
+                }
+            })
             .inspect_err(|e| {
                 self.invalidate_access(&entry.key);
                 if entry.path == "/"

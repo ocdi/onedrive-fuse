@@ -12,15 +12,16 @@ use std::{
     collections::{HashMap, VecDeque},
     sync::{Arc, atomic::Ordering},
     thread::{self, JoinHandle},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 const WORKERS: usize = 6;
 const MAX_PENDING: usize = 128;
-const MAX_WINDOWS: usize = 32;
+const MAX_WINDOWS: usize = 256;
+const CACHE_BYTES: usize = 64 * 1024 * 1024;
 const FIRST: usize = crate::drive::SMALL_SHARED_FILE;
 const PROBE: usize = 4096;
-const MAX_SPAN: usize = 1024 * 1024;
+const MAX_SPAN: usize = 4 * 1024 * 1024;
 
 struct Read {
     fh: FileHandle,
@@ -36,6 +37,7 @@ struct Job {
 }
 
 struct Running {
+    ino: INodeNo,
     id: RequestId,
     // Cancellation takes the reply. Keep the handle busy until the worker
     // returns; the kernel may already be reusing the request ID by then.
@@ -43,13 +45,21 @@ struct Running {
 }
 
 struct Window {
-    fh: FileHandle,
     ino: INodeNo,
     epoch: u64,
     start: u64,
     bytes: Arc<Vec<u8>>,
-    next: u64,
-    expires: Instant,
+}
+
+impl Window {
+    fn end(&self) -> u64 {
+        self.start + self.bytes.len() as u64
+    }
+}
+
+struct Response {
+    bytes: Arc<Vec<u8>>,
+    fetched: Vec<(Window, Option<String>)>,
 }
 
 struct Download {
@@ -63,6 +73,7 @@ struct State {
     downloads: HashMap<FileHandle, Download>,
     pending: Vec<Job>,
     running: HashMap<FileHandle, Running>,
+    verified: HashMap<INodeNo, u64>,
     windows: VecDeque<Window>,
     hits: u64,
     cancelled: u64,
@@ -84,45 +95,58 @@ impl State {
         }
     }
 
-    // Only serve previously unconsumed bytes to a continuing reader on
-    // this exact open handle. A seek, reopen or expiry requires verification.
-    fn hit(&mut self, read: &Read, shared: &Shared) -> Option<(Arc<Vec<u8>>, usize)> {
-        let w = self.windows.iter_mut().find(|w| w.fh == read.fh)?;
-        if w.ino != read.entry.ino
-            || w.next != read.offset
-            || Instant::now() >= w.expires
-            || w.epoch != shared.read_epoch.load(Ordering::Acquire)
-        {
-            return None;
-        }
-        let index = (read.offset - w.start) as usize;
-        if w.bytes.len() - index < read.count {
-            return None;
-        }
-        w.next += read.count as u64;
+    // The registry assigns a new inode on version or destination changes.
+    // Keep verified ranges across close/reopen, independently of handle history.
+    fn cached(&mut self, read: &Read, epoch: u64, count: usize) -> Option<(Arc<Vec<u8>>, usize)> {
+        let i = self.windows.iter().rposition(|w| {
+            w.ino == read.entry.ino
+                && w.epoch == epoch
+                && w.start <= read.offset
+                && read.offset + count as u64 <= w.end()
+        })?;
+        let w = self.windows.remove(i).unwrap();
+        let hit = (w.bytes.clone(), (read.offset - w.start) as usize);
+        self.windows.push_back(w);
         self.hits += 1;
-        Some((w.bytes.clone(), index))
+        Some(hit)
     }
 
-    fn span(&mut self, read: &Read, ttl: Duration) -> usize {
-        if ttl.is_zero() {
-            return read.count;
+    fn hit(&mut self, read: &Read, shared: &Shared) -> Option<(Arc<Vec<u8>>, usize)> {
+        self.cached(read, shared.read_epoch.load(Ordering::Acquire), read.count)
+    }
+
+    fn remember(&mut self, window: Window) {
+        if window.bytes.len() > MAX_SPAN {
+            return;
         }
-        // Bound speculative bytes for small sidecars. Keep the existing
-        // startup window and ramp for larger files (including playback).
-        let mut span = if read.offset == 0 && read.entry.item.size <= FIRST as u64 {
+        self.windows.retain(|w| w.epoch == window.epoch);
+        let mut total =
+            self.windows.iter().map(|w| w.bytes.len()).sum::<usize>() + window.bytes.len();
+        while self.windows.len() >= MAX_WINDOWS || total > CACHE_BYTES {
+            total -= self.windows.pop_front().unwrap().bytes.len();
+        }
+        self.windows.push_back(window);
+    }
+
+    // Read ahead only within the gap, even for a request spanning multiple ranges.
+    fn span(&self, read: &Read, epoch: u64) -> usize {
+        let mut end = read.entry.item.size;
+        let mut span = if read.offset == 0 && end <= FIRST as u64 {
             PROBE
         } else {
             FIRST
         };
-        if let Some(i) = self.windows.iter().position(|w| w.fh == read.fh) {
-            let old = self.windows.remove(i).unwrap();
-            if old.ino == read.entry.ino && old.next == read.offset && Instant::now() < old.expires
-            {
-                span = (old.bytes.len() * 4).clamp(FIRST, MAX_SPAN);
+        for w in &self.windows {
+            if w.ino != read.entry.ino || w.epoch != epoch {
+                continue;
+            }
+            if w.start > read.offset {
+                end = end.min(w.start);
+            } else if w.end() == read.offset {
+                span = span.max((w.bytes.len() * 4).min(MAX_SPAN));
             }
         }
-        (read.entry.item.size - read.offset).min(span.max(read.count) as u64) as usize
+        (end - read.offset).min(span.max(read.count) as u64) as usize
     }
 }
 
@@ -149,7 +173,7 @@ impl Pool {
             queue: Arc::default(),
             workers: Vec::new(),
         };
-        let ttl = ttl.min(Duration::from_secs(5));
+
         for _ in 0..WORKERS {
             let queue = pool.queue.clone();
             let shared = pool.shared.clone();
@@ -157,7 +181,7 @@ impl Pool {
             pool.workers.push(
                 thread::Builder::new()
                     .name("onedrive-shared".into())
-                    .spawn(move || queue.run(&shared, &*drive, ttl))?,
+                    .spawn(move || queue.run(&shared, &*drive, !ttl.is_zero()))?,
             );
         }
         Ok(pool)
@@ -226,7 +250,6 @@ impl Pool {
     fn cancel(&self, matches: impl Fn(RequestId, FileHandle) -> bool, closed: Option<FileHandle>) {
         let mut state = self.queue.state.lock();
         if let Some(fh) = closed {
-            state.windows.retain(|w| w.fh != fh);
             if let Some(mut download) = state.downloads.remove(&fh)
                 && let Some(history) = &state.history
             {
@@ -262,6 +285,7 @@ impl Drop for Pool {
             // Release its sender before the history writer is joined.
             state.history.take();
             state.downloads.clear();
+            state.windows.clear();
         }
         self.queue.ready.notify_all();
         self.cancel(|_, _| true, None);
@@ -272,20 +296,19 @@ impl Drop for Pool {
 }
 
 impl Queue {
-    fn run(&self, shared: &Shared, drive: &dyn Drive, ttl: Duration) {
+    fn run(&self, shared: &Shared, drive: &dyn Drive, buffered: bool) {
         loop {
             let mut state = self.state.lock();
-            // Serialize one handle's misses without occupying another worker
-            // while it waits. Independent files can make progress in parallel.
+            // One producer per cached inode, including across simultaneous
+            // opens. Recheck for a hit after the previous worker publishes.
             let i = loop {
                 if state.stopping {
                     return;
                 }
-                if let Some(i) = state
-                    .pending
-                    .iter()
-                    .position(|j| !state.running.contains_key(&j.read.fh))
-                {
+                if let Some(i) = state.pending.iter().position(|j| {
+                    !state.running.contains_key(&j.read.fh)
+                        && (!buffered || !state.running.values().any(|r| r.ino == j.read.entry.ino))
+                }) {
                     break i;
                 }
                 self.ready.wait(&mut state);
@@ -301,7 +324,7 @@ impl Queue {
                 }
                 continue;
             }
-            let span = state.span(&read, ttl);
+
             let partial = state
                 .downloads
                 .get(&read.fh)
@@ -309,6 +332,7 @@ impl Queue {
             state.running.insert(
                 read.fh,
                 Running {
+                    ino: read.entry.ino,
                     id,
                     reply: Some(reply),
                 },
@@ -316,49 +340,50 @@ impl Queue {
             drop(state);
 
             let epoch = shared.read_epoch.load(Ordering::Acquire);
-            let result = self.fetch(shared, drive, &read, span, partial);
+            let result = self.assemble(shared, drive, &read, epoch, buffered, partial);
             let mut state = self.state.lock();
             let running = state.running.remove(&read.fh).unwrap();
             self.ready.notify_one();
             let Some(reply) = running.reply else { continue };
             match result {
-                Ok((bytes, path)) => {
-                    // A server that ignored Range supplied a verified whole
-                    // file even if the caller started in the middle.
-                    let start = if bytes.len() as u64 == read.entry.item.size {
-                        0
-                    } else {
-                        read.offset
-                    };
-                    if let Some(path) = path {
-                        let download = state.downloads.entry(read.fh).or_insert_with(|| Download {
-                            path: String::new(),
-                            coverage: DownloadCoverage::default(),
-                        });
-                        download.path = path;
-                        download.coverage.retrieved(start, bytes.len());
-                        state.delivered(&read);
+                Ok(Response { bytes, fetched }) => {
+                    let current = epoch == shared.read_epoch.load(Ordering::Acquire);
+                    // A concurrent invalidation can affect cached fragments.
+                    // A fully verified GET may still satisfy its own caller.
+                    if !current
+                        && !matches!(fetched.as_slice(), [(w, Some(_))] if w.start == read.offset && w.bytes.len() >= read.count)
+                    {
+                        drop(state);
+                        reply.error(Errno::ESTALE);
+                        continue;
                     }
-                    if !ttl.is_zero() && bytes.len() <= MAX_SPAN {
-                        if state.windows.len() == MAX_WINDOWS {
-                            state.windows.pop_front();
+                    if current && buffered && !fetched.is_empty() {
+                        state.verified.insert(read.entry.ino, epoch);
+                    }
+                    for (window, path) in fetched {
+                        if let Some(path) = path {
+                            let download =
+                                state.downloads.entry(read.fh).or_insert_with(|| Download {
+                                    path: String::new(),
+                                    coverage: DownloadCoverage::default(),
+                                });
+                            download.path = path;
+                            download
+                                .coverage
+                                .retrieved(window.start, window.bytes.len());
                         }
-                        state.windows.push_back(Window {
-                            fh: read.fh,
-                            ino: read.entry.ino,
-                            epoch,
-                            start,
-                            bytes: bytes.clone(),
-                            next: read.offset + read.count as u64,
-                            expires: Instant::now() + ttl,
-                        });
+                        if buffered && current {
+                            state.remember(window);
+                        }
                     }
+                    state.delivered(&read);
                     drop(state);
-                    let index = (read.offset - start) as usize;
-                    reply.data(&bytes[index..index + read.count]);
+                    reply.data(&bytes[..read.count]);
                 }
                 Err(e) => {
-                    shared.read_epoch.fetch_add(1, Ordering::Release);
+                    // A failed alias or file permission check invalidates
+                    // ranges at its source. A transient I/O error need not
+                    // discard unrelated verified data.
                     drop(state);
                     reply.error(errno(e));
                 }
@@ -366,28 +391,207 @@ impl Queue {
         }
     }
 
+    fn assemble(
+        &self,
+        shared: &Shared,
+        drive: &dyn Drive,
+        read: &Read,
+        epoch: u64,
+        buffered: bool,
+        partial: bool,
+    ) -> Result<Response> {
+        let mut fetched = Vec::new();
+        let mut out = Vec::new();
+        let cache = shared
+            .cache
+            .upgrade()
+            .filter(|cache| buffered && cache.limit > 0);
+        let mut verified = self.state.lock().verified.get(&read.entry.ino) == Some(&epoch);
+        if !verified
+            && let Some(cache) = &cache
+            && cache.video(&read.entry.path, &read.entry.item)
+            && !drive.offline()
+            && !drive.disconnected()
+        {
+            match self.video(shared, drive, read, cache, epoch) {
+                Ok(installed) => verified = installed,
+                Err(e)
+                    if crate::cache::Cache::allocation_failed(&e)
+                        || e.is::<crate::cache::DownloadLimit>() => {}
+                Err(e) => return Err(e),
+            }
+        }
+        while out.len() < read.count {
+            let part = Read {
+                fh: read.fh,
+                entry: read.entry.clone(),
+                offset: read.offset + out.len() as u64,
+                count: read.count - out.len(),
+            };
+            let mut state = self.state.lock();
+            let (bytes, index) = if let Some(hit) = state.cached(&part, epoch, 1) {
+                drop(state);
+                hit
+            } else {
+                let span = if buffered {
+                    state.span(&part, epoch)
+                } else {
+                    part.count
+                };
+                drop(state);
+                let mut path = None;
+                let mut full = None;
+                let mut download = |start, bytes: &mut [u8]| {
+                    debug_assert_eq!(start, part.offset);
+                    (path, full) = self.fetch(shared, drive, &part, bytes, partial)?;
+                    verified = true;
+                    Ok(())
+                };
+                let bytes = if let Some(cache) = &cache {
+                    cache.shared_extent(
+                        &part.entry.key,
+                        &part.entry.path,
+                        &part.entry.item,
+                        part.offset..part.offset + span as u64,
+                        download,
+                    )?
+                } else {
+                    let mut bytes = vec![0; span];
+                    download(part.offset, &mut bytes)?;
+                    bytes
+                };
+                if !verified {
+                    self.check(shared, &part)?;
+                    let link = shared.verified(drive, &part.entry)?;
+                    self.check(shared, &part)?;
+                    drive
+                        .verify_shared_file(&link, &part.entry.path, &part.entry.item)
+                        .inspect_err(|_| shared.invalidate_access(&part.entry.key))?;
+                    self.check(shared, &part)?;
+                    verified = true;
+                }
+                // A CDN can ignore Range for a small file. The verified
+                // response then starts at zero even for a tail probe.
+                let (start, bytes) = match full {
+                    Some(file) => (0, Arc::new(file)),
+                    None => (part.offset, Arc::new(bytes)),
+                };
+                fetched.push((
+                    Window {
+                        ino: read.entry.ino,
+                        epoch,
+                        start,
+                        bytes: bytes.clone(),
+                    },
+                    path,
+                ));
+                (bytes, (part.offset - start) as usize)
+            };
+            if out.is_empty() && index == 0 && bytes.len() >= read.count {
+                return Ok(Response { bytes, fetched });
+            }
+            let n = part.count.min(bytes.len() - index);
+            out.extend_from_slice(&bytes[index..index + n]);
+        }
+        Ok(Response {
+            bytes: Arc::new(out),
+            fetched,
+        })
+    }
+
+    fn video(
+        &self,
+        shared: &Shared,
+        drive: &dyn Drive,
+        read: &Read,
+        cache: &crate::cache::Cache,
+        epoch: u64,
+    ) -> Result<bool> {
+        use crate::cache::{Cache, video::Request};
+        let entry = &read.entry;
+        let key = Cache::shared_key(&entry.key, &entry.path, &entry.item)?;
+        let check = || {
+            self.check(shared, read)?;
+            if shared.read_epoch.load(Ordering::Acquire) != epoch {
+                bail!(error(libc::ESTALE));
+            }
+            Ok(())
+        };
+        let mut path = None;
+        let mut transfer = None;
+        let staged = cache.stage_video(&key, &entry.item, &check, |request| {
+            let (alias, prepared) = shared.check_aliases(entry, |path, link| {
+                drive.prepare_shared_read(path, link, Some(&entry.item), &check)
+            })?;
+            check()?;
+            let relative = format!("{alias}{}", entry.path);
+            path = Some(crate::scope::absolute(cache.root(), &relative)?);
+            transfer.get_or_insert_with(|| {
+                cache
+                    .live
+                    .start(&relative, false, entry.item.size, 0, false)
+            });
+            match request {
+                Request::Full(file) => {
+                    drive.download_shared(prepared, &entry.path, &entry.item, file, &check)
+                }
+                Request::Gap(pos, bytes) => drive
+                    .prepared_shared_range(prepared, &entry.path, &entry.item, pos, bytes, &check)
+                    .map(|_| ()),
+            }
+            .inspect_err(|e| Self::invalidate_denied(shared, entry, e))
+        })?;
+        let Some((tmp, retrieved)) = staged else {
+            return Ok(false);
+        };
+        check()?;
+        cache.install_shared_video(
+            &key,
+            &path.ok_or_else(|| error(libc::EIO))?,
+            &entry.item,
+            tmp,
+            retrieved,
+        )?;
+        Ok(true)
+    }
+
+    fn invalidate_denied(shared: &Shared, entry: &Entry, e: &anyhow::Error) {
+        if e.downcast_ref::<std::io::Error>()
+            .and_then(std::io::Error::raw_os_error)
+            .is_some_and(|code| {
+                matches!(
+                    code,
+                    libc::EACCES | libc::EPERM | libc::ESTALE | libc::ENOENT
+                )
+            })
+        {
+            shared.invalidate_access(&entry.key);
+        }
+    }
+
+    fn check(&self, shared: &Shared, read: &Read) -> Result<()> {
+        if self.state.lock().running[&read.fh].reply.is_none() {
+            bail!(error(libc::EINTR));
+        }
+        if !shared.registry.read().current(&read.entry) {
+            bail!(error(libc::ESTALE));
+        }
+        Ok(())
+    }
+
     fn fetch(
         &self,
         shared: &Shared,
         drive: &dyn Drive,
         read: &Read,
-        span: usize,
+        bytes: &mut [u8],
         partial: bool,
-    ) -> Result<(Arc<Vec<u8>>, Option<String>)> {
+    ) -> Result<(Option<String>, Option<Vec<u8>>)> {
         let entry = &read.entry;
-        let check = || {
-            if self.state.lock().running[&read.fh].reply.is_none() {
-                bail!(error(libc::EINTR));
-            }
-            if !shared.registry.read().current(entry) {
-                bail!(error(libc::ESTALE));
-            }
-            Ok(())
-        };
+        let check = || self.check(shared, read);
         check()?;
-        let probe = (read.offset == 0 && entry.item.size <= FIRST as u64).then_some(&entry.item);
         let (alias, prepared) = shared.check_aliases(entry, |path, link| {
-            drive.prepare_shared_read(path, link, probe, &check)
+            drive.prepare_shared_read(path, link, Some(&entry.item), &check)
         })?;
         check()?;
         // The owner's path alone is ambiguous. Show the verified shortcut
@@ -399,29 +603,21 @@ impl Queue {
                 .live
                 .start(&path, false, entry.item.size, read.offset, partial)
         });
-        let mut bytes = vec![0; span];
         let full = drive
             .prepared_shared_range(
                 prepared,
                 &entry.path,
                 &entry.item,
                 read.offset,
-                &mut bytes,
+                bytes,
                 &check,
             )
-            .inspect_err(|e| {
-                if e.downcast_ref::<std::io::Error>()
-                    .and_then(std::io::Error::raw_os_error)
-                    .is_some_and(|code| matches!(code, libc::EACCES | libc::EPERM | libc::ESTALE))
-                {
-                    shared.invalidate_access(&entry.key);
-                }
-            })?;
+            .inspect_err(|e| Self::invalidate_denied(shared, entry, e))?;
         check()?;
         let absolute = cache
             .as_ref()
             .and_then(|cache| crate::scope::absolute(cache.root(), &path).ok());
-        Ok((Arc::new(full.unwrap_or(bytes)), absolute))
+        Ok((absolute, full))
     }
 }
 
@@ -446,13 +642,10 @@ mod tests {
         };
         let mut state = State::default();
         state.windows.push_back(Window {
-            fh: read.fh,
             ino: read.entry.ino,
             epoch: 0,
             start: 0,
             bytes: Arc::new(vec![0; FIRST]),
-            next: read.offset,
-            expires: Instant::now() + Duration::from_secs(5),
         });
         (shared, state, read)
     }
@@ -492,29 +685,39 @@ mod tests {
     }
 
     #[test]
-    fn buffered_reads_require_continuity_and_fresh_access() {
+    fn buffered_reads_survive_reopen_but_require_fresh_access() {
         let (shared, mut state, mut read) = probe();
         assert_eq!(state.hit(&read, &shared).unwrap().1, 4096);
-        assert!(state.hit(&read, &shared).is_none());
-        read.offset += 4096;
         read.fh = FileHandle(2);
-        assert!(state.hit(&read, &shared).is_none());
-        read.fh = FileHandle(1);
+        read.offset = 0;
+        assert_eq!(state.hit(&read, &shared).unwrap().1, 0);
         shared.read_epoch.fetch_add(1, Ordering::Release);
         assert!(state.hit(&read, &shared).is_none());
-        assert_eq!(state.hits, 1);
     }
 
     #[test]
-    fn expiry_resets_read_ahead_and_zero_ttl_requests_exact_bytes() {
+    fn range_cache_evicts_least_recently_used_bytes() {
         let (shared, mut state, mut read) = probe();
-        state.windows[0].expires = Instant::now();
+        let bytes = Arc::new(vec![0; MAX_SPAN]);
+        for i in 0..CACHE_BYTES / MAX_SPAN {
+            state.remember(Window {
+                ino: read.entry.ino,
+                epoch: 0,
+                start: (FIRST + i * MAX_SPAN) as u64,
+                bytes: bytes.clone(),
+            });
+        }
         assert!(state.hit(&read, &shared).is_none());
-        let ttl = Duration::from_secs(1);
-        assert_eq!(state.span(&read, ttl), FIRST);
-        assert_eq!(state.span(&read, Duration::ZERO), read.count);
-        read.offset = read.entry.item.size - 19;
-        read.count = 19;
-        assert_eq!(state.span(&read, ttl), 19);
+        read.offset = FIRST as u64;
+        assert!(state.hit(&read, &shared).is_some());
+        state.remember(Window {
+            ino: read.entry.ino,
+            epoch: 0,
+            start: 0,
+            bytes: Arc::new(vec![0; FIRST]),
+        });
+        assert!(state.hit(&read, &shared).is_some());
+        read.offset += MAX_SPAN as u64;
+        assert!(state.hit(&read, &shared).is_none());
     }
 }
