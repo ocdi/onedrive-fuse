@@ -619,6 +619,11 @@ fn thumbnail_refresh_and_child_navigation_at_capacity() -> Result<()> {
 #[test]
 #[ignore = "requires /dev/fuse and fusermount3"]
 fn shared_thumbnails_verify_shortcuts_before_publication() -> Result<()> {
+    shared_preview_revocation(false)?;
+    shared_preview_revocation(true)
+}
+
+fn shared_preview_revocation(owner_replaced: bool) -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let root = tmp.path();
     fs::set_permissions(root, fs::Permissions::from_mode(0o700))?;
@@ -690,6 +695,17 @@ fn shared_thumbnails_verify_shortcuts_before_publication() -> Result<()> {
     let mut buf = [0; 8];
     std::os::unix::fs::FileExt::read_exact_at(&original, &mut buf, 0)?;
     assert_eq!(&buf, b"original");
+    if owner_replaced {
+        fs::write(
+            root.join("remote/nested/clip.mp4"),
+            "replacement from owner",
+        )?;
+        assert!(fs::read(&resolved).is_err());
+        assert!(std::os::unix::fs::FileExt::read_at(&original, &mut buf, 0).is_err());
+        drop(original);
+        session.umount_and_join()?;
+        return Ok(());
+    }
     // Prepare both links before the first one discovers the revocation.
     for file in ["revoke.mp4", "after.mp4"] {
         fs::metadata(folder.join(file))?;

@@ -67,23 +67,13 @@ impl PreviewFolder {
             self.check(path)?;
             drive
                 .verify_thumbnail_shortcut(&self.alias, &self.owner.link)
-                .inspect_err(|e| {
-                    if e.downcast_ref::<std::io::Error>()
-                        .and_then(std::io::Error::raw_os_error)
-                        .is_some_and(|code| {
-                            matches!(
-                                code,
-                                libc::EACCES | libc::EPERM | libc::ENOENT | libc::ESTALE
-                            )
-                        })
-                    {
-                        self.shared.invalidate_access(&self.owner.key);
-                    }
-                })?;
+                .inspect_err(|e| self.shared.invalidate_denied(&self.owner.key, e))?;
             self.check(path)
         };
         verify()?;
-        let bytes = drive.shared_thumbnail(&self.owner.link, path, item)?;
+        let bytes = drive
+            .shared_thumbnail(&self.owner.link, path, item)
+            .inspect_err(|e| self.shared.invalidate_denied(&self.owner.key, e))?;
         verify()?;
         Ok(bytes)
     }
@@ -174,9 +164,15 @@ impl Registry {
                 return true;
             }
             let old = &self.entries[(ino.0 - FIRST - 1) as usize];
-            listing
-                .get(name)
-                .is_some_and(|new| new.version == old.item.version && new.folder == old.item.folder)
+            listing.get(name).is_some_and(|new| {
+                // register() carries the child snapshot and its in-flight
+                // refresh across eTag changes of the same folder.
+                new.folder == old.item.folder
+                    && (new.version == old.item.version
+                        || (new.folder
+                            && matches!((&new.version, &old.item.version),
+                        (Some(a), Some(b)) if a.id == b.id)))
+            })
         });
         self.index.len() != before
     }
@@ -394,6 +390,20 @@ impl Shared {
     // can authorize the same destination; one may have been removed remotely.
     fn verified(&self, drive: &dyn Drive, entry: &Entry) -> Result<Shortcut> {
         self.verified_alias(drive, entry).map(|(_, link)| link)
+    }
+
+    fn invalidate_denied(&self, key: &str, e: &anyhow::Error) {
+        if e.downcast_ref::<std::io::Error>()
+            .and_then(std::io::Error::raw_os_error)
+            .is_some_and(|code| {
+                matches!(
+                    code,
+                    libc::EACCES | libc::EPERM | libc::ESTALE | libc::ENOENT
+                )
+            })
+        {
+            self.invalidate_access(key);
+        }
     }
 
     fn invalidate_access(&self, key: &str) {

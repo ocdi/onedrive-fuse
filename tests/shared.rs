@@ -29,6 +29,7 @@ use std::{
 struct Access {
     disconnected: AtomicBool,
     disconnect_on_range: AtomicBool,
+    replace_before_write: AtomicBool,
     video_gate: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
     video_space_failure: AtomicBool,
     revoked: AtomicBool,
@@ -231,6 +232,14 @@ impl Drive for Drives {
             bail!(error(libc::EACCES));
         }
         let root = Local(self.owner.0.join(&link.folder));
+        if self
+            .access
+            .replace_before_write
+            .swap(false, Ordering::Relaxed)
+        {
+            fs::write(root.0.join("nested/new"), "replacement from owner")?;
+            fs::rename(root.0.join("nested/new"), root.0.join("nested/notes"))?;
+        }
         if path == "/" {
             assert_eq!(folder_id, link.folder);
             return Ok(Box::new(root));
@@ -1550,25 +1559,51 @@ fn overlapping_video_open_retries_after_space_recovers() -> Result<()> {
 
 #[test]
 #[ignore = "requires /dev/fuse and fusermount3"]
-fn shared_video_survives_a_write_in_another_destination() -> Result<()> {
+fn shared_video_survives_unrelated_writes() -> Result<()> {
+    for destination in ["Second", "Projects"] {
+        let (tmp, access) = fixture()?;
+        let home = tmp.path();
+        access.add("/Second", "ref3", "b");
+        fs::write(home.join("owner/a/clip.MTS"), vec![42; 400_000])?;
+        let session = writable(home, &access, false)?;
+        let (started, wait) = mpsc::channel();
+        let (resume, gate) = mpsc::channel();
+        *access.video_gate.lock().unwrap() = Some((started, gate));
+        let file = File::open(home.join("mnt/Projects/clip.MTS"))?;
+        let reader = thread::spawn(move || {
+            let mut header = [0; 8];
+            file.read_exact_at(&mut header, 0).map(|_| header)
+        });
+        wait.recv_timeout(Duration::from_secs(5))?;
+        fs::write(home.join("mnt").join(destination).join("new"), "unrelated")?;
+        resume.send(())?;
+        assert_eq!(reader.join().unwrap()?, [42; 8]);
+        assert_eq!(access.full.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            access.verified_files.load(Ordering::Relaxed),
+            usize::from(destination == "Projects")
+        );
+        session.umount_and_join()?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires /dev/fuse and fusermount3"]
+fn rejected_writer_invalidates_cached_shared_bytes() -> Result<()> {
     let (tmp, access) = fixture()?;
     let home = tmp.path();
-    access.add("/Second", "ref3", "b");
-    fs::write(home.join("owner/a/clip.MTS"), vec![42; 400_000])?;
     let session = writable(home, &access, false)?;
-    let (started, wait) = mpsc::channel();
-    let (resume, gate) = mpsc::channel();
-    *access.video_gate.lock().unwrap() = Some((started, gate));
-    let file = File::open(home.join("mnt/Projects/clip.MTS"))?;
-    let reader = thread::spawn(move || {
-        let mut header = [0; 8];
-        file.read_exact_at(&mut header, 0).map(|_| header)
-    });
-    wait.recv_timeout(Duration::from_secs(5))?;
-    fs::write(home.join("mnt/Second/new"), "other destination")?;
-    resume.send(())?;
-    assert_eq!(reader.join().unwrap()?, [42; 8]);
-    assert_eq!(access.full.load(Ordering::Relaxed), 1);
+    let path = home.join("mnt/Projects/nested/notes");
+    let reader = File::open(&path)?;
+    let mut buf = [0; 4];
+    reader.read_exact_at(&mut buf, 0)?;
+    access.replace_before_write.store(true, Ordering::Relaxed);
+    // Linux may retry open after ESTALE and resolve the replacement.
+    drop(File::options().write(true).open(path));
+    assert!(!access.replace_before_write.load(Ordering::Relaxed));
+    assert!(reader.read_at(&mut buf, 0).is_err());
+    drop(reader);
     session.umount_and_join()?;
     Ok(())
 }

@@ -208,12 +208,18 @@ impl Shared {
         let owner = self.owner(mount, &parent, &alias, &link)?;
         let path = format!("/{}", split(&entry.path).1);
         let version = version(&entry.item)?.clone();
-        let current = owner.checked_file(&path, &version)?;
-        ensure!(current.size == entry.item.size, "Shared file changed");
+        let denied = |e: &anyhow::Error| self.invalidate_denied(&entry.key, e);
+        let current = owner.checked_file(&path, &version).inspect_err(denied)?;
+        if current.size != entry.item.size {
+            self.invalidate_access(&entry.key);
+            bail!(error(libc::ESTALE));
+        }
         let (dir, mut file) = self.stage(mount, &parent, &entry.path)?;
         if !truncate {
             let _reservation = mount.cache.reserve(current.size, true, Some(&file))?;
-            owner.download(&path, &version, &mut file)?;
+            owner
+                .download(&path, &version, &mut file)
+                .inspect_err(denied)?;
             file.set_modified(current.modified)?;
             ensure!(
                 file.metadata()?.len() == current.size,
@@ -663,14 +669,20 @@ impl Shared {
             let _reservation = mount
                 .cache
                 .reserve(file.item.size, true, Some(tmp.as_file()))?;
-            owner.checked_file(&a, expected)?;
-            owner.download(&a, expected, tmp.as_file_mut())?;
+            let denied = |e: &anyhow::Error| self.invalidate_denied(&src.key, e);
+            owner.checked_file(&a, expected).inspect_err(denied)?;
+            owner
+                .download(&a, expected, tmp.as_file_mut())
+                .inspect_err(denied)?;
             tmp.as_file().set_modified(file.item.modified)?;
             ensure!(
                 tmp.as_file().metadata()?.len() == file.item.size,
                 "Incomplete replacement"
             );
-            mount.drive.verify_shortcut(&alias, &link)?;
+            mount
+                .drive
+                .verify_shortcut(&alias, &link)
+                .inspect_err(denied)?;
             self.owner(mount, &src, &alias, &link)?.rename(
                 &a,
                 &b,
