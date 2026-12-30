@@ -69,6 +69,12 @@ if you want the panel icon.
 ## General settings
 
 Use the gear in **Manage profiles** or choose **Settings** in the tray.
+
+**Install video optimisation rules** is off by default. It helps Files
+identify [camera sidecars](../docs/nautilus.md#video-optimisation-rules)
+by name without reading their contents. The rules apply across your
+desktop. Untick the box to remove them.
+
 Find your saved profile and choose **Configure profile**. Switch directly between
 **Account**, **Folders**, and **Storage and startup**. Choose **Review changes**.
 A stopped profile stays stopped unless you select **Mount now**.

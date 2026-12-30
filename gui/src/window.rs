@@ -45,6 +45,9 @@ fn settings(parent: &gtk::ApplicationWindow, state: &Snapshot, events: &Sender) 
         });
         button
     };
+    body.append(&label("General", "title-3"));
+    crate::video_rules::append_setting(&body);
+    body.append(&gtk::Separator::new(Orientation::Horizontal));
     body.append(&label("Profiles", "title-3"));
     let mut any = false;
     for p in state

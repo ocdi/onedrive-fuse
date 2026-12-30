@@ -204,6 +204,25 @@ Even with a cached thumbnail or previews disabled, Files can read the
 start of a file to identify its type. This can leave a partial badge.
 See the [preview measurements and cache policy](adr/0004-free-space-previews.md).
 
+## Video optimisation rules
+
+If browsing camera folders triggers downloads, try **Settings → General →
+Install video optimisation rules** in OneDrive Activity. This optional
+setting lets Files recognise video sidecars by name. It matches five digits
+followed by `.MTS.idx`, and names like `20000101_120000.cont`, `.iis` or
+`.tmb` with eight digits, an underscore and six digits. Matching ignores
+case. Other `.idx` files and the videos themselves are unaffected.
+
+This changes the file type and can affect which app opens matching files
+anywhere on your desktop, including local folders. Apps can still read
+files for previews or playback. Directory listing times can still depend
+on OneDrive.
+
+The checkbox installs or removes a per-user MIME package immediately using
+`update-mime-database` from `shared-mime-info`. Reopen Files if it still
+shows the old type. Untick the box before uninstalling the app to remove
+the rules.
+
 ## Experimental OneDrive thumbnails
 
 Open **Configure profile… → Storage and startup**, enable **OneDrive thumbnails
