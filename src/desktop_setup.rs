@@ -450,6 +450,7 @@ fn session(profile: Option<&str>, create: bool, override_state: Option<PathBuf>)
         // Stay in this process: even memory-only sign-ins need just one
         // browser visit. Losing the tray must never tear down the mount.
         let mut fs = Mount::new(drive, cache, write, Duration::from_secs(settings.ttl))?
+            .with_cache_refresh_mib(settings.cache_refresh_mib)
             .with_rules(rules)
             .with_no_trash(settings.no_trash)
             .with_shared_folders(settings.shared_folders)?

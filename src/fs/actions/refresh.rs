@@ -93,6 +93,16 @@ impl Queue {
         }
     }
 
+    fn retry_cached(&self, dirs: BTreeSet<String>, deadline: Instant, throttled: bool) {
+        let mut pending = self.pending.lock();
+        pending.1.cached.extend(dirs);
+        pending.1.cached_due = Some(deadline);
+        // Only a server-requested backoff applies to scheduled pins too.
+        if throttled {
+            pending.1.not_before = pending.1.not_before.max(Some(deadline));
+        }
+    }
+
     fn retry_busy(&self, dirs: BTreeSet<String>, attempt: u8) {
         if dirs.is_empty() || attempt >= 5 {
             return;
@@ -223,16 +233,15 @@ impl Refresh {
                             let delay = err
                                 .downcast_ref::<RetryAfter>()
                                 .map_or(RETRY, |r| RETRY.max(r.0));
-                            earliest = Instant::now()
+                            let deadline = Instant::now()
                                 .checked_add(delay)
                                 .unwrap_or_else(|| Instant::now() + RETRY);
-                            event!("pin refresh paused retry_s={}", delay.as_secs());
+                            event!("refresh paused retry_s={}", delay.as_secs());
                             if !work.cached.is_empty() {
-                                let mut pending = jobs.pending.lock();
-                                pending.1.cached.extend(work.cached);
-                                pending.1.cached_due = Some(earliest);
+                                jobs.retry_cached(work.cached, deadline, err.is::<RetryAfter>());
                                 continue;
                             }
+                            earliest = deadline;
                             Work {
                                 initial: true,
                                 ..work
@@ -652,6 +661,24 @@ mod tests {
     }
 
     #[test]
+    fn only_throttled_cached_retries_delay_pins() {
+        let queue = Queue::new(5);
+        let now = Instant::now();
+        let deadline = now + RETRY;
+        let dirs = BTreeSet::from(["/cached".into()]);
+        queue.add(false, ["/pin".into()].into_iter(), now);
+        queue.retry_cached(dirs.clone(), deadline, false);
+        assert_eq!(queue.pending.lock().1.not_before, None);
+        assert_eq!(
+            queue.next(now).unwrap().dirs,
+            BTreeSet::from(["/pin".into()])
+        );
+        assert_eq!(queue.pending.lock().1.cached_due, Some(deadline));
+        queue.retry_cached(dirs, deadline, true);
+        assert_eq!(queue.pending.lock().1.not_before, Some(deadline));
+    }
+
+    #[test]
     fn due_pins_preempt_the_rest_of_a_cached_batch() {
         let queue = Queue::new(5);
         let dirs = BTreeSet::from(["/a".into(), "/b".into(), "/c".into()]);
@@ -822,6 +849,52 @@ mod tests {
                 .cache
                 .current_copy("/recent", &mount.drive.list("/")?["recent"])?
         );
+        Ok(())
+    }
+
+    #[test]
+    fn reader_publication_advances_version_without_renewing_recent_read() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let drive = Local(tmp.path().join("remote"));
+        fs::create_dir(&drive.0)?;
+        fs::write(drive.0.join("notes"), b"old")?;
+        let old = drive.list("/")?["notes"].version.clone().unwrap();
+        fs::write(drive.0.join("notes"), b"new contents")?;
+        let listing = drive.list("/")?;
+        let item = &listing["notes"];
+        let cache = Cache::open(&tmp.path().join("state"), 1 << 20)?;
+        let mount =
+            Mount::new(Box::new(Local(drive.0.clone())), cache, false, BATCH)?.with_delta(BATCH)?;
+        let when = Instant::now() - Duration::from_secs(120);
+        mount.pin_queue.remember("/notes", old, when);
+        mount.cache.store_directory("/", &listing)?;
+        let node = mount.index.lock().register("/notes".into());
+        let staged = mount.cache.stage(&drive, "/notes", Some(item), false)?;
+        let fetch = Arc::new(crate::fs::PinFetch {
+            path: "/notes".into(),
+            item: item.clone(),
+            staged: Mutex::new(Some(staged)),
+            optional_refresh: Some(mount.pin_queue.clone()),
+            budget: Mutex::default(),
+            failure: Mutex::default(),
+        });
+        *node.refresh.lock() = Arc::downgrade(&fetch);
+        let handle = mount.begin(&node, fuser::OpenFlags(libc::O_RDONLY), false)?;
+        let mut prefix = [0; 3];
+        assert_eq!(
+            crate::fs::reads::read_prefix(&mount, node.ino, &mut prefix)?,
+            3
+        );
+        assert_eq!(&prefix, b"new");
+        assert!(fetch.staged.lock().is_none());
+        mount.finish(&node, handle, true)?;
+        assert_eq!(
+            mount.pin_queue.recent.lock()["/notes"],
+            (when, item.version.clone().unwrap())
+        );
+        mount.cache.discard("/notes")?;
+        Actions::new(&mount).refresh_cached(&changed("/").dirs, &AtomicBool::new(false))?;
+        assert!(!mount.cache.current_copy("/notes", item)?);
         Ok(())
     }
 

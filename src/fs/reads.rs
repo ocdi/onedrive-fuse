@@ -99,6 +99,7 @@ fn first_read_of_changed_pin_fetches_one_complete_copy() -> Result<()> {
                 path: "/notes".into(),
                 item: item.clone(),
                 staged: Mutex::new(tmp),
+                optional_refresh: None,
                 budget: Mutex::default(),
                 failure: Mutex::new(low_space.then_some(super::FetchFailure::Space)),
             });
@@ -173,14 +174,36 @@ fn first_read_of_changed_pin_fetches_one_complete_copy() -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
+pub(super) fn read_prefix(mount: &Mount, ino: INodeNo, buf: &mut [u8]) -> Result<usize> {
+    let (history, _) = std::sync::mpsc::sync_channel(1);
+    Reader {
+        history,
+        namespace: mount.namespace.clone(),
+        index: mount.index.clone(),
+        cache: mount.cache.clone(),
+        drive: mount.drive.clone(),
+        uploads: None,
+    }
+    .read_at(ino, 0, buf, &|| Ok(()), || true)
+}
+
 #[test]
 fn throttled_shared_fetch_does_not_start_another_download() -> Result<()> {
+    failed_shared_fetch(true, true)?;
+    failed_shared_fetch(false, true)
+}
+
+#[test]
+fn only_optional_failed_fetch_streams_on_first_read() -> Result<()> {
+    failed_shared_fetch(true, false)?;
+    failed_shared_fetch(false, false)
+}
+
+#[cfg(test)]
+fn failed_shared_fetch(optional: bool, throttled: bool) -> Result<()> {
     use crate::drive::Local;
-    use std::{
-        ffi::OsStr,
-        fs,
-        time::{Duration, Instant},
-    };
+    use std::{ffi::OsStr, fs, sync::atomic::Ordering::Relaxed, time::Duration};
     let tmp = tempfile::tempdir()?;
     let drive = Local(tmp.path().join("remote"));
     fs::create_dir(&drive.0)?;
@@ -193,17 +216,28 @@ fn throttled_shared_fetch_does_not_start_another_download() -> Result<()> {
         Duration::from_secs(60),
     )?;
     let node = mount.child(INodeNo(1), OsStr::new("notes"))?;
+    let budget = optional.then(|| {
+        mount.cache.staged_updates.fetch_add(item.size, Relaxed);
+        mount.cache.staged_updates.clone()
+    });
     let fetch = Arc::new(super::PinFetch {
         path: "/notes".into(),
         item,
         staged: Mutex::new(None),
-        budget: Mutex::default(),
-        failure: Mutex::new(Some(super::FetchFailure::Throttled(
-            Instant::now() + Duration::from_secs(60),
-        ))),
+        optional_refresh: optional.then(|| mount.pin_queue.clone()),
+        budget: Mutex::new(budget),
+        failure: Mutex::default(),
     });
     *node.refresh.lock() = Arc::downgrade(&fetch);
     let fh = mount.begin(&node, fuser::OpenFlags(libc::O_RDONLY), false)?;
+    let mut failure = error(libc::EIO);
+    if throttled {
+        failure = failure.context(crate::drive::RetryAfter(Duration::from_secs(60)));
+    }
+    fetch.stage_failed(&failure);
+    drop(fetch);
+    // The idle handle still owns the failure, but no temporary file remains.
+    assert_eq!(mount.cache.staged_updates.load(Relaxed), 0);
     let (history, _) = std::sync::mpsc::sync_channel(1);
     let reader = Reader {
         history,
@@ -213,6 +247,24 @@ fn throttled_shared_fetch_does_not_start_another_download() -> Result<()> {
         drive: mount.drive.clone(),
         uploads: None,
     };
+    if !throttled {
+        let mut bytes = [0; 4];
+        let result = reader.read_at(node.ino, 0, &mut bytes, &|| Ok(()), || true);
+        if optional {
+            assert_eq!(result?, 4);
+            assert_eq!(&bytes, b"avai");
+        } else {
+            assert_eq!(
+                result
+                    .unwrap_err()
+                    .downcast_ref::<io::Error>()
+                    .unwrap()
+                    .raw_os_error(),
+                Some(libc::EIO)
+            );
+        }
+        return mount.finish(&node, fh, true);
+    }
     for _ in 0..2 {
         let err = reader
             .read_at(node.ino, 0, &mut [0; 4], &|| Ok(()), || true)
@@ -670,8 +722,8 @@ impl Reader {
                         continue;
                     }
                     live.refresh = None;
-                    let optional = shared.as_ref().is_some_and(|f| f.budget.lock().is_some());
-                    let staged = match (own, shared) {
+                    let refresh = shared.as_ref().and_then(|f| f.optional_refresh.as_ref());
+                    let staged = match (own, shared.as_ref()) {
                         (Some(Ok(None)), _) => {
                             // All bytes were already present in verified ranges.
                             live.check_pin = false;
@@ -708,7 +760,10 @@ impl Reader {
                         )
                     }) {
                         Ok(file) => {
-                            live.installed_update = optional;
+                            if let Some(queue) = refresh {
+                                queue.refreshed(&n.path, &item);
+                                live.installed_update = true;
+                            }
                             if live
                                 .next_copy
                                 .as_ref()
@@ -722,8 +777,10 @@ impl Reader {
                         Err(e)
                             if Cache::allocation_failed(&e)
                                 || e.is::<crate::cache::DownloadLimit>() => {}
-                        // Still serve matching cached extents. Never issue a
-                        // second network request after a failed full GET.
+                        // A failed optional refresh can fall back to the
+                        // ordinary range GET. Honor server backoff and keep
+                        // failed pin downloads limited to local extents.
+                        Err(e) if refresh.is_some() && !e.is::<crate::drive::RetryAfter>() => {}
                         Err(e) => download_error = Some(e),
                     }
                 }
