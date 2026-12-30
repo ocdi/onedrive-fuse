@@ -379,16 +379,26 @@ mod tests {
             etag: "version".into(),
         };
         cache.queue_delete("/empty", true, &v)?;
+        let child = Version {
+            id: "file".into(),
+            etag: "file-version".into(),
+        };
+        cache.queue_delete("/empty/file", false, &child)?;
+        assert!(cache.claim_delete("/empty")?.is_none());
+        let file = cache.claim_delete("/empty/file")?.unwrap();
+        cache.finish_delete("/empty/file", &file, &Ok(()))?;
         let job = cache.claim_delete("/empty")?.unwrap();
         let restored = cache.finish_delete("/empty", &job, &Err(error(libc::EOPNOTSUPP)))?;
         assert_eq!(restored, ["/empty"]);
         assert!(!cache.deleting("/empty")?);
         let report = Cache::live_report(&state)?;
-        assert!(
-            report.delete_notices[0]
-                .1
-                .contains("recycle the folder online")
-        );
+        assert!(report.deletes.is_empty());
+        assert_eq!(report.delete_notices.len(), 1);
+        let (path, notice) = &report.delete_notices[0];
+        assert_eq!(path, "/empty");
+        assert!(notice.contains("Folder kept"));
+        assert!(notice.contains("OneDrive Recycle Bin"));
+        assert!(notice.contains("recycle the folder online"));
         cache.queue_delete("/empty", true, &v)?;
         assert!(Cache::live_report(&state)?.delete_notices.is_empty());
         Ok(())

@@ -3082,7 +3082,14 @@ mod tests {
             id: "id".into(),
             etag: "old".into(),
         };
-        assert!(empty_folder(&row, &json!({"value":[]}), &version).is_err());
+        let assert_unsupported = |row: &Value| {
+            let err = empty_folder(row, &json!({"value":[]}), &version).unwrap_err();
+            assert_eq!(
+                err.downcast_ref::<std::io::Error>().unwrap().raw_os_error(),
+                Some(libc::EOPNOTSUPP)
+            );
+        };
+        assert_unsupported(&row);
         for invalid in [
             "",
             " ",
@@ -3096,11 +3103,7 @@ mod tests {
             "tag\r\n",
         ] {
             row["cTag"] = json!(invalid);
-            let err = empty_folder(&row, &json!({"value":[]}), &version).unwrap_err();
-            assert_eq!(
-                err.downcast_ref::<std::io::Error>().unwrap().raw_os_error(),
-                Some(libc::EOPNOTSUPP)
-            );
+            assert_unsupported(&row);
         }
         row["cTag"] = json!("\"c:{content},1\"");
         assert_eq!(
