@@ -76,6 +76,11 @@ for the current executable. At desktop login the tray starts silently,
 even if the panel is still loading. Changes take effect at the next login
 and apply to all profiles. Each profile's mount service remains independent.
 
+**Install video optimisation rules** is off by default. It helps Files
+identify [camera sidecars](../docs/nautilus.md#video-optimisation-rules)
+by name without reading their contents. The rules apply across your
+desktop. Untick the box to remove them.
+
 Find your saved profile and choose **Configure profile**. Switch directly between
 **Account**, **Folders**, and **Storage and startup**. Choose **Review changes**.
 A stopped profile stays stopped unless you select **Mount now**.

@@ -24,6 +24,7 @@ mod sharing;
 mod stopping;
 mod storage;
 mod tray;
+mod video_rules;
 mod window;
 mod wizard;
 

@@ -52,6 +52,7 @@ fn settings(
     };
     body.append(&label("General", "title-3"));
     crate::autostart::append_setting(&body, initializing);
+    crate::video_rules::append_setting(&body);
     body.append(&gtk::Separator::new(Orientation::Horizontal));
     body.append(&label("Profiles", "title-3"));
     let mut any = false;
