@@ -245,6 +245,64 @@ fn throttled_shared_fetch_does_not_start_another_download() -> Result<()> {
 }
 
 #[test]
+fn video_probe_hits_stay_local_until_playback() -> Result<()> {
+    use crate::drive::Local;
+    use VideoDownloads::*;
+    use std::{ffi::OsStr, fs, time::Duration};
+    for (mode, pinned) in [
+        (Balanced, false),
+        (Conservative, false),
+        (Conservative, true),
+        (Aggressive, false),
+    ] {
+        let root = tempfile::tempdir()?;
+        let drive = Local(root.path().join("remote"));
+        fs::create_dir(&drive.0)?;
+        let path = drive.0.join("clip.mp4");
+        let cache = Cache::open(&root.path().join("state"), 1 << 20)?.with_video_downloads(mode);
+        if pinned {
+            fs::write(&path, b"old")?;
+            cache.pin(&drive, "/clip.mp4")?;
+        }
+        fs::write(path, vec![42u8; 400_000])?;
+        cache.store_directory("/", &drive.list("/")?)?;
+        let mount = Mount::new(Box::new(drive), cache, false, Duration::from_secs(60))?;
+        let node = mount.child(INodeNo(1), OsStr::new("clip.mp4"))?;
+        let fh = mount.begin(&node, fuser::OpenFlags(libc::O_RDONLY), false)?;
+        let (history, _events) = std::sync::mpsc::sync_channel(4);
+        let reader = Reader {
+            history,
+            namespace: mount.namespace.clone(),
+            index: mount.index.clone(),
+            cache: mount.cache.clone(),
+            drive: mount.drive.clone(),
+            uploads: None,
+        };
+        let probe = || mode == Balanced || range_video(mode, 0);
+        let player = || range_video(mode, 0);
+        let complete = || {
+            matches!(
+                node.live.lock().as_ref().unwrap().contents,
+                Contents::Complete(_)
+            )
+        };
+        let mut buf = [0; 8];
+        reader.read_from(probe, node.ino, 0, &mut buf, &|| Ok(()), || true)?;
+        assert_eq!(buf, [42; 8]);
+        assert_eq!(complete(), pinned || mode == Aggressive);
+        assert_eq!(mount.local_read(node.ino, 0, 8, probe)?, Some(buf.to_vec()));
+        let hit = mount.local_read(node.ino, 0, 8, player)?;
+        assert_eq!(hit.is_none(), mode == Balanced);
+        if hit.is_none() {
+            reader.read_from(player, node.ino, 0, &mut buf, &|| Ok(()), || true)?;
+        }
+        assert_eq!(complete(), pinned || mode != Conservative);
+        mount.finish(&node, fh, true)?;
+    }
+    Ok(())
+}
+
+#[test]
 fn failed_pin_download_can_still_read_matching_local_ranges() -> Result<()> {
     for pressure in [false, true] {
         read_matching_ranges(pressure)?;
@@ -380,7 +438,13 @@ impl Mount {
         Ok(())
     }
 
-    fn local_read(&self, ino: INodeNo, offset: u64, size: usize) -> Result<Option<Vec<u8>>> {
+    fn local_read(
+        &self,
+        ino: INodeNo,
+        offset: u64,
+        size: usize,
+        range_only: impl FnOnce() -> bool,
+    ) -> Result<Option<Vec<u8>>> {
         let _names = self.namespace.read();
         let n = self.node(ino)?;
         let Some(mut guard) = n.live.try_lock() else {
@@ -400,7 +464,7 @@ impl Mount {
             Contents::Ranged(item, window) => {
                 // A previous probe may have populated the window while a
                 // player still needs to promote even this exact range.
-                if live.check_pin && self.cache.video(&n.path, item) {
+                if live.check_pin && self.cache.video(&n.path, item) && !range_only() {
                     return Ok(None);
                 }
                 let hit = window.read_cached(offset, size, item.size)?;
@@ -428,7 +492,9 @@ impl Mount {
         reply: ReplyData,
     ) {
         let size = size as usize;
-        match self.local_read(ino, offset, size) {
+        match self.local_read(ino, offset, size, || {
+            range_video(self.cache.video_downloads, req.pid())
+        }) {
             Ok(Some(buf)) => return reply.data(&buf),
             Err(e) => return reply.error(errno(e)),
             Ok(None) => {}
