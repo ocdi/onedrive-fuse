@@ -521,6 +521,77 @@ fn wait_status(root: &Path, text: &str, count: usize) -> Result<()> {
     Ok(())
 }
 
+#[path = "support/docx.rs"]
+mod fixture;
+
+#[test]
+#[ignore = "requires /dev/fuse and fusermount3"]
+fn onlyoffice_truncate_publishes_complete_saves_before_close() -> Result<()> {
+    // Other tests fork clients. Their inherited descriptor closes would
+    // inject unrelated FUSE FLUSH requests into this writer's sequence.
+    const CHILD: &str = "ONEDRIVE_FUSE_ONLYOFFICE_TEST_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let status = Command::new(std::env::current_exe()?)
+            .args([
+                "--ignored",
+                "--exact",
+                "onlyoffice_truncate_publishes_complete_saves_before_close",
+            ])
+            .env(CHILD, "1")
+            .status()?;
+        ensure!(status.success(), "isolated OnlyOffice test failed");
+        return Ok(());
+    }
+    let tmp = write_back_fixture()?;
+    let root = tmp.path();
+    let remote = root.join("remote/test.docx");
+    let original = fixture::docx("original document")?;
+    fs::write(&remote, &original)?;
+    let _session = start_cached(root)?;
+    let doc = root.join("mnt/test.docx");
+    let writer = OpenOptions::new().read(true).write(true).open(&doc)?;
+    fs::write(root.join("mnt/.~lock.test.docx#"), b"editor")?;
+    let first = fixture::docx("first")?;
+    writer.write_all_at(&first[..25], 0)?;
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(fs::read(&remote)?, original);
+    // Keep status and Sync Now in-process until the writer closes: exec
+    // could otherwise flush its inherited descriptor and mask a missed save.
+    let state = root.join("state");
+    let document_state = || -> Result<Option<String>> {
+        Ok(onedrive_fuse::cache::Cache::live_report(&state)?
+            .files
+            .into_iter()
+            .find(|e| e.path == "/test.docx")
+            .map(|e| e.state))
+    };
+    let wait_for_upload = |expected: &[u8]| -> Result<()> {
+        let start = Instant::now();
+        while let Some(pending) = document_state()? {
+            ensure!(
+                start.elapsed() < Duration::from_secs(8),
+                "DOCX still {pending}"
+            );
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        assert_eq!(fs::read(&remote)?, expected);
+        Ok(())
+    };
+    assert_eq!(document_state()?.as_deref(), Some("editing"));
+    writer.write_all_at(&first[25..], 25)?;
+    writer.set_len(first.len() as u64)?;
+    assert_eq!(document_state()?.as_deref(), Some("queued"));
+    wait_for_upload(&first)?;
+    let second = fixture::docx("second save")?;
+    writer.write_all_at(&second, 0)?;
+    writer.set_len(second.len() as u64)?;
+    assert_eq!(document_state()?.as_deref(), Some("queued"));
+    assert_eq!(onedrive_fuse::sync_now(&state)?, 1);
+    wait_for_upload(&second)?;
+    drop(writer);
+    Ok(())
+}
+
 fn write_back_fixture() -> Result<tempfile::TempDir> {
     let tmp = tempfile::tempdir()?;
     fs::create_dir(tmp.path().join("mnt"))?;
@@ -1985,7 +2056,9 @@ fn write_back_combines_editor_saves_and_drains_on_exit() -> Result<()> {
             assert_eq!(fs::read_dir(root.join("mnt"))?.count(), 1);
             assert_eq!(fs::read_to_string(&notes)?, text);
             assert_eq!(fs::read(&remote)?, b"before");
-            assert_eq!(status(root)?, "1 unsynced file(s)\nqueued\t\"/notes\"\n");
+            let report = status(root)?;
+            assert!(report.starts_with("1 unsynced file(s)\nqueued\t\"/notes\"\n"));
+            assert!(report.contains("save and close it"), "{report}");
         }
     }
     assert_eq!(fs::read(&remote)?, b"edit two");
