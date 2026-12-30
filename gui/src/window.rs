@@ -398,7 +398,7 @@ pub fn run(app: &gtk::Application, show: bool) {
         events: events.clone(),
     };
     let handle = indicator
-        // Keep listening when the panel starts late. watcher_offline still
+        // Keep listening when the panel starts late. tray_unavailable still
         // opens Activity on desktops without a tray.
         .assume_sni_available(true)
         .spawn()

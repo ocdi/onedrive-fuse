@@ -33,3 +33,11 @@ fn boottime() -> std::time::Duration {
         .try_into()
         .expect("nonnegative boot time")
 }
+
+fn utc_millis(value: std::time::SystemTime) -> String {
+    time::OffsetDateTime::from(value)
+        .format(time::macros::format_description!(
+            "[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:3]Z"
+        ))
+        .expect("fixed UTC timestamp format")
+}

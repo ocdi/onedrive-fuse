@@ -47,8 +47,8 @@ pub fn init(verbose: bool, path: Option<&Path>) -> Result<()> {
 
 pub(crate) fn record(message: Arguments<'_>) {
     let Some(log) = LOG.get() else { return };
-    let time = chrono::DateTime::<chrono::Utc>::from(SystemTime::now());
-    let line = format!("{} {message}", time.format("%Y-%m-%dT%H:%M:%S%.3fZ"));
+    let time = crate::utc_millis(SystemTime::now());
+    let line = format!("{time} {message}");
     if log.verbose {
         let _ = writeln!(std::io::stderr().lock(), "{line}");
     }
