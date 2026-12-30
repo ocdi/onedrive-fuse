@@ -493,7 +493,7 @@ impl Actions {
                 if halted.load(Ordering::Acquire) {
                     break;
                 }
-                let result = self.pin_file(path, item, stop, false);
+                let result = self.pin_file(path, item, stop, super::Download::Pin);
                 let mut progress = self.cache.pin_progress.lock();
                 let progress = progress.as_mut().unwrap();
                 match result {

@@ -20,7 +20,7 @@ fn hashes(row: &Value) -> (Option<&str>, Option<&str>) {
 
 pub(super) fn check_full_range(bytes: &[u8], row: &Value) -> Result<()> {
     if hashes(row) != (None, None) {
-        copy_checked(bytes, io::sink(), bytes.len() as u64, row, |_| {})?;
+        copy_checked(bytes, io::sink(), bytes.len() as u64, row, |_| Ok(()))?;
     }
     Ok(())
 }
@@ -31,7 +31,7 @@ pub(super) fn check_upload(file: &mut File, size: u64, row: &Value) -> Result<()
         // The commit response determines which hashes are available. Include
         // bytes sent in earlier sessions, even after a restart.
         file.rewind()?;
-        copy_checked(file, io::sink(), size, row, |_| {})?;
+        copy_checked(file, io::sink(), size, row, |_| Ok(()))?;
     }
     Ok(())
 }
@@ -41,7 +41,7 @@ pub(super) fn copy_checked(
     dest: impl Write,
     size: u64,
     row: &Value,
-    advance: impl FnMut(u64),
+    advance: impl FnMut(u64) -> Result<()>,
 ) -> Result<()> {
     copy_with_hashes(source, dest, size, hashes(row), advance)
 }
@@ -60,7 +60,7 @@ impl crate::drive::FileHashes {
         if expected == (None, None) {
             return Ok(false);
         }
-        copy_with_hashes(file, io::sink(), size, expected, |_| {})?;
+        copy_with_hashes(file, io::sink(), size, expected, |_| Ok(()))?;
         Ok(true)
     }
 }
@@ -70,7 +70,7 @@ fn copy_with_hashes(
     mut dest: impl Write,
     size: u64,
     (sha, xor): (Option<&str>, Option<&str>),
-    mut advance: impl FnMut(u64),
+    mut advance: impl FnMut(u64) -> Result<()>,
 ) -> Result<()> {
     let mut sha1 = sha.map(|_| Sha1::new());
     let mut quick = xor.map(|_| QuickXorHash::new());
@@ -91,7 +91,7 @@ fn copy_with_hashes(
             hash.update(bytes);
         }
         remaining -= n as u64;
-        advance(n as u64);
+        advance(n as u64)?;
     }
     ensure!(remaining == 0, "Incomplete file transfer");
     if let (Some(expected), Some(hash)) = (sha, sha1) {
@@ -115,6 +115,23 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn cancellation_stops_before_the_next_chunk() {
+        let mut staged = Vec::new();
+        let result = copy_checked(io::repeat(0), &mut staged, 1 << 20, &Value::Null, |_| {
+            Err(crate::drive::error(libc::EINTR))
+        });
+        assert_eq!(
+            result
+                .unwrap_err()
+                .downcast_ref::<io::Error>()
+                .unwrap()
+                .raw_os_error(),
+            Some(libc::EINTR)
+        );
+        assert_eq!(staged.len(), 256 << 10);
+    }
+
+    #[test]
     fn checks_each_available_hash_even_for_same_size_corruption() -> Result<()> {
         for hashes in [
             json!({"sha1Hash": "2AAE6C35C94FCFB415DBE95F408B9CE91EE846ED"}),
@@ -123,13 +140,13 @@ mod tests {
         ] {
             let row = json!({"file": {"hashes": hashes}, "size": 11});
             let mut file = tempfile::tempfile()?;
-            copy_checked(&b"hello world"[..], &mut file, 11, &row, |_| {})?;
+            copy_checked(&b"hello world"[..], &mut file, 11, &row, |_| Ok(()))?;
             check_upload(&mut file, 11, &row)?;
             file.rewind()?;
             file.write_all(b"H")?;
             assert!(check_upload(&mut file, 11, &row).is_err());
             assert!(check_full_range(b"hello worlD", &row).is_err());
-            assert!(copy_checked(&b"hello worlD"[..], io::sink(), 11, &row, |_| {}).is_err());
+            assert!(copy_checked(&b"hello worlD"[..], io::sink(), 11, &row, |_| Ok(())).is_err());
         }
         Ok(())
     }
@@ -145,7 +162,11 @@ mod tests {
         let body = (&b"partial"[..]).chain(Disconnect);
         let mut staged = Vec::new();
         let mut progress = 0;
-        let err = copy_checked(body, &mut staged, 12, &Value::Null, |n| progress += n).unwrap_err();
+        let err = copy_checked(body, &mut staged, 12, &Value::Null, |n| {
+            progress += n;
+            Ok(())
+        })
+        .unwrap_err();
         assert_eq!(
             err.downcast::<io::Error>().unwrap().kind(),
             io::ErrorKind::ConnectionReset
@@ -157,7 +178,7 @@ mod tests {
     #[test]
     fn checks_length_without_hashes_and_propagates_write_errors() -> Result<()> {
         let copy =
-            |bytes: &[u8], dest: &mut [u8]| copy_checked(bytes, dest, 3, &Value::Null, |_| {});
+            |bytes: &[u8], dest: &mut [u8]| copy_checked(bytes, dest, 3, &Value::Null, |_| Ok(()));
         copy(b"abc", &mut [0; 3])?;
         assert!(copy(b"ab", &mut [0; 3]).is_err());
         assert!(copy(b"abcd", &mut [0; 4]).is_err());
