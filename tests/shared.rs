@@ -29,6 +29,8 @@ struct Access {
     replace_before_write: AtomicBool,
     video_gate: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
     video_space_failure: AtomicBool,
+    reset_video: AtomicBool,
+    ignore_range: AtomicBool,
     revoked: AtomicBool,
     view_only: AtomicBool,
     locked: AtomicBool,
@@ -213,7 +215,20 @@ impl Drive for Drives {
         if link.folder == "b" && self.access.bad_root.load(Ordering::Acquire) {
             bail!(error(libc::EINVAL));
         }
-        let listing = self.owner.list(&format!("/{}{path}", link.folder))?;
+        let mut listing = self.owner.list(&format!("/{}{path}", link.folder))?;
+        // Shortcut targets in this fixture use owner-relative paths as IDs.
+        if link.folder == "a"
+            && path == "/"
+            && self.access.aliases.lock().unwrap().contains_key("/Nested")
+        {
+            listing
+                .get_mut("nested")
+                .unwrap()
+                .version
+                .as_mut()
+                .unwrap()
+                .id = "a/nested".into();
+        }
         let gate = self.access.owner_gate.lock().unwrap().take();
         if let Some((started, wait)) = gate {
             started.send(())?;
@@ -258,7 +273,8 @@ impl Drive for Drives {
             }
             return Ok(Box::new(root));
         }
-        if root.existing_folder(path)?.version.unwrap().id != folder_id {
+        let local_id = root.existing_folder(path)?.version.unwrap().id;
+        if local_id != folder_id && format!("{}{path}", link.folder) != folder_id {
             bail!(error(libc::ESTALE));
         }
         Ok(Box::new(Local(root.0.join(&path[1..]))))
@@ -306,6 +322,24 @@ impl Drive for Drives {
         self.owner
             .read_range(&format!("/{}{path}", link.folder), item, offset, dest)
     }
+    fn prepared_shared_range(
+        &self,
+        read: onedrive_fuse::drive::SharedRead,
+        path: &str,
+        item: &Item,
+        offset: u64,
+        dest: &mut [u8],
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<Option<Vec<u8>>> {
+        if self.access.ignore_range.load(Ordering::Relaxed) {
+            let mut full = vec![0; item.size as usize];
+            self.shared_range(read.shortcut(), path, item, 0, &mut full, check)?;
+            dest.copy_from_slice(&full[offset as usize..][..dest.len()]);
+            return Ok(Some(full));
+        }
+        self.shared_range(read.shortcut(), path, item, offset, dest, check)?;
+        Ok(None)
+    }
     fn download_shared(
         &self,
         _: onedrive_fuse::drive::SharedRead,
@@ -318,6 +352,10 @@ impl Drive for Drives {
         assert_eq!(path, "/clip.MTS");
         self.access.video_checkpoint(check)?;
         self.access.full.fetch_add(1, Ordering::Relaxed);
+        if self.access.reset_video.load(Ordering::Relaxed) {
+            dest.write_all_at(&[42; 4096], 0)?;
+            bail!(error(libc::ECONNRESET));
+        }
         if self
             .access
             .video_space_failure
@@ -1544,6 +1582,73 @@ fn overlapping_video_open_retries_after_space_recovers() -> Result<()> {
     assert_eq!(tail, [42; 8]);
     drop(first);
     session.umount_and_join()?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires /dev/fuse and fusermount3"]
+fn interrupted_shared_video_retries_with_ranges_on_the_same_handle() -> Result<()> {
+    let (tmp, access) = fixture()?;
+    let home = tmp.path();
+    fs::write(home.join("owner/a/clip.MTS"), vec![42; 400_000])?;
+    access.reset_video.store(true, Ordering::Relaxed);
+    let session = writable(home, &access, false)?;
+    let file = File::open(home.join("mnt/Projects/clip.MTS"))?;
+    let mut header = [0; 8];
+    assert!(file.read_at(&mut header, 0).is_err());
+    file.read_exact_at(&mut header, 0)?;
+    assert_eq!(header, [42; 8]);
+    assert_eq!(access.full.load(Ordering::Relaxed), 1);
+    assert_eq!(access.bytes.load(Ordering::Relaxed), 65536);
+    drop(file);
+    session.umount_and_join()?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires /dev/fuse and fusermount3"]
+fn shared_video_history_counts_full_response_to_gap_request() -> Result<()> {
+    let (tmp, access) = fixture()?;
+    let home = tmp.path();
+    fs::write(home.join("owner/a/clip.MTS"), vec![42; 50_000])?;
+    access.video_space_failure.store(true, Ordering::Relaxed);
+    let session = writable(home, &access, false)?;
+    let path = home.join("mnt/Projects/clip.MTS");
+    File::open(&path)?.read_exact_at(&mut [0; 8], 0)?;
+    assert_eq!(access.bytes.load(Ordering::Relaxed), 4096);
+    access.ignore_range.store(true, Ordering::Relaxed);
+    File::open(path)?.read_exact_at(&mut [0; 8], 0)?;
+    assert_eq!(access.bytes.load(Ordering::Relaxed), 54096);
+    session.umount_and_join()?;
+    let db = rusqlite::Connection::open(home.join("state/index.sqlite"))?;
+    let retrieved: i64 = db.query_row(
+        "SELECT retrieved FROM sync_history WHERE operation='download'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(retrieved, 50000);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires /dev/fuse and fusermount3"]
+fn writes_expire_readers_under_overlapping_shortcuts() -> Result<()> {
+    for (read, write) in [("Projects/nested", "Nested"), ("Nested", "Projects/nested")] {
+        let (tmp, access) = fixture()?;
+        let home = tmp.path();
+        access.add("/Nested", "ref3", "a/nested");
+        let session = writable(home, &access, false)?;
+        let path = home.join("mnt").join(read).join("notes");
+        let reader = File::open(&path)?;
+        let mut buf = [0; 4];
+        reader.read_exact_at(&mut buf, 0)?;
+        assert_eq!(&buf, b"owne");
+        fs::write(home.join("mnt").join(write).join("notes"), "changed")?;
+        assert!(reader.read_at(&mut buf, 0).is_err());
+        drop(reader);
+        assert_eq!(fs::read(path)?, b"changed");
+        session.umount_and_join()?;
+    }
     Ok(())
 }
 

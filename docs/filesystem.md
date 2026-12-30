@@ -36,6 +36,17 @@ The new bytes are immediately visible through the mount. **Other devices
 see them only after OneDrive accepts the upload.** Leave enough local space
 for unsynced files and a working copy when editing an already queued file.
 
+OnlyOffice Desktop Editors on Linux can keep a DOCX open without calling
+`fsync` on Ctrl+S. With a matching Office lock observed on this mount,
+write-back recognizes a consecutive rewrite from byte zero followed by
+`ftruncate` to the exact length. It checks the ZIP entries, checksums and
+OnlyOffice metadata before queuing the save. This check covers ordinary
+DOCX packages up to 32 MiB (64 MiB expanded). Other formats, larger or
+unrecognized saves still need the normal application flush or close.
+If `status` stays at `editing` or `queued`, save and close the document
+and check again. A reader can see changes while writing is still in
+progress. Sync Now cannot force an unfinished write to upload.
+
 - `mkdir` records a new folder locally. You can browse it and copy a whole
   directory tree while OneDrive is still responding to the first request.
   Linux may need a listing of an **existing** destination directory first

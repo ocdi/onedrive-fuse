@@ -1,5 +1,5 @@
-//! Editing hints affect only timers. The durable queue and version checks
-//! remain authoritative, including when a hint is missed or out of date.
+//! Editing hints control timers and gate the additional DOCX save check.
+//! A lock alone never establishes a save or bypasses version checks.
 use super::{DELAY, State, WriteBack};
 use std::{
     collections::BTreeMap,
@@ -245,6 +245,16 @@ impl super::Reservation<'_> {
 }
 
 impl WriteBack {
+    pub fn office_open(&self, path: &str) -> bool {
+        self.queue
+            .state
+            .lock()
+            .saves
+            .office
+            .get(path)
+            .is_some_and(|o| o.closing.is_none())
+    }
+
     pub fn renamed(&self, from: &str, to: &str) {
         if from == to {
             return;

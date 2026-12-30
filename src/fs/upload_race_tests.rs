@@ -4,6 +4,177 @@ use std::{fs, path::Path, sync::mpsc, thread};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 
+#[path = "../../tests/support/docx.rs"]
+mod fixture;
+use fixture::docx;
+
+#[test]
+fn onlyoffice_rejects_understated_directory_count() -> Result<()> {
+    let mut data = docx("test")?;
+    let image = data
+        .windows(13)
+        .position(|w| w == b"image payload")
+        .unwrap();
+    data[image] ^= 1;
+    let footer = data.len() - 22;
+    data[footer + 8..footer + 12].copy_from_slice(&[4, 0, 4, 0]);
+    let file = tempfile::tempfile()?;
+    file.write_all_at(&data, 0)?;
+    assert!(onlyoffice::complete(&file, data.len() as u64).is_err());
+    Ok(())
+}
+
+#[test]
+fn onlyoffice_rejects_overflowing_zip64_member_in_classic_archive() -> Result<()> {
+    let mut data = docx("test")?;
+    // Add a ZIP64 compressed size to the first central directory record.
+    let dir = data.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
+    let name = u16::from_le_bytes(data[dir + 28..dir + 30].try_into()?);
+    let extra = dir + 46 + usize::from(name);
+    assert_eq!(&data[dir + 30..dir + 32], &[0, 0]);
+    data[dir + 20..dir + 24].copy_from_slice(&u32::MAX.to_le_bytes());
+    data[dir + 30..dir + 32].copy_from_slice(&12u16.to_le_bytes());
+    data.splice(
+        extra..extra,
+        [1, 0, 8, 0].into_iter().chain(u64::MAX.to_le_bytes()),
+    );
+    let end = data.len() - 22;
+    data[end + 12..end + 16].copy_from_slice(&u32::try_from(end - dir)?.to_le_bytes());
+    let file = tempfile::tempfile()?;
+    file.write_all_at(&data, 0)?;
+    assert!(onlyoffice::complete(&file, data.len() as u64).is_err());
+    Ok(())
+}
+
+#[test]
+fn onlyoffice_requires_a_complete_rewrite_and_preserves_conflicts() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("remote");
+    let state = tmp.path().join("state");
+    fs::create_dir(&root)?;
+    let remote = root.join("test.docx");
+    let path = "/test.docx";
+    let old = docx("original document")?;
+    fs::write(&remote, &old)?;
+    let mount = Mount::new(
+        Box::new(Local(root.clone())),
+        Cache::open(&state, 0)?,
+        true,
+        Duration::ZERO,
+    )?
+    .with_write_back()?;
+    let node = mount.index.lock().register(path.into());
+    let writer = mount.begin(&node, OpenFlags(libc::O_RDWR), false)?;
+    let uploads = mount.uploads.as_ref().unwrap();
+    let save = |data: &[u8]| -> Result<()> {
+        mount.write_at(&node, 0, data)?;
+        mount.resize(&node, Some(writer), data.len() as u64, None)
+    };
+    let edit = docx("edited")?;
+    save(&edit)?; // No lock.
+    assert_eq!(mount.cache.pending()?[0].state, "editing");
+    uploads.office_changed("/.~lock.test.docx#", OfficeLock::Created);
+    // Rewriting just a prefix leaves a valid old archive on disk.
+    mount.write_at(&node, 0, &edit[..10])?;
+    mount.resize(&node, Some(writer), edit.len() as u64, None)?;
+    assert_eq!(uploads.sync_now()(), 0);
+    let other = fixture::docx_from("other editor", "OtherEditor/1")?;
+    save(&other)?;
+    assert_eq!(uploads.sync_now()(), 0);
+    assert_eq!(mount.cache.pending()?[0].state, "editing");
+    mount.finish(&node, writer, false)?;
+    uploads.wait_for_folder(path);
+    assert_eq!(fs::read(&remote)?, other);
+    // A readable prefix and a damaged entry are insufficient.
+    save(&edit[..edit.len() - 1])?;
+    assert_eq!(uploads.sync_now()(), 0);
+    let mut corrupt = edit.clone();
+    let i = corrupt.windows(6).position(|w| w == b"edited").unwrap();
+    corrupt[i] ^= 1;
+    save(&corrupt)?;
+    assert_eq!(uploads.sync_now()(), 0);
+    assert_eq!(fs::read(&remote)?, other);
+    save(&edit)?;
+    // An unfinished replacement must leave the acknowledged revision intact,
+    // even when Sync Now forces its timer to run.
+    mount.write_at(&node, 0, b"partial")?;
+    assert_eq!(uploads.sync_now()(), 1);
+    uploads.wait_for_folder(path);
+    assert_eq!(fs::read(&remote)?, other);
+    let queued = mount.cache.queued(path)?.unwrap();
+    assert_eq!(fs::read(mount.cache.blobs.join(queued.blob))?, edit);
+    save(&edit)?;
+    uploads.wait_for_folder(path);
+    assert_eq!(fs::read(&remote)?, edit);
+    let newer = docx("retained after conflict")?;
+    fs::write(&remote, b"other device")?;
+    save(&newer)?;
+    uploads.wait_for_folder(path);
+    assert!(mount.finish(&node, writer, true).is_err());
+    drop(mount);
+    let cache = Cache::open(&state, 0)?;
+    let pending = cache.pending()?;
+    assert_eq!(pending[0].state, "conflict");
+    assert_eq!(fs::read(cache.blobs.join(&pending[0].blob))?, newer);
+    assert_eq!(fs::read(remote)?, b"other device");
+    Ok(())
+}
+
+#[test]
+fn onlyoffice_edit_during_first_upload_uses_published_version() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("remote");
+    fs::create_dir(&root)?;
+    let (paused, reached) = mpsc::channel();
+    let (resume, go) = mpsc::channel();
+    let drive = PausedUpload {
+        local: Local(root.clone()),
+        after_commit: false,
+        paused,
+        resume: Mutex::new(go),
+    };
+    let mount = Mount::new(
+        Box::new(drive),
+        Cache::open(&tmp.path().join("state"), 0)?,
+        true,
+        Duration::ZERO,
+    )?
+    .with_write_back()?;
+    let path = "/new.docx";
+    let node = mount.index.lock().register(path.into());
+    let writer = mount.begin(&node, OpenFlags(libc::O_RDWR), true)?;
+    let uploads = mount.uploads.as_ref().unwrap();
+    uploads.office_changed("/.~lock.new.docx#", OfficeLock::Created);
+    let first = docx("first")?;
+    let second = docx("second")?;
+    mount.write_at(&node, 0, &first[..25])?;
+    mount.write_at(&node, 25, &first[25..])?;
+    assert_eq!(uploads.sync_now()(), 0);
+    mount.resize(&node, Some(writer), first.len() as u64, None)?;
+    assert_eq!(uploads.sync_now()(), 1);
+    reached.recv_timeout(TIMEOUT)?;
+    thread::scope(|scope| -> Result<()> {
+        let edit = scope.spawn(|| mount.write_at(&node, 0, &second));
+        let deadline = Instant::now() + TIMEOUT;
+        while !node.writer.is_locked() {
+            ensure!(Instant::now() < deadline, "writer did not start");
+            thread::yield_now();
+        }
+        resume.send(())?;
+        edit.join().unwrap()
+    })?;
+    assert_eq!(fs::read(root.join("new.docx"))?, first);
+    mount.resize(&node, Some(writer), second.len() as u64, None)?;
+    assert_eq!(uploads.sync_now()(), 1);
+    reached.recv_timeout(TIMEOUT)?;
+    resume.send(())?;
+    uploads.wait_for_folder(path);
+    assert_eq!(fs::read(root.join("new.docx"))?, second);
+    mount.finish(&node, writer, true)?;
+    assert!(mount.cache.pending()?.is_empty());
+    Ok(())
+}
+
 struct PausedUpload {
     local: Local,
     after_commit: bool,
