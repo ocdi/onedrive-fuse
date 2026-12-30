@@ -135,16 +135,20 @@ pub struct Item {
 }
 
 mod timestamp {
-    use chrono::{DateTime, Utc};
     use serde::{Deserialize, Deserializer, Serializer};
     use std::time::SystemTime;
+    use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
     pub fn serialize<S: Serializer>(time: &SystemTime, s: S) -> Result<S::Ok, S::Error> {
-        s.serialize_str(&DateTime::<Utc>::from(*time).to_rfc3339())
+        s.serialize_str(
+            &OffsetDateTime::from(*time)
+                .format(&Rfc3339)
+                .map_err(serde::ser::Error::custom)?,
+        )
     }
 
     pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<SystemTime, D::Error> {
-        DateTime::parse_from_rfc3339(&String::deserialize(d)?)
+        OffsetDateTime::parse(&String::deserialize(d)?, &Rfc3339)
             .map(Into::into)
             .map_err(serde::de::Error::custom)
     }

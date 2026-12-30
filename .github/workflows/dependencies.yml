@@ -1,0 +1,43 @@
+name: Dependency security
+
+on:
+  pull_request:
+  merge_group:
+  schedule:
+    - cron: '23 4 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    name: OSV dependency scan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check out the base for comparison
+        if: env.BASE_SHA != ''
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ env.BASE_SHA }}
+          path: audit-base
+
+      - name: Install OSV-Scanner
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSL --retry 3 -o osv-scanner \
+            https://github.com/google/osv-scanner/releases/download/v2.8.1/osv-scanner_linux_amd64
+          echo '57f5f728d1d2e5fe74c38e9e900d3ce707316b206360cfc3a798eb997d183b1f  osv-scanner' | sha256sum --check
+          chmod +x osv-scanner
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+
+      - name: Check for new advisories on changes or all advisories on full scans
+        run: bash .github/scripts/audit.sh "${BASE_SHA:+audit-base}"

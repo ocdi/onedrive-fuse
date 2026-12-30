@@ -421,11 +421,12 @@ impl Wake {
             (state.last_success, state.phase, state.connection)
         };
         let last = last
-            .and_then(|t| chrono::DateTime::from_timestamp(t, 0))
-            .map_or_else(
-                || "never".into(),
-                |t| t.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
-            );
+            .and_then(|t| time::OffsetDateTime::from_unix_timestamp(t).ok())
+            .and_then(|t| {
+                t.format(&time::format_description::well_known::Rfc3339)
+                    .ok()
+            })
+            .unwrap_or_else(|| "never".into());
         let status = match phase {
             Phase::Checking => "checking".into(),
             Phase::Waiting(d) => format!("interval {}s", d.as_secs_f64()),
@@ -469,9 +470,7 @@ impl Wake {
             // After a shared throttle, give delta a complete successful round
             // before discovery may try again.
             state.throttled_until = Duration::ZERO;
-            state.last_success = Some(
-                chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now()).timestamp(),
-            );
+            state.last_success = Some(time::OffsetDateTime::now_utc().unix_timestamp());
         }
         let mut left = state.schedule(base, finished, retry, now());
         self.changed.notify_all();

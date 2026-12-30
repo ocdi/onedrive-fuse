@@ -1,6 +1,6 @@
 use crate::profiles::{Profile, Snapshot};
 use crate::{Action, Event, Sender, icon};
-use ksni::menu::{StandardItem, SubMenu};
+use ksni::menu::{StandardItem, Submenu};
 use ksni::{Icon, MenuItem, ToolTip, Tray};
 
 pub struct Indicator {
@@ -27,7 +27,7 @@ fn button(text: &str, icon: &str, action: Action) -> Item {
     StandardItem {
         label: label(text),
         icon_name: icon.into(),
-        activate: Box::new(move |tray: &mut Indicator| {
+        activate: Box::new(move |tray: &mut Indicator, _| {
             let _ = tray.events.try_send(Event::Action(action.clone()));
         }),
         ..Default::default()
@@ -156,7 +156,7 @@ fn profile_menu(p: &Profile, snapshot: &Snapshot) -> Item {
             .into_iter()
             .map(|(text, icon, action)| button(text, icon, action)),
     );
-    SubMenu {
+    Submenu {
         label: label(&format!("{}  ·  {}", p.label(), p.description())),
         icon_name: p.status().symbol().into(),
         submenu: items,
@@ -166,7 +166,7 @@ fn profile_menu(p: &Profile, snapshot: &Snapshot) -> Item {
 }
 
 impl Tray for Indicator {
-    fn activate(&mut self, _: i32, _: i32) {
+    fn activate(&mut self, _: i32, _: i32, _: Option<String>) {
         let _ = self.events.try_send(Event::Action(Action::SyncStatus));
     }
 
@@ -178,12 +178,12 @@ impl Tray for Indicator {
         "OneDrive".into()
     }
 
-    fn watcher_offline(&self, _: ksni::OfflineReason) -> bool {
+    fn tray_unavailable(&self, _: ksni::Error) -> bool {
         let _ = self.events.try_send(Event::TrayAvailable(false));
         true
     }
 
-    fn watcher_online(&self) {
+    fn tray_available(&self) {
         let _ = self.events.try_send(Event::TrayAvailable(true));
     }
 
@@ -219,7 +219,7 @@ impl Tray for Indicator {
                 Action::Open(path.clone()),
             )),
             paths => items.push(
-                SubMenu {
+                Submenu {
                     label: "Open folder".into(),
                     icon_name: "folder-open".into(),
                     submenu: paths
@@ -280,7 +280,7 @@ mod tests {
             snapshot: Snapshot::default(),
             events,
         };
-        tray.activate(0, 0);
+        tray.activate(0, 0, None);
         assert!(matches!(
             rx.try_recv(),
             Ok(Event::Action(Action::SyncStatus))
@@ -289,7 +289,7 @@ mod tests {
             if let MenuItem::Standard(item) = item
                 && item.enabled
             {
-                (item.activate)(&mut tray);
+                (item.activate)(&mut tray, None);
             }
         }
         assert!(matches!(
@@ -336,7 +336,7 @@ mod tests {
         tray.snapshot.profiles.push(local);
         assert!(shortcut(&tray).is_none());
         tray.snapshot.profiles.push(cloud.clone());
-        (shortcut(&tray).unwrap().activate)(&mut tray);
+        (shortcut(&tray).unwrap().activate)(&mut tray, None);
         assert!(
             matches!(rx.try_recv(), Ok(Event::Action(Action::ViewOnline(Some(n)))) if n == "work")
         );

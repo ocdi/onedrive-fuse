@@ -1,11 +1,38 @@
 //! Optional refresh token persistence using the Linux desktop Secret Service.
 //! No fallback to a file when the service is unavailable or locked.
 use anyhow::{Context, Result, ensure};
-use keyring::{Entry, Error};
+use keyring_core::{Entry, Error, api::CredentialStoreApi};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
+use std::sync::Arc;
 
 const UNAVAILABLE: &str = "Cannot access the Secret Service keyring. Unlock it or omit --remember for memory-only sign-in.";
+
+enum Account {
+    Desktop(String),
+    #[cfg(test)]
+    Mock(Arc<Entry>),
+}
+
+impl Account {
+    // Open a fresh encrypted session per operation so a Secret Service restart
+    // cannot strand a long-running mount with an invalid D-Bus session.
+    fn entry(&self) -> Result<Arc<Entry>> {
+        let account = match self {
+            Self::Desktop(account) => account,
+            #[cfg(test)]
+            Self::Mock(entry) => return Ok(entry.clone()),
+        };
+        // Preserve the target attribute used by keyring 3 for existing credentials.
+        let modifiers = std::collections::HashMap::from([("target", "default")]);
+        dbus_secret_service_keyring_store::Store::new_with_configuration(
+            &std::collections::HashMap::from([("connect-timeout", "5")]),
+        )
+        .and_then(|store| store.build("onedrive-fuse", account, Some(&modifiers)))
+        .map(Arc::new)
+        .map_err(|_| anyhow::anyhow!(UNAVAILABLE))
+    }
+}
 
 #[derive(Deserialize, Serialize)]
 struct Saved {
@@ -14,11 +41,11 @@ struct Saved {
     refresh: String,
 }
 
-pub(crate) struct Credential(Entry);
+pub(crate) struct Credential(Account);
 
 /// Upload URLs are bearer capabilities. Keep them in a separate keyring
 /// record and discard expired sessions on the next update.
-pub(crate) struct Sessions(parking_lot::Mutex<Entry>);
+pub(crate) struct Sessions(parking_lot::Mutex<Account>);
 
 impl Sessions {
     #[cfg(test)]
@@ -31,9 +58,7 @@ impl Sessions {
             "uploads:{}",
             state.to_str().context("Expected a UTF-8 state directory")?
         );
-        Ok(Self(parking_lot::Mutex::new(
-            Entry::new("onedrive-fuse", &account).map_err(|_| anyhow::anyhow!(UNAVAILABLE))?,
-        )))
+        Ok(Self(parking_lot::Mutex::new(Account::Desktop(account))))
     }
 
     pub fn open(state: Option<&Path>) -> Result<Option<Self>> {
@@ -46,8 +71,7 @@ impl Sessions {
                 let mut records: std::collections::HashMap<String, (String, i64)> =
                     serde_json::from_slice(&data)
                         .map_err(|_| anyhow::anyhow!("Invalid upload session keyring data"))?;
-                let now =
-                    chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::now()).timestamp();
+                let now = time::OffsetDateTime::now_utc().unix_timestamp();
                 records.retain(|_, (_, expiry)| *expiry > now);
                 Ok(records)
             }
@@ -57,11 +81,14 @@ impl Sessions {
     }
 
     pub fn get(&self, key: &str) -> Result<Option<String>> {
-        Ok(Self::load(&self.0.lock())?.remove(key).map(|v| v.0))
+        Ok(Self::load(&*self.0.lock().entry()?)?
+            .remove(key)
+            .map(|v| v.0))
     }
 
     pub fn update(&self, key: &str, value: Option<(String, i64)>) -> Result<()> {
-        let entry = self.0.lock();
+        let account = self.0.lock();
+        let entry = account.entry()?;
         let mut records = Self::load(&entry)?;
         if let Some(value) = value {
             records.insert(key.into(), value);
@@ -78,14 +105,17 @@ impl Credential {
     #[cfg(test)]
     pub(crate) fn malformed_mock() -> Self {
         let store = Self::mock();
-        store.0.set_secret(b"invalid").unwrap();
+        store.0.entry().unwrap().set_secret(b"invalid").unwrap();
         store
     }
 
     #[cfg(test)]
     pub(crate) fn mock() -> Self {
-        Self(Entry::new_with_credential(Box::new(
-            keyring::mock::MockCredential::default(),
+        Self(Account::Mock(Arc::new(
+            keyring_core::mock::Store::new()
+                .unwrap()
+                .build("test", "test", None)
+                .unwrap(),
         )))
     }
 
@@ -95,13 +125,11 @@ impl Credential {
             .context("Keyring storage requires a UTF-8 state path")?;
         let mode = if write { "write" } else { "read" };
         let account = format!("{mode}:{state}");
-        Ok(Self(
-            Entry::new("onedrive-fuse", &account).map_err(|_| anyhow::anyhow!(UNAVAILABLE))?,
-        ))
+        Ok(Self(Account::Desktop(account)))
     }
 
     fn saved(&self) -> Result<Option<Saved>> {
-        let bytes = match self.0.get_secret() {
+        let bytes = match self.0.entry()?.get_secret() {
             Ok(bytes) => bytes,
             Err(Error::NoEntry) => return Ok(None),
             Err(_) => anyhow::bail!(UNAVAILABLE),
@@ -143,6 +171,7 @@ impl Credential {
             refresh: refresh.to_owned(),
         })?;
         self.0
+            .entry()?
             .set_secret(&bytes)
             .map_err(|_| anyhow::anyhow!(UNAVAILABLE))?;
         event!("auth refresh token saved in Secret Service");
@@ -150,7 +179,7 @@ impl Credential {
     }
 
     fn remove(&self) -> Result<()> {
-        match self.0.delete_credential() {
+        match self.0.entry()?.delete_credential() {
             Ok(()) | Err(Error::NoEntry) => Ok(()),
             Err(_) => {
                 anyhow::bail!("Could not remove saved sign-in. Check the Secret Service keyring.")
@@ -163,7 +192,7 @@ pub fn forget(state: &Path) -> Result<()> {
     for write in [false, true] {
         Credential::new(state, write)?.remove()?;
     }
-    match Sessions::new(state)?.0.lock().delete_credential() {
+    match Sessions::new(state)?.0.lock().entry()?.delete_credential() {
         Ok(()) | Err(Error::NoEntry) => (),
         Err(_) => anyhow::bail!(UNAVAILABLE),
     }
@@ -176,8 +205,7 @@ mod tests {
 
     #[test]
     fn resumable_sessions_expire_and_are_removed() -> Result<()> {
-        let entry = Entry::new_with_credential(Box::new(keyring::mock::MockCredential::default()));
-        let store = Sessions(parking_lot::Mutex::new(entry));
+        let store = Sessions::mock();
         store.update("old", Some(("expired".into(), 1)))?;
         store.update("blob", Some(("private".into(), i64::MAX)))?;
         assert!(store.get("old")?.is_none());
@@ -189,8 +217,7 @@ mod tests {
 
     #[test]
     fn credential_rotation_and_tenant_isolation() -> Result<()> {
-        let entry = Entry::new_with_credential(Box::new(keyring::mock::MockCredential::default()));
-        let credential = Credential(entry);
+        let credential = Credential::mock();
         assert!(credential.load("app", "consumers")?.is_none());
         credential.store("app", "consumers", "first")?;
         assert!(credential.load("app", "organizations").is_err());
@@ -206,7 +233,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires dbus-run-session and gnome-keyring-daemon"]
+    #[ignore = "requires dbus-run-session, gnome-keyring-daemon and secret-tool"]
     fn secret_service_profiles() -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir()?;
@@ -241,6 +268,24 @@ mod tests {
         }
         let personal = tmp.path().join("personal");
         let work = tmp.path().join("work");
+        // Seed the attributes and payload written by keyring 3 independently
+        // of the new backend, then verify read, rotation and logout.
+        let status = std::process::Command::new("bash")
+            .args([
+                "-ec",
+                r#"printf '%s' '{"app":"app","authority":"consumers","refresh":"old"}' |
+                    secret-tool store --label=fixture service onedrive-fuse username "$1" target default"#,
+                "seed",
+                &format!("read:{}", personal.display()),
+            ])
+            .status()?;
+        ensure!(status.success(), "Could not seed the test keyring");
+        assert_eq!(
+            Credential::new(&personal, false)?
+                .load("app", "consumers")?
+                .as_deref(),
+            Some("old")
+        );
         Credential::new(&personal, false)?.store("app", "consumers", "test-only")?;
         assert_eq!(
             Credential::new(&personal, false)?
