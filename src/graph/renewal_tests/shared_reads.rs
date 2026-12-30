@@ -411,3 +411,63 @@ fn shared_batch_fails_closed_before_and_after_transfer() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn shared_video_uses_one_full_get_and_checks_the_owner_path() -> Result<()> {
+    for changed in [false, true] {
+        let (server, graph, mut row) = upload_fixture()?;
+        let addr = server.local_addr()?;
+        row["parentReference"] = json!({"driveId":"other"});
+        row["@microsoft.graph.downloadUrl"] = json!("https://cdn.example.org/content");
+        let expected = item(&row)?;
+        std::thread::scope(|s| -> Result<()> {
+            let worker = s.spawn(move || -> Result<()> {
+                LOOPBACK.set(Some(addr));
+                let read = graph.prepare_shared_read(
+                    "/Team Files",
+                    &shortcut(),
+                    Some(&expected),
+                    &|| Ok(()),
+                )?;
+                let mut file = tempfile::tempfile()?;
+                graph.download_shared(read, "/clip.mp4", &expected, &mut file, &|| Ok(()))?;
+                assert_eq!(file.metadata()?.len(), 3);
+                Ok(())
+            });
+            reply(
+                receive(&server, "POST /v1.0/$batch", Some("old"))?,
+                200,
+                &batch(&row).to_string(),
+            )?;
+            let (stream, headers, _) = read_request(&server, "GET /content", None)?;
+            assert!(!headers.contains("range:"));
+            reply(stream, 200, "abc")?;
+            if changed {
+                row["eTag"] = json!("changed");
+            }
+            reply(
+                receive(
+                    &server,
+                    "GET /v1.0/drives/other/items/rootid:/clip.mp4",
+                    Some("old"),
+                )?,
+                200,
+                &row.to_string(),
+            )?;
+            let result = worker.join().unwrap();
+            if changed {
+                assert_eq!(
+                    result
+                        .unwrap_err()
+                        .downcast_ref::<io::Error>()
+                        .and_then(io::Error::raw_os_error),
+                    Some(libc::ESTALE)
+                );
+            } else {
+                result?;
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
+}

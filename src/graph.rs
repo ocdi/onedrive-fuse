@@ -2303,6 +2303,28 @@ impl Drive for Graph {
         .map(|_| ())
     }
 
+    fn verify_shared_file(
+        &self,
+        link: &crate::drive::Shortcut,
+        path: &str,
+        remote: &Item,
+    ) -> Result<()> {
+        self.verify_shared_content(link, path, remote, &|| Ok(()))
+    }
+
+    fn download_shared(
+        &self,
+        read: crate::drive::SharedRead,
+        path: &str,
+        remote: &Item,
+        dest: &mut File,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<()> {
+        let (link, row) = self.shared_download_metadata(read, remote, check)?;
+        self.download_body(&row, remote.size, dest, check)?;
+        self.verify_shared_content(&link, path, remote, check)
+    }
+
     fn prepared_shared_range(
         &self,
         read: crate::drive::SharedRead,
@@ -2312,29 +2334,10 @@ impl Drive for Graph {
         dest: &mut [u8],
         check: &dyn Fn() -> Result<()>,
     ) -> Result<Option<Vec<u8>>> {
-        let link = &read.link;
-        let version = remote
-            .version
-            .as_ref()
-            .context("Missing shared file version")?;
-        let url = shared::address(&link.drive, &version.id)?;
-        let root = shared::address(&link.drive, &link.folder)?;
-        let row = match read.metadata.transpose()? {
-            Some(row) if row["@microsoft.graph.downloadUrl"].is_null() => {
-                shared::check_file(&row, &link.drive, remote)?;
-                check()?;
-                self.shared_read_get("shared_range_metadata", &url, check)?
-            }
-            Some(row) => row,
-            None => self.shared_read_get("shared_range_metadata", &url, check)?,
-        };
-        shared::check_file(&row, &link.drive, remote)?;
-        check()?;
+        let (link, row) = self.shared_download_metadata(read, remote, check)?;
         let full = self.fetch_range(&row, remote.size, offset, dest, true)?;
         check()?;
-        let after =
-            self.shared_read_get("verify_shared_range", &endpoint(&root, path, ""), check)?;
-        shared::check_file(&after, &link.drive, remote)?;
+        self.verify_shared_content(&link, path, remote, check)?;
         Ok(full)
     }
 
@@ -2353,21 +2356,7 @@ impl Drive for Graph {
         let row = self.get("download_metadata", &self.by_id(&version.id))?;
         let remote = item(&row)?;
         check(Some(&remote), Some(version))?;
-        wanted()?;
-        let response = self.transfer(
-            "download",
-            Method::GET,
-            text(&row, "@microsoft.graph.downloadUrl")?,
-            |r| r,
-        )?;
-        let mut progress = activity::DOWNLOAD.start(remote.size);
-        wanted()?;
-        integrity::copy_checked(response, dest, remote.size, &row, |n| {
-            progress.advance(n);
-            wanted()
-        })
-        .context("Download verification failed")?;
-        wanted()?;
+        self.download_body(&row, remote.size, dest, wanted)?;
         let after = self.get("verify_download", &endpoint(&self.root, path, ""))?;
         check(Some(&item(&after)?), Some(version))
     }
@@ -2920,6 +2909,68 @@ impl Graph {
         item(row)
     }
 
+    fn verify_shared_content(
+        &self,
+        link: &crate::drive::Shortcut,
+        path: &str,
+        remote: &Item,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<()> {
+        let root = shared::address(&link.drive, &link.folder)?;
+        let row = self.shared_read_get("verify_shared_range", &endpoint(&root, path, ""), check)?;
+        shared::check_file(&row, &link.drive, remote)
+    }
+
+    fn shared_download_metadata(
+        &self,
+        read: crate::drive::SharedRead,
+        remote: &Item,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<(crate::drive::Shortcut, Value)> {
+        let link = read.link;
+        let version = remote
+            .version
+            .as_ref()
+            .context("Missing shared file version")?;
+        let url = shared::address(&link.drive, &version.id)?;
+        let row = match read.metadata.transpose()? {
+            Some(row) if row["@microsoft.graph.downloadUrl"].is_null() => {
+                shared::check_file(&row, &link.drive, remote)?;
+                check()?;
+                self.shared_read_get("shared_range_metadata", &url, check)?
+            }
+            Some(row) => row,
+            None => self.shared_read_get("shared_range_metadata", &url, check)?,
+        };
+        shared::check_file(&row, &link.drive, remote)?;
+        check()?;
+        Ok((link, row))
+    }
+
+    fn download_body(
+        &self,
+        row: &Value,
+        size: u64,
+        dest: &mut File,
+        wanted: &dyn Fn() -> Result<()>,
+    ) -> Result<()> {
+        wanted()?;
+        let response = self.transfer(
+            "download",
+            Method::GET,
+            text(row, "@microsoft.graph.downloadUrl")?,
+            |r| r,
+        )?;
+        let mut progress = activity::DOWNLOAD.start(size);
+        wanted()?;
+        integrity::copy_checked(response, dest, size, row, |n| {
+            progress.advance(n);
+            wanted()
+        })
+        .context("Download verification failed")?;
+        wanted()
+    }
+
     fn fetch_range(
         &self,
         row: &Value,
@@ -2958,7 +3009,8 @@ impl Graph {
             progress = activity::DOWNLOAD.start(size);
             let mut full = Vec::with_capacity(size as usize);
             integrity::copy_checked(response.take(size + 1), &mut full, size, row, |n| {
-                progress.advance(n)
+                progress.advance(n);
+                Ok(())
             })?;
             dest.copy_from_slice(&full[offset as usize..=end as usize]);
             return Ok(Some(full));

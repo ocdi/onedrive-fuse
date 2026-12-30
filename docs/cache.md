@@ -427,7 +427,18 @@ queue. A worker checks for cancellation between network requests; closing
 a tab does not guarantee Linux interrupts a preview.
 
 For [completed pins](#automatic-refresh) the first read requests the whole
-file. For ordinary on-demand reads, the first request determines how much
+file. For videos, the first nonempty read also waits for a complete local
+copy, even if it asks for only a few bytes at the end. This includes reads
+by desktop thumbnailers. Opening a file without reading downloads nothing.
+Uncached videos use one content download; partially cached videos reuse
+verified ranges and download the gaps. The copy remains eligible for eviction.
+
+This applies to `.mp4`, `.m4v`, `.mov`, `.mts`, `.m2ts`, `.mkv`, `.avi`,
+`.webm`, `.mpeg`, `.mpg`, `.wmv`, `.3gp`, `.flv` and `.vob` (case insensitive),
+including [shared files](sharing.md) with buffering enabled. A zero cache
+limit, an oversized file or insufficient staging space keeps range reads.
+
+For other on-demand reads, the first request determines how much
 data the mount fetches:
 
 - For files **under 512 KiB**, a read at byte zero normally fetches the
