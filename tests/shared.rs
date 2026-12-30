@@ -1473,6 +1473,44 @@ fn sequential_sidecar_probes_only_fetch_the_prefix() -> Result<()> {
 
 #[test]
 #[ignore = "requires /dev/fuse and fusermount3"]
+fn video_first_read_downloads_once_and_photos_stay_ranged() -> Result<()> {
+    let (tmp, access) = fixture()?;
+    let home = tmp.path();
+    let m = home.join("mnt");
+    let content: Vec<_> = (0..400_000).map(|n| (n % 251) as u8).collect();
+    fs::write(home.join("mine/clip.mp4"), &content)?;
+    fs::write(home.join("owner/a/clip.MTS"), &content)?;
+    fs::write(home.join("owner/a/photo.JPG"), &content)?;
+    for pass in 0..2 {
+        let fs = mount(home, &access, Duration::from_secs(60))?;
+        let session = fuser::Session::new(fs, &m, &fuser::Config::default())?.spawn()?;
+        for (index, path) in ["clip.mp4", "Projects/clip.MTS"].iter().enumerate() {
+            let file = File::open(m.join(path))?;
+            assert_eq!(
+                access.full.load(Ordering::Relaxed),
+                if pass == 0 { index } else { 2 }
+            );
+            let mut bytes = [0; 8];
+            file.read_exact_at(&mut bytes, 399_992)?;
+            assert_eq!(bytes, content[399_992..]);
+            assert_eq!(
+                access.full.load(Ordering::Relaxed),
+                if pass == 0 { index + 1 } else { 2 }
+            );
+            file.read_exact_at(&mut bytes, 0)?;
+            assert_eq!(bytes, content[..8]);
+            assert_eq!(fs::read(m.join(path))?, content);
+        }
+        File::open(m.join("Projects/photo.JPG"))?.read_exact_at(&mut [0; 8], 0)?;
+        assert_eq!(access.bytes.load(Ordering::Relaxed), 65536);
+        session.umount_and_join()?;
+    }
+    assert_eq!(access.full.load(Ordering::Relaxed), 2);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires /dev/fuse and fusermount3"]
 fn cancel_active_video_and_retry_without_publishing_incomplete_content() -> Result<()> {
     use std::{
         io::{Read, Write},
@@ -1517,44 +1555,6 @@ fn cancel_active_video_and_retry_without_publishing_incomplete_content() -> Resu
     }
     assert_eq!(access.full.load(Ordering::Relaxed), 2);
     session.umount_and_join()?;
-    Ok(())
-}
-
-#[test]
-#[ignore = "requires /dev/fuse and fusermount3"]
-fn video_first_read_downloads_once_and_photos_stay_ranged() -> Result<()> {
-    let (tmp, access) = fixture()?;
-    let home = tmp.path();
-    let m = home.join("mnt");
-    let content: Vec<_> = (0..400_000).map(|n| (n % 251) as u8).collect();
-    fs::write(home.join("mine/clip.mp4"), &content)?;
-    fs::write(home.join("owner/a/clip.MTS"), &content)?;
-    fs::write(home.join("owner/a/photo.JPG"), &content)?;
-    for pass in 0..2 {
-        let fs = mount(home, &access, Duration::from_secs(60))?;
-        let session = fuser::Session::new(fs, &m, &fuser::Config::default())?.spawn()?;
-        for (index, path) in ["clip.mp4", "Projects/clip.MTS"].iter().enumerate() {
-            let file = File::open(m.join(path))?;
-            assert_eq!(
-                access.full.load(Ordering::Relaxed),
-                if pass == 0 { index } else { 2 }
-            );
-            let mut bytes = [0; 8];
-            file.read_exact_at(&mut bytes, 399_992)?;
-            assert_eq!(bytes, content[399_992..]);
-            assert_eq!(
-                access.full.load(Ordering::Relaxed),
-                if pass == 0 { index + 1 } else { 2 }
-            );
-            file.read_exact_at(&mut bytes, 0)?;
-            assert_eq!(bytes, content[..8]);
-            assert_eq!(fs::read(m.join(path))?, content);
-        }
-        File::open(m.join("Projects/photo.JPG"))?.read_exact_at(&mut [0; 8], 0)?;
-        assert_eq!(access.bytes.load(Ordering::Relaxed), 65536);
-        session.umount_and_join()?;
-    }
-    assert_eq!(access.full.load(Ordering::Relaxed), 2);
     Ok(())
 }
 
