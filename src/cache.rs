@@ -1454,7 +1454,7 @@ impl Cache {
             activity::MISSES.fetch_add(1, Relaxed);
             let source = self.move_source(path)?;
             let transfer = self.live.download(self.relative(path)?, total);
-            drive.download_checked(
+            let result = drive.download_checked(
                 self.relative(source.as_deref().unwrap_or(path))?,
                 version.context("Missing version")?,
                 tmp.as_file_mut(),
@@ -1462,8 +1462,9 @@ impl Cache {
                     transfer.check()?;
                     wanted()
                 },
-            )?;
+            );
             transfer.finish()?;
+            result?;
             wanted()?;
             ensure!(
                 Some(tmp.as_file().metadata()?.len()) == remote.map(|r| r.size),

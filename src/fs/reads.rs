@@ -431,6 +431,10 @@ impl Mount {
 }
 
 impl Pool {
+    pub(super) fn recent(&self) -> &super::cancelled::Recent {
+        &self.queue.recent
+    }
+
     pub(super) fn finish_download(&self, window: &mut crate::cache::Window) {
         if let Some(history) = &self.history {
             window.download.finish(history);
@@ -639,34 +643,31 @@ impl Reader {
                             }
                             wanted()
                         };
-                        Some(
-                            self.cache
-                                .stage_video(&n.path, &item, &check, |request| {
-                                    let progress = progress();
-                                    match request {
-                                        Request::Full(file) => self.drive.download_checked(
-                                            path,
-                                            item.version.as_ref().unwrap(),
-                                            file,
-                                            &check,
-                                        ),
-                                        Request::Gap(pos, bytes) => {
-                                            progress.resume_at(pos);
-                                            self.drive
-                                                .read_range_checked(path, &item, pos, bytes, &check)
-                                        }
-                                    }
-                                })
-                                .and_then(|staged| {
-                                    if let Some(download) = transfer.into_inner() {
-                                        download.finish()?;
-                                    }
-                                    Ok(staged.map(|(tmp, bytes)| {
-                                        retrieved = Some(bytes);
-                                        tmp
-                                    }))
-                                }),
-                        )
+                        let staged = self.cache.stage_video(&n.path, &item, &check, |request| {
+                            let progress = progress();
+                            match request {
+                                Request::Full(file) => self.drive.download_checked(
+                                    path,
+                                    item.version.as_ref().unwrap(),
+                                    file,
+                                    &check,
+                                ),
+                                Request::Gap(pos, bytes) => {
+                                    progress.resume_at(pos);
+                                    self.drive
+                                        .read_range_checked(path, &item, pos, bytes, &check)
+                                }
+                            }
+                        });
+                        if let Some(download) = transfer.into_inner() {
+                            download.finish()?;
+                        }
+                        Some(staged.map(|staged| {
+                            staged.map(|(tmp, bytes)| {
+                                retrieved = Some(bytes);
+                                tmp
+                            })
+                        }))
                     } else {
                         Some(
                             self.cache

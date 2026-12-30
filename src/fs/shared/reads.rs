@@ -566,14 +566,15 @@ impl Queue {
                 }
             }
             .inspect_err(|e| Self::invalidate_denied(shared, entry, e))
-        })?;
-        let Some((tmp, retrieved)) = staged else {
-            return Ok(false);
-        };
-        check()?;
+        });
+        let valid = check();
         if let Some(download) = transfer.into_inner() {
             download.finish()?;
         }
+        let Some((tmp, retrieved)) = staged? else {
+            return Ok(false);
+        };
+        valid?;
         cache.install_shared_video(
             &key,
             &path.ok_or_else(|| error(libc::EIO))?,

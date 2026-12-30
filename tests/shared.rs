@@ -55,7 +55,10 @@ impl Access {
     fn video_checkpoint(&self, check: &dyn Fn() -> Result<()>) -> Result<()> {
         let deadline = Instant::now() + Duration::from_secs(5);
         while *self.block.lock() {
-            check()?;
+            // Simulate a transport failure racing an acknowledged cancellation.
+            if check().is_err() {
+                return Err(std::io::Error::from_raw_os_error(libc::ETIMEDOUT).into());
+            }
             anyhow::ensure!(Instant::now() < deadline, "Download was not cancelled");
             thread::sleep(Duration::from_millis(10));
         }
@@ -1512,6 +1515,11 @@ fn video_first_read_downloads_once_and_photos_stay_ranged() -> Result<()> {
 #[test]
 #[ignore = "requires /dev/fuse and fusermount3"]
 fn cancel_active_video_and_retry_without_publishing_incomplete_content() -> Result<()> {
+    check_cancel(false)?;
+    check_cancel(true)
+}
+
+fn check_cancel(write: bool) -> Result<()> {
     use std::{
         io::{Read, Write},
         os::unix::net::UnixStream,
@@ -1523,13 +1531,32 @@ fn cancel_active_video_and_retry_without_publishing_incomplete_content() -> Resu
     let content = vec![42; 400_000];
     fs::write(home.join("mine/clip.mp4"), &content)?;
     fs::write(home.join("owner/a/clip.MTS"), &content)?;
-    let fs = mount(home, &access, Duration::from_secs(60))?;
+    let fs = Mount::new(
+        Box::new(Drives {
+            mine: Local(home.join("mine")),
+            owner: Local(home.join("owner")),
+            access: access.clone(),
+        }),
+        Cache::open(&state, 1 << 20)?,
+        write,
+        Duration::from_secs(60),
+    )?
+    .with_shared_folders(true)?;
     let _stats = activity::Server::start(&state, &fs)?;
     let session = fuser::Session::new(fs, &m, &fuser::Config::default())?.spawn()?;
-    for path in ["clip.mp4", "Projects/clip.MTS"] {
+    for path in ["clip.mp4", "Projects/clip.MTS"]
+        .into_iter()
+        .take(if write { 1 } else { 2 })
+    {
         *access.block.lock() = true;
-        let file = File::open(m.join(path))?;
-        let reader = thread::spawn(move || file.read_at(&mut [0; 8], 0));
+        let file = m.join(path);
+        let reader = thread::spawn(move || {
+            File::options()
+                .read(true)
+                .write(write)
+                .open(file)?
+                .read_at(&mut [0; 8], 0)
+        });
         let deadline = Instant::now() + Duration::from_secs(3);
         let id = loop {
             let stream = UnixStream::connect(state.join("transfers.sock"))?;
@@ -1551,6 +1578,24 @@ fn cancel_active_video_and_retry_without_publishing_incomplete_content() -> Resu
             Some(libc::ECANCELED)
         );
         *access.block.lock() = false;
+        if write {
+            assert_eq!(
+                File::options()
+                    .read(true)
+                    .write(true)
+                    .open(m.join(path))
+                    .unwrap_err()
+                    .raw_os_error(),
+                Some(libc::ECANCELED)
+            );
+            let other = Command::new("sh")
+                .args(["-c", "cat 0<>\"$1\"", "retry"])
+                .arg(m.join(path))
+                .output()?;
+            assert!(other.status.success());
+            assert_eq!(other.stdout, content);
+            continue;
+        }
         // VLC probes again on another descriptor and thread after an error.
         let retry = File::open(m.join(path))?;
         assert_eq!(
@@ -1565,7 +1610,10 @@ fn cancel_active_video_and_retry_without_publishing_incomplete_content() -> Resu
         assert!(other.status.success());
         assert_eq!(other.stdout, content);
     }
-    assert_eq!(access.full.load(Ordering::Relaxed), 2);
+    assert_eq!(
+        access.full.load(Ordering::Relaxed),
+        if write { 1 } else { 2 }
+    );
     session.umount_and_join()?;
     Ok(())
 }

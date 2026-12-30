@@ -1358,7 +1358,7 @@ impl Mount {
         }
     }
 
-    fn open_existing(&self, ino: INodeNo, flags: OpenFlags) -> Result<FileHandle> {
+    fn open_existing(&self, ino: INodeNo, flags: OpenFlags, pid: u32) -> Result<FileHandle> {
         if let Some(shared) = &self.shared
             && shared::virtual_ino(ino)
         {
@@ -1391,7 +1391,7 @@ impl Mount {
                     continue;
                 }
             }
-            return self.begin(&node, flags, false);
+            return self.begin_for(&node, flags, false, Some((ino, pid)));
         }
     }
 
@@ -1451,6 +1451,16 @@ impl Mount {
     }
 
     fn begin(&self, n: &Node, flags: OpenFlags, create: bool) -> Result<FileHandle> {
+        self.begin_for(n, flags, create, None)
+    }
+
+    fn begin_for(
+        &self,
+        n: &Node,
+        flags: OpenFlags,
+        create: bool,
+        caller: Option<(INodeNo, u32)>,
+    ) -> Result<FileHandle> {
         if n.unlinked {
             bail!(error(libc::ESTALE));
         }
@@ -1494,6 +1504,22 @@ impl Mount {
         {
             bail!(error(libc::EBUSY));
         }
+        let acquire = |item: Option<&Item>| {
+            let recent = self.reads.recent();
+            if !truncate && caller.is_some_and(|(ino, pid)| recent.blocked(ino, pid)) {
+                if let Some(file) = self.cache.cached(&n.path, item, true)? {
+                    return Ok(file);
+                }
+                bail!(error(libc::ECANCELED));
+            }
+            let result = self
+                .cache
+                .acquire(&*self.drive, &n.path, item, truncate, true);
+            if let Some((ino, pid)) = caller {
+                recent.record(ino, pid, &result);
+            }
+            result
+        };
         if let Some(l) = guard.as_mut() {
             if create {
                 bail!(error(libc::EEXIST));
@@ -1504,9 +1530,7 @@ impl Mount {
             // An existing reader must see subsequent writes through the same file.
             // Keep its window intact if downloading the full version fails.
             if write && let Contents::Ranged(item, _) = &l.contents {
-                let file = self
-                    .cache
-                    .acquire(&*self.drive, &n.path, Some(item), truncate, true)?;
+                let file = acquire(Some(item))?;
                 l.contents = Contents::Complete(file.into());
                 l.refresh = None;
             }
@@ -1580,13 +1604,7 @@ impl Mount {
                     parent_id.as_deref(),
                 )?))
             } else if write {
-                Contents::Complete(Arc::new(self.cache.acquire(
-                    &*self.drive,
-                    &n.path,
-                    item.as_ref(),
-                    truncate,
-                    true,
-                )?))
+                Contents::Complete(Arc::new(acquire(item.as_ref())?))
             } else if let Some(file) = self.cache.cached(&n.path, item.as_ref(), false)? {
                 Contents::Complete(file.into())
             } else {
@@ -2898,9 +2916,9 @@ impl Filesystem for Mount {
         }
     }
 
-    fn open(&self, _: &Request, ino: INodeNo, flags: OpenFlags, _: bool, reply: ReplyOpen) {
+    fn open(&self, req: &Request, ino: INodeNo, flags: OpenFlags, _: bool, reply: ReplyOpen) {
         self.request_activity();
-        match self.open_existing(ino, flags) {
+        match self.open_existing(ino, flags, req.pid()) {
             Ok(fh) => reply.opened(fh, DIRECT),
             Err(e) => reply.error(self.save_errno(e)),
         }
