@@ -19,7 +19,7 @@ const WORKERS: usize = 6;
 const MAX_PENDING: usize = 128;
 const MAX_WINDOWS: usize = 256;
 const CACHE_BYTES: usize = 64 * 1024 * 1024;
-const FIRST: usize = 64 * 1024;
+const FIRST: usize = crate::drive::SMALL_SHARED_FILE;
 const PROBE: usize = 4096;
 const MAX_SPAN: usize = 4 * 1024 * 1024;
 
@@ -440,9 +440,10 @@ impl Queue {
                 };
                 drop(state);
                 let mut path = None;
+                let mut full = None;
                 let mut download = |start, bytes: &mut [u8]| {
                     debug_assert_eq!(start, part.offset);
-                    path = self.fetch(shared, drive, &part, bytes, partial)?;
+                    (path, full) = self.fetch(shared, drive, &part, bytes, partial)?;
                     verified = true;
                     Ok(())
                 };
@@ -469,17 +470,22 @@ impl Queue {
                     self.check(shared, &part)?;
                     verified = true;
                 }
-                let bytes = Arc::new(bytes);
+                // A CDN can ignore Range for a small file. The verified
+                // response then starts at zero even for a tail probe.
+                let (start, bytes) = match full {
+                    Some(file) => (0, Arc::new(file)),
+                    None => (part.offset, Arc::new(bytes)),
+                };
                 fetched.push((
                     Window {
                         ino: read.entry.ino,
                         epoch,
-                        start: part.offset,
+                        start,
                         bytes: bytes.clone(),
                     },
                     path,
                 ));
-                (bytes, 0)
+                (bytes, (part.offset - start) as usize)
             };
             if out.is_empty() && index == 0 && bytes.len() >= read.count {
                 return Ok(Response { bytes, fetched });
@@ -515,7 +521,7 @@ impl Queue {
         let mut transfer = None;
         let staged = cache.stage_video(&key, &entry.item, &check, |request| {
             let (alias, prepared) = shared.check_aliases(entry, |path, link| {
-                drive.prepare_shared_read(path, link, Some(&entry.item))
+                drive.prepare_shared_read(path, link, Some(&entry.item), &check)
             })?;
             check()?;
             let relative = format!("{alias}{}", entry.path);
@@ -529,14 +535,9 @@ impl Queue {
                 Request::Full(file) => {
                     drive.download_shared(prepared, &entry.path, &entry.item, file, &check)
                 }
-                Request::Gap(pos, bytes) => drive.prepared_shared_range(
-                    prepared,
-                    &entry.path,
-                    &entry.item,
-                    pos,
-                    bytes,
-                    &check,
-                ),
+                Request::Gap(pos, bytes) => drive
+                    .prepared_shared_range(prepared, &entry.path, &entry.item, pos, bytes, &check)
+                    .map(|_| ()),
             }
             .inspect_err(|e| Self::invalidate_denied(shared, entry, e))
         })?;
@@ -585,12 +586,12 @@ impl Queue {
         read: &Read,
         bytes: &mut [u8],
         partial: bool,
-    ) -> Result<Option<String>> {
+    ) -> Result<(Option<String>, Option<Vec<u8>>)> {
         let entry = &read.entry;
         let check = || self.check(shared, read);
         check()?;
         let (alias, prepared) = shared.check_aliases(entry, |path, link| {
-            drive.prepare_shared_read(path, link, Some(&entry.item))
+            drive.prepare_shared_read(path, link, Some(&entry.item), &check)
         })?;
         check()?;
         // The owner's path alone is ambiguous. Show the verified shortcut
@@ -602,7 +603,7 @@ impl Queue {
                 .live
                 .start(&path, false, entry.item.size, read.offset, partial)
         });
-        drive
+        let full = drive
             .prepared_shared_range(
                 prepared,
                 &entry.path,
@@ -616,7 +617,7 @@ impl Queue {
         let absolute = cache
             .as_ref()
             .and_then(|cache| crate::scope::absolute(cache.root(), &path).ok());
-        Ok(absolute)
+        Ok((absolute, full))
     }
 }
 

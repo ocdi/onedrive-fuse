@@ -368,6 +368,17 @@ impl Shared {
             match verify(&path, &link) {
                 Ok(value) if self.registry.read().current(entry) => return Ok((path, value)),
                 Ok(_) => break,
+                Err(e)
+                    if e.downcast_ref::<std::io::Error>()
+                        .and_then(std::io::Error::raw_os_error)
+                        == Some(libc::EINTR) =>
+                {
+                    return Err(e);
+                }
+                Err(e) if e.is::<crate::drive::RetryAfter>() => {
+                    failure = e;
+                    break;
+                }
                 Err(e) => failure = e,
             }
         }
