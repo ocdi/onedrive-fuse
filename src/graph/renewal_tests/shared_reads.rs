@@ -147,6 +147,41 @@ fn unsupported_batch_falls_back_once_and_rechecks_each_alias() -> Result<()> {
 }
 
 #[test]
+fn cancellation_interrupts_throttled_cached_owner_verification() -> Result<()> {
+    let (server, graph, row) = upload_fixture()?;
+    let addr = server.local_addr()?;
+    let cancelled = AtomicBool::new(false);
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::scope(|s| -> Result<()> {
+        s.spawn(|| {
+            LOOPBACK.set(Some(addr));
+            let result =
+                graph.verify_shared_file(&shortcut(), "/notes", &item(&row).unwrap(), &|| {
+                    ensure!(!cancelled.load(Relaxed), error(libc::EINTR));
+                    Ok(())
+                });
+            tx.send(result.err().and_then(|e| {
+                e.downcast_ref::<io::Error>()
+                    .and_then(io::Error::raw_os_error)
+            }))
+            .unwrap();
+        });
+        let mut stream = receive(
+            &server,
+            "GET /v1.0/drives/other/items/rootid:/notes",
+            Some("old"),
+        )?;
+        write!(
+            stream,
+            "HTTP/1.1 429 Busy\r\nRetry-After: 5\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )?;
+        cancelled.store(true, Relaxed);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2))?, Some(libc::EINTR));
+        Ok(())
+    })
+}
+
+#[test]
 fn cancellation_interrupts_throttled_alias_get_after_batch_fallback() -> Result<()> {
     let (server, graph, row) = upload_fixture()?;
     let addr = server.local_addr()?;

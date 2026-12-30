@@ -65,11 +65,15 @@ impl PreviewFolder {
     pub(super) fn fetch(&self, drive: &dyn Drive, path: &str, item: &Item) -> Result<Vec<u8>> {
         let verify = || {
             self.check(path)?;
-            drive.verify_thumbnail_shortcut(&self.alias, &self.owner.link)?;
+            drive
+                .verify_thumbnail_shortcut(&self.alias, &self.owner.link)
+                .inspect_err(|e| self.shared.invalidate_denied(&self.owner.key, e))?;
             self.check(path)
         };
         verify()?;
-        let bytes = drive.shared_thumbnail(&self.owner.link, path, item)?;
+        let bytes = drive
+            .shared_thumbnail(&self.owner.link, path, item)
+            .inspect_err(|e| self.shared.invalidate_denied(&self.owner.key, e))?;
         verify()?;
         Ok(bytes)
     }
@@ -190,6 +194,49 @@ fn incoming_badges_require_complete_current_ranges_and_a_valid_listing() -> Resu
 }
 
 #[test]
+fn repeated_listing_retires_a_deleted_sibling_only_once() {
+    let mut reg = Registry::default();
+    let item = Shared::placeholder(SystemTime::now(), false);
+    let clip = reg.register(CATALOG, "key", "/clip.mp4", None, item.clone());
+    let removed = reg.register(CATALOG, "key", "/gone", None, item.clone());
+    let listing = Listing::from([("clip.mp4".into(), item.clone())]);
+    assert!(reg.retire_changed("key", "/", &listing));
+    assert!(!reg.retire_changed("key", "/", &listing));
+    assert_eq!(
+        reg.register(CATALOG, "key", "/clip.mp4", None, item.clone())
+            .ino,
+        clip.ino
+    );
+    assert_ne!(
+        reg.register(CATALOG, "key", "/gone", None, item).ino,
+        removed.ino
+    );
+}
+
+#[test]
+fn relisting_a_revised_folder_retires_old_child_versions() {
+    let mut reg = Registry::default();
+    let mut parent = Shared::placeholder(SystemTime::now(), true);
+    parent.version = Some(crate::drive::Version {
+        id: "folder".into(),
+        etag: "first".into(),
+    });
+    let first = reg.register(CATALOG, "key", "/dir", None, parent.clone());
+    let mut file = Shared::placeholder(SystemTime::now(), false);
+    reg.register(first.ino, "key", "/dir/file", None, file.clone());
+    parent.version.as_mut().unwrap().etag = "next".into();
+    let next = reg.register(CATALOG, "key", "/dir", None, parent);
+    assert_ne!(first.ino, next.ino);
+    file.version = Some(crate::drive::Version {
+        id: "replacement".into(),
+        etag: "new".into(),
+    });
+    let listing = Listing::from([("file".into(), file)]);
+    assert!(reg.retire_changed(&next.key, &next.path, &listing));
+    assert!(!reg.retire_changed(&next.key, &next.path, &listing));
+}
+
+#[test]
 fn refreshed_thumbnail_keeps_shared_inode() {
     let mut reg = Registry::default();
     let mut item = Shared::placeholder(SystemTime::now(), false);
@@ -209,6 +256,33 @@ impl Registry {
         }
         let entry = self.entries.get((ino.0 - FIRST - 1) as usize)?;
         (entry.key == key && entry.item.folder).then(|| entry.clone())
+    }
+
+    // Retire stale name mappings once. Open handles still own their
+    // original entries, and an unchanged relisting won't invalidate again.
+    fn retire_changed(&mut self, key: &str, parent: &str, listing: &Listing) -> bool {
+        let before = self.index.len();
+        self.index.retain(|(_, name), ino| {
+            // A new folder eTag can give the same parent path a new inode.
+            let old = &self.entries[(ino.0 - FIRST - 1) as usize];
+            if old.key != key
+                || old.link.is_some()
+                || old.path == "/"
+                || split(&old.path).0 != parent
+            {
+                return true;
+            }
+            listing.get(name).is_some_and(|new| {
+                // register() carries the child snapshot and its in-flight
+                // refresh across eTag changes of the same folder.
+                new.folder == old.item.folder
+                    && (new.version == old.item.version
+                        || (new.folder
+                            && matches!((&new.version, &old.item.version),
+                        (Some(a), Some(b)) if a.id == b.id)))
+            })
+        });
+        self.index.len() != before
     }
 
     fn revision(&self, key: &str) -> u64 {
@@ -288,7 +362,7 @@ pub(crate) struct Shared {
     next_handle: AtomicU64,
     // A failed access check invalidates read-ahead on other open handles,
     // including those reached through a different alias.
-    read_epoch: AtomicU64,
+    read_epochs: Mutex<HashMap<String, u64>>,
     pub(crate) revision: AtomicI64,
 }
 
@@ -302,6 +376,18 @@ impl Shared {
                 .aliases
                 .keys()
                 .any(|alias| path.starts_with(alias))
+    }
+
+    fn read_epoch(&self, key: &str) -> u64 {
+        self.read_epochs
+            .lock()
+            .get(key)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    fn invalidate_reads(&self, key: &str) {
+        *self.read_epochs.lock().entry(key.to_owned()).or_default() += 1;
     }
 
     fn entry(&self, ino: INodeNo) -> Result<Arc<Entry>> {
@@ -333,7 +419,9 @@ impl Shared {
             true
         });
         if reg.aliases.len() != before {
-            self.read_epoch.fetch_add(1, Ordering::Release);
+            for key in &removed {
+                self.invalidate_reads(key);
+            }
             self.revision.fetch_add(1, Ordering::Release);
         }
         drop(reg);
@@ -504,14 +592,25 @@ impl Shared {
         self.verified_alias(drive, entry).map(|(_, link)| link)
     }
 
+    fn invalidate_denied(&self, key: &str, e: &anyhow::Error) {
+        if e.downcast_ref::<std::io::Error>()
+            .and_then(std::io::Error::raw_os_error)
+            .is_some_and(|code| {
+                matches!(
+                    code,
+                    libc::EACCES | libc::EPERM | libc::ESTALE | libc::ENOENT
+                )
+            })
+        {
+            self.invalidate_access(key);
+        }
+    }
+
     fn invalidate_access(&self, key: &str) {
-        *self
-            .registry
-            .write()
-            .revisions
-            .entry(key.into())
-            .or_default() += 1;
-        self.read_epoch.fetch_add(1, Ordering::Release);
+        let mut reg = self.registry.write();
+        *reg.revisions.entry(key.into()).or_default() += 1;
+        self.invalidate_reads(key);
+        drop(reg);
         self.revision.fetch_add(1, Ordering::Release);
         self.purge(key, None);
     }
@@ -604,7 +703,9 @@ impl Shared {
                 reg.disabled = true;
                 let keys: HashSet<_> = reg.aliases.values().map(|a| a.key.clone()).collect();
                 reg.aliases.clear();
-                self.read_epoch.fetch_add(1, Ordering::Release);
+                for key in &keys {
+                    self.invalidate_reads(key);
+                }
                 self.revision.fetch_add(1, Ordering::Release);
                 drop(reg);
                 for key in keys {
@@ -688,8 +789,8 @@ impl Shared {
         }
         reg.issued.extend(fresh.values().map(|a| a.key.clone()));
         reg.aliases.extend(fresh);
-        if !removed.is_empty() {
-            self.read_epoch.fetch_add(1, Ordering::Release);
+        for key in &removed {
+            self.invalidate_reads(key);
         }
         self.revision.fetch_add(1, Ordering::Release);
         drop(reg);
@@ -835,16 +936,9 @@ impl Shared {
             .inspect(|listing| {
                 // A background listing may learn of a replacement or removal
                 // before the next lookup assigns a new inode.
-                let reg = self.registry.read();
-                if reg.index.iter().any(|((parent, name), ino)| {
-                    *parent == entry.ino && {
-                        let old = &reg.entries[(ino.0 - FIRST - 1) as usize];
-                        listing.get(name).is_none_or(|new| {
-                            new.version != old.item.version || new.folder != old.item.folder
-                        })
-                    }
-                }) {
-                    self.read_epoch.fetch_add(1, Ordering::Release);
+                let mut reg = self.registry.write();
+                if reg.retire_changed(&entry.key, &entry.path, listing) {
+                    self.invalidate_reads(&entry.key);
                 }
             })
             .inspect_err(|e| {

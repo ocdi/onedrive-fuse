@@ -744,6 +744,7 @@ impl Actions {
             path: path.into(),
             item: item.clone(),
             staged: Mutex::new(None),
+            optional_refresh: (mode == Download::Cached).then(|| self.pin_queue.clone()),
             budget: Mutex::new(budget),
             failure: Mutex::default(),
         });
@@ -858,16 +859,7 @@ impl Actions {
                         },
                         &|| Ok(()),
                     )
-                    .inspect_err(|err| {
-                        if Cache::allocation_failed(err) || err.is::<crate::cache::DownloadLimit>()
-                        {
-                            *fetch.failure.lock() = Some(super::FetchFailure::Space);
-                        } else if let Some(delay) = err.downcast_ref::<crate::drive::RetryAfter>() {
-                            *fetch.failure.lock() = Instant::now()
-                                .checked_add(delay.0)
-                                .map(super::FetchFailure::Throttled);
-                        }
-                    })?,
+                    .inspect_err(|err| fetch.stage_failed(err))?,
             );
             if mode == Download::Cached {
                 self.cache.track_update(fetch.clone());

@@ -2308,8 +2308,9 @@ impl Drive for Graph {
         link: &crate::drive::Shortcut,
         path: &str,
         remote: &Item,
+        check: &dyn Fn() -> Result<()>,
     ) -> Result<()> {
-        self.verify_shared_content(link, path, remote, &|| Ok(()))
+        self.verify_shared_content(link, path, remote, check)
     }
 
     fn download_shared(
