@@ -93,6 +93,16 @@ impl Queue {
         }
     }
 
+    fn retry_cached(&self, dirs: BTreeSet<String>, deadline: Instant, throttled: bool) {
+        let mut pending = self.pending.lock();
+        pending.1.cached.extend(dirs);
+        pending.1.cached_due = Some(deadline);
+        // Only a server-requested backoff applies to scheduled pins too.
+        if throttled {
+            pending.1.not_before = pending.1.not_before.max(Some(deadline));
+        }
+    }
+
     fn retry_busy(&self, dirs: BTreeSet<String>, attempt: u8) {
         if dirs.is_empty() || attempt >= 5 {
             return;
@@ -223,16 +233,15 @@ impl Refresh {
                             let delay = err
                                 .downcast_ref::<RetryAfter>()
                                 .map_or(RETRY, |r| RETRY.max(r.0));
-                            earliest = Instant::now()
+                            let deadline = Instant::now()
                                 .checked_add(delay)
                                 .unwrap_or_else(|| Instant::now() + RETRY);
-                            event!("pin refresh paused retry_s={}", delay.as_secs());
+                            event!("refresh paused retry_s={}", delay.as_secs());
                             if !work.cached.is_empty() {
-                                let mut pending = jobs.pending.lock();
-                                pending.1.cached.extend(work.cached);
-                                pending.1.cached_due = Some(earliest);
+                                jobs.retry_cached(work.cached, deadline, err.is::<RetryAfter>());
                                 continue;
                             }
+                            earliest = deadline;
                             Work {
                                 initial: true,
                                 ..work
@@ -649,6 +658,24 @@ mod tests {
             assert!(!queue.enabled());
         }
         Ok(())
+    }
+
+    #[test]
+    fn only_throttled_cached_retries_delay_pins() {
+        let queue = Queue::new(5);
+        let now = Instant::now();
+        let deadline = now + RETRY;
+        let dirs = BTreeSet::from(["/cached".into()]);
+        queue.add(false, ["/pin".into()].into_iter(), now);
+        queue.retry_cached(dirs.clone(), deadline, false);
+        assert_eq!(queue.pending.lock().1.not_before, None);
+        assert_eq!(
+            queue.next(now).unwrap().dirs,
+            BTreeSet::from(["/pin".into()])
+        );
+        assert_eq!(queue.pending.lock().1.cached_due, Some(deadline));
+        queue.retry_cached(dirs, deadline, true);
+        assert_eq!(queue.pending.lock().1.not_before, Some(deadline));
     }
 
     #[test]
