@@ -179,7 +179,9 @@ conflict review leave these copies alone. See [ADR 0013](adr/0013-shared-writes.
   check on access after 15 seconds or a shorter `ttl`. Recent names and
   counts can appear immediately, including after a remount.
   A file can use [verified read-ahead](adr/0011-shared-reads.md) for up to
-  five seconds while the same handle continues reading in order. Set
+  five seconds while the same handle continues reading forward. A player
+  can skip between index entries in that buffer. Reading skipped or
+  previously returned bytes requires a fresh access check. Set
   `ttl = 0` to disable this buffering and directory reuse. The owner's
   file bytes stay out of the persistent drive cache. **Sync status** shows
   active downloads and records partial and completed downloads under a verified

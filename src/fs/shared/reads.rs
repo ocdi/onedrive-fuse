@@ -84,22 +84,23 @@ impl State {
         }
     }
 
-    // Only serve previously unconsumed bytes to a continuing reader on
-    // this exact open handle. A seek, reopen or expiry requires verification.
+    // Media parsers skip between index entries. Allow forward skips within
+    // verified bytes on this handle, consuming skipped bytes too. Never
+    // replay a byte or extend the deadline.
     fn hit(&mut self, read: &Read, shared: &Shared) -> Option<(Arc<Vec<u8>>, usize)> {
         let w = self.windows.iter_mut().find(|w| w.fh == read.fh)?;
         if w.ino != read.entry.ino
-            || w.next != read.offset
+            || read.offset < w.next
             || Instant::now() >= w.expires
             || w.epoch != shared.read_epoch.load(Ordering::Acquire)
         {
             return None;
         }
-        let index = (read.offset - w.start) as usize;
-        if w.bytes.len() - index < read.count {
+        let index = usize::try_from(read.offset - w.start).ok()?;
+        if w.bytes.len().checked_sub(index)? < read.count {
             return None;
         }
-        w.next += read.count as u64;
+        w.next = read.offset + read.count as u64;
         self.hits += 1;
         Some((w.bytes.clone(), index))
     }
@@ -377,9 +378,8 @@ impl Queue {
             Ok(())
         };
         check()?;
-        let probe = (read.offset == 0 && entry.item.size <= FIRST as u64).then_some(&entry.item);
         let (alias, prepared) = shared.check_aliases(entry, |path, link| {
-            drive.prepare_shared_read(path, link, probe)
+            drive.prepare_shared_read(path, link, Some(&entry.item))
         })?;
         check()?;
         // The owner's path alone is ambiguous. Show the verified shortcut

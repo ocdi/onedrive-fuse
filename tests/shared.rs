@@ -1421,6 +1421,34 @@ fn sequential_sidecar_probes_only_fetch_the_prefix() -> Result<()> {
 
 #[test]
 #[ignore = "requires /dev/fuse and fusermount3"]
+fn shared_video_index_skips_reuse_verified_bytes_until_rewind() -> Result<()> {
+    let (tmp, access) = fixture()?;
+    let home = tmp.path();
+    let m = home.join("mnt");
+    let data: Vec<_> = (0..400_000).map(|i| (i % 251) as u8).collect();
+    fs::write(home.join("owner/a/video.mp4"), &data)?;
+    let mount = mount(home, &access, Duration::from_secs(15))?;
+    let session = fuser::Session::new(mount, &m, &fuser::Config::default())?.spawn()?;
+    let file = File::open(m.join("Projects/video.mp4"))?;
+    // VLC reads eight-byte box headers and skips the payloads in between.
+    let tail = data.len() - 2987;
+    let mut buf = [0; 8];
+    for skip in [0, 8, 116, 124, 216, 252, 292, 337, 2979] {
+        let start = tail + skip;
+        file.read_exact_at(&mut buf, start as u64)?;
+        assert_eq!(buf, data[start..start + buf.len()]);
+    }
+    assert_eq!(access.bytes.load(Ordering::Relaxed), 2987);
+    access.revoked.store(true, Ordering::Release);
+    let err = file.read_at(&mut buf, (tail + 32) as u64).unwrap_err();
+    assert_eq!(err.raw_os_error(), Some(libc::EACCES));
+    drop(file);
+    session.umount_and_join()?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires /dev/fuse and fusermount3"]
 fn sequential_shared_reads_are_buffered_only_on_the_same_open_handle() -> Result<()> {
     let (tmp, access) = fixture()?;
     let home = tmp.path();
