@@ -744,7 +744,7 @@ impl Actions {
             path: path.into(),
             item: item.clone(),
             staged: Mutex::new(None),
-            budget,
+            budget: Mutex::new(budget),
             failure: Mutex::default(),
         });
         let mut downloading = None;
@@ -793,10 +793,9 @@ impl Actions {
                             .watch
                             .as_ref()
                             .is_some_and(|w| Some(&w.version) == item.version.as_ref()))
-                        || reader
-                            .next_copy
-                            .as_ref()
-                            .is_some_and(|copy| copy.item.version == item.version)
+                        || reader.next_copy.as_ref().is_some_and(|copy| {
+                            copy.item.version == item.version && copy.staged.lock().is_some()
+                        })
                     {
                         return Ok(());
                     }
@@ -872,11 +871,14 @@ impl Actions {
                         }
                     })?,
             );
+            if mode == Download::Cached {
+                self.cache.track_update(fetch.clone());
+            }
         }
         // Only an installed update needs eviction. Skips under disk
         // pressure must leave the open reader's ranges alone.
         drop(fetch);
-        self.cache.evict()
+        self.cache.evict_after_update(true)
     }
 
     fn free(

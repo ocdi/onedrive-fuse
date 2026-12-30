@@ -131,6 +131,22 @@ impl Queue {
         }
     }
 
+    fn yield_to_pins(&self, dirs: &BTreeSet<String>, current: &str) -> bool {
+        let mut pending = self.pending.lock();
+        let now = Instant::now();
+        if pending.0.is_none_or(|due| due > now) {
+            return false;
+        }
+        // Rescan the current directory after pins. Already installed and
+        // staged revisions are skipped by the normal version checks.
+        pending
+            .1
+            .cached
+            .extend(dirs.range(current.to_owned()..).cloned());
+        pending.1.cached_due = Some(now);
+        true
+    }
+
     fn next(&self, earliest: Instant) -> Option<Work> {
         let mut pending = self.pending.lock();
         while !self.stop.load(Ordering::Acquire) {
@@ -142,7 +158,7 @@ impl Queue {
             if let Some(due) = pending.1.cached_due
                 && pending
                     .0
-                    .is_none_or(|pins| pins.max(limit) > due.max(limit))
+                    .is_none_or(|pins| pins.max(limit) > due.max(limit).max(Instant::now()))
             {
                 if due.max(limit) > Instant::now() {
                     self.changed.wait_until(&mut pending, due.max(limit));
@@ -305,7 +321,8 @@ impl Cache {
                         && item.size == next.item.size),
             "File changed while open"
         );
-        if let Some(tmp) = next.staged.lock().take() {
+        let staged = next.staged.lock().take();
+        if let Some(tmp) = staged {
             self.install(&next.path, Some(&next.item), false, tmp)?;
             return Ok(true);
         }
@@ -408,6 +425,9 @@ impl Actions {
         let start = Instant::now();
         for dir in dirs {
             ensure!(!stop.load(Ordering::Acquire), "Stopping");
+            if self.pin_queue.yield_to_pins(dirs, dir) {
+                break;
+            }
             if self.cache.relative(dir).is_err()
                 || self.cache.local_only(dir)?
                 || self.cache.covered_by_pin(dir)?
@@ -448,6 +468,9 @@ impl Actions {
                     || self.cache.covered_by_pin(&path)?
                 {
                     continue;
+                }
+                if self.pin_queue.yield_to_pins(dirs, dir) {
+                    return Ok(busy);
                 }
                 match self.pin_file(&path, item, stop, Download::Cached) {
                     Ok(()) => {}
@@ -626,6 +649,23 @@ mod tests {
             assert!(!queue.enabled());
         }
         Ok(())
+    }
+
+    #[test]
+    fn due_pins_preempt_the_rest_of_a_cached_batch() {
+        let queue = Queue::new(5);
+        let dirs = BTreeSet::from(["/a".into(), "/b".into(), "/c".into()]);
+        let now = Instant::now();
+        queue.add(false, ["/pin".into()].into_iter(), now);
+        assert!(queue.yield_to_pins(&dirs, "/b"));
+        assert_eq!(
+            queue.next(now).unwrap().dirs,
+            BTreeSet::from(["/pin".into()])
+        );
+        assert_eq!(
+            queue.next(now).unwrap().cached,
+            BTreeSet::from(["/b".into(), "/c".into()])
+        );
     }
 
     #[test]
@@ -899,6 +939,100 @@ mod tests {
         assert!(mount.cache.current_copy("/open", &latest["open"])?);
         assert!(mount.cache.current_copy("/other", &latest["other"])?);
         Ok(())
+    }
+
+    #[test]
+    fn a_save_reclaims_a_staged_update_before_cached_ranges() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let drive = Local(tmp.path().join("remote"));
+        fs::create_dir(&drive.0)?;
+        fs::write(drive.0.join("open"), b"old")?;
+        let cache = Cache::open(&tmp.path().join("state"), 8 << 20)?;
+        cache.bind(&drive)?;
+        let old = &drive.list("/")?["open"];
+        cache.read_range(
+            &drive,
+            "/open",
+            old,
+            &mut Default::default(),
+            0,
+            &mut [0; 3],
+        )?;
+        let mount =
+            Mount::new(Box::new(Local(drive.0.clone())), cache, false, BATCH)?.with_delta(BATCH)?;
+        let node = mount.index.lock().register("/open".into());
+        let reader = mount.begin(&node, fuser::OpenFlags(libc::O_RDONLY), false)?;
+        fs::write(drive.0.join("open"), vec![2; 1 << 20])?;
+        let latest = drive.list("/")?;
+        mount.cache.store_directory("/", &latest)?;
+        *mount.index.lock().paths["/"].listing.lock() = None;
+        Actions::new(&mount).refresh_cached(&changed("/").dirs, &AtomicBool::new(false))?;
+        assert_eq!(mount.cache.staged_updates.load(Ordering::Relaxed), 1 << 20);
+        mount.cache.simulate_space(2000 << 20, 64 << 20);
+        let save = mount.cache.reserve_save(1 << 19)?;
+        assert_eq!(mount.cache.staged_updates.load(Ordering::Relaxed), 0);
+        let mut bytes = [0; 3];
+        mount
+            .cache
+            .read_range(&drive, "/open", old, &mut Default::default(), 0, &mut bytes)?;
+        assert_eq!(&bytes, b"old");
+        drop(save);
+        mount.cache.simulate_space(2000 << 20, 500 << 20);
+        mount.finish(&node, reader, true)?;
+        assert!(!mount.cache.current_copy("/open", &latest["open"])?);
+        assert_eq!(mount.cache.staged_updates.load(Ordering::Relaxed), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn publishing_protects_a_reader_opened_after_staging() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let drive = Local(tmp.path().join("remote"));
+        fs::create_dir(&drive.0)?;
+        fs::write(drive.0.join("a"), b"old")?;
+        fs::write(drive.0.join("b"), vec![1; 1 << 20])?;
+        let cache = Cache::open(&tmp.path().join("state"), 8 << 20)?;
+        cache.bind(&drive)?;
+        let old = &drive.list("/")?["b"];
+        for offset in [0, 1 << 19] {
+            cache.read_range(
+                &drive,
+                "/b",
+                old,
+                &mut Default::default(),
+                offset,
+                &mut vec![0; 1 << 19],
+            )?;
+        }
+        let mount =
+            Mount::new(Box::new(Local(drive.0.clone())), cache, false, BATCH)?.with_delta(BATCH)?;
+        let a = mount.index.lock().register("/a".into());
+        let first = mount.begin(&a, fuser::OpenFlags(libc::O_RDONLY), false)?;
+        fs::write(drive.0.join("a"), b"updated")?;
+        mount.cache.store_directory("/", &drive.list("/")?)?;
+        *mount.index.lock().paths["/"].listing.lock() = None;
+        Actions::new(&mount).refresh_cached(&changed("/").dirs, &AtomicBool::new(false))?;
+        assert_eq!(mount.cache.staged_updates.load(Ordering::Relaxed), 7);
+        let b = mount.index.lock().register("/b".into());
+        let second = mount.begin(&b, fuser::OpenFlags(libc::O_RDONLY), false)?;
+        fs::write(drive.0.join("b"), b"changed")?;
+        mount.cache.simulate_space(2000 << 20, 1 << 20);
+        mount.finish(&a, first, true)?;
+        assert_eq!(mount.cache.staged_updates.load(Ordering::Relaxed), 0);
+        mount.cache.simulate_space(2000 << 20, 500 << 20);
+        for offset in [1 << 19, 0] {
+            let mut bytes = [0; 8];
+            mount.cache.read_range(
+                &drive,
+                "/b",
+                old,
+                &mut Default::default(),
+                offset,
+                &mut bytes,
+            )?;
+            assert_eq!(bytes, [1; 8]);
+        }
+        mount.finish(&b, second, true)
     }
 
     #[test]

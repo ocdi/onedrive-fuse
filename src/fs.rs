@@ -149,7 +149,7 @@ struct PinFetch {
     path: String,
     item: Item,
     staged: Mutex<Option<tempfile::NamedTempFile>>,
-    budget: Option<Arc<AtomicU64>>,
+    budget: Mutex<Option<Arc<AtomicU64>>>,
     failure: Mutex<Option<FetchFailure>>,
 }
 
@@ -159,11 +159,30 @@ enum FetchFailure {
     Throttled(Instant),
 }
 
-impl Drop for PinFetch {
-    fn drop(&mut self) {
-        if let Some(budget) = &self.budget {
+impl PinFetch {
+    fn release_budget(&self) {
+        if let Some(budget) = self.budget.lock().take() {
             budget.fetch_sub(self.item.size, Ordering::Relaxed);
         }
+    }
+}
+
+impl Drop for PinFetch {
+    fn drop(&mut self) {
+        self.release_budget();
+    }
+}
+
+impl crate::cache::DiscardUpdate for PinFetch {
+    fn discard(&self) -> Option<u64> {
+        // Only completed optional transfers enter the registry. Compete
+        // with publication for ownership of the file, never a live inode.
+        let mut slot = self.staged.lock();
+        let tmp = slot.take()?;
+        *self.failure.lock() = Some(FetchFailure::Space);
+        drop(tmp);
+        self.release_budget();
+        Some(self.item.size)
     }
 }
 
@@ -220,6 +239,7 @@ struct Live {
     // Keep a verified newer revision separate from the shared open inode.
     next_copy: Option<Arc<PinFetch>>,
     refresh_on_close: bool,
+    installed_update: bool,
     refs: usize,
     writer: bool,
     dirty: bool,
@@ -1583,6 +1603,7 @@ impl Mount {
                 watch,
                 next_copy: None,
                 refresh_on_close: false,
+                installed_update: false,
                 contents,
                 refs: 0,
                 writer: false,
@@ -1795,6 +1816,7 @@ impl Mount {
             if live.refs == 0 {
                 let native = live.native;
                 let deferred = live.refresh_on_close;
+                let mut published = live.installed_update;
                 if !n.unlinked && !native {
                     if let Some(watch) = live.watch.take()
                         && let Some(when) = watch.completed
@@ -1805,7 +1827,10 @@ impl Mount {
                         && next.path == n.path
                     {
                         match self.cache.publish_after_read(&next) {
-                            Ok(true) => self.pin_queue.refreshed(&n.path, &next.item),
+                            Ok(true) => {
+                                published = true;
+                                self.pin_queue.refreshed(&n.path, &next.item);
+                            }
                             Ok(false) => {}
                             Err(_) => event!("discarded superseded background download"),
                         }
@@ -1818,7 +1843,8 @@ impl Mount {
                 }
                 *guard = None;
                 if !n.unlinked && !native {
-                    self.cache.release(&n.path)?;
+                    self.cache.release_handle(&n.path)?;
+                    self.cache.evict_after_update(published)?;
                     if deferred {
                         self.pin_queue
                             .changed_files(&std::collections::HashSet::from([split(&n.path)

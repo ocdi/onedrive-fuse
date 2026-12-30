@@ -139,7 +139,10 @@ in the profile or use `onedrive-fuse mount --cache-refresh-mib 10` to raise
 it to 10 MiB. Set it to `0` to disable automatic refresh of unpinned files.
 The fixed cache limit also applies. Refresh is best effort: when space is
 tight, the mount can skip an update to avoid evicting chunks needed by an
-open reader. Skipped updates and larger files remain available on demand.
+open reader. If a save needs disk space, the mount discards staged automatic
+updates before evicting cached files. Skipped updates and larger files remain
+available on demand. When a pin update comes due, the mount finishes the
+current download and handles pins before continuing the automatic refresh.
 
 An open reader keeps its original view. The mount stages the update and
 checks it again when the last handle closes. It skips active writers and

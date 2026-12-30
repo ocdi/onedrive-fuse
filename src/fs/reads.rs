@@ -99,7 +99,7 @@ fn first_read_of_changed_pin_fetches_one_complete_copy() -> Result<()> {
                 path: "/notes".into(),
                 item: item.clone(),
                 staged: Mutex::new(tmp),
-                budget: None,
+                budget: Mutex::default(),
                 failure: Mutex::new(low_space.then_some(super::FetchFailure::Space)),
             });
             *node.refresh.lock() = Arc::downgrade(&fetch);
@@ -197,7 +197,7 @@ fn throttled_shared_fetch_does_not_start_another_download() -> Result<()> {
         path: "/notes".into(),
         item,
         staged: Mutex::new(None),
-        budget: None,
+        budget: Mutex::default(),
         failure: Mutex::new(Some(super::FetchFailure::Throttled(
             Instant::now() + Duration::from_secs(60),
         ))),
@@ -635,6 +635,7 @@ impl Reader {
                         continue;
                     }
                     live.refresh = None;
+                    let optional = shared.as_ref().is_some_and(|f| f.budget.lock().is_some());
                     let staged = match (own, shared) {
                         (Some(result), _) => result,
                         (_, Some(fetch)) => fetch.staged.lock().take().ok_or_else(|| match *fetch
@@ -659,6 +660,7 @@ impl Reader {
                         .and_then(|tmp| self.cache.install(&n.path, Some(&item), false, tmp))
                     {
                         Ok(file) => {
+                            live.installed_update = optional;
                             if live
                                 .next_copy
                                 .as_ref()

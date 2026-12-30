@@ -53,7 +53,7 @@ impl RangeReaders {
     }
 }
 mod history;
-pub(crate) use capacity::DownloadLimit;
+pub(crate) use capacity::{DiscardUpdate, DownloadLimit};
 pub(crate) use history::{DownloadEvent, DownloadSender};
 mod inventory;
 mod space;
@@ -2069,25 +2069,34 @@ impl Cache {
     }
 
     pub fn evict(&self) -> Result<()> {
+        self.evict_after_update(false)
+    }
+
+    // Publication releases the staging budget before eviction to avoid
+    // counting the installed file twice. Keep open ranges protected even
+    // if their reader arrived between admission and publication.
+    pub(crate) fn evict_after_update(&self, published: bool) -> Result<()> {
         let _eviction = self.capacity.eviction.lock();
         let pressure = self.pressure()?;
+        let staged = self.staged_updates.load(Relaxed);
+        let protect = published || staged > 0;
         if self.limit == i64::MAX as u64 {
-            return self.reclaim_pressure(pressure).map(drop);
+            return self.remove_batch(pressure, true, protect).map(drop);
         }
         let mut excess = self
             .disposable_bytes()?
-            .saturating_add(self.staged_updates.load(Relaxed))
+            .saturating_add(staged)
             .saturating_sub(self.limit);
         if excess > 0 {
             while excess > 0 {
-                let Some(removed) = self.remove_batch(excess, false)? else {
+                let Some(removed) = self.remove_batch(excess, false, protect)? else {
                     break;
                 };
                 excess = excess.saturating_sub(removed);
             }
             Ok(())
         } else {
-            self.reclaim_pressure(pressure).map(drop)
+            self.remove_batch(pressure, true, protect).map(drop)
         }
     }
 
@@ -2095,14 +2104,15 @@ impl Cache {
         let Some(_eviction) = self.capacity.eviction.try_lock() else {
             return Ok(());
         };
-        self.reclaim_pressure(self.pressure()?).map(drop)
+        self.remove_batch(
+            self.pressure()?,
+            true,
+            self.staged_updates.load(Relaxed) > 0,
+        )
+        .map(drop)
     }
 
-    fn reclaim_pressure(&self, bytes: u64) -> Result<bool> {
-        Ok(self.remove_batch(bytes, true)?.is_some())
-    }
-
-    fn remove_batch(&self, mut bytes: u64, physical: bool) -> Result<Option<u64>> {
+    fn remove_batch(&self, mut bytes: u64, physical: bool, protect: bool) -> Result<Option<u64>> {
         let mut removed = 0u64;
         if bytes == 0 {
             return Ok(None);
@@ -2111,7 +2121,7 @@ impl Cache {
         let tx = db.transaction()?;
         // Pressure can arrive after a refresh has staged its replacement.
         // Until publication, don't charge that space to an open snapshot.
-        let protected = if self.staged_updates.load(Relaxed) > 0 {
+        let protected = if protect {
             self.range_readers.0.lock().clone()
         } else {
             HashMap::new()

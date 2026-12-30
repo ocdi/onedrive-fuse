@@ -5,11 +5,16 @@ use anyhow::{Context, Result, ensure};
 use parking_lot::Mutex;
 use std::{
     fs::File,
-    sync::{Arc, Weak},
+    sync::{Arc, Weak, atomic::Ordering::Relaxed},
     time::Instant,
 };
 
 const MIB: u64 = 1024 * 1024;
+
+/// A verified, optional download waiting for an open reader to close.
+pub(crate) trait DiscardUpdate: Send + Sync {
+    fn discard(&self) -> Option<u64>;
+}
 
 #[derive(Debug)]
 pub(crate) struct DownloadLimit;
@@ -24,6 +29,7 @@ impl std::fmt::Display for DownloadLimit {
 pub(super) struct Capacity {
     percent: Option<u8>,
     active: Mutex<Vec<Weak<Reservation>>>,
+    updates: Mutex<Vec<Weak<dyn DiscardUpdate>>>,
     pub(super) eviction: Mutex<()>,
     save_denied: Mutex<Option<Instant>>,
     insufficient: Mutex<Option<(Instant, u64)>>,
@@ -54,6 +60,30 @@ struct Space {
 }
 
 impl Cache {
+    pub(crate) fn track_update(&self, update: Arc<dyn DiscardUpdate>) {
+        let mut updates = self.capacity.updates.lock();
+        updates.retain(|entry| entry.strong_count() != 0);
+        updates.push(Arc::downgrade(&update));
+    }
+
+    fn discard_update(&self) -> bool {
+        // Pop without holding the registry lock across filesystem I/O.
+        loop {
+            let Some(entry) = self.capacity.updates.lock().pop() else {
+                return false;
+            };
+            if let Some(_bytes) = entry.upgrade().and_then(|update| update.discard()) {
+                #[cfg(test)]
+                if let Some((total, free)) = self.capacity.simulated.lock().as_mut() {
+                    *free = free
+                        .saturating_add(_bytes.div_ceil(4096) * 4096)
+                        .min(*total);
+                }
+                return true;
+            }
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn deny_next_revision_sync(&self) {
         self.capacity
@@ -246,6 +276,11 @@ impl Cache {
                 exhausted = eviction.is_none();
                 continue;
             }
+            // Saves take priority over speculative replacements. Recheck
+            // actual free space after each unlink before touching the LRU.
+            if save && self.discard_update() {
+                continue;
+            }
             if !save && !preview && !checked {
                 // Avoid flushing unrelated previews for a pin that cannot
                 // fit even after reclaiming all eligible blocks.
@@ -273,7 +308,8 @@ impl Cache {
             }
             // Unlinked reader windows can still own their blocks. Continue
             // while candidates remain, rechecking actual space each batch.
-            exhausted = !self.reclaim_pressure(deficit)? || preview;
+            let protect = !save && self.staged_updates.load(Relaxed) > 0;
+            exhausted = self.remove_batch(deficit, true, protect)?.is_none() || preview;
             eviction.take();
         }
     }
