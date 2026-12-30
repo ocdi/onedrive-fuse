@@ -95,6 +95,7 @@ fn first_read_of_changed_pin_fetches_one_complete_copy() -> Result<()> {
                 item: item.clone(),
                 staged: Mutex::new(Some(tmp)),
                 budget: None,
+                retry_after: Mutex::default(),
             });
             *node.refresh.lock() = Arc::downgrade(&fetch);
             Some(fetch)
@@ -165,6 +166,56 @@ fn first_read_of_changed_pin_fetches_one_complete_copy() -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[test]
+fn throttled_shared_fetch_does_not_start_another_download() -> Result<()> {
+    use crate::drive::Local;
+    use std::{
+        ffi::OsStr,
+        fs,
+        time::{Duration, Instant},
+    };
+    let tmp = tempfile::tempdir()?;
+    let drive = Local(tmp.path().join("remote"));
+    fs::create_dir(&drive.0)?;
+    fs::write(drive.0.join("notes"), b"available")?;
+    let item = drive.list("/")?["notes"].clone();
+    let mount = Mount::new(
+        Box::new(drive),
+        Cache::open(&tmp.path().join("state"), 1 << 20)?,
+        false,
+        Duration::from_secs(60),
+    )?;
+    let node = mount.child(INodeNo(1), OsStr::new("notes"))?;
+    let fetch = Arc::new(super::PinFetch {
+        path: "/notes".into(),
+        item,
+        staged: Mutex::new(None),
+        budget: None,
+        retry_after: Mutex::new(Some(Instant::now() + Duration::from_secs(60))),
+    });
+    *node.refresh.lock() = Arc::downgrade(&fetch);
+    let fh = mount.begin(&node, fuser::OpenFlags(libc::O_RDONLY), false)?;
+    let (history, _) = std::sync::mpsc::sync_channel(1);
+    let reader = Reader {
+        history,
+        namespace: mount.namespace.clone(),
+        index: mount.index.clone(),
+        cache: mount.cache.clone(),
+        drive: mount.drive.clone(),
+        uploads: None,
+    };
+    for _ in 0..2 {
+        let err = reader
+            .read_at(node.ino, 0, &mut [0; 4], &|| Ok(()), || true)
+            .unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<io::Error>().unwrap().raw_os_error(),
+            Some(libc::EAGAIN)
+        );
+    }
+    mount.finish(&node, fh, true)
 }
 
 #[test]
@@ -503,10 +554,14 @@ impl Reader {
             drop(names);
             wanted()?;
             let live = guard.as_mut().ok_or_else(|| error(libc::EBADF))?;
-            let mut download_error = None;
+            let mut download_error = live
+                .retry_until
+                .filter(|until| *until > std::time::Instant::now())
+                .map(|_| error(libc::EAGAIN));
             // A completed pin needs the whole revision anyway. Wait until
             // actual I/O so metadata probes never trigger a full download.
             if live.check_pin
+                && download_error.is_none()
                 && let Contents::Ranged(item, _) = &live.contents
                 && offset < item.size
                 && !buf.is_empty()
@@ -526,8 +581,7 @@ impl Reader {
                     let item = item.clone();
                     drop(guard);
                     let _download = self.cache.downloads.start(&n.path);
-                    let mut ready = None;
-                    if let Some(fetch) = shared {
+                    let staged = if let Some(fetch) = shared {
                         loop {
                             wanted()?;
                             if let Some(mut slot) = fetch
@@ -535,21 +589,30 @@ impl Reader {
                                 .try_lock_for(std::time::Duration::from_millis(50))
                             {
                                 wanted()?;
-                                ready = slot.take();
-                                break;
+                                // An empty completed slot is a failed transfer,
+                                // never permission to repeat the same GET.
+                                break slot.take().ok_or_else(|| {
+                                    if let Some(until) = *fetch.retry_after.lock() {
+                                        error(libc::EAGAIN).context(crate::drive::RetryAfter(
+                                            until.saturating_duration_since(
+                                                std::time::Instant::now(),
+                                            ),
+                                        ))
+                                    } else {
+                                        error(libc::EIO)
+                                    }
+                                });
                             }
                         }
-                    }
-                    let staged = match ready {
-                        Some(tmp) => Ok(tmp),
-                        None => self.cache.stage_checked(
+                    } else {
+                        self.cache.stage_checked(
                             &*self.drive,
                             &n.path,
                             Some(&item),
                             false,
                             false,
                             wanted,
-                        ),
+                        )
                     };
                     wanted()?;
                     let names = self.namespace.read();
@@ -564,6 +627,11 @@ impl Reader {
                         continue;
                     }
                     live.refresh = None;
+                    live.retry_until = staged
+                        .as_ref()
+                        .err()
+                        .and_then(|e| e.downcast_ref::<crate::drive::RetryAfter>())
+                        .and_then(|delay| std::time::Instant::now().checked_add(delay.0));
                     match staged {
                         Ok(tmp) => {
                             let file = self.cache.install(&n.path, Some(&item), false, tmp)?;
@@ -585,7 +653,8 @@ impl Reader {
                         Err(e) => download_error = Some(e),
                     }
                 }
-                guard.as_mut().unwrap().check_pin = false;
+                let live = guard.as_mut().unwrap();
+                live.check_pin = live.retry_until.is_some();
             }
             let live = guard.as_mut().unwrap();
             let result = match &mut live.contents {

@@ -721,6 +721,7 @@ impl Actions {
             item: item.clone(),
             staged: Mutex::new(None),
             budget,
+            retry_after: Mutex::default(),
         });
         let mut downloading = None;
         loop {
@@ -755,7 +756,7 @@ impl Actions {
                 };
                 let mut live = node.live.try_lock().context(ListingBusy)?;
                 ensure!(!self.cache.local_only(path)?, "Local only");
-                if let Some(reader) = live.as_ref() {
+                if let Some(reader) = live.as_mut() {
                     ensure!(
                         mode == Download::Cached
                             && !reader.writer
@@ -773,6 +774,21 @@ impl Actions {
                             .as_ref()
                             .is_some_and(|copy| copy.item.version == item.version)
                     {
+                        return Ok(());
+                    }
+                    // A ranged reader may need to seek back into the old
+                    // revision after Graph has stopped serving it. Don't
+                    // evict its extents to make room for a speculative GET.
+                    if downloading.is_none()
+                        && matches!(reader.contents, super::Contents::Ranged(..))
+                        && (self.cache.download_headroom()?
+                            < item.size.div_ceil(4096).max(1) * 4096
+                            || (self.cache.limit != i64::MAX as u64
+                                && self.cache.disposable_bytes()?.saturating_add(
+                                    self.cache.staged_updates.load(Ordering::Relaxed),
+                                ) > self.cache.limit))
+                    {
+                        reader.refresh_on_close = true;
                         return Ok(());
                     }
                 }
@@ -817,7 +833,15 @@ impl Actions {
                 }
             }
             downloading = Some(self.cache.downloads.start(path));
-            *staged = Some(self.cache.stage(&*self.drive, path, Some(item), false)?);
+            *staged = Some(
+                self.cache
+                    .stage(&*self.drive, path, Some(item), false)
+                    .inspect_err(|err| {
+                        if let Some(delay) = err.downcast_ref::<crate::drive::RetryAfter>() {
+                            *fetch.retry_after.lock() = Instant::now().checked_add(delay.0);
+                        }
+                    })?,
+            );
         }
     }
 

@@ -122,6 +122,11 @@ impl Cache {
         Ok(space.target.saturating_sub(space.available))
     }
 
+    pub(crate) fn download_headroom(&self) -> Result<u64> {
+        let space = self.space(&mut self.capacity.active.lock())?;
+        Ok(space.available.saturating_sub(space.target))
+    }
+
     pub(crate) fn allocation_failed(err: &anyhow::Error) -> bool {
         if err.is::<crate::graph::RemoteFull>() || err.is::<DownloadLimit>() {
             return false;

@@ -150,6 +150,7 @@ struct PinFetch {
     item: Item,
     staged: Mutex<Option<tempfile::NamedTempFile>>,
     budget: Option<Arc<AtomicU64>>,
+    retry_after: Mutex<Option<Instant>>,
 }
 
 impl Drop for PinFetch {
@@ -169,13 +170,33 @@ struct ReadWatch {
 
 impl ReadWatch {
     fn record(&mut self, offset: u64, count: usize) {
-        if self.completed.is_none() {
-            self.delivered.insert(offset, count);
-            if self.delivered.complete(self.size) {
-                self.completed = Some(Instant::now());
-            }
+        self.delivered.insert(offset, count);
+        if self.delivered.complete(self.size) {
+            self.completed = Some(Instant::now());
+            self.delivered = Default::default();
         }
     }
+}
+
+#[test]
+fn read_watch_renews_only_on_another_complete_pass() {
+    let mut watch = ReadWatch {
+        version: crate::drive::Version {
+            id: "a".into(),
+            etag: "1".into(),
+        },
+        size: 8,
+        delivered: Default::default(),
+        completed: None,
+    };
+    watch.record(0, 8);
+    assert!(watch.completed.is_some());
+    let old = Instant::now() - Duration::from_secs(601);
+    watch.completed = Some(old);
+    watch.record(4, 4);
+    assert_eq!(watch.completed, Some(old));
+    watch.record(0, 4);
+    assert!(watch.completed.unwrap() > old);
 }
 
 // We share one cached file among all readers and allow one writer per inode.
@@ -185,10 +206,12 @@ struct Live {
     native: bool,
     contents: Contents,
     check_pin: bool,
+    retry_until: Option<Instant>,
     refresh: Option<Arc<PinFetch>>,
     watch: Option<ReadWatch>,
     // Keep a verified newer revision separate from the shared open inode.
     next_copy: Option<Arc<PinFetch>>,
+    refresh_on_close: bool,
     refs: usize,
     writer: bool,
     dirty: bool,
@@ -1543,9 +1566,11 @@ impl Mount {
                 last_save: None,
                 native: native.is_some(),
                 check_pin: matches!(contents, Contents::Ranged(..)),
+                retry_until: None,
                 refresh: n.refresh.lock().upgrade(),
                 watch,
                 next_copy: None,
+                refresh_on_close: false,
                 contents,
                 refs: 0,
                 writer: false,
@@ -1574,6 +1599,7 @@ impl Mount {
         if write {
             live.watch = None;
             live.next_copy = None;
+            live.refresh_on_close = false;
         }
         live.writer |= write;
         if create
@@ -1756,6 +1782,7 @@ impl Mount {
             }
             if live.refs == 0 {
                 let native = live.native;
+                let deferred = live.refresh_on_close;
                 if !n.unlinked && !native {
                     if let Some(watch) = live.watch.take()
                         && let Some(when) = watch.completed
@@ -1780,6 +1807,12 @@ impl Mount {
                 *guard = None;
                 if !n.unlinked && !native {
                     self.cache.release(&n.path)?;
+                    if deferred {
+                        self.pin_queue
+                            .changed_files(&std::collections::HashSet::from([split(&n.path)
+                                .0
+                                .to_owned()]));
+                    }
                 }
             }
         }

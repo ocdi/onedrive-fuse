@@ -79,7 +79,7 @@ impl Queue {
         }
     }
 
-    fn changed_files(&self, dirty: &HashSet<String>) {
+    pub(in crate::fs) fn changed_files(&self, dirty: &HashSet<String>) {
         if self.enabled() && !dirty.is_empty() {
             let mut pending = self.pending.lock();
             pending.1.cached.extend(dirty.iter().cloned());
@@ -750,6 +750,55 @@ mod tests {
                 .cache
                 .current_copy("/recent", &mount.drive.list("/")?["recent"])?
         );
+        Ok(())
+    }
+
+    #[test]
+    fn tight_cache_defers_replacement_until_old_ranges_are_released() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let drive = Local(tmp.path().join("remote"));
+        fs::create_dir(&drive.0)?;
+        fs::write(drive.0.join("open"), vec![1; 1 << 20])?;
+        let cache = Cache::open(&tmp.path().join("state"), 1 << 20)?;
+        cache.bind(&drive)?;
+        let old = &drive.list("/")?["open"];
+        for offset in [0, 1 << 19] {
+            cache.read_range(
+                &drive,
+                "/open",
+                old,
+                &mut Default::default(),
+                offset,
+                &mut vec![0; 1 << 19],
+            )?;
+        }
+        let mount =
+            Mount::new(Box::new(Local(drive.0.clone())), cache, false, BATCH)?.with_delta(BATCH)?;
+        let node = mount.index.lock().register("/open".into());
+        let handle = mount.begin(&node, fuser::OpenFlags(libc::O_RDONLY), false)?;
+        fs::write(drive.0.join("open"), vec![2; 1 << 19])?;
+        let latest = drive.list("/")?;
+        mount.cache.store_directory("/", &latest)?;
+        *mount.index.lock().paths["/"].listing.lock() = None;
+        let actions = Actions::new(&mount);
+        let stop = AtomicBool::new(false);
+        actions.refresh_cached(&changed("/").dirs, &stop)?;
+        assert!(node.live.lock().as_ref().unwrap().refresh_on_close);
+        for offset in [1 << 19, 0] {
+            let mut bytes = [0; 8];
+            mount.cache.read_range(
+                &drive,
+                "/open",
+                old,
+                &mut Default::default(),
+                offset,
+                &mut bytes,
+            )?;
+            assert_eq!(bytes, [1; 8]);
+        }
+        mount.finish(&node, handle, true)?;
+        actions.refresh_cached(&changed("/").dirs, &stop)?;
+        assert!(mount.cache.current_copy("/open", &latest["open"])?);
         Ok(())
     }
 

@@ -1981,12 +1981,7 @@ impl Cache {
         Ok(())
     }
 
-    pub fn evict(&self) -> Result<()> {
-        let _eviction = self.capacity.eviction.lock();
-        let pressure = self.pressure()?;
-        if self.limit == i64::MAX as u64 {
-            return self.reclaim_pressure(pressure).map(drop);
-        }
+    pub(crate) fn disposable_bytes(&self) -> Result<u64> {
         let db = self.db.lock();
         let total: i64 = db.query_row(
             "SELECT (SELECT coalesce(sum(size),0) FROM disposable_files)
@@ -1994,8 +1989,17 @@ impl Cache {
             [],
             |r| r.get(0),
         )?;
-        drop(db);
-        let mut excess = u64::try_from(total)?
+        Ok(u64::try_from(total)?)
+    }
+
+    pub fn evict(&self) -> Result<()> {
+        let _eviction = self.capacity.eviction.lock();
+        let pressure = self.pressure()?;
+        if self.limit == i64::MAX as u64 {
+            return self.reclaim_pressure(pressure).map(drop);
+        }
+        let mut excess = self
+            .disposable_bytes()?
             .saturating_add(self.staged_updates.load(Relaxed))
             .saturating_sub(self.limit);
         if excess > 0 {
