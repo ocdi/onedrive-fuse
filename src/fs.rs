@@ -1658,6 +1658,7 @@ impl Mount {
             n.released.notify_all();
             if fh == WRITER {
                 live.writer = false;
+                live.rewritten = None;
                 if live.last_save.take().is_some()
                     && !n.unlinked
                     && let Some(uploads) = &self.uploads

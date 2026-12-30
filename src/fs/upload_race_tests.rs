@@ -9,6 +9,28 @@ mod fixture;
 use fixture::docx;
 
 #[test]
+fn onlyoffice_rejects_overflowing_zip64_member_in_classic_archive() -> Result<()> {
+    let mut data = docx("test")?;
+    // Add a ZIP64 compressed size to the first central directory record.
+    let dir = data.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
+    let name = u16::from_le_bytes(data[dir + 28..dir + 30].try_into()?);
+    let extra = dir + 46 + usize::from(name);
+    assert_eq!(&data[dir + 30..dir + 32], &[0, 0]);
+    data[dir + 20..dir + 24].copy_from_slice(&u32::MAX.to_le_bytes());
+    data[dir + 30..dir + 32].copy_from_slice(&12u16.to_le_bytes());
+    data.splice(
+        extra..extra,
+        [1, 0, 8, 0].into_iter().chain(u64::MAX.to_le_bytes()),
+    );
+    let end = data.len() - 22;
+    data[end + 12..end + 16].copy_from_slice(&u32::try_from(end - dir)?.to_le_bytes());
+    let file = tempfile::tempfile()?;
+    file.write_all_at(&data, 0)?;
+    assert!(onlyoffice::complete(&file, data.len() as u64).is_err());
+    Ok(())
+}
+
+#[test]
 fn onlyoffice_requires_a_complete_rewrite_and_preserves_conflicts() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let root = tmp.path().join("remote");

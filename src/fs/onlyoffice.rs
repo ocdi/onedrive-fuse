@@ -2,7 +2,7 @@
 //! the exact byte count, retaining the writer without fsync. Recognize only
 //! complete packages at that boundary. Any uncertainty leaves the ordinary
 //! flush/fsync/release path in charge.
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use std::{
     fs::File,
     io::{self, Cursor, Read},
@@ -26,7 +26,7 @@ pub(super) fn complete(file: &File, size: u64) -> Result<()> {
     file.read_exact_at(&mut bytes, 0)?;
     let mut archive = zip::ZipArchive::new(Cursor::new(bytes))?;
     ensure!(archive.offset() == 0 && archive.central_directory_start() == start);
-    ensure!(archive.len() == count && !archive.has_overlapping_files()?);
+    ensure!(archive.len() == count);
     for name in [
         "[Content_Types].xml",
         "_rels/.rels",
@@ -38,8 +38,17 @@ pub(super) fn complete(file: &File, size: u64) -> Result<()> {
     // Read through EOF for CRC verification. Cap actual output as well as
     // declared sizes; never extract archive paths onto the filesystem.
     let mut remaining = 64 * 1024 * 1024;
+    let mut previous_end = 0;
     for i in 0..count {
         let entry = archive.by_index(i)?;
+        // OnlyOffice lists members in physical order. Even a classic ZIP
+        // footer can accompany ZIP64 sizes in an individual entry.
+        ensure!(entry.header_start() >= previous_end);
+        previous_end = entry
+            .data_start()
+            .and_then(|offset| offset.checked_add(entry.compressed_size()))
+            .context("Invalid DOCX member range")?;
+        ensure!(previous_end <= start);
         let len = entry.size();
         ensure!(len <= remaining);
         remaining -= len;
