@@ -280,6 +280,7 @@ fn shared_batch_fails_closed_before_and_after_transfer() -> Result<()> {
         "owner_revoked",
         "retargeted",
         "duplicate",
+        "malformed",
         "wrong_file",
         "cancel",
         "replaced",
@@ -322,6 +323,10 @@ fn shared_batch_fails_closed_before_and_after_transfer() -> Result<()> {
                 }
                 "duplicate" => {
                     rows[1]["id"] = json!("file");
+                    libc::EIO
+                }
+                "malformed" => {
+                    response = json!([]);
                     libc::EIO
                 }
                 "wrong_file" => {

@@ -63,8 +63,9 @@ impl super::Graph {
             Err(e) => return Err(e),
         };
         let mut body: Value = response.json().map_err(reqwest::Error::without_url)?;
-        let rows = body["responses"]
-            .as_array_mut()
+        let rows = body
+            .get_mut("responses")
+            .and_then(Value::as_array_mut)
             .context("Missing batch responses")?;
         ensure!(rows.len() == 2, "Unexpected batch size");
         if rows[0]["id"] == "file" {
