@@ -64,6 +64,7 @@ enum Event {
     Action(Action),
     Update(profiles::Snapshot),
     WindowShown,
+    DownloadPopup(bool),
     TrayAvailable(bool),
     ServiceFinished(Option<String>),
     StartFailed(Option<String>, std::time::Instant, String),

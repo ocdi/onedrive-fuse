@@ -1453,9 +1453,7 @@ impl Cache {
             )?;
             activity::MISSES.fetch_add(1, Relaxed);
             let source = self.move_source(path)?;
-            let _transfer = self
-                .live
-                .start(self.relative(path)?, false, total, 0, false);
+            let _transfer = self.live.download(self.relative(path)?, total);
             drive.download_checked(
                 self.relative(source.as_deref().unwrap_or(path))?,
                 version.context("Missing version")?,

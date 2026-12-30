@@ -822,6 +822,7 @@ mod tests {
             Some(Defaults {
                 client_id: Some(id.into()),
                 cache_mib: 384,
+                download_popup: true,
                 cache_free_percent: None,
                 remember: false,
                 no_trash: true,
