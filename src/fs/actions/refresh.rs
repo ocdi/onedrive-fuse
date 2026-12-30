@@ -33,8 +33,6 @@ struct Work {
 
 #[derive(Default)]
 pub(in crate::fs) struct Queue {
-    // One strong reference per watched ranged reader, plus this sentinel.
-    pub(in crate::fs) ranged_readers: Arc<()>,
     limit: AtomicU64,
     recent: Mutex<BTreeMap<String, (Instant, Version)>>,
     pending: Mutex<(Option<Instant>, Work)>,
@@ -43,10 +41,6 @@ pub(in crate::fs) struct Queue {
 }
 
 impl Queue {
-    pub(super) fn has_ranged_readers(&self) -> bool {
-        Arc::strong_count(&self.ranged_readers) > 1
-    }
-
     pub(in crate::fs) fn new(mib: u32) -> Self {
         Self {
             limit: AtomicU64::new(u64::from(mib) << 20),
@@ -784,6 +778,64 @@ mod tests {
                 .cache
                 .current_copy("/recent", &mount.drive.list("/")?["recent"])?
         );
+        Ok(())
+    }
+
+    #[test]
+    fn later_preview_does_not_displace_staged_readers_ranges() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let drive = Local(tmp.path().join("remote"));
+        fs::create_dir(&drive.0)?;
+        fs::write(drive.0.join("open"), vec![1; 1 << 20])?;
+        fs::write(drive.0.join("preview"), vec![3; 1 << 20])?;
+        let cache = Cache::open(&tmp.path().join("state"), 2 << 20)?;
+        cache.bind(&drive)?;
+        let old = &drive.list("/")?["open"];
+        for offset in [0, 1 << 19] {
+            cache.read_range(
+                &drive,
+                "/open",
+                old,
+                &mut Default::default(),
+                offset,
+                &mut vec![0; 1 << 19],
+            )?;
+        }
+        let mount =
+            Mount::new(Box::new(Local(drive.0.clone())), cache, false, BATCH)?.with_delta(BATCH)?;
+        let node = mount.index.lock().register("/open".into());
+        let handle = mount.begin(&node, fuser::OpenFlags(libc::O_RDONLY), false)?;
+        fs::write(drive.0.join("open"), vec![2; (1 << 20) - 1])?;
+        let latest = drive.list("/")?;
+        mount.cache.store_directory("/", &latest)?;
+        *mount.index.lock().paths["/"].listing.lock() = None;
+        Actions::new(&mount).refresh_cached(&changed("/").dirs, &AtomicBool::new(false))?;
+        assert!(node.live.lock().as_ref().unwrap().next_copy.is_some());
+        mount.cache.read_range(
+            &drive,
+            "/preview",
+            &latest["preview"],
+            &mut Default::default(),
+            0,
+            &mut vec![0; 1 << 19],
+        )?;
+        mount.cache.simulate_space(2000 << 20, 1 << 20);
+        mount.cache.evict()?;
+        mount.cache.simulate_space(2000 << 20, 500 << 20);
+        for offset in [1 << 19, 0] {
+            let mut bytes = [0; 8];
+            mount.cache.read_range(
+                &drive,
+                "/open",
+                old,
+                &mut Default::default(),
+                offset,
+                &mut bytes,
+            )?;
+            assert_eq!(bytes, [1; 8]);
+        }
+        mount.finish(&node, handle, true)?;
+        assert!(!mount.cache.range_readers.active());
         Ok(())
     }
 

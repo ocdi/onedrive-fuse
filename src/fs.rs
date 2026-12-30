@@ -172,7 +172,7 @@ struct ReadWatch {
     size: u64,
     delivered: crate::cache::Ranges,
     completed: Option<Instant>,
-    _ranged: Option<Arc<()>>,
+    _ranged: Option<crate::cache::RangeReader>,
 }
 
 impl ReadWatch {
@@ -1570,7 +1570,7 @@ impl Mount {
                 Contents::Complete(file.into())
             } else {
                 if let Some(watch) = &mut watch {
-                    watch._ranged = Some(self.pin_queue.ranged_readers.clone());
+                    watch._ranged = Some(self.cache.range_readers.watch(&watch.version.id));
                 }
                 Contents::Ranged(item.ok_or_else(|| error(libc::ENOENT))?, Window::default())
             };

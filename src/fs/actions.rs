@@ -705,7 +705,7 @@ impl Actions {
             // A different file's update can evict a reader's old extents
             // just as easily as replacing the open file itself. Check before
             // counting this transfer against eviction or reserving space.
-            if self.pin_queue.has_ranged_readers()
+            if self.cache.range_readers.active()
                 && (self.cache.download_headroom()? < item.size.div_ceil(4096).max(1) * 4096
                     || (self.cache.limit != i64::MAX as u64
                         && self

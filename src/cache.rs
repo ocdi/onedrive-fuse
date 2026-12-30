@@ -4,6 +4,7 @@ use crate::scope;
 use anyhow::{Context, Result, bail, ensure};
 use parking_lot::Mutex;
 use rusqlite::{Connection, OptionalExtension, Row, params};
+use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt};
@@ -17,6 +18,34 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tempfile::{NamedTempFile, TempPath};
 
 mod capacity;
+
+#[derive(Default)]
+pub(crate) struct RangeReaders(Mutex<HashMap<String, usize>>);
+
+pub(crate) struct RangeReader(Arc<RangeReaders>, String);
+
+impl Drop for RangeReader {
+    fn drop(&mut self) {
+        let mut readers = self.0.0.lock();
+        if let Some(count) = readers.get_mut(&self.1) {
+            *count -= 1;
+            if *count == 0 {
+                readers.remove(&self.1);
+            }
+        }
+    }
+}
+
+impl RangeReaders {
+    pub(crate) fn watch(self: &Arc<Self>, id: &str) -> RangeReader {
+        *self.0.lock().entry(id.to_owned()).or_default() += 1;
+        RangeReader(self.clone(), id.to_owned())
+    }
+
+    pub(crate) fn active(&self) -> bool {
+        !self.0.lock().is_empty()
+    }
+}
 mod history;
 pub(crate) use capacity::DownloadLimit;
 pub(crate) use history::{DownloadEvent, DownloadSender};
@@ -327,6 +356,7 @@ pub struct Cache {
     pub(crate) downloads: std::sync::Arc<crate::badges::Downloads>,
     pub(crate) pin_publish: Mutex<()>,
     pub(crate) staged_updates: Arc<AtomicU64>,
+    pub(crate) range_readers: Arc<RangeReaders>,
     pub(crate) scope: std::sync::OnceLock<String>,
     pub(crate) profile_path: Option<PathBuf>,
     pub(crate) db: Mutex<Connection>,
@@ -564,6 +594,7 @@ impl Cache {
             live: Default::default(),
             pin_publish: Mutex::default(),
             staged_updates: Arc::default(),
+            range_readers: Arc::default(),
             scope: Default::default(),
             profile_path: None,
             use_listing_ids: true,
@@ -1694,6 +1725,23 @@ impl Cache {
         let name = tmp.path().file_name().unwrap().to_str().unwrap();
         let file = {
             let db = self.db.lock();
+            // While staged updates protect open ranges, avoid growing the
+            // protected set past the fixed budget. Serialize with insertion.
+            let staged = self.staged_updates.load(Relaxed);
+            if staged > 0
+                && self.limit != i64::MAX as u64
+                && self.range_readers.active()
+                && Self::disposable_bytes_in(&db)?
+                    .saturating_add(staged)
+                    .saturating_add(size)
+                    > self.limit
+            {
+                return Ok(Extent {
+                    start,
+                    size,
+                    data: self.memory_preview(bytes),
+                });
+            }
             let insertion = db.execute(
                 "INSERT INTO ranges(path,id,etag,start,size,blob,touched,total) VALUES (?,?,?,?,?,?,?,?)",
                 params![
@@ -1990,7 +2038,10 @@ impl Cache {
     }
 
     pub(crate) fn disposable_bytes(&self) -> Result<u64> {
-        let db = self.db.lock();
+        Self::disposable_bytes_in(&self.db.lock())
+    }
+
+    fn disposable_bytes_in(db: &Connection) -> Result<u64> {
         let total: i64 = db.query_row(
             "SELECT (SELECT coalesce(sum(size),0) FROM disposable_files)
                   + (SELECT coalesce(sum(size),0) FROM disposable_ranges)",
@@ -2041,20 +2092,35 @@ impl Cache {
         }
         let mut db = self.db.lock();
         let tx = db.transaction()?;
+        // Pressure can arrive after a refresh has staged its replacement.
+        // Until publication, don't charge that space to an open snapshot.
+        let protected = if self.staged_updates.load(Relaxed) > 0 {
+            self.range_readers.0.lock().clone()
+        } else {
+            HashMap::new()
+        };
         let victims = tx
             .prepare(
-                "SELECT blob,size,partial FROM (
-                   SELECT blob,size,touched,0 AS partial FROM disposable_files
-                   UNION ALL SELECT blob,size,touched,1 FROM disposable_ranges
-                 ) ORDER BY touched LIMIT 32",
+                "SELECT blob,size,partial,id FROM (
+                   SELECT blob,size,touched,0 AS partial,NULL AS id FROM disposable_files
+                   UNION ALL SELECT blob,size,touched,1,id FROM disposable_ranges
+                 ) ORDER BY touched LIMIT ?",
             )?
-            .query_map([], |r| {
-                Ok((
+            .query_map([if protected.is_empty() { 32 } else { -1 }], |r| {
+                if !protected.is_empty()
+                    && r.get::<_, Option<String>>(3)?
+                        .is_some_and(|id| protected.contains_key(&id))
+                {
+                    return Ok(None);
+                }
+                Ok(Some((
                     r.get::<_, String>(0)?,
                     r.get::<_, i64>(1)?,
                     r.get::<_, bool>(2)?,
-                ))
+                )))
             })?
+            .filter_map(Result::transpose)
+            .take(32)
             .collect::<rusqlite::Result<Vec<_>>>()?;
         if victims.is_empty() {
             return Ok(None);
