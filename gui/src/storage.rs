@@ -270,7 +270,7 @@ mod tests {
     }
 
     #[test]
-    fn storage_preserves_profile_and_detects_external_edits() -> Result<()> {
+    fn storage_preserves_profile_and_respects_writer_lock() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("profile.toml");
         let original = "# account\nfolder = '/test'\ncache_mib = 512 # fixed\ncache_free_percent = 17\nprevent_indexing = true\n";
@@ -287,9 +287,11 @@ mod tests {
         after.thumbnail_limit = 1234u16.try_into().ok();
         let writer = fs::File::open(dir.path())?;
         writer.try_lock()?;
-        assert!(profile.save(&before, &after).is_err());
+        let busy = profile.save(&before, &after).unwrap_err();
+        assert!(busy.is::<std::fs::TryLockError>());
         assert_eq!(fs::read_to_string(&path)?, original);
-        drop(writer);
+        // A parallel test can fork and keep the descriptor open until exec.
+        writer.unlock()?;
         profile.save(&before, &after)?;
         let text = fs::read_to_string(&path)?;
         assert!(text.starts_with("# account\nfolder = '/test'\ncache_mib = 2048 # fixed"));
@@ -299,10 +301,24 @@ mod tests {
         assert_eq!(doc["no_trash"].as_bool(), Some(true));
         assert_eq!(doc["cloud_thumbnails"].as_bool(), Some(true));
         assert_eq!(doc["thumbnail_limit"].as_integer(), Some(1234));
+        Ok(())
+    }
+
+    #[test]
+    fn storage_rejects_external_edits() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("profile.toml");
+        fs::write(&path, "cache_mib = 512\n")?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
         let profile = ProfileFile::load(path.clone())?;
-        fs::write(&path, original)?;
-        assert!(profile.save(&after, &before).is_err());
-        assert_eq!(fs::read_to_string(path)?, original);
+        let (_, before) = fixture();
+        let mut after = before.clone();
+        after.cache_mib = 2048;
+        let external = "cache_mib = 1024\n";
+        fs::write(&path, external)?;
+        let error = profile.save(&before, &after).unwrap_err();
+        assert!(error.to_string().contains("Profile changed"));
+        assert_eq!(fs::read_to_string(path)?, external);
         Ok(())
     }
 }
