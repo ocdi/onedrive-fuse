@@ -604,6 +604,7 @@ pub struct Graph {
     // Signed capabilities for mounts without credential persistence.
     memory_sessions: Mutex<std::collections::HashMap<String, (String, Instant)>>,
     thumbnail_links: std::sync::OnceLock<thumbnails::Links>,
+    no_read_batch: AtomicBool,
     move_parents: move_parents::MoveParents,
     quota: Mutex<(Instant, Option<(u64, u64)>)>,
 }
@@ -908,10 +909,11 @@ fn send_checked(
 ) -> Result<Response> {
     event!("graph operation={operation} started");
     let start = Instant::now();
-    let read = request
-        .try_clone()
-        .and_then(|r| r.build().ok())
-        .is_some_and(|r| r.method() == Method::GET);
+    let read = operation == "shared_read_batch"
+        || request
+            .try_clone()
+            .and_then(|r| r.build().ok())
+            .is_some_and(|r| r.method() == Method::GET);
     let mut attempt = 0;
     let mut rejected = None;
     let mut retried_auth = false;
@@ -1041,7 +1043,17 @@ fn send_checked(
                 delay.as_secs()
             );
             drop(result);
-            std::thread::sleep(delay);
+            if matches!(
+                operation,
+                "shared_read_batch"
+                    | "shared_read_alias"
+                    | "shared_range_metadata"
+                    | "verify_shared_range"
+            ) {
+                shared::wait_for_retry(delay, &before_replay)?;
+            } else {
+                std::thread::sleep(delay);
+            }
             request = next;
         } else {
             // Exhaust bounded read-only confirmation attempts before a
@@ -1090,7 +1102,8 @@ fn send_checked(
     if status.is_success() || unmodified {
         return Ok(response);
     }
-    if (operation == "shared_delta" && matches!(status.as_u16(), 405 | 501))
+    if (matches!(operation, "shared_delta" | "shared_read_batch")
+        && matches!(status.as_u16(), 405 | 501))
         || (operation == "socket_io" && matches!(status.as_u16(), 400 | 403 | 404 | 405 | 501))
     {
         return Err(error(libc::EOPNOTSUPP));
@@ -1124,6 +1137,7 @@ fn send_checked(
                 | "create_upload_session"
                 | "upload_status"
                 | "shared_delta"
+                | "shared_read_batch"
                 | "delta_root"
                 | "socket_io"
                 | "list_children"
@@ -1294,6 +1308,7 @@ impl Graph {
             sessions,
             memory_sessions: Default::default(),
             thumbnail_links: Default::default(),
+            no_read_batch: AtomicBool::new(false),
             move_parents: move_parents::MoveParents::default(),
             quota: Mutex::new((Instant::now(), None)),
         };
@@ -2126,6 +2141,36 @@ impl Drive for Graph {
         )
     }
 
+    fn prepare_shared_read(
+        &self,
+        alias: &str,
+        link: &crate::drive::Shortcut,
+        probe: Option<&Item>,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<crate::drive::SharedRead> {
+        check()?;
+        let alias_url = endpoint(&self.root, alias, "") + "?$select=id,name,remoteItem,deleted";
+        if !self.no_read_batch.load(Relaxed)
+            && let Some(version) = probe.and_then(|item| item.version.as_ref())
+        {
+            let file_url = shared::address(&link.drive, &version.id)?;
+            if let Some(batch) = self.shared_read_batch(&alias_url, &file_url, check)? {
+                shared::verify(&batch.alias, &self.drive_id, alias, link)?;
+                return Ok(crate::drive::SharedRead {
+                    link: link.clone(),
+                    metadata: Some(batch.file),
+                });
+            }
+            check()?;
+        }
+        let row = self.shared_read_get("shared_read_alias", &alias_url, check)?;
+        shared::verify(&row, &self.drive_id, alias, link)?;
+        Ok(crate::drive::SharedRead {
+            link: link.clone(),
+            metadata: None,
+        })
+    }
+
     fn shared_delta(
         &self,
         link: &crate::drive::Shortcut,
@@ -2229,6 +2274,7 @@ impl Drive for Graph {
             sessions: None,
             memory_sessions: Default::default(),
             thumbnail_links: Default::default(),
+            no_read_batch: AtomicBool::new(false),
             move_parents: Default::default(),
             quota: Mutex::new((Instant::now(), None)),
         }))
@@ -2243,19 +2289,53 @@ impl Drive for Graph {
         dest: &mut [u8],
         check: &dyn Fn() -> Result<()>,
     ) -> Result<()> {
+        self.prepared_shared_range(
+            crate::drive::SharedRead {
+                link: link.clone(),
+                metadata: None,
+            },
+            path,
+            remote,
+            offset,
+            dest,
+            check,
+        )
+        .map(|_| ())
+    }
+
+    fn prepared_shared_range(
+        &self,
+        read: crate::drive::SharedRead,
+        path: &str,
+        remote: &Item,
+        offset: u64,
+        dest: &mut [u8],
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<Option<Vec<u8>>> {
+        let link = &read.link;
         let version = remote
             .version
             .as_ref()
             .context("Missing shared file version")?;
         let url = shared::address(&link.drive, &version.id)?;
         let root = shared::address(&link.drive, &link.folder)?;
-        let row = self.get("shared_range_metadata", &url)?;
+        let row = match read.metadata.transpose()? {
+            Some(row) if row["@microsoft.graph.downloadUrl"].is_null() => {
+                shared::check_file(&row, &link.drive, remote)?;
+                check()?;
+                self.shared_read_get("shared_range_metadata", &url, check)?
+            }
+            Some(row) => row,
+            None => self.shared_read_get("shared_range_metadata", &url, check)?,
+        };
         shared::check_file(&row, &link.drive, remote)?;
         check()?;
-        self.fetch_range(&row, remote.size, offset, dest)?;
+        let full = self.fetch_range(&row, remote.size, offset, dest, true)?;
         check()?;
-        let after = self.get("verify_shared_range", &endpoint(&root, path, ""))?;
-        shared::check_file(&after, &link.drive, remote)
+        let after =
+            self.shared_read_get("verify_shared_range", &endpoint(&root, path, ""), check)?;
+        shared::check_file(&after, &link.drive, remote)?;
+        Ok(full)
     }
 
     fn download(&self, path: &str, version: &Version, dest: &mut File) -> Result<()> {
@@ -2292,7 +2372,7 @@ impl Drive for Graph {
         let row = self.get("range_metadata", &self.by_id(&version.id))?;
         check(Some(&item(&row)?), Some(version))?;
         wanted()?;
-        self.fetch_range(&row, remote.size, offset, dest)?;
+        self.fetch_range(&row, remote.size, offset, dest, false)?;
         wanted()?;
         let after = self.get("verify_range", &endpoint(&self.root, path, ""))?;
         check(Some(&item(&after)?), Some(version))
@@ -2823,7 +2903,14 @@ impl Graph {
         item(row)
     }
 
-    fn fetch_range(&self, row: &Value, size: u64, offset: u64, dest: &mut [u8]) -> Result<()> {
+    fn fetch_range(
+        &self,
+        row: &Value,
+        size: u64,
+        offset: u64,
+        dest: &mut [u8],
+        shared: bool,
+    ) -> Result<Option<Vec<u8>>> {
         ensure!(
             !dest.is_empty() && dest.len() as u64 <= size.saturating_sub(offset),
             "Invalid range"
@@ -2831,7 +2918,7 @@ impl Graph {
         let end = offset + dest.len() as u64 - 1;
         let mut progress = activity::DOWNLOAD.start(dest.len() as u64);
         // Send Range directly to the content URL to avoid any redirects.
-        let response = self.transfer(
+        let mut response = self.transfer(
             "download_range",
             Method::GET,
             text(row, "@microsoft.graph.downloadUrl")?,
@@ -2840,6 +2927,25 @@ impl Graph {
                     .header(ACCEPT_ENCODING, "identity")
             },
         )?;
+        // A small shared file used to fit in the first window. Some CDNs
+        // still send it whole even when we now ask for a short prefix.
+        if shared
+            && response.status() == StatusCode::OK
+            && size <= crate::drive::SMALL_SHARED_FILE as u64
+            && dest.len() as u64 != size
+        {
+            ensure!(
+                response.headers().get(CONTENT_RANGE).is_none(),
+                "Unexpected Content-Range"
+            );
+            progress = activity::DOWNLOAD.start(size);
+            let mut full = Vec::with_capacity(size as usize);
+            integrity::copy_checked(response.take(size + 1), &mut full, size, row, |n| {
+                progress.advance(n)
+            })?;
+            dest.copy_from_slice(&full[offset as usize..=end as usize]);
+            return Ok(Some(full));
+        }
         verify_range(
             response.status(),
             response
@@ -2850,7 +2956,6 @@ impl Graph {
             end,
             size,
         )?;
-        let mut response = response;
         for chunk in dest.chunks_mut(64 * 1024) {
             response
                 .read_exact(chunk)
@@ -2861,7 +2966,7 @@ impl Graph {
         if offset == 0 && dest.len() as u64 == size {
             integrity::check_full_range(dest, row)?;
         }
-        Ok(())
+        Ok(None)
     }
 }
 
