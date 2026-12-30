@@ -49,18 +49,22 @@ intact. Older mounts don't offer **Cancel**.
 Turn this off in **Settings → General → Show download progress after two seconds**.
 Both the mount and tray need to be updated for this feature.
 
-On GNOME, the optional **OneDrive Download Placement** Shell extension
-places the window below the top-right panel on the primary monitor. Without
-the extension, your desktop chooses its position. To install from the
-repository root, run:
+### Position the download window on GNOME
 
-```sh
-gnome-extensions pack --force --out-dir="$XDG_RUNTIME_DIR" gui/gnome/onedrive-download@ocdi.github.io
-gnome-extensions install --force "$XDG_RUNTIME_DIR/onedrive-download@ocdi.github.io.shell-extension.zip"
-```
+The optional **OneDrive Download Placement** extension places the window
+below the top-right panel on the primary monitor. On Wayland, GNOME Shell
+controls the position of desktop windows. Without the extension the popup
+still works, and the desktop chooses its position.
+
+Debian, RPM and Arch packages install the extension system-wide. For a
+source checkout, run `./update.sh --gnome-only` to install it for your
+user without rebuilding or restarting anything. A user copy takes
+precedence over the system package.
 
 Sign out and back in, then run `gnome-extensions enable onedrive-download@ocdi.github.io`.
 Disable it with `gnome-extensions disable onedrive-download@ocdi.github.io`.
+
+### Sync status history
 
 Pending rows show when the current state began. **All activity** shows
 partial downloads with a half-filled circle. Once the ranges fetched or
@@ -290,9 +294,9 @@ User services use their saved settings regardless of that environment variable.
 
 Run `./update.sh` from the repository root to update the selected
 [mount service](../docs/profiles.md#upgrade-an-installed-service), tray and
-existing user Nautilus extension. Use `./update.sh --desktop-only` to build
-the tray and install or refresh the extension without touching any mounts.
-`./update.sh --tray-only` skips Nautilus too.
+existing user Nautilus and GNOME Shell extensions. Use `./update.sh --desktop-only`
+to build the tray and install or refresh both extensions without touching
+any mounts. `./update.sh --tray-only` skips both extensions.
 
 The updater builds the tray and CLI in the checkout. It also replaces existing
 tray binaries and their adjacent CLI in `~/.local/bin` and Cargo's install

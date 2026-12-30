@@ -46,6 +46,7 @@ install -Dm755 "${CARGO_TARGET_DIR:-gui/target}/release/onedrive-fuse-tray" "$st
 strip --strip-unneeded "$stage"/bin/*
 install -Dm644 "gui/$desktop" "$stage/share/applications/$desktop"
 sh nautilus/install.sh "$stage/share"
+sh gui/gnome/install.sh "$stage/share"
 for doc in LICENSE README.md PRIVACY.md ROADMAP.md docs/*.md docs/adr/*.md docs/images/dolphin-*.png gui/README.md packaging/README.md; do
     install -Dm644 "$doc" "$stage/share/doc/onedrive-fuse/$doc"
 done
@@ -78,6 +79,9 @@ done
 for tree in "$work"/{deb,rpm,pkg.tar.zst}/usr "$work/tar.gz/$stem"; do
     diff -qr "$stage" "$tree"
     cmp LICENSE "$tree/share/doc/onedrive-fuse/LICENSE"
+    for file in onedrive-download@ocdi.github.io/{extension.js,metadata.json}; do
+        cmp "gui/gnome/$file" "$tree/share/gnome-shell/extensions/$file"
+    done
     "$tree/bin/onedrive-fuse" --version
     "$tree/bin/onedrive-fuse-tray" --help >/dev/null
     desktop-file-validate "$tree/share/applications/$desktop"

@@ -3,9 +3,10 @@
 set -eu
 usage() {
     echo 'Usage: ./update.sh [--release] [--profile NAME] [--service-only]'
-    echo '       ./update.sh [--release] --desktop-only|--tray-only|--nautilus-only'
-    echo 'Update a mount service, the existing tray and the user Nautilus extension.'
-    echo '--desktop-only builds the tray and installs the extension without remounting.'
+    echo '       ./update.sh [--release] --desktop-only|--tray-only|--nautilus-only|--gnome-only'
+    echo 'Update a mount service, the existing tray and installed user extensions.'
+    echo '--desktop-only builds the tray and installs the Nautilus and GNOME Shell extensions.'
+    echo '--gnome-only installs the download placement extension without rebuilding or remounting.'
     echo 'Only running services and trays are restarted. Files stays open.'
 }
 
@@ -15,7 +16,7 @@ mode=auto
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --release) release=--release ;;
-        --service-only|--desktop-only|--tray-only|--nautilus-only)
+        --service-only|--desktop-only|--tray-only|--nautilus-only|--gnome-only)
             if [ "$mode" != auto ]; then usage >&2; exit 2; fi
             mode=$1 ;;
         --profile)
@@ -65,21 +66,25 @@ fi
 service=no
 tray=no
 nautilus=no
+gnome=no
+uuid=onedrive-download@ocdi.github.io
 case "$mode" in
     auto)
         service=yes
         if [ -f "$extension" ]; then nautilus=yes; fi
+        if [ -f "$data/gnome-shell/extensions/$uuid/metadata.json" ]; then gnome=yes; fi
         if [ "$nautilus" = yes ] || [ "$#" -gt 0 ] ||
             [ -x "$target/debug/onedrive-fuse-tray" ] || [ -x "$target/release/onedrive-fuse-tray" ]; then
             tray=yes
         fi ;;
     --service-only) service=yes ;;
-    --desktop-only) tray=yes; nautilus=yes ;;
+    --desktop-only) tray=yes; nautilus=yes; gnome=yes ;;
+    --gnome-only) gnome=yes ;;
     --tray-only) tray=yes ;;
     --nautilus-only) nautilus=yes ;;
 esac
 
-if [ "$nautilus" = yes ]; then
+if [ "$nautilus" = yes ] || [ "$gnome" = yes ]; then
     case "$data" in /*) ;; *) echo 'XDG_DATA_HOME must be absolute' >&2; exit 2 ;; esac
 fi
 if [ "$tray" = yes ] || [ "$nautilus" = yes ]; then
@@ -96,6 +101,11 @@ fi
 
 if [ "$service" = yes ]; then
     "$client" ${profile:+"$profile"} service update
+fi
+if [ "$gnome" = yes ]; then
+    sh gui/gnome/install.sh "$data"
+    echo 'Installed OneDrive Download Placement. Sign out and back in to load it.'
+    echo "To enable it, run: gnome-extensions enable $uuid"
 fi
 if [ "$nautilus" = yes ]; then
     sh nautilus/install.sh "$data" "$helper"

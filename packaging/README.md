@@ -15,6 +15,14 @@ The [Nautilus extension](../docs/nautilus.md) is included under
 `share/nautilus-python/extensions/`, with colored emblems under
 `share/icons/hicolor/scalable/emblems/`. The Python loader is optional.
 
+All formats include the optional [OneDrive Download Placement](../gui/README.md#position-the-download-window-on-gnome)
+extension in `share/gnome-shell/extensions/onedrive-download@ocdi.github.io/`.
+Package installation leaves each user's GNOME Shell settings unchanged.
+After signing out and back in, run `gnome-extensions enable onedrive-download@ocdi.github.io`
+to place the popup below the top-right panel. For an unpacked tar archive,
+copy that extension directory into `~/.local/share/gnome-shell/extensions/`
+first. Other desktops can use the popup without GNOME Shell.
+
 The optional [KDE Dolphin plugins](../docs/dolphin.md) are built separately.
 For a distribution package, run `make -C dolphin` and then
 `make -C dolphin install DESTDIR="$pkgdir"` on the target distribution.
