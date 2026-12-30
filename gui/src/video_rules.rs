@@ -65,7 +65,7 @@ fn append(body: &gtk::Box, dir: std::path::PathBuf) {
             let enabled = check.is_active();
             glib::spawn_future_local(async move {
                 let (saved, actual) =
-                    gio::spawn_blocking(move || (apply(&path, enabled, refresh), installed(&path)))
+                    gio::spawn_blocking(move || (update(&path, enabled), installed(&path)))
                         .await
                         .unwrap_or_else(|_| {
                             (
@@ -115,21 +115,11 @@ fn installed(dir: &Path) -> Result<bool> {
     Ok(true)
 }
 
-fn set_package(dir: &Path, enabled: bool) -> Result<()> {
-    if installed(dir)? == enabled {
-        return Ok(());
-    }
-    let path = dir.join(PACKAGE);
-    if enabled {
-        let packages = dir.join("packages");
-        fs::create_dir_all(&packages)?;
-        let mut file = tempfile::NamedTempFile::new_in(packages)?;
-        file.write_all(RULES)?;
-        file.persist_noclobber(path)?;
-    } else {
-        fs::remove_file(path)?;
-    }
-    Ok(())
+fn update(dir: &Path, enabled: bool) -> Result<()> {
+    glib::find_program_in_path("update-mime-database")
+        .context("Install shared-mime-info to update video rules")?;
+    glib::find_program_in_path("timeout").context("Install coreutils to update video rules")?;
+    apply(dir, enabled, refresh)
 }
 
 // The updater removes obsolete XML and writes temporary files throughout
@@ -177,17 +167,42 @@ fn refresh(dir: &Path) -> Result<()> {
 }
 
 fn apply(dir: &Path, enabled: bool, rebuild: impl Fn(&Path) -> Result<()>) -> Result<()> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
     if installed(dir)? == enabled {
         return Ok(());
     }
-    set_package(dir, enabled)?;
+    let path = dir.join(PACKAGE);
+    let backup = path.with_extension("xml.disabled");
+    let packages = dir.join("packages");
+    fs::create_dir_all(&packages)?;
+    check_tree(dir)?;
+    if enabled {
+        let mut file = tempfile::NamedTempFile::new_in(packages)?;
+        file.write_all(RULES)?;
+        file.persist_noclobber(&path)?;
+    } else {
+        // Keep the original inode for rollback, even on a full filesystem.
+        renameat_with(CWD, &path, CWD, &backup, RenameFlags::NOREPLACE)?;
+    }
     if let Err(e) = rebuild(dir) {
-        set_package(dir, !enabled)
-            .with_context(|| format!("{e:#}. Could not restore video rules"))?;
+        let restore = || -> Result<()> {
+            if enabled {
+                if installed(dir)? {
+                    fs::remove_file(&path)?;
+                }
+            } else {
+                renameat_with(CWD, &backup, CWD, &path, RenameFlags::NOREPLACE)?;
+            }
+            Ok(())
+        };
+        restore().with_context(|| format!("{e:#}. Could not restore video rules"))?;
         // A failed updater may have replaced some of the generated files.
         rebuild(dir)
             .with_context(|| format!("{e:#}. Rules restored but MIME cache may be stale"))?;
         return Err(e);
+    }
+    if !enabled {
+        fs::remove_file(backup)?;
     }
     Ok(())
 }
@@ -210,8 +225,10 @@ mod tests {
             .downcast::<gtk::CheckButton>()
             .unwrap();
         let wait = || {
+            let start = std::time::Instant::now();
             while !check.is_sensitive() {
-                gtk::glib::MainContext::default().iteration(true);
+                assert!(start.elapsed().as_secs() < 40);
+                gtk::glib::MainContext::default().iteration(false);
             }
         };
         wait();
@@ -226,6 +243,14 @@ mod tests {
             assert_eq!(check.is_active(), enabled);
             assert_eq!(installed(&dir).unwrap(), enabled);
         }
+        std::os::unix::fs::symlink(tmp.path(), dir.join("linked")).unwrap();
+        check.set_active(true);
+        wait();
+        assert!(!check.is_active());
+        assert!(window.is_sensitive() && window.is_deletable());
+        let error = body.last_child().unwrap().downcast::<gtk::Label>().unwrap();
+        assert!(error.get_visible() && error.text().contains("links"));
+        assert!(!error.prev_sibling().unwrap().get_visible());
         window.destroy();
     }
 
@@ -263,7 +288,10 @@ mod tests {
         let other = dir.join("packages/other.xml");
         fs::write(&other, b"other")?;
         apply(&dir, true, |_| Ok(()))?;
+        use std::os::unix::fs::MetadataExt;
+        let original = dir.join(PACKAGE).metadata()?.ino();
         assert!(apply(&dir, false, fail).is_err());
+        assert_eq!(dir.join(PACKAGE).metadata()?.ino(), original);
         assert!(installed(&dir)?);
         apply(&dir, false, |_| Ok(()))?;
         assert!(!installed(&dir)?);
