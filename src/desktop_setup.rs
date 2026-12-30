@@ -298,6 +298,7 @@ fn session(profile: Option<&str>, create: bool, override_state: Option<PathBuf>)
     let mut graph = sign_in(&mut settings, &state, account)?;
     reply(Reply::Connected {
         supports_indexing: true,
+        supports_video_downloads: true,
     })?;
     let unchanged = || -> Result<()> {
         ensure!(

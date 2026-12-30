@@ -123,6 +123,8 @@ pub enum Reply {
     Connected {
         #[serde(default)]
         supports_indexing: bool,
+        #[serde(default)]
+        supports_video_downloads: bool,
     },
     Folders {
         names: Vec<String>,
