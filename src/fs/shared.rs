@@ -129,8 +129,8 @@ fn repeated_listing_retires_a_deleted_sibling_only_once() {
     let clip = reg.register(CATALOG, "key", "/clip.mp4", None, item.clone());
     let removed = reg.register(CATALOG, "key", "/gone", None, item.clone());
     let listing = Listing::from([("clip.mp4".into(), item.clone())]);
-    assert!(reg.retire_changed(CATALOG, &listing));
-    assert!(!reg.retire_changed(CATALOG, &listing));
+    assert!(reg.retire_changed("key", "/", &listing));
+    assert!(!reg.retire_changed("key", "/", &listing));
     assert_eq!(
         reg.register(CATALOG, "key", "/clip.mp4", None, item.clone())
             .ino,
@@ -140,6 +140,29 @@ fn repeated_listing_retires_a_deleted_sibling_only_once() {
         reg.register(CATALOG, "key", "/gone", None, item).ino,
         removed.ino
     );
+}
+
+#[test]
+fn relisting_a_revised_folder_retires_old_child_versions() {
+    let mut reg = Registry::default();
+    let mut parent = Shared::placeholder(SystemTime::now(), true);
+    parent.version = Some(crate::drive::Version {
+        id: "folder".into(),
+        etag: "first".into(),
+    });
+    let first = reg.register(CATALOG, "key", "/dir", None, parent.clone());
+    let mut file = Shared::placeholder(SystemTime::now(), false);
+    reg.register(first.ino, "key", "/dir/file", None, file.clone());
+    parent.version.as_mut().unwrap().etag = "next".into();
+    let next = reg.register(CATALOG, "key", "/dir", None, parent);
+    assert_ne!(first.ino, next.ino);
+    file.version = Some(crate::drive::Version {
+        id: "replacement".into(),
+        etag: "new".into(),
+    });
+    let listing = Listing::from([("file".into(), file)]);
+    assert!(reg.retire_changed(&next.key, &next.path, &listing));
+    assert!(!reg.retire_changed(&next.key, &next.path, &listing));
 }
 
 #[test]
@@ -157,13 +180,18 @@ fn refreshed_thumbnail_keeps_shared_inode() {
 impl Registry {
     // Retire stale name mappings once. Open handles still own their
     // original entries, and an unchanged relisting won't invalidate again.
-    fn retire_changed(&mut self, parent: INodeNo, listing: &Listing) -> bool {
+    fn retire_changed(&mut self, key: &str, parent: &str, listing: &Listing) -> bool {
         let before = self.index.len();
-        self.index.retain(|(dir, name), ino| {
-            if *dir != parent {
+        self.index.retain(|(_, name), ino| {
+            // A new folder eTag can give the same parent path a new inode.
+            let old = &self.entries[(ino.0 - FIRST - 1) as usize];
+            if old.key != key
+                || old.link.is_some()
+                || old.path == "/"
+                || split(&old.path).0 != parent
+            {
                 return true;
             }
-            let old = &self.entries[(ino.0 - FIRST - 1) as usize];
             listing.get(name).is_some_and(|new| {
                 // register() carries the child snapshot and its in-flight
                 // refresh across eTag changes of the same folder.
@@ -734,7 +762,7 @@ impl Shared {
                 // A background listing may learn of a replacement or removal
                 // before the next lookup assigns a new inode.
                 let mut reg = self.registry.write();
-                if reg.retire_changed(entry.ino, listing) {
+                if reg.retire_changed(&entry.key, &entry.path, listing) {
                     self.invalidate_reads(&entry.key);
                 }
             })

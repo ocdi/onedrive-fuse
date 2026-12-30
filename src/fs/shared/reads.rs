@@ -516,13 +516,7 @@ impl Queue {
                     bytes
                 };
                 if !verified {
-                    self.check(shared, &part)?;
-                    let link = shared.verified(drive, &part.entry)?;
-                    self.check(shared, &part)?;
-                    drive
-                        .verify_shared_file(&link, &part.entry.path, &part.entry.item)
-                        .inspect_err(|_| shared.invalidate_access(&part.entry.key))?;
-                    self.check(shared, &part)?;
+                    self.verify_cached(shared, drive, &part)?;
                     verified = true;
                 }
                 // A CDN can ignore Range for a small file. The verified
@@ -559,6 +553,20 @@ impl Queue {
             bytes: Arc::new(out),
             fetched,
         })
+    }
+
+    fn verify_cached(&self, shared: &Shared, drive: &dyn Drive, read: &Read) -> Result<()> {
+        let entry = &read.entry;
+        let check = || self.check(shared, read);
+        check()?;
+        let (_, prepared) = shared.check_aliases(entry, |alias, link| {
+            drive.prepare_shared_read(alias, link, None, &check)
+        })?;
+        check()?;
+        drive
+            .verify_shared_file(&prepared.link, &entry.path, &entry.item, &check)
+            .inspect_err(|e| shared.invalidate_denied(&entry.key, e))?;
+        check()
     }
 
     fn video(
@@ -603,11 +611,7 @@ impl Queue {
         let current = shared.read_epoch(&entry.key);
         let changed = current != *epoch;
         if changed {
-            let link = shared.verified(drive, entry)?;
-            drive
-                .verify_shared_file(&link, &entry.path, &entry.item)
-                .inspect_err(|_| shared.invalidate_access(&entry.key))?;
-            check()?;
+            self.verify_cached(shared, drive, read)?;
             *epoch = current;
         }
         let Some((tmp, retrieved)) = staged else {

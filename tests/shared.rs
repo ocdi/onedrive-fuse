@@ -249,7 +249,14 @@ impl Drive for Drives {
         }
         Ok(Box::new(Local(root.0.join(&path[1..]))))
     }
-    fn verify_shared_file(&self, link: &Shortcut, path: &str, expected: &Item) -> Result<()> {
+    fn verify_shared_file(
+        &self,
+        link: &Shortcut,
+        path: &str,
+        expected: &Item,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<()> {
+        check()?;
         self.access.verified_files.fetch_add(1, Ordering::Relaxed);
         let (dir, name) = path.rsplit_once('/').unwrap();
         let listing = self.owner.list(&format!("/{}{dir}", link.folder))?;

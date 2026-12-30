@@ -443,7 +443,13 @@ pub trait Drive: Send + Sync {
     }
     /// Confirm the file at its current owner-relative path before admitting
     /// disk ranges from a previous mount. The caller verifies the shortcut.
-    fn verify_shared_file(&self, _link: &Shortcut, _path: &str, _item: &Item) -> Result<()> {
+    fn verify_shared_file(
+        &self,
+        _link: &Shortcut,
+        _path: &str,
+        _item: &Item,
+        _check: &dyn Fn() -> Result<()>,
+    ) -> Result<()> {
         bail!(error(libc::EOPNOTSUPP))
     }
     fn download_shared(
