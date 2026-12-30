@@ -343,6 +343,17 @@ impl Shared {
     }
 
     fn verified_alias(&self, drive: &dyn Drive, entry: &Entry) -> Result<(String, Shortcut)> {
+        self.check_aliases(entry, |path, link| {
+            drive.verify_shortcut(path, link)?;
+            Ok(link.clone())
+        })
+    }
+
+    fn check_aliases<T>(
+        &self,
+        entry: &Entry,
+        verify: impl Fn(&str, &Shortcut) -> Result<T>,
+    ) -> Result<(String, T)> {
         let candidates: Vec<_> = self
             .registry
             .read()
@@ -353,9 +364,9 @@ impl Shared {
             .collect();
         let mut failure = error(libc::ESTALE);
         for (path, link) in candidates {
-            match drive.verify_shortcut(&path, &link) {
-                Ok(()) if self.registry.read().current(entry) => return Ok((path, link)),
-                Ok(()) => break,
+            match verify(&path, &link) {
+                Ok(value) if self.registry.read().current(entry) => return Ok((path, value)),
+                Ok(_) => break,
                 Err(e) => failure = e,
             }
         }

@@ -19,6 +19,7 @@ const WORKERS: usize = 6;
 const MAX_PENDING: usize = 128;
 const MAX_WINDOWS: usize = 32;
 const FIRST: usize = 64 * 1024;
+const PROBE: usize = 4096;
 const MAX_SPAN: usize = 1024 * 1024;
 
 struct Read {
@@ -107,12 +108,18 @@ impl State {
         if ttl.is_zero() {
             return read.count;
         }
-        let mut span = FIRST;
+        // Bound speculative bytes for small sidecars. Keep the existing
+        // startup window and ramp for larger files (including playback).
+        let mut span = if read.offset == 0 && read.entry.item.size <= FIRST as u64 {
+            PROBE
+        } else {
+            FIRST
+        };
         if let Some(i) = self.windows.iter().position(|w| w.fh == read.fh) {
             let old = self.windows.remove(i).unwrap();
             if old.ino == read.entry.ino && old.next == read.offset && Instant::now() < old.expires
             {
-                span = (old.bytes.len() * 4).min(MAX_SPAN);
+                span = (old.bytes.len() * 4).clamp(FIRST, MAX_SPAN);
             }
         }
         (read.entry.item.size - read.offset).min(span.max(read.count) as u64) as usize
@@ -370,7 +377,10 @@ impl Queue {
             Ok(())
         };
         check()?;
-        let (alias, link) = shared.verified_alias(drive, entry)?;
+        let probe = (read.offset == 0 && entry.item.size <= FIRST as u64).then_some(&entry.item);
+        let (alias, prepared) = shared.check_aliases(entry, |path, link| {
+            drive.prepare_shared_read(path, link, probe)
+        })?;
         check()?;
         // The owner's path alone is ambiguous. Show the verified shortcut
         // and store the same drive-scoped key as an ordinary download.
@@ -383,8 +393,8 @@ impl Queue {
         });
         let mut bytes = vec![0; span];
         drive
-            .shared_range(
-                &link,
+            .prepared_shared_range(
+                prepared,
                 &entry.path,
                 &entry.item,
                 read.offset,

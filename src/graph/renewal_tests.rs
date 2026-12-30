@@ -4,6 +4,7 @@ use rustix::event::{PollFd, PollFlags, poll};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 
+mod shared_reads;
 mod upload_recovery;
 
 const RENEWED: &str = r#"{"access_token":"new","refresh_token":"rotated","expires_in":3600}"#;
@@ -174,6 +175,7 @@ fn upload_fixture() -> Result<(TcpListener, Graph, Value)> {
         sessions: None,
         memory_sessions: Default::default(),
         thumbnail_links: Default::default(),
+        no_read_batch: AtomicBool::new(false),
         move_parents: Default::default(),
         quota: Mutex::new((Instant::now(), None)),
     };

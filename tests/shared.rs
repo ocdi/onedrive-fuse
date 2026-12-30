@@ -1387,6 +1387,40 @@ fn shared_download_history_counts_delivered_bytes_per_handle() -> Result<()> {
 
 #[test]
 #[ignore = "requires /dev/fuse and fusermount3"]
+fn sequential_sidecar_probes_only_fetch_the_prefix() -> Result<()> {
+    let (tmp, access) = fixture()?;
+    let home = tmp.path();
+    let m = home.join("mnt");
+    let data = vec![b'x'; 15 * 1024];
+    for i in 0..8 {
+        fs::write(home.join(format!("owner/a/{i}.sidecar")), &data)?;
+    }
+    let mount = mount(home, &access, Duration::from_secs(15))?;
+    let session = fuser::Session::new(mount, &m, &fuser::Config::default())?.spawn()?;
+    let dir = m.join("Projects");
+    let entries = fs::read_dir(&dir)?.collect::<std::io::Result<Vec<_>>>()?;
+    assert_eq!(entries.len(), 9);
+    drop(entries);
+    assert_eq!(access.bytes.load(Ordering::Relaxed), 0);
+    let mut prefix = [0; 4096];
+    for i in 0..8 {
+        let file = File::open(dir.join(format!("{i}.sidecar")))?;
+        file.read_exact_at(&mut prefix, 0)?;
+        assert_eq!(prefix, data[..4096]);
+    }
+    assert_eq!(access.bytes.load(Ordering::Relaxed), 8 * 4096);
+    assert_eq!(access.owner_lists.load(Ordering::Relaxed), 1);
+    let file = File::open(dir.join("0.sidecar"))?;
+    file.read_exact_at(&mut prefix, 0)?;
+    file.read_exact_at(&mut prefix, 4096)?;
+    assert_eq!(access.bytes.load(Ordering::Relaxed), 8 * 4096 + data.len());
+    drop(file);
+    session.umount_and_join()?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires /dev/fuse and fusermount3"]
 fn sequential_shared_reads_are_buffered_only_on_the_same_open_handle() -> Result<()> {
     let (tmp, access) = fixture()?;
     let home = tmp.path();
