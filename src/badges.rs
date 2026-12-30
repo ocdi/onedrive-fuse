@@ -393,8 +393,9 @@ impl Source {
         );
         if let Some(s) = &self.shortcuts {
             version = version.wrapping_add(s.revision.load(std::sync::atomic::Ordering::Acquire));
-            // Out-of-band damage to a cache blob doesn't change SQLite.
-            if menu && s.incoming_directory(&path) {
+            // Recheck blobs even without SQLite changes. Keep the tick after
+            // alias removal so it cannot cancel the shortcut revision bump.
+            if menu {
                 version = version.wrapping_add((self.started.elapsed().as_secs() / 30) as i64);
             }
         }
@@ -803,6 +804,42 @@ mod tests {
         cache.store_directory("/", &local.list("/")?)?;
         assert_eq!(source.directory(&cache.lookup.lock(), "/")?["A"], "unknown");
         assert!(cache.directory("/A/empty", Duration::MAX)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn removing_a_shortcut_after_one_timer_tick_refreshes_its_hints() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let cache = Cache::open(&tmp.path().join("state"), 0)?;
+        let local = Local(tmp.path().join("remote"));
+        fs::create_dir(&local.0)?;
+        let mount = crate::fs::Mount::new(Box::new(local), cache, false, Duration::ZERO)?
+            .with_shared_folders(true)?;
+        let cache = &mount.cache;
+        let mut source = mount.badges();
+        source.started -= Duration::from_secs(30);
+        let shared = source.shortcuts.as_ref().unwrap();
+        let link = crate::drive::Shortcut {
+            id: "alias".into(),
+            drive: "drive".into(),
+            folder: "folder".into(),
+            destination: "Team".into(),
+            owner: None,
+        };
+        let links = crate::drive::Shortcuts::from([("Team".into(), link)]);
+        shared.publish(cache, "/", &Default::default(), &links)?;
+        let ask = |previous: &Value| -> Result<Value> {
+            let request = serde_json::to_vec(&json!(["/Team", previous, true]))?;
+            Ok(serde_json::from_slice(
+                &source.reply(&mut cache.lookup.lock(), &request)?,
+            )?)
+        };
+        let before = ask(&Value::Null)?;
+        assert_eq!(before[2]["shortcuts"]["inside"]["destination"], "Team");
+        shared.publish(cache, "/", &Default::default(), &Default::default())?;
+        let after = ask(&before[0])?;
+        assert_ne!(before[0], after[0]);
+        assert!(after[2]["shortcuts"].is_null());
         Ok(())
     }
 

@@ -367,17 +367,6 @@ pub(crate) struct Shared {
 }
 
 impl Shared {
-    pub(crate) fn incoming_directory(&self, dir: &str) -> bool {
-        let path = std::path::Path::new(dir);
-        path.starts_with(BASE)
-            || self
-                .registry
-                .read()
-                .aliases
-                .keys()
-                .any(|alias| path.starts_with(alias))
-    }
-
     fn read_epoch(&self, key: &str) -> u64 {
         self.read_epochs
             .lock()
@@ -660,7 +649,7 @@ impl Shared {
         Err(failure)
     }
 
-    pub(super) fn publish(
+    pub(crate) fn publish(
         &self,
         cache: &crate::cache::Cache,
         dir: &str,
