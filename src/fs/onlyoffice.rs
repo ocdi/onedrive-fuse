@@ -24,6 +24,20 @@ pub(super) fn complete(file: &File, size: u64) -> Result<()> {
 
     let mut bytes = vec![0; size as usize];
     file.read_exact_at(&mut bytes, 0)?;
+    // ZipArchive trusts the entry count. Require those records to exhaust
+    // the directory so a short count cannot hide an unchecked final member.
+    let mut directory = &bytes[start as usize..bytes.len() - 22];
+    for _ in 0..count {
+        ensure!(directory.len() >= 46 && directory.starts_with(b"PK\x01\x02"));
+        let variable = directory[28..34]
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]) as usize)
+            .sum::<usize>();
+        directory = directory
+            .get(46 + variable..)
+            .context("Short DOCX directory")?;
+    }
+    ensure!(directory.is_empty());
     let mut archive = zip::ZipArchive::new(Cursor::new(bytes))?;
     ensure!(archive.offset() == 0 && archive.central_directory_start() == start);
     ensure!(archive.len() == count);
@@ -43,7 +57,7 @@ pub(super) fn complete(file: &File, size: u64) -> Result<()> {
         let entry = archive.by_index(i)?;
         // OnlyOffice lists members in physical order. Even a classic ZIP
         // footer can accompany ZIP64 sizes in an individual entry.
-        ensure!(entry.header_start() >= previous_end);
+        ensure!(entry.header_start() == previous_end);
         previous_end = entry
             .data_start()
             .and_then(|offset| offset.checked_add(entry.compressed_size()))
@@ -61,5 +75,6 @@ pub(super) fn complete(file: &File, size: u64) -> Result<()> {
             ensure!(io::copy(&mut entry.take(len + 1), &mut io::sink())? == len);
         }
     }
+    ensure!(previous_end == start);
     Ok(())
 }

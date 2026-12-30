@@ -9,6 +9,22 @@ mod fixture;
 use fixture::docx;
 
 #[test]
+fn onlyoffice_rejects_understated_directory_count() -> Result<()> {
+    let mut data = docx("test")?;
+    let image = data
+        .windows(13)
+        .position(|w| w == b"image payload")
+        .unwrap();
+    data[image] ^= 1;
+    let footer = data.len() - 22;
+    data[footer + 8..footer + 12].copy_from_slice(&[4, 0, 4, 0]);
+    let file = tempfile::tempfile()?;
+    file.write_all_at(&data, 0)?;
+    assert!(onlyoffice::complete(&file, data.len() as u64).is_err());
+    Ok(())
+}
+
+#[test]
 fn onlyoffice_rejects_overflowing_zip64_member_in_classic_archive() -> Result<()> {
     let mut data = docx("test")?;
     // Add a ZIP64 compressed size to the first central directory record.
@@ -58,10 +74,18 @@ fn onlyoffice_requires_a_complete_rewrite_and_preserves_conflicts() -> Result<()
     save(&edit)?; // No lock.
     assert_eq!(mount.cache.pending()?[0].state, "editing");
     uploads.office_changed("/.~lock.test.docx#", OfficeLock::Created);
-    // A valid old tail, a readable prefix and a damaged entry are insufficient.
+    // Rewriting just a prefix leaves a valid old archive on disk.
     mount.write_at(&node, 0, &edit[..10])?;
     mount.resize(&node, Some(writer), edit.len() as u64)?;
     assert_eq!(uploads.sync_now()(), 0);
+    let other = fixture::docx_from("other editor", "OtherEditor/1")?;
+    save(&other)?;
+    assert_eq!(uploads.sync_now()(), 0);
+    assert_eq!(mount.cache.pending()?[0].state, "editing");
+    mount.finish(&node, writer, false)?;
+    uploads.wait_for_folder(path);
+    assert_eq!(fs::read(&remote)?, other);
+    // A readable prefix and a damaged entry are insufficient.
     save(&edit[..edit.len() - 1])?;
     assert_eq!(uploads.sync_now()(), 0);
     let mut corrupt = edit.clone();
@@ -69,14 +93,14 @@ fn onlyoffice_requires_a_complete_rewrite_and_preserves_conflicts() -> Result<()
     corrupt[i] ^= 1;
     save(&corrupt)?;
     assert_eq!(uploads.sync_now()(), 0);
-    assert_eq!(fs::read(&remote)?, old);
+    assert_eq!(fs::read(&remote)?, other);
     save(&edit)?;
     // An unfinished replacement must leave the acknowledged revision intact,
     // even when Sync Now forces its timer to run.
     mount.write_at(&node, 0, b"partial")?;
     assert_eq!(uploads.sync_now()(), 1);
     uploads.wait_for_folder(path);
-    assert_eq!(fs::read(&remote)?, old);
+    assert_eq!(fs::read(&remote)?, other);
     let queued = mount.cache.queued(path)?.unwrap();
     assert_eq!(fs::read(mount.cache.blobs.join(queued.blob))?, edit);
     save(&edit)?;
