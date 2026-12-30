@@ -45,21 +45,12 @@ fn read(path: &Path) -> Result<Option<bool>> {
 fn command(exe: &Path) -> Result<String> {
     let exe = exe.to_str().context("Tray path is not UTF-8")?;
     ensure!(!exe.contains(char::is_control), "Invalid tray path");
-    // systemd's XDG generator looks up literal %% before expanding field codes.
+    // systemd's XDG generator cannot reliably translate these Exec escapes.
     ensure!(
-        !exe.contains('%'),
-        "Install OneDrive Activity in a path without % to start at login"
+        !exe.contains(['%', '"', '\'', '`', '$', '\\']),
+        "Install OneDrive Activity in a path without quotes, backticks, backslashes, % or $ to start at login"
     );
-    // Exec has its own quoting rules beneath the desktop file string escaping.
-    let mut command = String::from("\"");
-    for ch in exe.chars() {
-        if matches!(ch, '"' | '`' | '$' | '\\') {
-            command.push('\\');
-        }
-        command.push(ch);
-    }
-    command.push_str("\" --autostart");
-    Ok(command)
+    Ok(format!("\"{exe}\" --autostart"))
 }
 
 fn save(path: &Path, entry: &glib::KeyFile, replace: bool) -> Result<()> {
@@ -246,18 +237,17 @@ mod tests {
     fn entry_round_trips_and_first_run_cannot_overwrite_opt_out() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("autostart/tray.desktop");
-        assert!(command(Path::new("/opt/100%/tray")).is_err());
-        let exe = Path::new("/opt/My $Tray/bin/onedrive-fuse-tray");
+        for ch in ['%', '"', '\'', '`', '$', '\\'] {
+            assert!(command(Path::new(&format!("/opt/My{ch}Tray/tray"))).is_err());
+        }
+        let exe = Path::new("/opt/My Tray/bin/onedrive-fuse-tray");
         assert_eq!(read(&path)?, None);
         apply_for(&path, exe, None)?;
         assert_eq!(read(&path)?, Some(true));
         let entry = glib::KeyFile::new();
         entry.load_from_file(&path, glib::KeyFileFlags::NONE)?;
         let exec = entry.string(GROUP, "Exec")?;
-        assert_eq!(
-            exec,
-            r#""/opt/My \$Tray/bin/onedrive-fuse-tray" --autostart"#
-        );
+        assert_eq!(exec, r#""/opt/My Tray/bin/onedrive-fuse-tray" --autostart"#);
         let moved = Path::new("/opt/new/tray");
         apply_for(&path, moved, None)?;
         assert_eq!(
