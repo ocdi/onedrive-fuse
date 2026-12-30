@@ -297,6 +297,64 @@ fn failed_shared_fetch(optional: bool, throttled: bool) -> Result<()> {
 }
 
 #[test]
+fn player_retries_video_staging_after_a_pending_move() -> Result<()> {
+    use crate::drive::Local;
+    use std::{ffi::OsStr, fs, time::Duration};
+
+    let root = tempfile::tempdir()?;
+    let drive = Local(root.path().join("remote"));
+    fs::create_dir_all(drive.0.join("dest"))?;
+    fs::write(drive.0.join("clip.mp4"), vec![42u8; 400_000])?;
+    let cache = Cache::open(&root.path().join("state"), 1 << 20)?
+        .with_video_downloads(VideoDownloads::Balanced);
+    let listing = drive.list("/")?;
+    cache.store_directory("/", &listing)?;
+    let mount = Mount::new(Box::new(drive), cache, false, Duration::from_secs(60))?;
+    let node = mount.child(INodeNo(1), OsStr::new("clip.mp4"))?;
+    let fh = mount.begin(&node, fuser::OpenFlags(libc::O_RDONLY), false)?;
+    let (history, _events) = std::sync::mpsc::sync_channel(4);
+    let reader = Reader {
+        history,
+        namespace: mount.namespace.clone(),
+        index: mount.index.clone(),
+        cache: mount.cache.clone(),
+        drive: mount.drive.clone(),
+        uploads: None,
+    };
+    let mut buf = [0; 8];
+    reader.read_from(|| true, node.ino, 0, &mut buf, &|| Ok(()), || true)?;
+    let target = "/dest/clip.mp4";
+    mount.cache.queue_move(
+        &node.path,
+        target,
+        &listing["clip.mp4"],
+        Some(&listing["dest"].version.as_ref().unwrap().id),
+    )?;
+    mount.index.lock().relocate(&node.path, Some(target));
+    let moved = mount.index.lock().node(node.ino)?;
+    let player = || false;
+    reader.read_from(player, moved.ino, 0, &mut buf, &|| Ok(()), || true)?;
+    assert!(matches!(
+        moved.live.lock().as_ref().unwrap().contents,
+        Contents::Ranged(..)
+    ));
+
+    let (_, _, item, confirmed) = mount.cache.transfer_move(&*mount.drive, target, false)?;
+    mount.cache.commit_move(target, &item, confirmed)?;
+    if let Contents::Ranged(current, _) = &mut moved.live.lock().as_mut().unwrap().contents {
+        *current = item;
+    }
+    assert!(mount.local_read(moved.ino, 0, 8, player)?.is_none());
+    reader.read_from(player, moved.ino, 0, &mut buf, &|| Ok(()), || true)?;
+    assert!(matches!(
+        moved.live.lock().as_ref().unwrap().contents,
+        Contents::Complete(_)
+    ));
+    mount.finish(&moved, fh, true)?;
+    Ok(())
+}
+
+#[test]
 fn video_probe_hits_stay_local_until_playback() -> Result<()> {
     use crate::drive::Local;
     use VideoDownloads::*;
@@ -775,11 +833,12 @@ impl Reader {
                     f.path == n.path && f.item.version == item.version && f.item.size == item.size
                 });
                 let disconnected = self.drive.disconnected();
-                let mut deferred = video
-                    && (probe || disconnected)
-                    && self.cache.video_downloads != VideoDownloads::Conservative;
-                if !n.unlinked
-                    && !self.drive.offline()
+                let online = !n.unlinked && !self.drive.offline();
+                // Probes, disconnections and queued moves can skip staging.
+                // Keep the next player read eligible until an attempt starts.
+                let mut deferred =
+                    online && video && self.cache.video_downloads != VideoDownloads::Conservative;
+                if online
                     && !disconnected
                     && (shared.is_some()
                         || (video && !probe)
