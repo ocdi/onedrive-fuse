@@ -430,6 +430,13 @@ impl Mount {
                 Ok(Some(buf))
             }
             Contents::Ranged(item, window) => {
+                if size > 0
+                    && offset < item.size
+                    && live.check_pin
+                    && self.cache.video(&n.path, item)
+                {
+                    return Ok(None);
+                }
                 let hit = window.read_cached(offset, size, item.size)?;
                 if let (Some(bytes), Some(watch)) = (&hit, &mut live.watch) {
                     watch.record(offset, bytes.len());

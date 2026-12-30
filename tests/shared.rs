@@ -299,6 +299,13 @@ impl Drive for Drives {
     fn download(&self, path: &str, version: &Version, file: &mut File) -> Result<()> {
         assert_eq!(path, "/clip.mp4");
         self.access.full.fetch_add(1, Ordering::Relaxed);
+        if self
+            .access
+            .video_space_failure
+            .swap(false, Ordering::Relaxed)
+        {
+            bail!(error(libc::ENOSPC));
+        }
         self.mine.download(path, version, file)
     }
     fn read_range(&self, path: &str, item: &Item, offset: u64, dest: &mut [u8]) -> Result<()> {
@@ -323,7 +330,7 @@ impl Drive for Drives {
         }
         drop(blocked);
         check()?;
-        if path.starts_with("/preview") {
+        if path.starts_with("/preview") || path == "/clip.mp4" {
             self.access.bytes.fetch_add(dest.len(), Ordering::Relaxed);
         }
         self.read_range(path, item, offset, dest)
@@ -1459,6 +1466,29 @@ fn sequential_sidecar_probes_only_fetch_the_prefix() -> Result<()> {
     file.read_exact_at(&mut prefix, 4096)?;
     assert_eq!(access.bytes.load(Ordering::Relaxed), 7 * 4096 + data.len());
     drop(file);
+    session.umount_and_join()?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires /dev/fuse and fusermount3"]
+fn overlapping_video_open_retries_after_space_recovers() -> Result<()> {
+    let (tmp, access) = fixture()?;
+    let home = tmp.path();
+    let m = home.join("mnt");
+    fs::write(home.join("mine/clip.mp4"), vec![42; 400_000])?;
+    access.video_space_failure.store(true, Ordering::Relaxed);
+    let fs = mount(home, &access, Duration::from_secs(60))?;
+    let session = fuser::Session::new(fs, &m, &fuser::Config::default())?.spawn()?;
+    let path = m.join("clip.mp4");
+    let first = File::open(&path)?;
+    let mut tail = [0; 8];
+    first.read_exact_at(&mut tail, 399_992)?;
+    assert!(access.bytes.load(Ordering::Relaxed) < 400_000);
+    File::open(path)?.read_exact_at(&mut tail, 399_992)?;
+    assert_eq!(access.bytes.load(Ordering::Relaxed), 400_000);
+    assert_eq!(tail, [42; 8]);
+    drop(first);
     session.umount_and_join()?;
     Ok(())
 }
