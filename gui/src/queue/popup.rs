@@ -270,14 +270,23 @@ impl Popup {
         let mut active = self.active.borrow_mut();
         let mut dismissed = self.dismissed.borrow_mut();
         if let Some(rows) = rows {
+            // Keep the first estimate stable across socket scheduling jitter.
+            let starts: HashMap<_, _> = active
+                .get(&profile)
+                .into_iter()
+                .flatten()
+                .filter_map(|(start, t)| Some((t.download_id.as_deref()?, *start)))
+                .collect();
             let entries: Vec<_> = rows
                 .into_iter()
                 .filter(eligible)
                 .filter_map(|t| {
-                    Some((
-                        at.checked_sub(Duration::from_millis(t.full_download_ms?))?,
-                        t,
-                    ))
+                    let start = t
+                        .download_id
+                        .as_deref()
+                        .and_then(|id| starts.get(id).copied())
+                        .or_else(|| at.checked_sub(Duration::from_millis(t.full_download_ms?)))?;
+                    Some((start, t))
                 })
                 .collect();
             dismissed.retain(|k| {
@@ -464,6 +473,15 @@ mod tests {
             Some(vec![Transfer {
                 full_download_ms: Some(2500),
                 path: "/later.mp4".into(),
+                ..row()
+            }]),
+        );
+        assert_eq!(popup.filename.text(), "clip.mp4");
+        popup.update(
+            None,
+            now + Duration::from_secs(2),
+            Some(vec![Transfer {
+                full_download_ms: Some(3200),
                 ..row()
             }]),
         );
