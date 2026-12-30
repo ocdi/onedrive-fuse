@@ -510,7 +510,14 @@ impl Queue {
         use crate::cache::{Cache, video::Request};
         let entry = &read.entry;
         let key = Cache::shared_key(&entry.key, &entry.path, &entry.item)?;
+        let transfer = std::cell::OnceCell::new();
+        let progress = |relative: &str| {
+            transfer.get_or_init(|| cache.live.download(relative, entry.item.size))
+        };
         let check = || {
+            if let Some(download) = transfer.get() {
+                download.check()?;
+            }
             self.check(shared, read)?;
             if shared.read_epoch.load(Ordering::Acquire) != epoch {
                 bail!(error(libc::ESTALE));
@@ -518,7 +525,6 @@ impl Queue {
             Ok(())
         };
         let mut path = None;
-        let mut transfer = None;
         let staged = cache.stage_video(&key, &entry.item, &check, |request| {
             let (alias, prepared) = shared.check_aliases(entry, |path, link| {
                 drive.prepare_shared_read(path, link, Some(&entry.item), &check)
@@ -526,8 +532,7 @@ impl Queue {
             check()?;
             let relative = format!("{alias}{}", entry.path);
             path = Some(crate::scope::absolute(cache.root(), &relative)?);
-            let progress =
-                transfer.get_or_insert_with(|| cache.live.download(&relative, entry.item.size));
+            let progress = progress(&relative);
             match request {
                 Request::Full(file) => {
                     drive.download_shared(prepared, &entry.path, &entry.item, file, &check)
@@ -552,6 +557,9 @@ impl Queue {
             return Ok(false);
         };
         check()?;
+        if let Some(download) = transfer.into_inner() {
+            download.finish()?;
+        }
         cache.install_shared_video(
             &key,
             &path.ok_or_else(|| error(libc::EIO))?,

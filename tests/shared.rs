@@ -52,6 +52,16 @@ struct Access {
 }
 
 impl Access {
+    fn video_checkpoint(&self, check: &dyn Fn() -> Result<()>) -> Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while *self.block.lock() {
+            check()?;
+            anyhow::ensure!(Instant::now() < deadline, "Download was not cancelled");
+            thread::sleep(Duration::from_millis(10));
+        }
+        check()
+    }
+
     fn add(&self, path: &str, id: &str, target: &str) {
         self.aliases.lock().unwrap().insert(
             path.into(),
@@ -278,10 +288,21 @@ impl Drive for Drives {
     ) -> Result<()> {
         check()?;
         assert_eq!(path, "/clip.MTS");
+        self.access.video_checkpoint(check)?;
         self.access.full.fetch_add(1, Ordering::Relaxed);
         self.owner
             .download("/a/clip.MTS", item.version.as_ref().unwrap(), dest)?;
         check()
+    }
+    fn download_checked(
+        &self,
+        path: &str,
+        version: &Version,
+        file: &mut File,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<()> {
+        self.access.video_checkpoint(check)?;
+        self.download(path, version, file)
     }
     fn download(&self, path: &str, version: &Version, file: &mut File) -> Result<()> {
         assert_eq!(path, "/clip.mp4");
@@ -1446,6 +1467,55 @@ fn sequential_sidecar_probes_only_fetch_the_prefix() -> Result<()> {
     file.read_exact_at(&mut prefix, 4096)?;
     assert_eq!(access.bytes.load(Ordering::Relaxed), 7 * 4096 + data.len());
     drop(file);
+    session.umount_and_join()?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires /dev/fuse and fusermount3"]
+fn cancel_active_video_and_retry_without_publishing_incomplete_content() -> Result<()> {
+    use std::{
+        io::{Read, Write},
+        os::unix::net::UnixStream,
+    };
+    let (tmp, access) = fixture()?;
+    let home = tmp.path();
+    let state = home.join("state");
+    let m = home.join("mnt");
+    let content = vec![42; 400_000];
+    fs::write(home.join("mine/clip.mp4"), &content)?;
+    fs::write(home.join("owner/a/clip.MTS"), &content)?;
+    let fs = mount(home, &access, Duration::from_secs(60))?;
+    let _stats = activity::Server::start(&state, &fs)?;
+    let session = fuser::Session::new(fs, &m, &fuser::Config::default())?.spawn()?;
+    for path in ["clip.mp4", "Projects/clip.MTS"] {
+        *access.block.lock() = true;
+        let file = File::open(m.join(path))?;
+        let reader = thread::spawn(move || file.read_at(&mut [0; 8], 0));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let id = loop {
+            let stream = UnixStream::connect(state.join("transfers.sock"))?;
+            stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+            let rows: Vec<serde_json::Value> = serde_json::from_reader(stream)?;
+            if let Some(id) = rows.first().and_then(|row| row["download_id"].as_str()) {
+                break id.to_owned();
+            }
+            assert!(Instant::now() < deadline);
+        };
+        let mut cancel = UnixStream::connect(state.join("cancel-download.sock"))?;
+        cancel.set_read_timeout(Some(Duration::from_secs(2)))?;
+        cancel.write_all(id.as_bytes())?;
+        let mut ack = [0];
+        cancel.read_exact(&mut ack)?;
+        assert_eq!(ack, [1]);
+        assert_eq!(
+            reader.join().unwrap().unwrap_err().raw_os_error(),
+            Some(libc::ECANCELED)
+        );
+        *access.block.lock() = false;
+        assert_eq!(fs::read(m.join(path))?, content);
+    }
+    assert_eq!(access.full.load(Ordering::Relaxed), 2);
     session.umount_and_join()?;
     Ok(())
 }

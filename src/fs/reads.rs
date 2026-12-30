@@ -617,32 +617,41 @@ impl Reader {
                     } else if video && !self.cache.covered_by_pin(&n.path)? {
                         use crate::cache::video::Request;
                         let path = self.cache.relative(&n.path)?;
-                        let mut transfer = None;
+                        let transfer = std::cell::OnceCell::new();
+                        let progress =
+                            || transfer.get_or_init(|| self.cache.live.download(path, item.size));
+                        let check = || {
+                            if let Some(download) = transfer.get() {
+                                download.check()?;
+                            }
+                            wanted()
+                        };
                         Some(
                             self.cache
-                                .stage_video(&n.path, &item, wanted, |request| {
-                                    let progress = transfer.get_or_insert_with(|| {
-                                        self.cache.live.download(path, item.size)
-                                    });
+                                .stage_video(&n.path, &item, &check, |request| {
+                                    let progress = progress();
                                     match request {
                                         Request::Full(file) => self.drive.download_checked(
                                             path,
                                             item.version.as_ref().unwrap(),
                                             file,
-                                            wanted,
+                                            &check,
                                         ),
                                         Request::Gap(pos, bytes) => {
                                             progress.resume_at(pos);
                                             self.drive
-                                                .read_range_checked(path, &item, pos, bytes, wanted)
+                                                .read_range_checked(path, &item, pos, bytes, &check)
                                         }
                                     }
                                 })
-                                .map(|staged| {
-                                    staged.map(|(tmp, bytes)| {
+                                .and_then(|staged| {
+                                    if let Some(download) = transfer.into_inner() {
+                                        download.finish()?;
+                                    }
+                                    Ok(staged.map(|(tmp, bytes)| {
                                         retrieved = Some(bytes);
                                         tmp
-                                    })
+                                    }))
                                 }),
                         )
                     } else {
@@ -724,6 +733,16 @@ impl Reader {
                         Err(e)
                             if Cache::allocation_failed(&e)
                                 || e.is::<crate::cache::DownloadLimit>() => {}
+                        // Fail this read even if its first bytes were cached.
+                        // Leave check_pin set for an immediate reopen before
+                        // the kernel releases the previous file handle.
+                        Err(e)
+                            if e.downcast_ref::<std::io::Error>()
+                                .and_then(std::io::Error::raw_os_error)
+                                == Some(libc::ECANCELED) =>
+                        {
+                            return Err(e);
+                        }
                         // Still serve matching cached extents. Never issue a
                         // second network request after a failed full GET.
                         Err(e) => download_error = Some(e),

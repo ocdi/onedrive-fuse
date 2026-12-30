@@ -40,8 +40,27 @@ the filename, percentage and byte counts. Choose **Sync status** to see
 that profile's activity. The window follows the oldest qualifying download
 and disappears when none remain. Range reads and cloud thumbnail requests
 stay quiet. A video preview that triggers a full download can still appear.
+Choose **×** to dismiss just that download and let it continue. **Cancel**
+stops the current transfer at the next download checkpoint. A pending
+network request may take time to return. The app opening the file may
+report a read error or retry. Later opens and offline sync can start new
+downloads. Cancellation leaves the cloud file and existing verified ranges
+intact. Older mounts don't offer **Cancel**.
 Turn this off in **Settings → General → Show download progress after two seconds**.
 Both the mount and tray need to be updated for this feature.
+
+On GNOME, the optional **OneDrive Download Placement** Shell extension
+places the window below the top-right panel on the primary monitor. Without
+the extension, your desktop chooses its position. To install from the
+repository root, run:
+
+```sh
+gnome-extensions pack --force --out-dir="$XDG_RUNTIME_DIR" gui/gnome/onedrive-download@ocdi.github.io
+gnome-extensions install --force "$XDG_RUNTIME_DIR/onedrive-download@ocdi.github.io.shell-extension.zip"
+```
+
+Sign out and back in, then run `gnome-extensions enable onedrive-download@ocdi.github.io`.
+Disable it with `gnome-extensions disable onedrive-download@ocdi.github.io`.
 
 Pending rows show when the current state began. **All activity** shows
 partial downloads with a half-filled circle. Once the ranges fetched or

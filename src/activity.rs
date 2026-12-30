@@ -144,8 +144,10 @@ impl Server {
         }
         let listener = UnixListener::bind(&path)?;
         listener.set_nonblocking(true)?;
-        let details = live::listen(&dir).ok();
-        let details_path = live::socket(&dir);
+        let details_path = live::socket(&dir, "transfers");
+        let details = live::listen(&details_path).ok();
+        let cancel_path = live::socket(&dir, "cancel-download");
+        let cancel = live::listen(&cancel_path).ok();
         let (tx, rx) = mpsc::channel();
         // Never delay a tray request behind cache database writes or unlinks.
         let (stop, maintenance) = mpsc::channel::<()>();
@@ -175,6 +177,11 @@ impl Server {
                     rx.recv_timeout(Duration::from_millis(200)),
                     Err(mpsc::RecvTimeoutError::Timeout)
                 ) {
+                    if let Some(listener) = &cancel
+                        && let Ok((client, _)) = listener.accept()
+                    {
+                        let _ = cache.live.cancel(client);
+                    }
                     if let Some(listener) = &details
                         && let Ok((client, _)) = listener.accept()
                     {
@@ -211,6 +218,9 @@ impl Server {
                 }
                 if details.is_some() {
                     let _ = fs::remove_file(details_path);
+                }
+                if cancel.is_some() {
+                    let _ = fs::remove_file(cancel_path);
                 }
             })?;
         Ok(Self(dir, Some(tx), Some(worker), Some(stop), Some(cleanup)))

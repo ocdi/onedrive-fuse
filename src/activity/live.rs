@@ -1,20 +1,24 @@
 //! File names are available only on a separate, same-user socket.
 use super::*;
 use parking_lot::Mutex;
-use std::{cell::RefCell, collections::BTreeMap, sync::Arc, time::SystemTime};
+use std::{
+    cell::RefCell,
+    collections::BTreeMap,
+    sync::{Arc, atomic::AtomicBool},
+    time::SystemTime,
+};
 
-pub(super) fn socket(dir: &File) -> PathBuf {
-    format!("/proc/self/fd/{}/transfers.sock", dir.as_raw_fd()).into()
+pub(super) fn socket(dir: &File, name: &str) -> PathBuf {
+    format!("/proc/self/fd/{}/{name}.sock", dir.as_raw_fd()).into()
 }
 
-pub(super) fn listen(dir: &File) -> Result<UnixListener> {
-    let path = socket(dir);
+pub(super) fn listen(path: &Path) -> Result<UnixListener> {
     if let Ok(meta) = path.symlink_metadata() {
         ensure!(
             meta.file_type().is_socket(),
             "Unexpected transfer socket file"
         );
-        fs::remove_file(&path)?;
+        fs::remove_file(path)?;
     }
     let listener = UnixListener::bind(path)?;
     listener.set_nonblocking(true)?;
@@ -28,6 +32,8 @@ pub(crate) struct Live {
 }
 
 struct Entry {
+    download_id: Option<String>,
+    cancelled: Arc<AtomicBool>,
     full_download: Option<Instant>,
     path: String,
     upload: bool,
@@ -52,6 +58,7 @@ pub(super) fn advance(n: u64) {
 }
 
 pub(crate) struct Guard<'a> {
+    cancelled: Arc<AtomicBool>,
     live: &'a Live,
     id: u64,
     previous: Option<Arc<AtomicU64>>,
@@ -59,6 +66,20 @@ pub(crate) struct Guard<'a> {
 }
 
 impl Guard<'_> {
+    pub(crate) fn check(&self) -> Result<()> {
+        if self.cancelled.load(Relaxed) {
+            return Err(std::io::Error::from_raw_os_error(libc::ECANCELED).into());
+        }
+        Ok(())
+    }
+
+    // Retire the ID before the final check so a successful cancel can
+    // never race publication of the staging file.
+    pub(crate) fn finish(self) -> Result<()> {
+        self.live.files.lock().remove(&self.id);
+        self.check()
+    }
+
     /// Include cached video spans before the next gap, without counting
     /// them as network traffic in the mount's download statistics.
     pub(crate) fn resume_at(&self, offset: u64) {
@@ -101,6 +122,13 @@ impl Live {
         full_download: Option<Instant>,
     ) -> Guard<'_> {
         let id = self.next.fetch_add(1, Relaxed);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        // Never match a stale button after a remount or a retry of the same path.
+        let download_id = full_download.and_then(|_| {
+            let mut bytes = [0; 16];
+            getrandom::fill(&mut bytes).ok()?;
+            Some(format!("{:032x}", u128::from_be_bytes(bytes)))
+        });
         let done = Arc::new(AtomicU64::new(offset));
         let at = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
@@ -109,6 +137,8 @@ impl Live {
         self.files.lock().insert(
             id,
             Entry {
+                download_id,
+                cancelled: cancelled.clone(),
                 full_download,
                 path: path.into(),
                 upload,
@@ -119,11 +149,36 @@ impl Live {
             },
         );
         Guard {
+            cancelled,
             live: self,
             id,
             previous: CURRENT.replace(Some(done)),
             _local: Default::default(),
         }
+    }
+
+    pub(super) fn cancel(&self, mut client: UnixStream) -> Result<()> {
+        ensure!(
+            rustix::net::sockopt::socket_peercred(&client)?.uid == rustix::process::getuid(),
+            "Unexpected cancellation client"
+        );
+        client.set_read_timeout(Some(Duration::from_millis(50)))?;
+        let mut id = [0; 32];
+        client.read_exact(&mut id)?;
+        let id = std::str::from_utf8(&id)?;
+        let found = {
+            let files = self.files.lock();
+            let entry = files
+                .values()
+                .find(|e| e.download_id.as_deref() == Some(id));
+            if let Some(e) = entry {
+                e.cancelled.store(true, Relaxed);
+            }
+            entry.is_some()
+        };
+        client.set_nonblocking(true)?;
+        client.write_all(&[u8::from(found)])?;
+        Ok(())
     }
 
     pub(super) fn send(&self, mut client: UnixStream) -> Result<()> {
@@ -135,6 +190,8 @@ impl Live {
         let entries: Vec<_> = self.files.lock().values().rev().take(100).map(|e| {
             serde_json::json!({
                 "path": e.path, "upload": e.upload, "at": e.at,
+                "download_id": e.download_id,
+                "cancelling": e.cancelled.load(Relaxed),
                 "full_download_ms": e.full_download.map(|start| start.elapsed().as_millis() as u64),
                 "done": e.done.load(Relaxed).min(e.total), "total": e.total, "partial": e.partial,
             })
@@ -152,6 +209,38 @@ mod tests {
         let (server, client) = UnixStream::pair()?;
         live.send(server)?;
         Ok(serde_json::from_reader(client)?)
+    }
+
+    #[test]
+    fn cancellation_only_targets_one_active_download() -> Result<()> {
+        let live = Live::default();
+        let cancel = |id: &str| -> Result<u8> {
+            let (server, mut client) = UnixStream::pair()?;
+            client.write_all(id.as_bytes())?;
+            live.cancel(server)?;
+            let mut reply = [0];
+            client.read_exact(&mut reply)?;
+            Ok(reply[0])
+        };
+        let first = live.download("/clip.mp4", 100);
+        let rows = snapshot(&live)?;
+        let id = rows[0]["download_id"].as_str().unwrap();
+        let second = live.download("/clip.mp4", 100);
+        let range = live.start("/clip.mp4", false, 100, 0, false);
+        assert!(snapshot(&live)?[0]["download_id"].is_null());
+        assert_eq!(cancel(id)?, 1);
+        assert!(first.check().is_err());
+        range.check()?;
+        drop(range);
+        second.finish()?;
+        let err = first.finish().unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<std::io::Error>().unwrap().raw_os_error(),
+            Some(libc::ECANCELED)
+        );
+        let retry = live.download("/clip.mp4", 100);
+        assert_eq!(cancel(id)?, 0);
+        retry.finish()
     }
 
     #[test]

@@ -96,6 +96,9 @@ fn read(dir: &Path) -> Result<Report> {
 
 #[derive(serde::Deserialize)]
 struct Transfer {
+    download_id: Option<String>,
+    #[serde(default)]
+    cancelling: bool,
     full_download_ms: Option<u64>,
     path: String,
     upload: bool,
@@ -105,18 +108,21 @@ struct Transfer {
     partial: bool,
 }
 
-fn transfers(dir: &Path) -> Result<Vec<Transfer>> {
-    use std::{
-        io::Read,
-        os::{fd::AsRawFd, unix::net::UnixStream},
-    };
+fn transfer_socket(dir: &Path, name: &str) -> Result<std::os::unix::net::UnixStream> {
+    use std::os::{fd::AsRawFd, unix::net::UnixStream};
     let dir = std::fs::File::open(dir)?;
-    let stream = UnixStream::connect(format!("/proc/self/fd/{}/transfers.sock", dir.as_raw_fd()))?;
+    let stream = UnixStream::connect(format!("/proc/self/fd/{}/{name}.sock", dir.as_raw_fd()))?;
     anyhow::ensure!(
         rustix::net::sockopt::socket_peercred(&stream)?.uid == rustix::process::getuid(),
         "Unexpected transfer socket owner"
     );
     stream.set_read_timeout(Some(Duration::from_secs(1)))?;
+    Ok(stream)
+}
+
+fn transfers(dir: &Path) -> Result<Vec<Transfer>> {
+    use std::io::Read;
+    let stream = transfer_socket(dir, "transfers")?;
     let mut data = Vec::new();
     stream.take(1024 * 1024).read_to_end(&mut data)?;
     Ok(serde_json::from_slice(&data)?)

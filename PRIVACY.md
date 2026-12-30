@@ -64,6 +64,10 @@ Work and school accounts may also be subject to your organization's policies.
   lasting over two seconds can show the filename without its folder on
   your desktop, including during screen sharing. Disable this window in
   **Settings → General → Show download progress after two seconds**.
+  Cancel sends a temporary transfer ID over a separate same-user socket.
+  Other processes running as your user can also request cancellation.
+  The optional GNOME Shell extension matches the application and the
+  fixed window title to position the popup. It doesn't request transfer data.
   Entries older than 24 hours are hidden and removed the next time the
   client opens the cache or records a completion.
   **The client does not encrypt the cache or write journal.**

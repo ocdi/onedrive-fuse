@@ -4,6 +4,8 @@ use crate::{preferences::Preferences, profiles::Status};
 use gtk::{Orientation, gio, glib, prelude::*};
 use std::{
     cell::{Cell, RefCell},
+    collections::HashSet,
+    io::{Read, Write},
     path::PathBuf,
     rc::Rc,
     time::Duration,
@@ -51,18 +53,53 @@ fn eligible(t: &Transfer) -> bool {
     !t.upload && !t.partial && t.done < t.total && t.full_download_ms.is_some_and(|ms| ms >= 2000)
 }
 
-fn oldest(sources: &[Source]) -> Option<(Profile, Transfer)> {
-    sources
-        .iter()
-        .filter_map(|(name, dir)| {
-            let transfer = transfers(dir)
-                .ok()?
-                .into_iter()
-                .filter(eligible)
-                .max_by_key(|t| t.full_download_ms)?;
-            Some((name.clone(), transfer))
-        })
-        .max_by_key(|(_, t)| t.full_download_ms)
+#[derive(Default)]
+struct Downloads {
+    active: Vec<(Profile, Transfer)>,
+    unavailable: HashSet<Profile>,
+}
+
+fn downloads(sources: &[Source]) -> Downloads {
+    let mut result = Downloads::default();
+    for (name, dir) in sources {
+        match transfers(dir) {
+            Ok(rows) => result
+                .active
+                .extend(rows.into_iter().filter(eligible).map(|t| (name.clone(), t))),
+            Err(_) => {
+                result.unavailable.insert(name.clone());
+            }
+        }
+    }
+    result
+}
+
+fn cancel_download(dir: &std::path::Path, id: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()),
+        "Invalid download ID"
+    );
+    let mut stream = super::transfer_socket(dir, "cancel-download")?;
+    stream.set_write_timeout(Some(Duration::from_secs(1)))?;
+    stream.write_all(id.as_bytes())?;
+    let mut reply = [0];
+    stream.read_exact(&mut reply)?;
+    // A stale ID means the transfer has already ended.
+    anyhow::ensure!(reply[0] <= 1, "Invalid cancellation response");
+    Ok(())
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum Key {
+    Download(Profile, String),
+    Legacy(Profile, String, i64),
+}
+
+fn key(profile: &Profile, t: &Transfer) -> Key {
+    match &t.download_id {
+        Some(id) => Key::Download(profile.clone(), id.clone()),
+        None => Key::Legacy(profile.clone(), t.path.clone(), t.at),
+    }
 }
 
 pub struct Popup {
@@ -70,6 +107,10 @@ pub struct Popup {
     filename: gtk::Label,
     progress: gtk::ProgressBar,
     sizes: gtk::Label,
+    cancel: gtk::Button,
+    current: RefCell<Option<Key>>,
+    dismissed: RefCell<HashSet<Key>>,
+    cancelling: RefCell<Option<String>>,
     target: Rc<RefCell<Profile>>,
     enabled: Cell<bool>,
     sources: RefCell<Vec<Source>>,
@@ -84,9 +125,15 @@ impl Popup {
             .decorated(false)
             .resizable(false)
             .focusable(false)
-            .default_width(340)
+            .default_width(390)
             .child(&body)
             .build();
+        let css = gtk::CssProvider::new();
+        css.load_from_data("window.download-popup { border-radius: 16px; border: 1px solid alpha(currentColor, 0.20); background-clip: padding-box; }");
+        window.add_css_class("download-popup");
+        window
+            .style_context()
+            .add_provider(&css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
         let top = gtk::Box::new(Orientation::Horizontal, 8);
         let icon = crate::icon::cloud(Status::Busy, 56);
         let cloud = gtk::Image::from_paintable(Some(&gtk::gdk::MemoryTexture::new(
@@ -102,7 +149,14 @@ impl Popup {
         filename.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
         filename.set_single_line_mode(true);
         filename.set_max_width_chars(32);
+        filename.set_hexpand(true);
         top.append(&filename);
+        let close = gtk::Button::from_icon_name("window-close-symbolic");
+        close.set_tooltip_text(Some("Close and keep downloading"));
+        close.set_focusable(false);
+        close.add_css_class("flat");
+        close.add_css_class("circular");
+        top.append(&close);
         body.append(&top);
         let progress = gtk::ProgressBar::new();
         body.append(&progress);
@@ -115,22 +169,69 @@ impl Popup {
         status.set_focusable(false);
         let target = Rc::new(RefCell::new(None));
         let profile = target.clone();
-        let events = events.clone();
+        let tx = events.clone();
         status.connect_clicked(move |_| {
-            let _ = events.try_send(Event::Action(Action::ProfileStatus(
+            let _ = tx.try_send(Event::Action(Action::ProfileStatus(
                 profile.borrow().clone(),
             )));
         });
         footer.append(&status);
+        let cancel = gtk::Button::with_label("Cancel");
+        cancel.set_focusable(false);
+        cancel.set_tooltip_text(Some(
+            "Stop this download. The app opening the file may report a read error.",
+        ));
+        footer.append(&cancel);
         body.append(&footer);
         let popup = Rc::new(Self {
             window,
             filename,
             progress,
             sizes,
+            cancel: cancel.clone(),
+            current: RefCell::default(),
+            dismissed: RefCell::default(),
+            cancelling: RefCell::default(),
             target,
             enabled: Cell::new(false),
             sources: RefCell::default(),
+        });
+        let weak = Rc::downgrade(&popup);
+        close.connect_clicked(move |_| {
+            if let Some(popup) = weak.upgrade() {
+                popup.window.close();
+            }
+        });
+        let weak = Rc::downgrade(&popup);
+        popup.window.connect_close_request(move |_| {
+            if let Some(popup) = weak.upgrade() {
+                if let Some(key) = popup.current.take() {
+                    popup.dismissed.borrow_mut().insert(key);
+                }
+                popup.show(None);
+            }
+            glib::Propagation::Stop
+        });
+        let weak = Rc::downgrade(&popup);
+        let events = events.clone();
+        cancel.connect_clicked(move |_| {
+            let Some(popup) = weak.upgrade() else { return };
+            let Some(Key::Download(profile, id)) = popup.current.borrow().clone() else { return };
+            let Some((_, dir)) = popup.sources.borrow().iter()
+                .find(|(p, _)| p == &profile).cloned() else { return };
+            popup.cancelling.replace(Some(id.clone()));
+            popup.cancel.set_sensitive(false);
+            popup.cancel.set_label("Cancelling…");
+            let events = events.clone();
+            glib::spawn_future_local(async move {
+                let result = gio::spawn_blocking(move || cancel_download(&dir, &id)).await;
+                if !matches!(result, Ok(Ok(()))) {
+                    let _ = events.try_send(Event::Error(
+                        "Could not confirm cancellation. Check Sync status and try again if needed.".into(),
+                    ));
+                }
+                popup.cancelling.take();
+            });
         });
         let weak = Rc::downgrade(&popup);
         glib::spawn_future_local(async move {
@@ -138,12 +239,11 @@ impl Popup {
                 let sources = popup.sources.borrow().clone();
                 if popup.enabled.get() && !sources.is_empty() {
                     let query = sources.clone();
-                    let next = gio::spawn_blocking(move || oldest(&query))
+                    let next = gio::spawn_blocking(move || downloads(&query))
                         .await
-                        .ok()
-                        .flatten();
+                        .unwrap_or_default();
                     if popup.enabled.get() && *popup.sources.borrow() == sources {
-                        popup.show(next);
+                        popup.update(next);
                     }
                 }
                 drop(popup);
@@ -151,6 +251,27 @@ impl Popup {
             }
         });
         popup
+    }
+
+    fn update(
+        &self,
+        Downloads {
+            active,
+            unavailable,
+        }: Downloads,
+    ) {
+        let mut dismissed = self.dismissed.borrow_mut();
+        // A transient socket failure doesn't mean a dismissed transfer ended.
+        dismissed.retain(|k| {
+            let (Key::Download(profile, _) | Key::Legacy(profile, ..)) = k;
+            unavailable.contains(profile) || active.iter().any(|(p, t)| &key(p, t) == k)
+        });
+        let next = active
+            .into_iter()
+            .filter(|(p, t)| !dismissed.contains(&key(p, t)))
+            .max_by_key(|(_, t)| t.full_download_ms);
+        drop(dismissed);
+        self.show(next);
     }
 
     pub fn enable(&self, enabled: bool) {
@@ -175,10 +296,21 @@ impl Popup {
 
     fn show(&self, next: Option<(Profile, Transfer)>) {
         let Some((profile, t)) = next else {
+            self.current.take();
             self.window.set_visible(false);
             self.filename.set_text("");
             return;
         };
+        self.current.replace(Some(key(&profile, &t)));
+        let cancelling =
+            t.cancelling || (t.download_id.is_some() && *self.cancelling.borrow() == t.download_id);
+        self.cancel.set_visible(t.download_id.is_some());
+        self.cancel.set_sensitive(!cancelling);
+        self.cancel.set_label(if cancelling {
+            "Cancelling…"
+        } else {
+            "Cancel"
+        });
         self.target.replace(profile);
         self.filename.set_text(&super::display(
             t.path.rsplit('/').next().unwrap_or_default(),
@@ -209,6 +341,8 @@ mod tests {
             total: 1024,
             done: 256,
             full_download_ms: Some(2000),
+            download_id: Some("a".repeat(32)),
+            cancelling: false,
         }
     }
 
@@ -236,6 +370,60 @@ mod tests {
         )
         .unwrap();
         assert!(!eligible(&legacy));
+    }
+
+    #[gtk::test]
+    #[ignore = "needs a GTK display"]
+    async fn close_suppresses_one_download_and_cancel_targets_the_next() {
+        let tmp = tempfile::tempdir().unwrap();
+        let listener = UnixListener::bind(tmp.path().join("cancel-download.sock")).unwrap();
+        let (tx, rx) = async_channel::unbounded();
+        let popup = Popup::new(&tx);
+        popup.sources.replace(vec![(None, tmp.path().into())]);
+        let snapshot = |active| Downloads {
+            active,
+            ..Default::default()
+        };
+        popup.update(snapshot(vec![(None, row())]));
+        let close = popup
+            .filename
+            .next_sibling()
+            .unwrap()
+            .downcast::<gtk::Button>()
+            .unwrap();
+        assert_eq!(close.icon_name().as_deref(), Some("window-close-symbolic"));
+        close.emit_clicked();
+        popup.update(Downloads {
+            unavailable: HashSet::from([None]),
+            ..Default::default()
+        });
+        popup.update(snapshot(vec![(None, row())]));
+        assert!(!popup.window.is_visible());
+        let next = Transfer {
+            download_id: Some("b".repeat(32)),
+            ..row()
+        };
+        popup.update(snapshot(vec![(None, row()), (None, next)]));
+        assert!(popup.window.is_visible());
+        let server = std::thread::spawn(move || {
+            let (mut client, _) = listener.accept().unwrap();
+            let mut id = [0; 32];
+            client.read_exact(&mut id).unwrap();
+            assert_eq!(id, [b'b'; 32]);
+            client.write_all(&[1]).unwrap();
+        });
+        popup.cancel.emit_clicked();
+        assert!(!popup.cancel.is_sensitive());
+        glib::future_with_timeout(Duration::from_secs(3), async {
+            while popup.cancelling.borrow().is_some() {
+                glib::timeout_future(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        server.join().unwrap();
+        assert!(rx.is_empty());
+        popup.window.destroy();
     }
 
     #[gtk::test]

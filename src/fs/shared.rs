@@ -369,9 +369,11 @@ impl Shared {
                 Ok(value) if self.registry.read().current(entry) => return Ok((path, value)),
                 Ok(_) => break,
                 Err(e)
-                    if e.downcast_ref::<std::io::Error>()
-                        .and_then(std::io::Error::raw_os_error)
-                        == Some(libc::EINTR) =>
+                    if matches!(
+                        e.downcast_ref::<std::io::Error>()
+                            .and_then(std::io::Error::raw_os_error),
+                        Some(libc::EINTR | libc::ECANCELED)
+                    ) =>
                 {
                     return Err(e);
                 }
