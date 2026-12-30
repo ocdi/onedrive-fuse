@@ -288,6 +288,11 @@ fn video_probe_hits_stay_local_until_playback() -> Result<()> {
             )
         };
         let mut buf = [0; 8];
+        assert_eq!(mount.local_read(node.ino, 0, 0, player)?, Some(vec![]));
+        assert_eq!(
+            mount.local_read(node.ino, 400_000, 8, player)?,
+            Some(vec![])
+        );
         if low_space {
             // A player falls back to streaming at the tail. A thumbnailer
             // seeking back to zero must still skip the small-file shortcut.
@@ -478,7 +483,12 @@ impl Mount {
             Contents::Ranged(item, window) => {
                 // A previous probe may have populated the window while a
                 // player still needs to promote even this exact range.
-                if live.check_pin && self.cache.video(&n.path, item) && !range_only() {
+                if size > 0
+                    && offset < item.size
+                    && live.check_pin
+                    && self.cache.video(&n.path, item)
+                    && !range_only()
+                {
                     return Ok(None);
                 }
                 let hit = window.read_cached(offset, size, item.size)?;
