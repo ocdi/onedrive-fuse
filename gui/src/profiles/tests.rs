@@ -333,7 +333,7 @@ fn existing_journal_reports_conflicts_without_running_recovery() {
     let active = File::create(copy.join("data")).unwrap();
     active.try_lock().unwrap();
     assert!(paths.scan().profiles == first.profiles);
-    drop(active);
+    active.unlock().unwrap();
     let recovered = paths.scan();
     let p = &recovered.profiles[0];
     assert_eq!((p.unsynced, p.conflicts, p.shared_recovery), (4, 0, 1));

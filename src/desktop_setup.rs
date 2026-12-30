@@ -163,6 +163,30 @@ fn prepare(
     Ok(mount)
 }
 
+fn preserve_overrides(original: &Settings, settings: &mut Settings) {
+    // Sign-in resolves an omitted ID before the profile is published.
+    if original.setup_client_id() == settings.setup_client_id() {
+        settings.state.clone_from(&original.state);
+        settings.client_id.clone_from(&original.client_id);
+    }
+}
+
+#[test]
+fn resolved_application_id_keeps_the_original_cache() {
+    let original = Settings::default();
+    assert!(original.client_id.is_none());
+    let mut resolved = original.clone();
+    resolved.client_id = Some(original.setup_client_id());
+    resolved.state = Some("temporary-cache".into());
+    let mut saved = resolved.clone();
+    preserve_overrides(&original, &mut saved);
+    let text = toml::to_string(&saved).unwrap();
+    assert!(!text.contains("client_id =") && !text.contains("state ="));
+    resolved.client_id.as_mut().unwrap().push_str("-other");
+    preserve_overrides(&original, &mut resolved);
+    assert!(resolved.state.is_some() && resolved.client_id.is_some());
+}
+
 fn session(profile: Option<&str>, create: bool, override_state: Option<PathBuf>) -> Result<()> {
     let path = settings::path(profile)?;
     let exists = path.try_exists()?;
@@ -288,6 +312,25 @@ fn session(profile: Option<&str>, create: bool, override_state: Option<PathBuf>)
         .cloud_thumbnails
         .unwrap_or(settings.cloud_thumbnails);
     settings.thumbnail_limit = options.thumbnail_limit.unwrap_or(settings.thumbnail_limit);
+    // Preference-only remounts keep runtime overrides temporary. If the
+    // destination or identity changes, retain the cache verified by setup.
+    if exists
+        && !options.login
+        && settings.folder == original.folder
+        && original
+            .mountpoint
+            .as_deref()
+            .and_then(|path| settings::expand(path).ok())
+            .as_ref()
+            == Some(&mount)
+        && settings.drive_id == original.drive_id
+        && settings.tenant == original.tenant
+        && settings.mode == original.mode
+        && settings.shared_folders == original.shared_folders
+        && settings.remember == original.remember
+    {
+        preserve_overrides(&original, &mut settings);
+    }
     let write = settings.mode != Mode::ReadOnly;
     let rules = settings.rules()?;
     onedrive_fuse::logging::init(settings.verbose, settings.log_file.as_deref())?;

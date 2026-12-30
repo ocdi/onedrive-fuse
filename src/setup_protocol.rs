@@ -26,7 +26,7 @@ pub enum Indexing {
     Allow,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, PartialEq, Deserialize, Serialize)]
 pub struct Account {
     pub client_id: String,
     pub tenant: String,
@@ -39,7 +39,7 @@ pub struct Account {
     pub browser: bool,
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, PartialEq, Deserialize, Serialize)]
 pub struct Options {
     pub folder: String,
     pub mountpoint: PathBuf,
@@ -72,7 +72,7 @@ pub enum Request {
     Finish(Options),
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, PartialEq, Deserialize, Serialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum Reply {
     Profile {

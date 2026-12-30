@@ -39,7 +39,7 @@ pub fn profile_actions(
     p: &Profile,
     snapshot: &Snapshot,
 ) -> Vec<(&'static str, &'static str, Action)> {
-    if p.starting.is_some() {
+    if p.starting.is_some() || p.applying {
         return Vec::new();
     }
     if p.stopping {
@@ -113,9 +113,9 @@ pub fn profile_actions(
     }
     if p.configured && p.problem.is_none() && p.kind != "Local" {
         items.push((
-            "Storage settings…",
+            "Configure profile…",
             "preferences-system",
-            Action::Storage(p.name.clone()),
+            Action::Setup(p.name.clone()),
         ));
     }
     if p.live.is_none() && p.problem.is_none() {
@@ -126,20 +126,17 @@ pub fn profile_actions(
                 Action::Mount(p.name.clone()),
             ));
         }
-        if p.can_install && !p.managed {
+        // Cloud profiles expose login startup in Configure profile.
+        if p.can_install && !p.managed && p.kind == "Local" {
             items.push((
                 "Install login service…",
                 "system-run",
                 Action::Service(p.name.clone(), "install"),
             ));
         }
-        if p.kind != "Local" {
+        if !p.configured && p.kind != "Local" {
             items.push((
-                if p.configured {
-                    "Configure profile…"
-                } else {
-                    "Set up profile…"
-                },
+                "Set up profile…",
                 "preferences-system",
                 Action::Setup(p.name.clone()),
             ));
@@ -262,7 +259,7 @@ impl Tray for Indicator {
         items.push(button("Add profile…", "list-add", Action::Add));
         items.push(MenuItem::Separator);
         items.push(button(
-            "General settings…",
+            "Settings…",
             "preferences-system",
             Action::Preferences,
         ));
@@ -360,18 +357,27 @@ mod tests {
     }
 
     #[test]
-    fn storage_is_available_for_mounted_and_stopped_cloud_profiles() {
+    fn settings_are_available_for_mounted_and_stopped_cloud_profiles() {
         let mut profile = Profile {
             configured: true,
+            can_install: true,
             kind: "OneDrive",
             ..Default::default()
         };
         let available = |p: &Profile| {
             profile_actions(p, &Snapshot::default())
                 .iter()
-                .any(|(_, _, a)| matches!(a, Action::Storage(name) if *name == p.name))
+                .any(|(label, _, a)| {
+                    *label == "Configure profile…"
+                        && matches!(a, Action::Setup(name) if *name == p.name)
+                })
         };
         assert!(available(&profile));
+        assert!(
+            !profile_actions(&profile, &Snapshot::default())
+                .iter()
+                .any(|(_, _, a)| matches!(a, Action::Service(_, "install")))
+        );
         profile.name = Some("work".into());
         profile.live = Some(Default::default());
         profile.managed = true;

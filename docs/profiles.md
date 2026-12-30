@@ -28,11 +28,12 @@ Keep the state private and outside other sync trees. It includes
 
 ## Profile settings
 
-Choose **Storage settings…** on a configured cloud profile in the desktop
-window or tray menu to change the local cache policy and desktop thumbnail
-settings without signing in again. You can save changes while mounted.
-They take effect on the next mount or service restart. Use **Configure
-profile…** for account, folder and offline download choices.
+Choose **Configure profile…** in Settings or the tray menu, then **Review changes**.
+If the profile is mounted, **Apply changes…** asks before restarting the service
+or remounting. When only cache, thumbnail, search indexing or Trash preferences
+changed, **Save for next mount** lets you keep working without signing in again.
+Account and folder changes require verification. If verification or mounting
+fails after shutdown, check **Manage profiles** before starting the profile again.
 
 Setup writes a private TOML file (mode `0600`). Here is a OneDrive
 example with remembered sign-in:
@@ -107,9 +108,8 @@ TOML. The systemd unit clears those three environment overrides and runs
 
 Search indexers can read documents to extract text even when you haven't
 opened them. This can cause **Partial read** entries in Activity. To reduce
-these reads, first unmount the drive or stop its service. Choose
-**Configure profile…**, then go to **Storage and startup** and set
-**Background search indexing**. Save the profile and remount. Upgrade older
+these reads, choose **Configure profile…**, then go to **Storage and startup** and set
+**Background search indexing**. Apply now or save for the next mount. Upgrade older
 service executables before adding `indexing` to a profile.
 
 | Choice | Profile value | One-session mount flag |

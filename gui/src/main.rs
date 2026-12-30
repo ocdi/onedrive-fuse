@@ -29,7 +29,7 @@ mod wizard;
 use gtk::prelude::*;
 use std::path::PathBuf;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 enum Action {
     Show,
     Refresh,
@@ -44,10 +44,15 @@ enum Action {
     ViewOnline(Option<String>),
     Add,
     Preferences,
-    Storage(Option<String>),
+    Defaults,
     Setup(Option<String>),
     Mount(Option<String>),
     Unmount(PathBuf),
+    UnmountForRemount {
+        path: PathBuf,
+        state: PathBuf,
+        expected: (u64, i32),
+    },
     Service(Option<String>, &'static str),
     ShowProcesses(Option<String>),
     Quit,

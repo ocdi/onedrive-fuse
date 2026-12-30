@@ -114,7 +114,7 @@ work as ordinary folders.
    **Enable shared folder shortcuts** before signing in. Select the drive
    root or an ordinary folder containing the shortcut.
 3. For an existing profile, [upgrade the client and service](profiles.md#upgrade-an-installed-service),
-   unmount first, then use **Configure profile**. Keep the same account
+   then use **Configure profile** and confirm the restart if mounted. Keep the same account
    and tenant. Writable and read-only credentials are separate. If the
    saved sign-in lacks consent, use **Sign-in options → Sign in again**.
 

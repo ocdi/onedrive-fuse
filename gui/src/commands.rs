@@ -11,6 +11,18 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::thread;
 
+fn unmount(path: PathBuf) -> Result<()> {
+    let status = Command::new("fusermount3")
+        .args(["-u", "--"])
+        .arg(path)
+        .status()?;
+    ensure!(
+        status.success(),
+        "Close open files and try unmounting again."
+    );
+    Ok(())
+}
+
 fn client() -> Result<PathBuf> {
     let mut binary = env::current_exe()?;
     binary.set_file_name("onedrive-fuse");
@@ -164,14 +176,20 @@ pub fn run(action: Action) -> Result<()> {
                 profiles::mounted_folders().contains(&path),
                 "This folder is no longer mounted."
             );
-            let status = Command::new("fusermount3")
-                .args(["-u", "--"])
-                .arg(path)
-                .status()?;
+            unmount(path)?;
+        }
+        Action::UnmountForRemount {
+            path,
+            state,
+            expected,
+        } => {
+            // fusermount3 takes a path, so replacement between this final
+            // identity check and the unmount syscall is still possible.
             ensure!(
-                status.success(),
-                "Close open files and try unmounting again."
+                profiles::verified_mount(&path, &state)? == Some(expected),
+                "Mount changed. Reopen Settings before applying changes."
             );
+            unmount(path)?;
         }
         Action::Service(name, verb @ ("start" | "stop" | "restart" | "uninstall" | "update")) => {
             let binary = if verb == "update" {
