@@ -49,10 +49,15 @@ fn open_browser(url: &str) -> Result<()> {
     reply(Reply::Browser { url: url.into() })
 }
 
-fn registration_changed(settings: &Settings, client_id: &str, tenant: &str) -> bool {
+// Even if the selected access mode still has a matching token from a
+// previous registration, switching the profile requires a new sign-in.
+fn apply_registration_change(settings: &Settings, account: &mut Account) -> bool {
     let same = |a: &str, b: &str| a.trim().eq_ignore_ascii_case(b.trim());
-    settings.local.is_none()
-        && (!same(&settings.setup_client_id(), client_id) || !same(&settings.tenant, tenant))
+    let changed = settings.local.is_none()
+        && (!same(&settings.setup_client_id(), &account.client_id)
+            || !same(&settings.tenant, &account.tenant));
+    account.fresh |= changed;
+    changed
 }
 
 #[test]
@@ -62,10 +67,28 @@ fn registration_switch_requires_fresh_login_independent_of_the_keyring_slot() {
         tenant: "example.org".into(),
         ..Default::default()
     };
-    assert!(!registration_changed(&profile, "abc", "example.org"));
-    assert!(!registration_changed(&profile, "ABC", "Example.ORG"));
-    assert!(registration_changed(&profile, "def", "example.org"));
-    assert!(registration_changed(&profile, "abc", "common"));
+    for (id, tenant, changed) in [
+        ("abc", "example.org", false),
+        ("ABC", "Example.ORG", false),
+        ("def", "example.org", true),
+        ("abc", "common", true),
+    ] {
+        let mut account = Account {
+            client_id: id.into(),
+            tenant: tenant.into(),
+            site: None,
+            mode: Mode::ReadOnly,
+            shared_folders: None,
+            remember: true,
+            fresh: false,
+            browser: false,
+        };
+        assert_eq!(apply_registration_change(&profile, &mut account), changed);
+        assert_eq!(account.fresh, changed);
+        account.fresh = true;
+        apply_registration_change(&profile, &mut account);
+        assert!(account.fresh);
+    }
 }
 
 fn sign_in(settings: &mut Settings, state: &Path, account: Account) -> Result<Option<Graph>> {
@@ -248,10 +271,7 @@ fn session(profile: Option<&str>, create: bool, override_state: Option<PathBuf>)
         !exists || account.site.is_none(),
         "Use a new profile for a different SharePoint library"
     );
-    // Even if the other access mode still has a matching token from a
-    // previous registration, switching the profile requires a new sign-in.
-    let changed_registration = registration_changed(&settings, &account.client_id, &account.tenant);
-    account.fresh |= changed_registration;
+    let changed_registration = apply_registration_change(&settings, &mut account);
     let mut graph = sign_in(&mut settings, &state, account)?;
     reply(Reply::Connected {
         supports_indexing: true,
