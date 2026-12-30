@@ -79,18 +79,13 @@ struct Verification {
 #[derive(Clone, Copy)]
 enum Promotion {
     Pending,
-    Streaming(FileHandle),
+    Streaming,
     Done,
 }
 
 impl Promotion {
     fn needed(self, read: &Read) -> bool {
-        !read.video_probe
-            && match self {
-                Self::Pending => true,
-                Self::Streaming(fh) => fh != read.fh,
-                Self::Done => false,
-            }
+        !read.video_probe && matches!(self, Self::Pending)
     }
 }
 
@@ -101,6 +96,7 @@ struct State {
     pending: Vec<Job>,
     running: HashMap<FileHandle, Running>,
     verified: HashMap<INodeNo, Verification>,
+    streaming: HashMap<FileHandle, (INodeNo, u64)>,
     windows: VecDeque<Window>,
     hits: u64,
     cancelled: u64,
@@ -108,6 +104,32 @@ struct State {
 }
 
 impl State {
+    fn promotion(&self, read: &Read, epoch: u64) -> Option<Promotion> {
+        let ino = read.entry.ino;
+        let verified = self.verified.get(&ino).filter(|v| v.epoch == epoch)?;
+        Some(if self.streaming.get(&read.fh) == Some(&(ino, epoch)) {
+            Promotion::Streaming
+        } else {
+            verified.promotion
+        })
+    }
+
+    fn mark_verified(&mut self, read: &Read, epoch: u64, promotion: Promotion) {
+        let ino = read.entry.ino;
+        let promotion = match promotion {
+            Promotion::Streaming => {
+                self.streaming.insert(read.fh, (ino, epoch));
+                Promotion::Pending
+            }
+            Promotion::Done => {
+                self.streaming.retain(|_, (node, _)| *node != ino);
+                Promotion::Done
+            }
+            Promotion::Pending => Promotion::Pending,
+        };
+        self.verified.insert(ino, Verification { epoch, promotion });
+    }
+
     // Coverage lives as long as the handle, even at zero TTL or after
     // eviction of a read-ahead window. Count only bytes sent to the caller.
     fn delivered(&mut self, read: &Read) {
@@ -142,11 +164,7 @@ impl State {
         let epoch = shared.read_epoch.load(Ordering::Acquire);
         // Probe windows can satisfy other probes. A player must first
         // stage the remaining gaps, even if its header is already here.
-        if self
-            .verified
-            .get(&read.entry.ino)
-            .is_some_and(|v| v.epoch == epoch && v.promotion.needed(read))
-        {
+        if self.promotion(read, epoch).is_some_and(|p| p.needed(read)) {
             return None;
         }
         self.cached(read, epoch, read.count)
@@ -298,6 +316,7 @@ impl Pool {
     fn cancel(&self, matches: impl Fn(RequestId, FileHandle) -> bool, closed: Option<FileHandle>) {
         let mut state = self.queue.state.lock();
         if let Some(fh) = closed {
+            state.streaming.remove(&fh);
             if let Some(mut download) = state.downloads.remove(&fh)
                 && let Some(history) = &state.history
             {
@@ -410,9 +429,7 @@ impl Queue {
                         continue;
                     }
                     if current && buffered {
-                        state
-                            .verified
-                            .insert(read.entry.ino, Verification { epoch, promotion });
+                        state.mark_verified(&read, epoch, promotion);
                     }
                     for (window, path) in fetched {
                         if let Some(path) = path {
@@ -460,13 +477,7 @@ impl Queue {
             .cache
             .upgrade()
             .filter(|cache| buffered && cache.limit > 0);
-        let previous = self
-            .state
-            .lock()
-            .verified
-            .get(&read.entry.ino)
-            .filter(|v| v.epoch == epoch)
-            .map(|v| v.promotion);
+        let previous = self.state.lock().promotion(read, epoch);
         let mut verified = previous.is_some();
         let mut promotion = previous.unwrap_or(Promotion::Pending);
         if promotion.needed(read)
@@ -484,7 +495,7 @@ impl Queue {
                         if crate::cache::Cache::allocation_failed(&e)
                             || e.is::<crate::cache::DownloadLimit>() =>
                     {
-                        promotion = Promotion::Streaming(read.fh);
+                        promotion = Promotion::Streaming;
                     }
                     Err(e) => return Err(e),
                 }
@@ -726,6 +737,25 @@ mod tests {
             bytes: Arc::new(vec![0; FIRST]),
         });
         (shared, state, read)
+    }
+
+    #[test]
+    fn low_space_streams_each_open_until_another_handle_promotes() {
+        let (shared, mut state, mut read) = probe();
+        for handle in [1, 2] {
+            read.fh = FileHandle(handle);
+            state.mark_verified(&read, 0, Promotion::Streaming);
+        }
+        for handle in [1, 2, 1, 2] {
+            read.fh = FileHandle(handle);
+            assert!(state.hit(&read, &shared).is_some());
+            assert!(!state.promotion(&read, 0).unwrap().needed(&read));
+        }
+        read.fh = FileHandle(3);
+        assert!(state.hit(&read, &shared).is_none());
+        state.mark_verified(&read, 0, Promotion::Done);
+        assert!(state.streaming.is_empty());
+        assert!(state.hit(&read, &shared).is_some());
     }
 
     #[test]

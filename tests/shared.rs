@@ -1466,6 +1466,38 @@ fn sequential_sidecar_probes_only_fetch_the_prefix() -> Result<()> {
 
 #[test]
 #[ignore = "requires /dev/fuse and fusermount3"]
+fn aggressive_video_retries_on_the_same_open_after_reconnect() -> Result<()> {
+    let (tmp, access) = fixture()?;
+    let home = tmp.path();
+    let m = home.join("mnt");
+    let content = vec![42; 400_000];
+    fs::write(home.join("mine/clip.mp4"), &content)?;
+    let open = |mode| {
+        let fs = mount_videos(home, &access, Duration::from_secs(60), mode)?;
+        Ok::<_, anyhow::Error>(fuser::Session::new(fs, &m, &fuser::Config::default())?.spawn()?)
+    };
+    let seed = open(VideoDownloads::Conservative)?;
+    let mut header = [0; 8];
+    File::open(m.join("clip.mp4"))?.read_exact_at(&mut header, 0)?;
+    seed.umount_and_join()?;
+    let before = access.bytes.load(Ordering::Relaxed);
+    assert!(before < content.len());
+    let session = open(VideoDownloads::Aggressive)?;
+    let player = File::open(m.join("clip.mp4"))?;
+    access.disconnected.store(true, Ordering::Relaxed);
+    player.read_exact_at(&mut header, 0)?;
+    assert_eq!(access.bytes.load(Ordering::Relaxed), before);
+    access.disconnected.store(false, Ordering::Relaxed);
+    player.read_exact_at(&mut header, 0)?;
+    assert_eq!(header, content[..8]);
+    assert_eq!(access.bytes.load(Ordering::Relaxed), content.len());
+    drop(player);
+    session.umount_and_join()?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires /dev/fuse and fusermount3"]
 fn video_download_modes_for_probes_and_players() -> Result<()> {
     const TEST: &str = "video_download_modes_for_probes_and_players";
     use VideoDownloads::*;

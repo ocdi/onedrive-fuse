@@ -697,12 +697,13 @@ impl Reader {
                 });
                 let video = self.cache.video(&n.path, item);
                 probe = video && range_only();
+                let disconnected = self.drive.disconnected();
                 let mut deferred = video
-                    && (probe || self.drive.disconnected())
-                    && self.cache.video_downloads == VideoDownloads::Balanced;
+                    && (probe || disconnected)
+                    && self.cache.video_downloads != VideoDownloads::Conservative;
                 if !n.unlinked
                     && !self.drive.offline()
-                    && !self.drive.disconnected()
+                    && !disconnected
                     && (shared.is_some()
                         || (video && !probe)
                         || self.cache.covered_by_pin(&n.path)?)
