@@ -530,14 +530,17 @@ impl Auth {
         Ok(tokens)
     }
 
+    fn token_to_save(&self) -> Result<&str> {
+        self.tokens
+            .refresh_token
+            .as_deref()
+            .context("Microsoft did not issue a refresh token for --remember")
+            .context(Issue::SignIn)
+    }
+
     fn save(&self) -> Result<()> {
         if let Some(store) = &self.credential {
-            let refresh = self
-                .tokens
-                .refresh_token
-                .as_deref()
-                .context("Microsoft did not issue a refresh token for --remember")
-                .context(Issue::SignIn)?;
+            let refresh = self.token_to_save()?;
             self.health
                 .saved(store.store(&self.client_id, &self.authority, refresh))?;
         }
@@ -1338,10 +1341,23 @@ impl Graph {
     }
 
     /// The setup client calls this only after Cache::bind verifies the drive.
-    pub fn remember_after_bind(&mut self, state: &Path, write: bool) -> Result<()> {
-        self.auth.lock().credential = Some(Credential::new(state, write)?);
+    pub fn remember_after_bind<T>(
+        &mut self,
+        state: &Path,
+        write: bool,
+        publish: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        let store = Credential::new(state, write)?;
         self.sessions = Sessions::open(write.then_some(state))?;
-        self.save_login()
+        let mut auth = self.auth.lock();
+        let result = store.store_for_setup(
+            &auth.client_id,
+            &auth.authority,
+            auth.token_to_save()?,
+            publish,
+        )?;
+        auth.credential = Some(store);
+        Ok(result)
     }
 
     pub fn drive_id(&self) -> &str {

@@ -163,6 +163,27 @@ impl Credential {
         Ok(())
     }
 
+    // The cache lock serializes setup for this state directory. Only undo
+    // the keyring write if the profile rename has not taken place.
+    pub fn store_for_setup<T>(
+        &self,
+        app: &str,
+        authority: &str,
+        refresh: &str,
+        publish: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        let previous = self.saved()?;
+        self.store(app, authority, refresh)?;
+        publish().or_else(|error| {
+            match previous {
+                Some(old) => self.store(&old.app, &old.authority, &old.refresh),
+                None => self.remove(),
+            }
+            .context("Profile was not saved and the previous sign-in could not be restored. Unlock the keyring and sign in again.")?;
+            Err(error)
+        })
+    }
+
     fn remove(&self) -> Result<()> {
         match self.0.delete_credential() {
             Ok(()) | Err(Error::NoEntry) => Ok(()),
@@ -198,6 +219,28 @@ mod tests {
         assert_eq!(store.get("blob")?.as_deref(), Some("private"));
         store.update("blob", None)?;
         assert!(store.get("blob")?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn failed_profile_publication_restores_the_previous_sign_in() -> Result<()> {
+        for existing in [false, true] {
+            let store = Credential::mock();
+            if existing {
+                store.store("original", "common", "first")?;
+            }
+            let result = store.store_for_setup("new", "consumers", "second", || -> Result<()> {
+                assert_eq!(store.load("new", "consumers")?.as_deref(), Some("second"));
+                anyhow::bail!("Configuration busy")
+            });
+            assert_eq!(result.unwrap_err().to_string(), "Configuration busy");
+            assert_eq!(
+                store.load("original", "common")?.as_deref(),
+                existing.then_some("first")
+            );
+            store.store_for_setup("new", "consumers", "second", || Ok(()))?;
+            assert_eq!(store.load("new", "consumers")?.as_deref(), Some("second"));
+        }
         Ok(())
     }
 

@@ -49,6 +49,25 @@ fn open_browser(url: &str) -> Result<()> {
     reply(Reply::Browser { url: url.into() })
 }
 
+fn registration_changed(settings: &Settings, client_id: &str, tenant: &str) -> bool {
+    let same = |a: &str, b: &str| a.trim().eq_ignore_ascii_case(b.trim());
+    settings.local.is_none()
+        && (!same(&settings.setup_client_id(), client_id) || !same(&settings.tenant, tenant))
+}
+
+#[test]
+fn registration_switch_requires_fresh_login_independent_of_the_keyring_slot() {
+    let profile = Settings {
+        client_id: Some("abc".into()),
+        tenant: "example.org".into(),
+        ..Default::default()
+    };
+    assert!(!registration_changed(&profile, "abc", "example.org"));
+    assert!(!registration_changed(&profile, "ABC", "Example.ORG"));
+    assert!(registration_changed(&profile, "def", "example.org"));
+    assert!(registration_changed(&profile, "abc", "common"));
+}
+
 fn sign_in(settings: &mut Settings, state: &Path, account: Account) -> Result<Option<Graph>> {
     settings.mode = account.mode;
     settings.shared_folders = account.shared_folders.unwrap_or(settings.shared_folders);
@@ -231,15 +250,7 @@ fn session(profile: Option<&str>, create: bool, override_state: Option<PathBuf>)
     );
     // Even if the other access mode still has a matching token from a
     // previous registration, switching the profile requires a new sign-in.
-    let changed_registration = settings.local.is_none()
-        && (!settings
-            .setup_client_id()
-            .trim()
-            .eq_ignore_ascii_case(account.client_id.trim())
-            || !settings
-                .tenant
-                .trim()
-                .eq_ignore_ascii_case(account.tenant.trim()));
+    let changed_registration = registration_changed(&settings, &account.client_id, &account.tenant);
     account.fresh |= changed_registration;
     let mut graph = sign_in(&mut settings, &state, account)?;
     reply(Reply::Connected {
@@ -329,13 +340,13 @@ fn session(profile: Option<&str>, create: bool, override_state: Option<PathBuf>)
             cache.bind_for_setup(&mut graph, publishing, |graph| {
                 unchanged()?;
                 if settings.remember {
-                    graph.remember_after_bind(&state, write).with_context(|| {
+                    return graph.remember_after_bind(&state, write, save_profile).with_context(|| {
                         if !exists {
-                            "Could not save sign-in. Keep the cache. In Activity choose Set up profile for this account, unlock the keyring or clear Remember sign-in, and use the same drive and folder."
+                            "Could not save the profile or sign-in. Keep the cache. In Activity choose Set up profile for this account, unlock the keyring or clear Remember sign-in, and use the same drive and folder."
                         } else {
-                            "Could not save sign-in. Unlock the keyring and configure this profile again."
+                            "Could not save the profile or sign-in. Check the configuration and keyring, then retry."
                         }
-                    })?;
+                    });
                 }
                 save_profile()
             })?;
