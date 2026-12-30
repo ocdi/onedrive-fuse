@@ -657,7 +657,8 @@ impl Shared {
             self.owner(mount, &dst, &alias, &link)?;
             let root = mount
                 .drive
-                .shared_parent(&alias, &link, "/", &link.folder)?;
+                .shared_parent(&alias, &link, "/", &link.folder)
+                .inspect_err(|e| self.invalidate_denied(&src.key, e))?;
             root.move_file(&source, &target, expected, Some(folder_id(&dst, &link)?))
         } else if let Some(other) = existing {
             if file.item.folder || other.item.folder {
