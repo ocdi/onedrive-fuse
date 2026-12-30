@@ -432,6 +432,16 @@ pub trait Drive: Send + Sync {
         bail!(error(libc::EOPNOTSUPP))
     }
     fn download(&self, path: &str, version: &Version, dest: &mut File) -> Result<()>;
+    fn download_checked(
+        &self,
+        path: &str,
+        version: &Version,
+        dest: &mut File,
+        wanted: &dyn Fn() -> Result<()>,
+    ) -> Result<()> {
+        wanted()?;
+        self.download(path, version, dest)
+    }
 
     fn enable_thumbnail_listings(&self, _limit: usize) {}
 

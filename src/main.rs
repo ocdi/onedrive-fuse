@@ -38,6 +38,9 @@ struct Cli {
     /// Soft limit on clean cached content, in MiB.
     #[arg(long, global = true)]
     cache_mib: Option<u32>,
+    /// Refresh changed unpinned copies up to this size in MiB (default 5; 0 disables).
+    #[arg(long, global = true)]
+    cache_refresh_mib: Option<u32>,
     /// Keep this percentage of the local cache filesystem free instead of a fixed cache size.
     #[arg(long, global = true, conflicts_with = "cache_mib", value_parser = clap::value_parser!(u8).range(1..=99))]
     cache_free_percent: Option<u8>,
@@ -461,6 +464,9 @@ fn main() -> Result<()> {
         _ => Some(Settings::load(&path)?),
     };
     let mut settings = snapshot.clone().unwrap_or_default();
+    if let Some(mib) = cli.cache_refresh_mib {
+        settings.cache_refresh_mib = mib;
+    }
     if let Some(mib) = cli.cache_mib {
         settings.cache_mib = mib;
         settings.cache_free_percent = None;
@@ -848,6 +854,7 @@ fn main() -> Result<()> {
                 startup_issue(&state, None);
             }
             let fs = fs
+                .with_cache_refresh_mib(settings.cache_refresh_mib)
                 .with_rules(rules)
                 .with_no_trash(no_trash || (settings.no_trash && !trash))
                 .with_shared_folders(settings.shared_folders)?

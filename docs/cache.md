@@ -126,14 +126,42 @@ To cancel the saved request instead, unmount and run `onedrive-fuse cache
 unpin /Documents` with the request's path relative to the selected folder.
 You can then pin the replacement separately.
 
-Completed pins refresh automatically. The first successful check schedules
+### Automatic refresh
+
+With delta polling enabled, a remote change queues an immediate background
+download for an unpinned file if it is open for reading, was read in full
+in the last 10 minutes on this mount, or has a complete cached copy.
+Complete sets of cached chunks count. A partial preview alone does not.
+These copies remain eligible for normal eviction.
+
+The default limit is **5 MiB per updated file**. Set `cache_refresh_mib = 10`
+in the profile or use `onedrive-fuse mount --cache-refresh-mib 10` to raise
+it to 10 MiB. Set it to `0` to disable automatic refresh of unpinned files.
+The fixed cache limit also applies. Refresh is best effort: when space is
+tight, the mount can skip an update to avoid evicting chunks needed by an
+open reader. If a save needs disk space, the mount discards staged automatic
+updates before evicting cached files. Skipped updates and larger files remain
+available on demand. When a pin update comes due, the mount finishes the
+current download and handles pins before continuing the automatic refresh.
+
+An open reader keeps its original view. The mount stages the update and
+checks it again when the last handle closes. It skips active writers and
+unsynced edits. An app holding data in memory still needs to reload or
+merge changes before saving.
+
+Completed pins refresh automatically regardless of this size limit.
+The first successful check schedules
 a catch-up pass. After that, changes are grouped into one-minute batches.
 The worker checks affected directories and downloads new or changed files
 one at a time, including new files inside pinned folders. It skips matching
-copies and leaves ordinary unpinned files on demand. Pins follow paths
+copies. Pins follow paths
 within the selected mount.
 
 A cloud icon can appear while the latest version is waiting to download.
+If an app reads a changed file before the next refresh, the first read
+downloads the full version for offline use, even for a small request.
+This applies to completed file and folder pins. If the full copy won't
+fit, the app can still read chunks while the offline copy waits for space.
 Open files, unsynced edits and failed downloads are deferred for a later
 batch, normally after five minutes. Close files and resolve any outstanding
 edits to allow refresh. `downloaded` in `cache stats` records completion of
@@ -398,7 +426,9 @@ and returns `EAGAIN` if full. Interrupted requests are dropped from the
 queue. A worker checks for cancellation between network requests; closing
 a tab does not guarantee Linux interrupts a preview.
 
-The first read determines how much data the mount requests:
+For [completed pins](#automatic-refresh) the first read requests the whole
+file. For ordinary on-demand reads, the first request determines how much
+data the mount fetches:
 
 - For files **under 512 KiB**, a read at byte zero normally fetches the
   whole file. This saves another round trip when a preview needs the end

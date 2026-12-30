@@ -26,6 +26,13 @@ mod refresh;
 mod sharing;
 pub(super) use refresh::{Queue as PinQueue, Refresh};
 
+#[derive(Clone, Copy, PartialEq)]
+enum Download {
+    Pin,
+    Refresh,
+    Cached,
+}
+
 pub(super) enum Fetch<'a> {
     Desktop,
     PinFolder(&'a str),
@@ -691,20 +698,69 @@ impl Actions {
         Ok(listing)
     }
 
-    fn pin_file(&self, path: &str, item: &Item, stop: &AtomicBool, refresh: bool) -> Result<()> {
-        let mut staged = None;
+    fn pin_file(&self, path: &str, item: &Item, stop: &AtomicBool, mode: Download) -> Result<()> {
+        // Staged updates can outlive the worker while a reader holds the
+        // previous revision. Count them together against the fixed limit.
+        let budget = if mode == Download::Cached {
+            // A different file's update can evict a reader's old extents
+            // just as easily as replacing the open file itself. Check before
+            // counting this transfer against eviction or reserving space.
+            if self.cache.range_readers.active()
+                && (self.cache.download_headroom()? < item.size.div_ceil(4096).max(1) * 4096
+                    || (self.cache.limit != i64::MAX as u64
+                        && self
+                            .cache
+                            .disposable_bytes()?
+                            .saturating_add(self.cache.staged_updates.load(Ordering::Relaxed))
+                            .saturating_add(item.size)
+                            > self.cache.limit))
+            {
+                let node = self.index.lock().paths.get(path).cloned();
+                if let Some(node) = node {
+                    let mut live = node.live.try_lock().context(ListingBusy)?;
+                    if let Some(reader) = live.as_mut()
+                        && reader.watch.is_some()
+                    {
+                        reader.refresh_on_close = true;
+                    }
+                }
+                return Ok(());
+            }
+            let bytes = &self.cache.staged_updates;
+            if bytes
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                    used.checked_add(item.size)
+                        .filter(|total| *total <= self.cache.limit)
+                })
+                .is_err()
+            {
+                return Ok(());
+            }
+            Some(bytes.clone())
+        } else {
+            None
+        };
+        let fetch = Arc::new(super::PinFetch {
+            path: path.into(),
+            item: item.clone(),
+            staged: Mutex::new(None),
+            budget: Mutex::new(budget),
+            failure: Mutex::default(),
+        });
+        let mut downloading = None;
         loop {
             ensure!(!stop.load(Ordering::Acquire), "Stopping");
+            let mut staged;
             {
                 // Parallel downloads in the same directory must not cause
                 // each other's nonblocking listing checks to fail. FUSE
                 // requests never acquire this lock, nor do network reads.
                 let _publish = self.cache.pin_publish.lock();
                 let _names = self.namespace.read();
-                if refresh && !self.cache.covered_by_pin(path)? {
+                if mode == Download::Refresh && !self.cache.covered_by_pin(path)? {
                     return Ok(());
                 }
-                if !refresh
+                if mode == Download::Pin
                     && let Some(row) = self.cache.pin_progress.lock().as_ref().map(|p| p.row)
                 {
                     ensure!(
@@ -722,10 +778,30 @@ impl Actions {
                     let mut index = self.index.lock();
                     (index.register(path.into()), index.register(dir.into()))
                 };
-                let live = node.live.try_lock().context("Busy")?;
-                ensure!(live.is_none() && !self.cache.local_only(path)?, "In use");
+                let mut live = node.live.try_lock().context(ListingBusy)?;
+                ensure!(!self.cache.local_only(path)?, "Local only");
+                if let Some(reader) = live.as_mut() {
+                    ensure!(
+                        mode == Download::Cached
+                            && !reader.writer
+                            && !reader.dirty
+                            && reader.watch.is_some(),
+                        "In use"
+                    );
+                    if (downloading.is_none()
+                        && reader
+                            .watch
+                            .as_ref()
+                            .is_some_and(|w| Some(&w.version) == item.version.as_ref()))
+                        || reader.next_copy.as_ref().is_some_and(|copy| {
+                            copy.item.version == item.version && copy.staged.lock().is_some()
+                        })
+                    {
+                        return Ok(());
+                    }
+                }
                 self.cache.require_clean(path)?;
-                let listing = parent.listing.try_lock().context("Listing busy")?;
+                let listing = parent.listing.try_lock().context(ListingBusy)?;
                 // A delta may have cleared memory while a file was in flight.
                 // Accept only a current snapshot with the same ID, tag and size.
                 let disk = if listing.is_none() {
@@ -744,20 +820,65 @@ impl Actions {
                             && i.size == item.size),
                     "File changed during pin"
                 );
-                if self.cache.cached(path, Some(item), false)?.is_some() {
+                if live.is_none() && self.cache.cached(path, Some(item), false)?.is_some() {
                     return self.cache.release_handle(path);
                 }
-                if let Some((tmp, _downloading)) = staged.take() {
+                if downloading.is_some() {
+                    if let Some(reader) = live.as_mut() {
+                        // A joining reader may already have installed it.
+                        if fetch.staged.lock().is_some() {
+                            reader.next_copy = Some(fetch);
+                        }
+                        return Ok(());
+                    }
+                    let tmp = fetch.staged.lock().take().context("Download claimed")?;
                     self.cache.install(path, Some(item), false, tmp)?;
-                    return self.cache.release_handle(path);
+                    self.cache.release_handle(path)?;
+                    if mode == Download::Cached {
+                        self.pin_queue.refreshed(path, item);
+                        break;
+                    }
+                    return Ok(());
+                }
+                staged = fetch.staged.lock();
+                if mode != Download::Pin {
+                    *node.refresh.lock() = Arc::downgrade(&fetch);
                 }
             }
-            let downloading = self.cache.downloads.start(path);
-            staged = Some((
-                self.cache.stage(&*self.drive, path, Some(item), false)?,
-                downloading,
-            ));
+            downloading = Some(self.cache.downloads.start(path));
+            *staged = Some(
+                self.cache
+                    .stage_checked(
+                        &*self.drive,
+                        path,
+                        Some(item),
+                        false,
+                        if mode == Download::Cached {
+                            crate::cache::Admission::SpareSpace
+                        } else {
+                            crate::cache::Admission::Download
+                        },
+                        &|| Ok(()),
+                    )
+                    .inspect_err(|err| {
+                        if Cache::allocation_failed(err) || err.is::<crate::cache::DownloadLimit>()
+                        {
+                            *fetch.failure.lock() = Some(super::FetchFailure::Space);
+                        } else if let Some(delay) = err.downcast_ref::<crate::drive::RetryAfter>() {
+                            *fetch.failure.lock() = Instant::now()
+                                .checked_add(delay.0)
+                                .map(super::FetchFailure::Throttled);
+                        }
+                    })?,
+            );
+            if mode == Download::Cached {
+                self.cache.track_update(fetch.clone());
+            }
         }
+        // Only an installed update needs eviction. Skips under disk
+        // pressure must leave the open reader's ranges alone.
+        drop(fetch);
+        self.cache.evict_after_update(true)
     }
 
     fn free(
@@ -886,7 +1007,9 @@ impl Actions {
                     let node = self.index.lock().register(path.clone());
                     let live = node.live.try_lock().context("Busy")?;
                     ensure!(live.is_none(), "Open file");
-                    self.cache.free_verified(&path, remote, previous)
+                    let bytes = self.cache.free_verified(&path, remote, previous)?;
+                    self.pin_queue.forget(&path);
+                    Ok(bytes)
                 };
                 match release() {
                     Ok(bytes) => {
