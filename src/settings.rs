@@ -1,6 +1,7 @@
 //! Profile defaults for the CLI and the user service. Never store OAuth tokens here.
 use anyhow::{Context, Result, bail, ensure};
 use onedrive_fuse::cache::Cache;
+use onedrive_fuse::fs::DEFAULT_CACHE_REFRESH_MIB;
 use onedrive_fuse::graph::{Graph, Library, Target, validate_settings};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
@@ -33,6 +34,10 @@ fn default_thumbnail_limit(limit: &std::num::NonZeroU16) -> bool {
     *limit == crate::setup_protocol::DEFAULT_THUMBNAIL_LIMIT
 }
 
+fn default_cache_refresh(mib: &u32) -> bool {
+    *mib == DEFAULT_CACHE_REFRESH_MIB
+}
+
 #[derive(Clone, PartialEq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
@@ -44,6 +49,8 @@ pub struct Settings {
     pub remember: bool,
     pub mode: Mode,
     pub cache_mib: u32,
+    #[serde(skip_serializing_if = "default_cache_refresh")]
+    pub cache_refresh_mib: u32,
     // Profiles written before percentage mode retain their fixed limit.
     #[serde(default)]
     pub cache_free_percent: Option<u8>,
@@ -84,6 +91,7 @@ impl Default for Settings {
             remember: false,
             mode: Mode::ReadOnly,
             cache_mib: 1024,
+            cache_refresh_mib: DEFAULT_CACHE_REFRESH_MIB,
             cache_free_percent: Some(10),
             ttl: 15,
             delta_interval: 30,
@@ -132,6 +140,22 @@ pub(crate) fn expand(p: &Path) -> Result<PathBuf> {
         p.display()
     );
     Ok(p.to_owned())
+}
+
+#[test]
+fn cache_refresh_limit_defaults_and_round_trips() -> Result<()> {
+    let settings: Settings = toml::from_str("cache_mib = 64")?;
+    assert_eq!(settings.cache_refresh_mib, 5);
+    assert!(!toml::to_string(&settings)?.contains("cache_refresh_mib"));
+    for limit in [0, 12] {
+        let settings: Settings = toml::from_str(&format!("cache_refresh_mib = {limit}"))?;
+        assert_eq!(settings.cache_refresh_mib, limit);
+        assert_eq!(
+            toml::from_str::<Settings>(&toml::to_string(&settings)?)?.cache_refresh_mib,
+            limit
+        );
+    }
+    Ok(())
 }
 
 #[test]

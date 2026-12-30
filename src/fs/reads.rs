@@ -61,6 +61,282 @@ struct Reader {
 }
 
 #[test]
+fn first_read_of_changed_pin_fetches_one_complete_copy() -> Result<()> {
+    use crate::drive::Local;
+    use std::{ffi::OsStr, fs, time::Duration};
+    for (pin, low_space, already_fetching) in [
+        ("/notes", false, false),
+        ("/", false, false),
+        ("/notes", true, false),
+        ("/notes", false, true),
+        ("/notes", true, true),
+    ] {
+        let tmp = tempfile::tempdir()?;
+        let drive = Local(tmp.path().join("remote"));
+        fs::create_dir(&drive.0)?;
+        fs::write(drive.0.join("notes"), b"old")?;
+        let cache = Cache::open(&tmp.path().join("state"), 0)?;
+        cache.pin(&drive, pin)?;
+        fs::write(drive.0.join("notes"), b"new contents")?;
+        let listing = drive.list("/")?;
+        cache.store_directory("/", &listing)?;
+        let mount = Mount::new(
+            Box::new(Local(drive.0.clone())),
+            cache,
+            false,
+            Duration::from_secs(60),
+        )?;
+        let node = mount.child(INodeNo(1), OsStr::new("notes"))?;
+        let item = &listing["notes"];
+        // Simulate an open between background staging and publication.
+        let fetch = if already_fetching {
+            let tmp = if low_space {
+                None
+            } else {
+                Some(mount.cache.stage(&drive, "/notes", Some(item), false)?)
+            };
+            let fetch = Arc::new(super::PinFetch {
+                path: "/notes".into(),
+                item: item.clone(),
+                staged: Mutex::new(tmp),
+                optional_refresh: None,
+                budget: Mutex::default(),
+                failure: Mutex::new(low_space.then_some(super::FetchFailure::Space)),
+            });
+            *node.refresh.lock() = Arc::downgrade(&fetch);
+            Some(fetch)
+        } else {
+            None
+        };
+        let fh = mount.begin(&node, fuser::OpenFlags(libc::O_RDONLY), false)?;
+        assert!(matches!(
+            node.live.lock().as_ref().unwrap().contents,
+            Contents::Ranged(..)
+        ));
+        drop(fetch);
+        if already_fetching && !low_space {
+            fs::remove_file(drive.0.join("notes"))?;
+        }
+        if low_space && !already_fetching {
+            mount.cache.fail_next_download(libc::ENOSPC);
+        }
+        let (history, completed) = std::sync::mpsc::sync_channel(1);
+        let reader = Reader {
+            history,
+            namespace: mount.namespace.clone(),
+            index: mount.index.clone(),
+            cache: mount.cache.clone(),
+            drive: mount.drive.clone(),
+            uploads: None,
+        };
+        let mut buf = [0; 3];
+        if !low_space {
+            // Interrupt at the first transfer checkpoint. An unrelated
+            // namespace mutation must be able to run while the GET waits.
+            let interrupt = || {
+                if let Some(_guard) = node.live.try_lock() {
+                    assert!(mount.namespace.try_write().is_some());
+                    return Err(error(libc::EINTR));
+                }
+                Ok(())
+            };
+            assert!(
+                reader
+                    .read_at(node.ino, 4, &mut buf, &interrupt, || true)
+                    .is_err()
+            );
+            assert!(node.live.lock().as_ref().unwrap().check_pin);
+        }
+        assert_eq!(
+            reader.read_at(node.ino, 4, &mut buf, &|| Ok(()), || true)?,
+            3
+        );
+        assert_eq!(&buf, b"con");
+        assert_eq!(completed.try_recv().is_ok(), low_space);
+        assert_eq!(
+            matches!(
+                node.live.lock().as_ref().unwrap().contents,
+                Contents::Complete(_)
+            ),
+            !low_space
+        );
+        mount.finish(&node, fh, true)?;
+        assert!(mount.cache.covered_by_pin("/notes")?);
+        let full = mount.cache.cached("/notes", Some(item), false)?;
+        assert_eq!(full.is_some(), !low_space);
+        if let Some(file) = full {
+            let mut all = [0; 12];
+            file.read_exact_at(&mut all, 0)?;
+            assert_eq!(&all, b"new contents");
+            mount.cache.release("/notes")?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub(super) fn read_prefix(mount: &Mount, ino: INodeNo, buf: &mut [u8]) -> Result<usize> {
+    let (history, _) = std::sync::mpsc::sync_channel(1);
+    Reader {
+        history,
+        namespace: mount.namespace.clone(),
+        index: mount.index.clone(),
+        cache: mount.cache.clone(),
+        drive: mount.drive.clone(),
+        uploads: None,
+    }
+    .read_at(ino, 0, buf, &|| Ok(()), || true)
+}
+
+#[test]
+fn throttled_shared_fetch_does_not_start_another_download() -> Result<()> {
+    failed_shared_fetch(true, true)?;
+    failed_shared_fetch(false, true)
+}
+
+#[test]
+fn only_optional_failed_fetch_streams_on_first_read() -> Result<()> {
+    failed_shared_fetch(true, false)?;
+    failed_shared_fetch(false, false)
+}
+
+#[cfg(test)]
+fn failed_shared_fetch(optional: bool, throttled: bool) -> Result<()> {
+    use crate::drive::Local;
+    use std::{ffi::OsStr, fs, sync::atomic::Ordering::Relaxed, time::Duration};
+    let tmp = tempfile::tempdir()?;
+    let drive = Local(tmp.path().join("remote"));
+    fs::create_dir(&drive.0)?;
+    fs::write(drive.0.join("notes"), b"available")?;
+    let item = drive.list("/")?["notes"].clone();
+    let mount = Mount::new(
+        Box::new(drive),
+        Cache::open(&tmp.path().join("state"), 1 << 20)?,
+        false,
+        Duration::from_secs(60),
+    )?;
+    let node = mount.child(INodeNo(1), OsStr::new("notes"))?;
+    let budget = optional.then(|| {
+        mount.cache.staged_updates.fetch_add(item.size, Relaxed);
+        mount.cache.staged_updates.clone()
+    });
+    let fetch = Arc::new(super::PinFetch {
+        path: "/notes".into(),
+        item,
+        staged: Mutex::new(None),
+        optional_refresh: optional.then(|| mount.pin_queue.clone()),
+        budget: Mutex::new(budget),
+        failure: Mutex::default(),
+    });
+    *node.refresh.lock() = Arc::downgrade(&fetch);
+    let fh = mount.begin(&node, fuser::OpenFlags(libc::O_RDONLY), false)?;
+    let mut failure = error(libc::EIO);
+    if throttled {
+        failure = failure.context(crate::drive::RetryAfter(Duration::from_secs(60)));
+    }
+    fetch.stage_failed(&failure);
+    drop(fetch);
+    // The idle handle still owns the failure, but no temporary file remains.
+    assert_eq!(mount.cache.staged_updates.load(Relaxed), 0);
+    let (history, _) = std::sync::mpsc::sync_channel(1);
+    let reader = Reader {
+        history,
+        namespace: mount.namespace.clone(),
+        index: mount.index.clone(),
+        cache: mount.cache.clone(),
+        drive: mount.drive.clone(),
+        uploads: None,
+    };
+    if !throttled {
+        let mut bytes = [0; 4];
+        let result = reader.read_at(node.ino, 0, &mut bytes, &|| Ok(()), || true);
+        if optional {
+            assert_eq!(result?, 4);
+            assert_eq!(&bytes, b"avai");
+        } else {
+            assert_eq!(
+                result
+                    .unwrap_err()
+                    .downcast_ref::<io::Error>()
+                    .unwrap()
+                    .raw_os_error(),
+                Some(libc::EIO)
+            );
+        }
+        return mount.finish(&node, fh, true);
+    }
+    for _ in 0..2 {
+        let err = reader
+            .read_at(node.ino, 0, &mut [0; 4], &|| Ok(()), || true)
+            .unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<io::Error>().unwrap().raw_os_error(),
+            Some(libc::EAGAIN)
+        );
+    }
+    mount.finish(&node, fh, true)
+}
+
+#[test]
+fn failed_pin_download_can_still_read_matching_local_ranges() -> Result<()> {
+    for pressure in [false, true] {
+        read_matching_ranges(pressure)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn read_matching_ranges(pressure: bool) -> Result<()> {
+    use crate::drive::Local;
+    use std::{ffi::OsStr, fs, time::Duration};
+    let tmp = tempfile::tempdir()?;
+    let drive = Local(tmp.path().join("remote"));
+    fs::create_dir(&drive.0)?;
+    fs::write(drive.0.join("notes"), b"old")?;
+    let cache = Cache::open(&tmp.path().join("state"), 1 << 20)?;
+    cache.pin(&drive, "/notes")?;
+    fs::write(drive.0.join("notes"), b"updated")?;
+    let listing = drive.list("/")?;
+    cache.store_directory("/", &listing)?;
+    cache.read_range(
+        &drive,
+        "/notes",
+        &listing["notes"],
+        &mut Default::default(),
+        0,
+        &mut [0; 7],
+    )?;
+    let mount = Mount::new(
+        Box::new(Local(drive.0.clone())),
+        cache,
+        false,
+        Duration::from_secs(60),
+    )?;
+    let node = mount.child(INodeNo(1), OsStr::new("notes"))?;
+    let fh = mount.begin(&node, fuser::OpenFlags(libc::O_RDONLY), false)?;
+    fs::remove_file(drive.0.join("notes"))?;
+    if pressure {
+        mount.cache.simulate_space(2000 << 20, 1 << 20);
+    }
+    let (history, _) = std::sync::mpsc::sync_channel(1);
+    let reader = Reader {
+        history,
+        namespace: mount.namespace.clone(),
+        index: mount.index.clone(),
+        cache: mount.cache.clone(),
+        drive: mount.drive.clone(),
+        uploads: None,
+    };
+    let mut buf = [0; 7];
+    assert_eq!(
+        reader.read_at(node.ino, 0, &mut buf, &|| Ok(()), || true)?,
+        7
+    );
+    assert_eq!(&buf, b"updated");
+    mount.finish(&node, fh, true)
+}
+
+#[test]
 fn cancelled_final_range_does_not_enter_history() -> Result<()> {
     use crate::drive::Local;
     use std::{ffi::OsStr, fs, time::Duration};
@@ -147,11 +423,17 @@ impl Mount {
             Contents::Complete(file) => {
                 let mut buf = vec![0; size];
                 let len = file.read_at(&mut buf, offset)?;
+                if let Some(watch) = &mut live.watch {
+                    watch.record(offset, len);
+                }
                 buf.truncate(len);
                 Ok(Some(buf))
             }
             Contents::Ranged(item, window) => {
                 let hit = window.read_cached(offset, size, item.size)?;
+                if let (Some(bytes), Some(watch)) = (&hit, &mut live.watch) {
+                    watch.record(offset, bytes.len());
+                }
                 if hit.is_some()
                     && !n.unlinked
                     && let Some(history) = &self.reads.history
@@ -342,8 +624,132 @@ impl Reader {
             drop(names);
             wanted()?;
             let live = guard.as_mut().ok_or_else(|| error(libc::EBADF))?;
+            let mut download_error = live
+                .retry_until
+                .filter(|until| *until > std::time::Instant::now())
+                .map(|_| error(libc::EAGAIN));
+            // A completed pin needs the whole revision anyway. Wait until
+            // actual I/O so metadata probes never trigger a full download.
+            if live.check_pin
+                && download_error.is_none()
+                && let Contents::Ranged(item, _) = &live.contents
+                && offset < item.size
+                && !buf.is_empty()
+            {
+                let shared = live.refresh.clone().filter(|f| {
+                    f.path == n.path && f.item.version == item.version && f.item.size == item.size
+                });
+                if !n.unlinked
+                    && !self.drive.offline()
+                    && !self.drive.disconnected()
+                    && (shared.is_some() || self.cache.covered_by_pin(&n.path)?)
+                    && self.cache.move_source(&n.path)?.is_none()
+                {
+                    // The read pool serializes requests per inode. Release
+                    // live during network I/O so a rename can't block the
+                    // entire namespace waiting for this download.
+                    let item = item.clone();
+                    drop(guard);
+                    let _download = self.cache.downloads.start(&n.path);
+                    // Leave a shared result in its slot until this request
+                    // has survived cancellation and inode revalidation.
+                    let own = if let Some(fetch) = &shared {
+                        loop {
+                            wanted()?;
+                            if fetch
+                                .staged
+                                .try_lock_for(std::time::Duration::from_millis(50))
+                                .is_some()
+                            {
+                                break None;
+                            }
+                        }
+                    } else {
+                        Some(self.cache.stage_checked(
+                            &*self.drive,
+                            &n.path,
+                            Some(&item),
+                            false,
+                            crate::cache::Admission::SpareSpace,
+                            wanted,
+                        ))
+                    };
+                    wanted()?;
+                    let names = self.namespace.read();
+                    if !Arc::ptr_eq(&n, &self.index.lock().node(ino)?) {
+                        continue;
+                    }
+                    guard = n.live.lock();
+                    drop(names);
+                    wanted()?;
+                    let live = guard.as_mut().ok_or_else(|| error(libc::EBADF))?;
+                    if !matches!(&live.contents, Contents::Ranged(current, _) if current == &item) {
+                        continue;
+                    }
+                    live.refresh = None;
+                    let refresh = shared.as_ref().and_then(|f| f.optional_refresh.as_ref());
+                    let staged = match (own, shared.as_ref()) {
+                        (Some(result), _) => result,
+                        (_, Some(fetch)) => fetch.staged.lock().take().ok_or_else(|| match *fetch
+                            .failure
+                            .lock()
+                        {
+                            Some(super::FetchFailure::Space) => error(libc::ENOSPC),
+                            Some(super::FetchFailure::Throttled(until)) => error(libc::EAGAIN)
+                                .context(crate::drive::RetryAfter(
+                                    until.saturating_duration_since(std::time::Instant::now()),
+                                )),
+                            None => error(libc::EIO),
+                        }),
+                        _ => unreachable!(),
+                    };
+                    live.retry_until = staged
+                        .as_ref()
+                        .err()
+                        .and_then(|e| e.downcast_ref::<crate::drive::RetryAfter>())
+                        .and_then(|delay| std::time::Instant::now().checked_add(delay.0));
+                    match staged
+                        .and_then(|tmp| self.cache.install(&n.path, Some(&item), false, tmp))
+                    {
+                        Ok(file) => {
+                            if let Some(queue) = refresh {
+                                queue.refreshed(&n.path, &item);
+                                live.installed_update = true;
+                            }
+                            if live
+                                .next_copy
+                                .as_ref()
+                                .is_some_and(|copy| copy.item == item)
+                            {
+                                live.next_copy = None;
+                            }
+                            live.contents = Contents::Complete(file.into());
+                        }
+                        // Preserve streaming when an offline copy won't fit.
+                        Err(e)
+                            if Cache::allocation_failed(&e)
+                                || e.is::<crate::cache::DownloadLimit>() => {}
+                        // A failed optional refresh can fall back to the
+                        // ordinary range GET. Honor server backoff and keep
+                        // failed pin downloads limited to local extents.
+                        Err(e) if refresh.is_some() && !e.is::<crate::drive::RetryAfter>() => {}
+                        Err(e) => download_error = Some(e),
+                    }
+                }
+                let live = guard.as_mut().unwrap();
+                live.check_pin = live.retry_until.is_some();
+            }
+            let live = guard.as_mut().unwrap();
             let result = match &mut live.contents {
-                Contents::Complete(file) => return Ok(file.read_at(buf, offset)?),
+                Contents::Complete(file) => {
+                    let count = file.read_at(buf, offset)?;
+                    if let Some(watch) = &mut live.watch
+                        && claim()
+                    {
+                        watch.record(offset, count);
+                    }
+                    return Ok(count);
+                }
                 Contents::Ranged(item, window) => {
                     let read = self.cache.read_range_with(
                         &n.path,
@@ -352,6 +758,9 @@ impl Reader {
                         offset,
                         buf,
                         |path, start, bytes| {
+                            if download_error.is_some() {
+                                return Err(error(libc::ENETDOWN));
+                            }
                             self.drive
                                 .read_range_checked(path, item, start, bytes, wanted)?;
                             wanted()
@@ -363,11 +772,14 @@ impl Reader {
                         && claim()
                     {
                         window.download.delivered(offset, count);
+                        if let Some(watch) = &mut live.watch {
+                            watch.record(offset, count);
+                        }
                         if !n.unlinked {
                             window.download.report(&n.path, item, &self.history);
                         }
                     }
-                    read
+                    read.map_err(|e| download_error.unwrap_or(e))
                 }
             };
             // The PATCH can land between a range GET and its verification.
