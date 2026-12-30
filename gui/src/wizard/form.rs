@@ -663,7 +663,7 @@ impl Form {
 
     pub fn review_values(&self, library: Option<String>, o: &Options) {
         let yes = |v| if v { "Yes" } else { "No" };
-        let text = format!(
+        let mut text = format!(
             "Profile: {}\n\nRemote: {}\nLocal: {}\n\nAccess: {}\nCache: {}\nDownload for offline use: {}\nSearch: {}\n\nRemember sign-in: {}\nMount now: {}\nStart at login: {}",
             self.name.text(),
             o.folder,
@@ -683,6 +683,9 @@ impl Form {
             yes(o.mount),
             yes(o.login)
         );
+        if o.login {
+            text.push_str("\n\nFinish replaces any existing login service executable. The system client (/usr/bin/onedrive-fuse) links the service to future package upgrades. Other clients install a private copy.");
+        }
         let heading = match library {
             Some(library) => format!(
                 "SharePoint library: {library}\n{}\n\n",

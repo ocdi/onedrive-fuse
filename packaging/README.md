@@ -5,8 +5,9 @@ Activity** desktop launcher and documentation. The GUI locates the CLI next
 to its own executable and monitors the user's `activity.sock`. Packages
 never contain account settings, credentials or sockets. Installation
 doesn't start a mount or enable a service. For a new installation, see the
-[quick setup guide](../README.md#quick-setup). After an upgrade,
-[refresh any installed user service](../docs/profiles.md#upgrade-an-installed-service).
+[quick setup guide](../README.md#quick-setup). Services linked to
+`/usr/bin/onedrive-fuse` pick up upgrades on their next start.
+[Migrate older services once](../docs/profiles.md#upgrade-an-installed-service).
 Packaged guides are under `/usr/share/doc/onedrive-fuse/docs/`.
 All four formats include the [MIT License](../LICENSE) alongside the packaged
 README at `share/doc/onedrive-fuse/LICENSE` under the installation prefix.

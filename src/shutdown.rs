@@ -211,8 +211,65 @@ fn monitor(rx: Receiver<Event>, mut unmount: SessionUnmounter, id: Option<u64>, 
 }
 
 /// Call only after identifying the path as a OneDrive mount.
-pub fn check_idle(path: &Path) -> Result<()> {
+pub fn check_service_idle(path: &Path, pid: i32) -> Result<()> {
+    use crate::desktop;
+    use rustix::net::{self, AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
+    use std::os::linux::net::SocketAddrExt;
+
     let id = holders::mount_id(path).ok_or_else(|| anyhow!("Cannot identify the mount"))?;
+    let device = desktop::device(id)?;
+    // Holder scans use mount IDs. Bind aliases have independent IDs and
+    // would hide open handles on the other paths to this device.
+    let table = std::fs::read("/proc/self/mountinfo")?;
+    anyhow::ensure!(
+        table
+            .split(|&b| b == b'\n')
+            .filter(|line| line.split(|&b| b == b' ').nth(2) == Some(device.as_bytes()))
+            .count()
+            == 1,
+        "Cannot verify a unique mount for this device. Check for bind mounts."
+    );
+    // A busy actions listener may have a full backlog. Fail closed without
+    // waiting for the current desktop operation to finish.
+    let addr = desktop::address("actions", &device)?;
+    let addr = SocketAddrUnix::new_abstract_name(
+        addr.as_abstract_name()
+            .ok_or_else(|| anyhow!("Invalid actions socket"))?,
+    )?;
+    let socket = net::socket_with(
+        AddressFamily::UNIX,
+        SocketType::STREAM,
+        SocketFlags::NONBLOCK | SocketFlags::CLOEXEC,
+        None,
+    )?;
+    net::connect(&socket, &addr)?;
+    anyhow::ensure!(
+        service_peer(socket.into(), pid)? && holders::mount_id(path) == Some(id),
+        "The configured mount does not belong to this service."
+    );
+    check_idle_id(id)
+}
+
+fn service_peer(stream: std::os::unix::net::UnixStream, pid: i32) -> Result<bool> {
+    let peer = rustix::net::sockopt::socket_peercred(&stream)?;
+    Ok(peer.uid == rustix::process::getuid() && peer.pid.as_raw_pid() == pid)
+}
+
+#[test]
+fn service_update_rejects_another_mount_process() -> Result<()> {
+    let (a, b) = std::os::unix::net::UnixStream::pair()?;
+    let pid = std::process::id() as i32;
+    assert!(service_peer(a, pid)?);
+    assert!(!service_peer(b, pid + 1)?);
+    Ok(())
+}
+
+/// Call only after identifying the path as a OneDrive mount.
+pub fn check_idle(path: &Path) -> Result<()> {
+    check_idle_id(holders::mount_id(path).ok_or_else(|| anyhow!("Cannot identify the mount"))?)
+}
+
+fn check_idle_id(id: u64) -> Result<()> {
     if report_holders(id)? {
         return Err(anyhow!(
             "Mount is busy. Close the handles above and retry the update."

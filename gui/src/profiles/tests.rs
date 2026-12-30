@@ -526,3 +526,60 @@ fn only_offer_our_own_fuse_roots() {
         None
     );
 }
+#[test]
+fn private_copy_migration_survives_a_broken_journal() -> Result<()> {
+    let dir = tempdir()?;
+    let mut paths = paths(dir.path());
+    let package = dir.path().join("package");
+    write(&package, "release");
+    write(
+        &paths.config.join("onedrive-fuse/config.toml"),
+        "mountpoint = '~/mount'\nremember = true\n",
+    );
+    write(
+        &paths.config.join("systemd/user/onedrive-fuse.service"),
+        "# Managed by onedrive-fuse service install\n",
+    );
+    write(
+        &paths.home.join(".local/lib/onedrive-fuse/onedrive-fuse"),
+        "copy",
+    );
+    write(&paths.state.join("index.sqlite"), "invalid");
+    fs::set_permissions(&paths.state, fs::Permissions::from_mode(0o700))?;
+    for pkg in [None, Some(package.as_path())] {
+        let mut p = Profile::default();
+        assert_eq!(
+            paths.read_profile(&mut p, pkg).unwrap_err().to_string(),
+            "Journal unavailable"
+        );
+        assert_eq!(p.update_service, pkg.is_some());
+    }
+    Ok(())
+}
+
+#[test]
+fn service_upgrade_detects_copies_and_running_replaced_executables() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let package = dir.path().join("client");
+    let link = dir.path().join("service");
+    std::fs::write(&package, "release")?;
+    std::fs::copy(&package, &link)?;
+    let unit = "onedrive-fuse@work.service";
+    assert!(super::needs_update(&link, &package, unit, None));
+    std::fs::remove_file(&link)?;
+    std::os::unix::fs::symlink(&package, &link)?;
+    let peer = dir.path();
+    std::fs::hard_link(&package, peer.join("exe"))?;
+    let groups = peer.join("cgroup");
+    std::fs::write(&groups, format!("0::/app.slice/{unit}\n"))?;
+    let stale = || super::needs_update(&link, &package, unit, Some(peer));
+    assert!(!stale());
+    let next = dir.path().join("next");
+    std::fs::write(&next, "next release")?;
+    std::fs::rename(next, &package)?;
+    assert!(stale());
+    std::fs::write(&groups, "0::/app.slice/terminal.scope\n")?;
+    assert!(!stale());
+    assert!(!super::needs_update(&link, &package, unit, None));
+    Ok(())
+}

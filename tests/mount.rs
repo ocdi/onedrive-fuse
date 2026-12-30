@@ -2178,17 +2178,29 @@ fn update_checks_open_handles_before_replacing_the_service() -> Result<()> {
     let ctl = root.join("systemctl");
     fs::write(
         &ctl,
-        "#!/bin/sh\necho \"$@\" >> \"$HOME/calls\"\necho active\n",
+        r#"#!/bin/sh
+echo "$@" >> "$HOME/calls"
+case "$3" in
+    --property=MainPID) echo "$SERVICE_PID" ;;
+    *) echo active ;;
+esac
+"#,
     )?;
     fs::set_permissions(&ctl, fs::Permissions::from_mode(0o700))?;
-    let update = || {
+    let update = |pid: u32| {
         client(root)
             .env("PATH", root)
+            .env("SERVICE_PID", pid.to_string())
             .args(["service", "update"])
             .output()
     };
+    let wrong = update(std::process::id())?;
+    assert!(!wrong.status.success());
+    assert!(String::from_utf8(wrong.stderr)?.contains("does not belong to this service"));
+    assert_eq!(fs::read_to_string(&unit)?, marker);
+    assert!(!fs::read_to_string(root.join("calls"))?.contains("restart"));
     let reader = File::open(session.mount.join("notes"))?;
-    let busy = update()?;
+    let busy = update(session.child.id())?;
     assert!(!busy.status.success());
     let warning = String::from_utf8(busy.stderr)?;
     assert!(
@@ -2199,7 +2211,7 @@ fn update_checks_open_handles_before_replacing_the_service() -> Result<()> {
     assert_eq!(fs::read_to_string(&unit)?, marker);
     assert!(!fs::read_to_string(root.join("calls"))?.contains("restart"));
     drop(reader);
-    let ready = update()?;
+    let ready = update(session.child.id())?;
     assert!(
         ready.status.success(),
         "{}",

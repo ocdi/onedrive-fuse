@@ -68,10 +68,10 @@ impl Progress {
         let body = padded(Orientation::Vertical, 12, 20);
         let row = gtk::Box::new(Orientation::Horizontal, 10);
         row.append(&gtk::Spinner::builder().spinning(true).build());
-        let operation = if verb == "restart" {
-            "Restarting"
-        } else {
-            "Stopping"
+        let operation = match verb {
+            "restart" => "Restarting",
+            "update" => "Updating",
+            _ => "Stopping",
         };
         let heading = label(&format!("{operation} service · {profile}"), "title-3");
         heading.set_wrap(true);

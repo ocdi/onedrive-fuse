@@ -48,7 +48,8 @@ sudo apt install ./onedrive-fuse-*-linux-"$(uname -m)".deb
 
 You can also [build from source](docs/development.md) or
 [try a local mount without a Microsoft account](docs/development.md#try-a-local-mount).
-After upgrading, [update any installed login service](docs/profiles.md#upgrade-an-installed-service)
+Package upgrades take effect on the next service start.
+[Migrate older login services once](docs/profiles.md#upgrade-an-installed-service)
 and choose **Quit tray** before reopening OneDrive Activity.
 
 ## Quick setup

@@ -64,7 +64,7 @@ impl Editor {
             self.active
                 .as_ref()
                 .and_then(|p| p.live.as_ref())
-                .map(|a| a.pid),
+                .and_then(|a| a.peer_pid),
         );
         gio::spawn_blocking(move || wait_ready(&path, &state, old))
             .await
@@ -360,7 +360,7 @@ fn apply(
     let (current, pid) =
         profiles::verified_mount(path, state)?.context("Cannot verify the current mount.")?;
     ensure!(
-        current == id && p.live.as_ref().is_some_and(|live| live.pid == pid),
+        current == id && p.live.as_ref().is_some_and(|live| live.peer_pid == Some(pid)),
         "Mount changed. Reopen Settings before applying changes."
     );
     let owner = if p.managed {
@@ -586,7 +586,7 @@ mod tests {
             Reply::Done { .. }
         ));
         let mut live = profiles::Activity::default();
-        live.pid = first.0.id() as i32;
+        live.peer_pid = Some(first.0.id() as i32);
         let profile = Profile {
             mount: Some(mount.clone()),
             state: Some(state.clone()),
