@@ -617,6 +617,7 @@ mod tests {
             "/old",
             "/new",
             "/kept",
+            "OneDrive Recycle Bin",
             "recycle the folder online",
         ] {
             assert!(text.contains(expected), "{text}");
