@@ -555,40 +555,39 @@ fn onlyoffice_truncate_publishes_complete_saves_before_close() -> Result<()> {
     writer.write_all_at(&first[..25], 0)?;
     std::thread::sleep(Duration::from_secs(3));
     assert_eq!(fs::read(&remote)?, original);
-    // Spawning a subprocess can flush an inherited writer on exec.
-    let report = onedrive_fuse::cache::Cache::live_report(&root.join("state"))?;
-    assert!(
-        report
+    // Keep status and Sync Now in-process until the writer closes: exec
+    // could otherwise flush its inherited descriptor and mask a missed save.
+    let state = root.join("state");
+    let document_state = || -> Result<Option<String>> {
+        Ok(onedrive_fuse::cache::Cache::live_report(&state)?
             .files
-            .iter()
-            .any(|e| e.path == "/test.docx" && e.state == "editing")
-    );
+            .into_iter()
+            .find(|e| e.path == "/test.docx")
+            .map(|e| e.state))
+    };
+    let wait_for_upload = |expected: &[u8]| -> Result<()> {
+        let start = Instant::now();
+        while let Some(pending) = document_state()? {
+            ensure!(
+                start.elapsed() < Duration::from_secs(8),
+                "DOCX still {pending}"
+            );
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        assert_eq!(fs::read(&remote)?, expected);
+        Ok(())
+    };
+    assert_eq!(document_state()?.as_deref(), Some("editing"));
     writer.write_all_at(&first[25..], 25)?;
     writer.set_len(first.len() as u64)?;
-    let queued = || -> Result<bool> {
-        Ok(
-            onedrive_fuse::cache::Cache::live_report(&root.join("state"))?
-                .files
-                .iter()
-                .any(|e| e.path == "/test.docx" && e.state == "queued"),
-        )
-    };
-    assert!(queued()?);
-    wait_status(root, "0 unsynced file(s)", 1)?;
-    assert_eq!(fs::read(&remote)?, first);
+    assert_eq!(document_state()?.as_deref(), Some("queued"));
+    wait_for_upload(&first)?;
     let second = fixture::docx("second save")?;
     writer.write_all_at(&second, 0)?;
     writer.set_len(second.len() as u64)?;
-    assert!(queued()?);
-    let cmd = client(root)
-        .arg("--state")
-        .arg(root.join("state"))
-        .arg("sync-now")
-        .output()?;
-    assert!(cmd.status.success());
-    assert!(String::from_utf8(cmd.stdout)?.contains("Skipped the delay for 1 save"));
-    wait_status(root, "0 unsynced file(s)", 1)?;
-    assert_eq!(fs::read(&remote)?, second);
+    assert_eq!(document_state()?.as_deref(), Some("queued"));
+    assert_eq!(onedrive_fuse::sync_now(&state)?, 1);
+    wait_for_upload(&second)?;
     drop(writer);
     Ok(())
 }
