@@ -1645,6 +1645,15 @@ impl Mount {
             }
             return Err(e);
         }
+        // An earlier reader may have fallen back to ranges under pressure.
+        // Let a new open try again even if that reader is still streaming.
+        if !write
+            && !live.check_pin
+            && let Contents::Ranged(item, _) = &live.contents
+            && self.cache.video(&n.path, item)
+        {
+            live.check_pin = true;
+        }
         live.refs += 1;
         if write {
             live.watch = None;

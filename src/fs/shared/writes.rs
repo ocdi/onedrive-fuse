@@ -6,7 +6,7 @@ use anyhow::{Result, bail, ensure};
 use fuser::{FileAttr, FileHandle, FileType, INodeNo, RenameFlags, SetAttr};
 use parking_lot::{Condvar, Mutex};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     ffi::OsStr,
     fs::{self, File},
     os::unix::fs::{FileExt, OpenOptionsExt},
@@ -138,21 +138,39 @@ impl Shared {
             .inspect_err(|_| self.invalidate_access(&parent.key))
     }
 
-    // Include any earlier incarnation of this directory or duplicate alias.
+    // A nested shortcut can expose the same owner directory at another
+    // relative path. Match its stable drive and folder IDs across roots.
     fn expire(&self, parent: &Entry) {
-        self.read_epoch.fetch_add(1, Ordering::Release);
-        let dirs: Vec<_> = self
-            .registry
-            .read()
-            .entries
-            .iter()
-            .filter(|e| e.key == parent.key && e.path == parent.path)
-            .cloned()
-            .collect();
+        let reg = self.registry.read();
+        let links: HashMap<_, _> = reg.aliases.values().map(|a| (&a.key, &a.link)).collect();
+        let target = links
+            .get(&parent.key)
+            .and_then(|link| Some((&link.drive, folder_id(parent, link).ok()?)));
+        let mut paths = HashSet::from([(parent.key.clone(), parent.path.clone())]);
+        let mut dirs = Vec::new();
+        for dir in &reg.entries {
+            if dir.kind() == FileType::Directory
+                && ((dir.key == parent.key && dir.path == parent.path)
+                    || target.is_some_and(|(drive, id)| {
+                        links.get(&dir.key).is_some_and(|link| {
+                            &link.drive == drive && folder_id(dir, link).ok() == Some(id)
+                        })
+                    }))
+            {
+                paths.insert((dir.key.clone(), dir.path.clone()));
+                dirs.push(dir.clone());
+            }
+        }
+        for (key, _) in &paths {
+            self.invalidate_reads(key);
+        }
+        drop(reg);
         for dir in dirs {
             *dir.children.lock() = None;
         }
-        self.purge(&parent.key, Some(&parent.path));
+        for (key, path) in paths {
+            self.purge(&key, Some(&path));
+        }
     }
 
     fn stage(
@@ -208,12 +226,18 @@ impl Shared {
         let owner = self.owner(mount, &parent, &alias, &link)?;
         let path = format!("/{}", split(&entry.path).1);
         let version = version(&entry.item)?.clone();
-        let current = owner.checked_file(&path, &version)?;
-        ensure!(current.size == entry.item.size, "Shared file changed");
+        let denied = |e: &anyhow::Error| self.invalidate_denied(&entry.key, e);
+        let current = owner.checked_file(&path, &version).inspect_err(denied)?;
+        if current.size != entry.item.size {
+            self.invalidate_access(&entry.key);
+            bail!(error(libc::ESTALE));
+        }
         let (dir, mut file) = self.stage(mount, &parent, &entry.path)?;
         if !truncate {
             let _reservation = mount.cache.reserve(current.size, true, Some(&file))?;
-            owner.download(&path, &version, &mut file)?;
+            owner
+                .download(&path, &version, &mut file)
+                .inspect_err(denied)?;
             file.set_modified(current.modified)?;
             ensure!(
                 file.metadata()?.len() == current.size,
@@ -651,7 +675,8 @@ impl Shared {
             self.owner(mount, &dst, &alias, &link)?;
             let root = mount
                 .drive
-                .shared_parent(&alias, &link, "/", &link.folder)?;
+                .shared_parent(&alias, &link, "/", &link.folder)
+                .inspect_err(|e| self.invalidate_denied(&src.key, e))?;
             root.move_file(&source, &target, expected, Some(folder_id(&dst, &link)?))
         } else if let Some(other) = existing {
             if file.item.folder || other.item.folder {
@@ -663,14 +688,20 @@ impl Shared {
             let _reservation = mount
                 .cache
                 .reserve(file.item.size, true, Some(tmp.as_file()))?;
-            owner.checked_file(&a, expected)?;
-            owner.download(&a, expected, tmp.as_file_mut())?;
+            let denied = |e: &anyhow::Error| self.invalidate_denied(&src.key, e);
+            owner.checked_file(&a, expected).inspect_err(denied)?;
+            owner
+                .download(&a, expected, tmp.as_file_mut())
+                .inspect_err(denied)?;
             tmp.as_file().set_modified(file.item.modified)?;
             ensure!(
                 tmp.as_file().metadata()?.len() == file.item.size,
                 "Incomplete replacement"
             );
-            mount.drive.verify_shortcut(&alias, &link)?;
+            mount
+                .drive
+                .verify_shortcut(&alias, &link)
+                .inspect_err(denied)?;
             self.owner(mount, &src, &alias, &link)?.rename(
                 &a,
                 &b,

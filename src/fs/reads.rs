@@ -430,6 +430,13 @@ impl Mount {
                 Ok(Some(buf))
             }
             Contents::Ranged(item, window) => {
+                if size > 0
+                    && offset < item.size
+                    && live.check_pin
+                    && self.cache.video(&n.path, item)
+                {
+                    return Ok(None);
+                }
                 let hit = window.read_cached(offset, size, item.size)?;
                 if let (Some(bytes), Some(watch)) = (&hit, &mut live.watch) {
                     watch.record(offset, bytes.len());
@@ -628,8 +635,8 @@ impl Reader {
                 .retry_until
                 .filter(|until| *until > std::time::Instant::now())
                 .map(|_| error(libc::EAGAIN));
-            // A completed pin needs the whole revision anyway. Wait until
-            // actual I/O so metadata probes never trigger a full download.
+            // Wait for actual I/O before staging a pin or video. Opening
+            // and inspecting file attributes alone cost no content bytes.
             if live.check_pin
                 && download_error.is_none()
                 && let Contents::Ranged(item, _) = &live.contents
@@ -639,10 +646,11 @@ impl Reader {
                 let shared = live.refresh.clone().filter(|f| {
                     f.path == n.path && f.item.version == item.version && f.item.size == item.size
                 });
+                let video = self.cache.video(&n.path, item);
                 if !n.unlinked
                     && !self.drive.offline()
                     && !self.drive.disconnected()
-                    && (shared.is_some() || self.cache.covered_by_pin(&n.path)?)
+                    && (shared.is_some() || video || self.cache.covered_by_pin(&n.path)?)
                     && self.cache.move_source(&n.path)?.is_none()
                 {
                     // The read pool serializes requests per inode. Release
@@ -653,6 +661,7 @@ impl Reader {
                     let _download = self.cache.downloads.start(&n.path);
                     // Leave a shared result in its slot until this request
                     // has survived cancellation and inode revalidation.
+                    let mut retrieved = None;
                     let own = if let Some(fetch) = &shared {
                         loop {
                             wanted()?;
@@ -664,15 +673,48 @@ impl Reader {
                                 break None;
                             }
                         }
+                    } else if video && !self.cache.covered_by_pin(&n.path)? {
+                        use crate::cache::video::Request;
+                        let path = self.cache.relative(&n.path)?;
+                        let mut transfer = None;
+                        Some(
+                            self.cache
+                                .stage_video(&n.path, &item, wanted, |request| {
+                                    transfer.get_or_insert_with(|| {
+                                        self.cache.live.start(path, false, item.size, 0, false)
+                                    });
+                                    match request {
+                                        Request::Full(file) => self.drive.download_checked(
+                                            path,
+                                            item.version.as_ref().unwrap(),
+                                            file,
+                                            wanted,
+                                        ),
+                                        Request::Gap(pos, bytes) => self
+                                            .drive
+                                            .read_range_checked(path, &item, pos, bytes, wanted),
+                                    }
+                                })
+                                .map(|staged| {
+                                    staged.map(|(tmp, bytes)| {
+                                        retrieved = Some(bytes);
+                                        tmp
+                                    })
+                                }),
+                        )
                     } else {
-                        Some(self.cache.stage_checked(
-                            &*self.drive,
-                            &n.path,
-                            Some(&item),
-                            false,
-                            crate::cache::Admission::SpareSpace,
-                            wanted,
-                        ))
+                        Some(
+                            self.cache
+                                .stage_checked(
+                                    &*self.drive,
+                                    &n.path,
+                                    Some(&item),
+                                    false,
+                                    crate::cache::Admission::SpareSpace,
+                                    wanted,
+                                )
+                                .map(Some),
+                        )
                     };
                     wanted()?;
                     let names = self.namespace.read();
@@ -689,7 +731,13 @@ impl Reader {
                     live.refresh = None;
                     let refresh = shared.as_ref().and_then(|f| f.optional_refresh.as_ref());
                     let staged = match (own, shared.as_ref()) {
-                        (Some(result), _) => result,
+                        (Some(Ok(None)), _) => {
+                            // All bytes were already present in verified ranges.
+                            live.check_pin = false;
+                            continue;
+                        }
+                        (Some(Ok(Some(tmp))), _) => Ok(tmp),
+                        (Some(Err(e)), _) => Err(e),
                         (_, Some(fetch)) => fetch.staged.lock().take().ok_or_else(|| match *fetch
                             .failure
                             .lock()
@@ -708,9 +756,16 @@ impl Reader {
                         .err()
                         .and_then(|e| e.downcast_ref::<crate::drive::RetryAfter>())
                         .and_then(|delay| std::time::Instant::now().checked_add(delay.0));
-                    match staged
-                        .and_then(|tmp| self.cache.install(&n.path, Some(&item), false, tmp))
-                    {
+                    match staged.and_then(|tmp| {
+                        self.cache.install_with_bytes(
+                            &n.path,
+                            Some(&item),
+                            false,
+                            tmp,
+                            None,
+                            retrieved,
+                        )
+                    }) {
                         Ok(file) => {
                             if let Some(queue) = refresh {
                                 queue.refreshed(&n.path, &item);

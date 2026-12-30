@@ -29,8 +29,24 @@ impl Drive for Photos {
     fn verify_shortcut(&self, alias: &str, link: &Shortcut) -> Result<()> {
         assert_eq!(alias, "/Videos");
         assert_eq!(link.drive, "other");
-        ensure!(!self.0.0.join("revoked").exists(), "Shortcut revoked");
+        ensure!(
+            !self.0.0.join("revoked").exists(),
+            crate::drive::error(libc::EACCES)
+        );
         Ok(())
+    }
+    fn shared_range(
+        &self,
+        _: &Shortcut,
+        path: &str,
+        item: &Item,
+        offset: u64,
+        dest: &mut [u8],
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<()> {
+        check()?;
+        assert_eq!(path, "/nested/clip.mp4");
+        self.0.read_range(path, item, offset, dest)
     }
     fn shared_children(&self, _: &Shortcut, path: &str, _: &str) -> Result<Listing> {
         self.list(path)
@@ -603,6 +619,11 @@ fn thumbnail_refresh_and_child_navigation_at_capacity() -> Result<()> {
 #[test]
 #[ignore = "requires /dev/fuse and fusermount3"]
 fn shared_thumbnails_verify_shortcuts_before_publication() -> Result<()> {
+    shared_preview_revocation(false)?;
+    shared_preview_revocation(true)
+}
+
+fn shared_preview_revocation(owner_replaced: bool) -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let root = tmp.path();
     fs::set_permissions(root, fs::Permissions::from_mode(0o700))?;
@@ -670,13 +691,33 @@ fn shared_thumbnails_verify_shortcuts_before_publication() -> Result<()> {
     assert_eq!(calls.load(Ordering::Relaxed), 0);
     assert_eq!(image::load_from_memory(&fs::read(&clip)?)?.width(), 24);
     assert!(!clip.is_symlink());
+    let original = File::open(folder.join("clip.mp4"))?;
+    let mut buf = [0; 8];
+    std::os::unix::fs::FileExt::read_exact_at(&original, &mut buf, 0)?;
+    assert_eq!(&buf, b"original");
+    if owner_replaced {
+        fs::write(
+            root.join("remote/nested/clip.mp4"),
+            "replacement from owner",
+        )?;
+        assert!(fs::read(&resolved).is_err());
+        assert!(std::os::unix::fs::FileExt::read_at(&original, &mut buf, 0).is_err());
+        drop(original);
+        session.umount_and_join()?;
+        return Ok(());
+    }
+    // Prepare both links before the first one discovers the revocation.
     for file in ["revoke.mp4", "after.mp4"] {
         fs::metadata(folder.join(file))?;
+    }
+    for file in ["revoke.mp4", "after.mp4"] {
         let path = cache(&folder.join(file));
         assert!(path.is_symlink());
         assert!(fs::read(&path).is_err());
         assert!(!path.is_file());
+        assert!(std::os::unix::fs::FileExt::read_at(&original, &mut buf, 0).is_err());
     }
+    drop(original);
     assert_eq!(calls.load(Ordering::Relaxed), 2);
     session.umount_and_join()?;
     assert!(!resolved.is_symlink());

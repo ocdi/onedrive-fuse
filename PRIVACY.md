@@ -46,7 +46,11 @@ Work and school accounts may also be subject to your organization's policies.
   may be able to read them.
 - **Local files:** The client keeps directory listings, file names, identifiers,
   cached file contents, pending changes and recovery information across
-  sessions. Sync status stores operation times and up to 100 recent
+  sessions. This includes shared file contents fetched on demand. Shared
+  ranges can remain on disk after access is revoked until eviction or
+  `cache clear`. On remount the client rechecks access before serving them.
+  During a mount, cached reads can continue until a change is detected.
+  Sync status stores operation times and up to 100 recent
   entries per profile, including paths of files downloaded on demand
   and both names for moves. For shared downloads this includes the shortcut
   name and the path below it. These names can remain in recent history
