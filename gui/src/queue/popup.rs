@@ -4,11 +4,11 @@ use crate::{preferences::Preferences, profiles::Status};
 use gtk::{Orientation, gio, glib, prelude::*};
 use std::{
     cell::{Cell, RefCell},
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     io::{Read, Write},
     path::PathBuf,
     rc::Rc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 pub fn append_setting(body: &gtk::Box, events: &Sender) {
@@ -53,27 +53,6 @@ fn eligible(t: &Transfer) -> bool {
     !t.upload && !t.partial && t.done < t.total && t.full_download_ms.is_some_and(|ms| ms >= 2000)
 }
 
-#[derive(Default)]
-struct Downloads {
-    active: Vec<(Profile, Transfer)>,
-    unavailable: HashSet<Profile>,
-}
-
-fn downloads(sources: &[Source]) -> Downloads {
-    let mut result = Downloads::default();
-    for (name, dir) in sources {
-        match transfers(dir) {
-            Ok(rows) => result
-                .active
-                .extend(rows.into_iter().filter(eligible).map(|t| (name.clone(), t))),
-            Err(_) => {
-                result.unavailable.insert(name.clone());
-            }
-        }
-    }
-    result
-}
-
 fn cancel_download(dir: &std::path::Path, id: &str) -> anyhow::Result<()> {
     anyhow::ensure!(
         id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()),
@@ -109,6 +88,8 @@ pub struct Popup {
     sizes: gtk::Label,
     cancel: gtk::Button,
     current: RefCell<Option<Key>>,
+    pressed: RefCell<Option<Key>>,
+    active: RefCell<HashMap<Profile, Vec<(Instant, Transfer)>>>,
     dismissed: RefCell<HashSet<Key>>,
     cancelling: RefCell<Option<String>>,
     target: Rc<RefCell<Profile>>,
@@ -190,6 +171,8 @@ impl Popup {
             sizes,
             cancel: cancel.clone(),
             current: RefCell::default(),
+            pressed: RefCell::default(),
+            active: RefCell::default(),
             dismissed: RefCell::default(),
             cancelling: RefCell::default(),
             target,
@@ -213,9 +196,22 @@ impl Popup {
             glib::Propagation::Stop
         });
         let weak = Rc::downgrade(&popup);
+        let press = gtk::GestureClick::new();
+        press.set_propagation_phase(gtk::PropagationPhase::Capture);
+        press.connect_pressed(move |_, _, _, _| {
+            if let Some(popup) = weak.upgrade() {
+                popup.pressed.replace(popup.current.borrow().clone());
+            }
+        });
+        cancel.add_controller(press);
+        let weak = Rc::downgrade(&popup);
         let events = events.clone();
         cancel.connect_clicked(move |_| {
             let Some(popup) = weak.upgrade() else { return };
+            if let Some(pressed) = popup.pressed.take()
+                && Some(pressed) != *popup.current.borrow() {
+                return;
+            }
             let Some(Key::Download(profile, id)) = popup.current.borrow().clone() else { return };
             let Some((_, dir)) = popup.sources.borrow().iter()
                 .find(|(p, _)| p == &profile).cloned() else { return };
@@ -235,15 +231,31 @@ impl Popup {
         });
         let weak = Rc::downgrade(&popup);
         glib::spawn_future_local(async move {
+            let pending = Rc::new(RefCell::new(HashSet::new()));
             while let Some(popup) = weak.upgrade() {
-                let sources = popup.sources.borrow().clone();
-                if popup.enabled.get() && !sources.is_empty() {
-                    let query = sources.clone();
-                    let next = gio::spawn_blocking(move || downloads(&query))
-                        .await
-                        .unwrap_or_default();
-                    if popup.enabled.get() && *popup.sources.borrow() == sources {
-                        popup.update(next);
+                if popup.enabled.get() {
+                    for source in popup.sources.borrow().iter().cloned() {
+                        if !pending.borrow_mut().insert(source.clone()) {
+                            continue;
+                        }
+                        let pending = pending.clone();
+                        let weak = weak.clone();
+                        let dir = source.1.clone();
+                        glib::spawn_future_local(async move {
+                            let result = gio::spawn_blocking(move || {
+                                let rows = transfers(&dir);
+                                (Instant::now(), rows.ok())
+                            })
+                            .await;
+                            pending.borrow_mut().remove(&source);
+                            if let Some(popup) = weak.upgrade()
+                                && popup.enabled.get()
+                                && popup.sources.borrow().contains(&source)
+                            {
+                                let (at, rows) = result.unwrap_or_else(|_| (Instant::now(), None));
+                                popup.update(source.0, at, rows);
+                            }
+                        });
                     }
                 }
                 drop(popup);
@@ -253,23 +265,35 @@ impl Popup {
         popup
     }
 
-    fn update(
-        &self,
-        Downloads {
-            active,
-            unavailable,
-        }: Downloads,
-    ) {
+    fn update(&self, profile: Profile, at: Instant, rows: Option<Vec<Transfer>>) {
+        let mut active = self.active.borrow_mut();
         let mut dismissed = self.dismissed.borrow_mut();
-        // A transient socket failure doesn't mean a dismissed transfer ended.
-        dismissed.retain(|k| {
-            let (Key::Download(profile, _) | Key::Legacy(profile, ..)) = k;
-            unavailable.contains(profile) || active.iter().any(|(p, t)| &key(p, t) == k)
-        });
+        if let Some(rows) = rows {
+            let entries: Vec<_> = rows
+                .into_iter()
+                .filter(eligible)
+                .filter_map(|t| {
+                    Some((
+                        at.checked_sub(Duration::from_millis(t.full_download_ms?))?,
+                        t,
+                    ))
+                })
+                .collect();
+            dismissed.retain(|k| {
+                let (Key::Download(p, _) | Key::Legacy(p, ..)) = k;
+                p != &profile || entries.iter().any(|(_, t)| &key(p, t) == k)
+            });
+            active.insert(profile, entries);
+        } else {
+            // A transient socket failure doesn't mean a dismissed transfer ended.
+            active.remove(&profile);
+        }
         let next = active
-            .into_iter()
-            .filter(|(p, t)| !dismissed.contains(&key(p, t)))
-            .max_by_key(|(_, t)| t.full_download_ms);
+            .iter()
+            .flat_map(|(p, rows)| rows.iter().map(move |(start, t)| (p, start, t)))
+            .filter(|(p, _, t)| !dismissed.contains(&key(p, t)))
+            .min_by_key(|(_, start, _)| *start)
+            .map(|(p, _, t)| (p.clone(), t));
         drop(dismissed);
         self.show(next);
     }
@@ -277,6 +301,7 @@ impl Popup {
     pub fn enable(&self, enabled: bool) {
         self.enabled.set(enabled);
         if !enabled {
+            self.active.borrow_mut().clear();
             self.show(None);
         }
     }
@@ -289,19 +314,20 @@ impl Popup {
             .filter_map(|p| Some((p.name.clone(), p.state.clone()?)))
             .collect();
         if *self.sources.borrow() != sources {
+            self.active.borrow_mut().clear();
             self.show(None);
             self.sources.replace(sources);
         }
     }
 
-    fn show(&self, next: Option<(Profile, Transfer)>) {
+    fn show(&self, next: Option<(Profile, &Transfer)>) {
         let Some((profile, t)) = next else {
             self.current.take();
             self.window.set_visible(false);
             self.filename.set_text("");
             return;
         };
-        self.current.replace(Some(key(&profile, &t)));
+        self.current.replace(Some(key(&profile, t)));
         let cancelling =
             t.cancelling || (t.download_id.is_some() && *self.cancelling.borrow() == t.download_id);
         self.cancel.set_visible(t.download_id.is_some());
@@ -380,11 +406,7 @@ mod tests {
         let (tx, rx) = async_channel::unbounded();
         let popup = Popup::new(&tx);
         popup.sources.replace(vec![(None, tmp.path().into())]);
-        let snapshot = |active| Downloads {
-            active,
-            ..Default::default()
-        };
-        popup.update(snapshot(vec![(None, row())]));
+        popup.update(None, Instant::now(), Some(vec![row()]));
         let close = popup
             .filename
             .next_sibling()
@@ -393,18 +415,18 @@ mod tests {
             .unwrap();
         assert_eq!(close.icon_name().as_deref(), Some("window-close-symbolic"));
         close.emit_clicked();
-        popup.update(Downloads {
-            unavailable: HashSet::from([None]),
-            ..Default::default()
-        });
-        popup.update(snapshot(vec![(None, row())]));
+        popup.update(None, Instant::now(), None);
+        popup.update(None, Instant::now(), Some(vec![row()]));
         assert!(!popup.window.is_visible());
         let next = Transfer {
             download_id: Some("b".repeat(32)),
             ..row()
         };
-        popup.update(snapshot(vec![(None, row()), (None, next)]));
+        popup.pressed.replace(Some(key(&None, &row())));
+        popup.update(None, Instant::now(), Some(vec![row(), next]));
         assert!(popup.window.is_visible());
+        popup.cancel.emit_clicked();
+        assert!(popup.cancel.is_sensitive());
         let server = std::thread::spawn(move || {
             let (mut client, _) = listener.accept().unwrap();
             let mut id = [0; 32];
@@ -428,8 +450,30 @@ mod tests {
 
     #[gtk::test]
     #[ignore = "needs a GTK display"]
+    async fn oldest_download_uses_each_profiles_sample_time() {
+        let (tx, _) = async_channel::unbounded();
+        let popup = Popup::new(&tx);
+        let now = Instant::now();
+        popup.update(None, now, Some(vec![row()]));
+        popup.update(
+            Some("work".into()),
+            now + Duration::from_secs(1),
+            Some(vec![Transfer {
+                full_download_ms: Some(2500),
+                path: "/later.mp4".into(),
+                ..row()
+            }]),
+        );
+        assert_eq!(popup.filename.text(), "clip.mp4");
+        popup.window.destroy();
+    }
+
+    #[gtk::test]
+    #[ignore = "needs a GTK display"]
     async fn follows_download_and_opens_its_profile() {
         let tmp = tempfile::tempdir().unwrap();
+        let slow = tempfile::tempdir().unwrap();
+        let _stalled = UnixListener::bind(slow.path().join("transfers.sock")).unwrap();
         let listener = UnixListener::bind(tmp.path().join("transfers.sock")).unwrap();
         let server = std::thread::spawn(move || {
             for done in [256, 512] {
@@ -440,16 +484,19 @@ mod tests {
         });
         let (tx, rx) = async_channel::unbounded();
         let popup = Popup::new(&tx);
-        popup
-            .sources
-            .replace(vec![(Some("work".into()), tmp.path().into())]);
+        popup.sources.replace(vec![
+            (None, slow.path().into()),
+            (Some("work".into()), tmp.path().into()),
+        ]);
         popup.enable(true);
+        let started = Instant::now();
         glib::future_with_timeout(Duration::from_secs(5), async {
             for fraction in [0.25, 0.5] {
                 while popup.progress.fraction() != fraction {
                     glib::timeout_future(Duration::from_millis(10)).await;
                 }
                 assert!(popup.window.is_visible());
+                assert!(started.elapsed() < Duration::from_secs(1));
                 assert!(!popup.window.is_focusable());
                 assert_eq!(popup.filename.text(), "clip.mp4");
             }
@@ -462,7 +509,7 @@ mod tests {
             }
         }).await.unwrap();
         server.join().unwrap();
-        popup.show(Some((None, row())));
+        popup.show(Some((None, &row())));
         popup.enable(false);
         assert!(!popup.window.is_visible());
         popup.window.destroy();
