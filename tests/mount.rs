@@ -521,6 +521,78 @@ fn wait_status(root: &Path, text: &str, count: usize) -> Result<()> {
     Ok(())
 }
 
+#[path = "support/docx.rs"]
+mod fixture;
+
+#[test]
+#[ignore = "requires /dev/fuse and fusermount3"]
+fn onlyoffice_truncate_publishes_complete_saves_before_close() -> Result<()> {
+    // Other tests fork clients. Their inherited descriptor closes would
+    // inject unrelated FUSE FLUSH requests into this writer's sequence.
+    const CHILD: &str = "ONEDRIVE_FUSE_ONLYOFFICE_TEST_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let status = Command::new(std::env::current_exe()?)
+            .args([
+                "--ignored",
+                "--exact",
+                "onlyoffice_truncate_publishes_complete_saves_before_close",
+            ])
+            .env(CHILD, "1")
+            .status()?;
+        ensure!(status.success(), "isolated OnlyOffice test failed");
+        return Ok(());
+    }
+    let tmp = write_back_fixture()?;
+    let root = tmp.path();
+    let remote = root.join("remote/test.docx");
+    let original = fixture::docx("original document")?;
+    fs::write(&remote, &original)?;
+    let _session = start_cached(root)?;
+    let doc = root.join("mnt/test.docx");
+    let writer = OpenOptions::new().read(true).write(true).open(&doc)?;
+    fs::write(root.join("mnt/.~lock.test.docx#"), b"editor")?;
+    let first = fixture::docx("first")?;
+    writer.write_all_at(&first[..25], 0)?;
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(fs::read(&remote)?, original);
+    // Spawning a subprocess can flush an inherited writer on exec.
+    let report = onedrive_fuse::cache::Cache::live_report(&root.join("state"))?;
+    assert!(
+        report
+            .files
+            .iter()
+            .any(|e| e.path == "/test.docx" && e.state == "editing")
+    );
+    writer.write_all_at(&first[25..], 25)?;
+    writer.set_len(first.len() as u64)?;
+    let queued = || -> Result<bool> {
+        Ok(
+            onedrive_fuse::cache::Cache::live_report(&root.join("state"))?
+                .files
+                .iter()
+                .any(|e| e.path == "/test.docx" && e.state == "queued"),
+        )
+    };
+    assert!(queued()?);
+    wait_status(root, "0 unsynced file(s)", 1)?;
+    assert_eq!(fs::read(&remote)?, first);
+    let second = fixture::docx("second save")?;
+    writer.write_all_at(&second, 0)?;
+    writer.set_len(second.len() as u64)?;
+    assert!(queued()?);
+    let cmd = client(root)
+        .arg("--state")
+        .arg(root.join("state"))
+        .arg("sync-now")
+        .output()?;
+    assert!(cmd.status.success());
+    assert!(String::from_utf8(cmd.stdout)?.contains("Skipped the delay for 1 save"));
+    wait_status(root, "0 unsynced file(s)", 1)?;
+    assert_eq!(fs::read(&remote)?, second);
+    drop(writer);
+    Ok(())
+}
+
 fn write_back_fixture() -> Result<tempfile::TempDir> {
     let tmp = tempfile::tempdir()?;
     fs::create_dir(tmp.path().join("mnt"))?;

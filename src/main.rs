@@ -574,11 +574,9 @@ fn main() -> Result<()> {
         println!(
             "Skipped the delay for {saves} save(s). Uploads run in the background; check status for completion."
         );
-        if saves == 0 {
-            println!(
-                "Sync Now only advances completed saves. If a file stays open for editing, save and close it, then check status again."
-            );
-        }
+        println!(
+            "Unfinished writes can still delay uploads. If an open file stays queued or editing, save and close it, then check status again."
+        );
         return Ok(());
     }
     if let Command::Resolve {
