@@ -1,11 +1,11 @@
 # Linux OneDrive client regression audit
 
-Search date: 2026-12-28. Local baseline: `4bfe92f` plus the regression tests
-below. Scope: [#33](https://github.com/ocdi/onedrive-fuse/issues/33).
+Initial search: 2026-12-28 at `4bfe92f`. Rename follow-up: 2026-12-30 UTC
+at `9d8779b` plus the tests below. Scope: [#33](https://github.com/ocdi/onedrive-fuse/issues/33).
 
 Local tests cover writing through a rename, [rename and unlink during a first
-upload](#upload-races), and [remote deletion](#remote-deletion). Lost rename
-responses and queued children of renamed directories still need coverage.
+upload](#upload-races), rejected moves, lost replies, queued children and
+[remote deletion](#remote-deletion).
 
 ## Coverage
 
@@ -27,6 +27,18 @@ abraunegg open issues above, rclone `is:open in:title onedrive` (34) and
 where only the body identifies the backend. Versions below are reported
 builds, not affected ranges; `?` means unknown. Open/closed refers to upstream.
 
+The follow-up used the same search with separate `is:open` and `is:closed`
+filters. Screened up to five titles per state, then checked the discussions
+and linked fixes for the rows added or reassessed below. Counts overlap the
+initial sample.
+
+| Repository | Title terms | Open hits | Closed hits |
+| --- | --- | ---: | ---: |
+| jstaf/onedriver | `rename` | 1 | 3 |
+| abraunegg/onedrive | `rename` | 0 | 20 |
+| rclone/rclone | `vfs rename` | 8 | 2 |
+| rclone/rclone | `onedrive rename` | 1 | 0 |
+
 **Tested** names a regression for the indicated behavior. **Handled by design
 but unverified** identifies a guard without an exact reproduction.
 **Potential gap** needs a focused check. **Inapplicable** identifies a
@@ -42,8 +54,11 @@ none was established in this sample.
 | [onedriver 332](https://github.com/jstaf/onedriver/issues/332) · Personal API change | Missing SHA-1 removes a previously available integrity check. | [333](https://github.com/jstaf/onedriver/pull/333) switched to QuickXorHash. | **Tested** in [integrity.rs](../src/graph/integrity.rs): `checks_each_available_hash_even_for_same_size_corruption` and `checks_length_without_hashes_and_propagates_write_errors`. QuickXorHash is enabled on 64-bit targets only; length alone cannot detect same-size changes. |
 | [onedriver 473](https://github.com/jstaf/onedriver/issues/473) · 0.15.0 | Remote delete leaves a visible entry that fails on open with 404. | Open. | **Tested** locally: [with_listing](../src/fs.rs) drops the entry on refresh after a missing-file error. [Deletion tests](#remote-deletion) also check recovery of queued edits. |
 | [rclone 10251](https://github.com/rclone/rclone/issues/10251) · 1.75.1 and [10256](https://github.com/rclone/rclone/issues/10256) · 1.75.2 | VFS first upload races unlink or rename; old object survives. The second report uses zero write-back delay. | Open; [10738](https://github.com/rclone/rclone/pull/10738) proposes a close-time rename fix. | **Tested**: [change_name and unlink_file](../src/fs.rs) during [write-back](../src/writeback.rs), [before and after backend commit](#upload-races). |
-| [rclone 6809](https://github.com/rclone/rclone/issues/6809) · 1.61.1 | Rename then remove a directory before delayed uploads start; children still appear online. | [Updated queued paths](https://github.com/rclone/rclone/commit/fdfecb9eb8dff71cb7cda457b1f7f389953524aa), announced for 1.62. | **Potential gap**: [try_local_move](../src/fs.rs) and pending descendants. [Check queued children](#upload-races) before dispatch. |
-| [rclone 10059](https://github.com/rclone/rclone/issues/10059) · 1.76.0-dev | Backend rename fails after VFS changes identity; subsequent operations use the wrong path. | Open; [10060](https://github.com/rclone/rclone/pull/10060) proposes a fix. | **Handled by design but unverified**: [move_remote](../src/fs.rs) clears both parent listings and checks the drive result before relocating inodes. [Test lost replies](#upload-races). |
+| [onedriver 158](https://github.com/jstaf/onedriver/issues/158) · 0.11.1 | Rename an empty file before its first upload; bad descriptor. | Open; maintainer suspected a race obtaining the remote ID. | **Tested** before dispatch: [move_new_save](../src/fs.rs) retargets the queued creation. [Only the new name is uploaded](#upload-races). |
+| [rclone 6809](https://github.com/rclone/rclone/issues/6809) · 1.61.1 | Rename then remove a directory before delayed uploads start; children still appear online. | Reporter verified the [queued path fix](https://github.com/rclone/rclone/commit/fdfecb9eb8dff71cb7cda457b1f7f389953524aa), announced for 1.62. | **Tested**: [require_no_edits](../src/cache.rs) blocks the initial rename with `EBUSY`. [Queued child test](#upload-races) checks cancellation and restart. |
+| [rclone 10059](https://github.com/rclone/rclone/issues/10059) · 1.76.0-dev | Backend rename fails after VFS changes identity; subsequent operations use the wrong path. | Open; [10060](https://github.com/rclone/rclone/pull/10060) proposes a fix. | **Tested** for synchronous moves: [move_remote](../src/fs.rs) invalidates both parent listings. [Rejected and lost replies](#upload-races) exercise both backend outcomes. |
+| [abraunegg 3822](https://github.com/abraunegg/onedrive/issues/3822) · 2.5.11-15-g70d0c18 | Rename a synced item to an invalid cloud name; monitor treats it as excluded and deletes the online copy. | [3833](https://github.com/abraunegg/onedrive/pull/3833) merged; separates invalid names from exclusions. | **Tested** for rejection of a synchronous file move to a free name. [Graph move_file](../src/graph.rs) requests a move; [injected rejection](#upload-races) preserves the source. No monitor exclusion step. |
+| [rclone 7910](https://github.com/rclone/rclone/issues/7910) · 1.67.0-beta.7971.181ed5566 | SharePoint rejects creation of `Forms` at the drive root, blocking a copy. | Open; maintainer reproduced root failure and nested success. Automatic mapping discussed. | **Handled by design but unverified**: [reconcile_folder](../src/folders.rs) retains failed creations and children. [Check reserved names](#folder-recovery). |
 | [rclone 3128](https://github.com/rclone/rclone/issues/3128) · 1.47.0 | OneDrive sync confuses a full-width colon with encoded punctuation and deletes remote entries. | [3148](https://github.com/rclone/rclone/pull/3148) merged; maintainer announced 1.50. | **Inapplicable** to this sync mechanism: [encoded_path](../src/graph.rs) escapes UTF-8 bytes per component. No punctuation substitution or mirror purge. |
 | [abraunegg 3941](https://github.com/abraunegg/onedrive/issues/3941) and [3948](https://github.com/abraunegg/onedrive/issues/3948) · 2.5.11 and master | Rename before monitor processes directory creation; missing watch turns later moves into deletes and new uploads, losing identity. | Same sequence, reproduced again on upstream master. [3949](https://github.com/abraunegg/onedrive/pull/3949) registers the watch. | **Inapplicable**: [FUSE rename](../src/fs.rs) receives both names directly. No inotify pairing. |
 | [abraunegg 3475](https://github.com/abraunegg/onedrive/issues/3475) · 2.5.7-11-g2f339c5 | Shared folder with `skip_dir` set to `.*`; sync reports contents as locally deleted. | [3476](https://github.com/abraunegg/onedrive/pull/3476) corrected shared-folder IDs in dry runs. Reported deletion plans do not establish actual cloud loss. | **Inapplicable**: [shared writes](../src/fs/shared/writes.rs) use explicit operations; no whole-tree deletion inference from skipped entries. |
@@ -72,11 +87,28 @@ before the local backend writes or after it writes but before acknowledgement.
 Each test starts the namespace change during the pause, then checks the
 mounted view, backend contents and reopened journal after orderly shutdown.
 
-Recovery [#8](https://github.com/ocdi/onedrive-fuse/issues/8): for rejected
-operations verify the original remains recoverable. Drop a successful rename response and
-check that retry cannot overwrite an unrelated replacement. Separately queue
-`a/note`, rename `a` to `b`, remove the child and directory before dispatch,
-then drain and check both prefixes for unexpected uploads.
+Run `cargo test --lib upload_race_tests` for these additional cases in the
+same file. They call mount operations directly against a disposable drive.
+
+- `empty_file_renamed_before_dispatch_uploads_only_the_new_name` journals a
+  zero-byte creation and checks both backend names after shutdown.
+- `queued_child_blocks_parent_rename_until_cancelled` verifies the saved
+  bytes after refusal, unlinks the queued child, retries the parent rename
+  and reopens the journal. The original upstream sequence stops at refusal.
+- `rename_error_refreshes_both_parents_before_retry` primes two directories
+  with a one-minute listing lifetime. A rejected move preserves the source.
+  A timeout after commit exposes the destination; retry with the source
+  absent returns `ENOENT` and preserves a later edit there. This exercises
+  synchronous moves to a free name, outside the write-back queue. Graph
+  transport retries and replacement of an existing destination are separate
+  [recovery cases](https://github.com/ocdi/onedrive-fuse/issues/8).
+
+### Folder recovery
+
+Recovery [#8](https://github.com/ocdi/onedrive-fuse/issues/8): queue a child
+under `/Forms`, return Graph `invalidRequest` on root folder creation, then
+restart. Verify the child remains recoverable and no alternate name is
+created. Use a successful nested creation as a control.
 
 ### Remote deletion
 

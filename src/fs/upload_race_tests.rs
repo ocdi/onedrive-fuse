@@ -127,11 +127,13 @@ fn onlyoffice_edit_during_first_upload_uses_published_version() -> Result<()> {
     fs::create_dir(&root)?;
     let (paused, reached) = mpsc::channel();
     let (resume, go) = mpsc::channel();
-    let drive = PausedUpload {
+    let drive = FaultDrive {
         local: Local(root.clone()),
-        after_commit: false,
-        paused,
-        resume: Mutex::new(go),
+        fault: Fault::PauseUpload {
+            after_commit: false,
+            paused,
+            resume: Mutex::new(go),
+        },
     };
     let mount = Mount::new(
         Box::new(drive),
@@ -175,14 +177,22 @@ fn onlyoffice_edit_during_first_upload_uses_published_version() -> Result<()> {
     Ok(())
 }
 
-struct PausedUpload {
+struct FaultDrive {
     local: Local,
-    after_commit: bool,
-    paused: mpsc::Sender<()>,
-    resume: Mutex<mpsc::Receiver<()>>,
+    fault: Fault,
 }
 
-impl Drive for PausedUpload {
+enum Fault {
+    PauseUpload {
+        after_commit: bool,
+        paused: mpsc::Sender<()>,
+        resume: Mutex<mpsc::Receiver<()>>,
+    },
+    RejectRename,
+    LoseRenameReply,
+}
+
+impl Drive for FaultDrive {
     fn identity(&self) -> String {
         self.local.identity()
     }
@@ -190,16 +200,24 @@ impl Drive for PausedUpload {
         self.local.list(path)
     }
     fn upload(&self, path: &str, version: Option<&Version>, source: &Path) -> Result<Item> {
+        let Fault::PauseUpload {
+            after_commit,
+            paused,
+            resume,
+        } = &self.fault
+        else {
+            panic!("unexpected upload during rename");
+        };
         let pause = || -> Result<()> {
-            self.paused.send(())?;
-            self.resume.lock().recv_timeout(TIMEOUT)?;
+            paused.send(())?;
+            resume.lock().recv_timeout(TIMEOUT)?;
             Ok(())
         };
-        if !self.after_commit {
+        if !after_commit {
             pause()?;
         }
         let item = self.local.upload(path, version, source)?;
-        if self.after_commit {
+        if *after_commit {
             pause()?;
         }
         Ok(item)
@@ -220,7 +238,14 @@ impl Drive for PausedUpload {
         version: &Version,
         replace: Option<Replacement<'_>>,
     ) -> Result<Item> {
-        self.local.rename(from, to, version, replace)
+        if matches!(self.fault, Fault::RejectRename) {
+            return Err(error(libc::EINVAL));
+        }
+        let moved = self.local.rename(from, to, version, replace)?;
+        if matches!(self.fault, Fault::LoseRenameReply) {
+            return Err(error(libc::ETIMEDOUT));
+        }
+        Ok(moved)
     }
     fn remove_file(&self, path: &str, version: &Version) -> Result<()> {
         self.local.remove_file(path, version)
@@ -234,11 +259,13 @@ fn race_first_upload(destination: Option<&str>, after_commit: bool) -> Result<()
     fs::create_dir(&root)?;
     let (paused, reached) = mpsc::channel();
     let (resume, go) = mpsc::channel();
-    let drive = PausedUpload {
+    let drive = FaultDrive {
         local: Local(root.clone()),
-        after_commit,
-        paused,
-        resume: Mutex::new(go),
+        fault: Fault::PauseUpload {
+            after_commit,
+            paused,
+            resume: Mutex::new(go),
+        },
     };
     let mount = Mount::new(
         Box::new(drive),
@@ -317,4 +344,130 @@ fn rename_during_first_upload_preserves_bytes_only_at_destination() -> Result<()
 fn unlink_during_first_upload_leaves_no_remote_file() -> Result<()> {
     race_first_upload(None, false)?;
     race_first_upload(None, true)
+}
+
+#[test]
+fn rename_error_refreshes_both_parents_before_retry() -> Result<()> {
+    for fault in [Fault::RejectRename, Fault::LoseRenameReply] {
+        let committed = matches!(fault, Fault::LoseRenameReply);
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().join("remote");
+        fs::create_dir_all(root.join("folder"))?;
+        fs::write(root.join("note"), b"saved")?;
+        let drive = FaultDrive {
+            local: Local(root.clone()),
+            fault,
+        };
+        let mount = Mount::new(
+            Box::new(drive),
+            Cache::open(&tmp.path().join("state"), 0)?,
+            true,
+            Duration::from_secs(60),
+        )?;
+        let parent = INodeNo(1);
+        let name = OsStr::new("note");
+        let folder = mount.child(parent, OsStr::new("folder"))?;
+        let src = mount.child(parent, name)?;
+        let dst = mount.child(folder.ino, name)?;
+        assert!(mount.lookup_item(&src)?.is_some());
+        assert!(mount.lookup_item(&dst)?.is_none());
+        let rename =
+            || mount.change_name(Some((parent, name, RenameFlags::empty())), folder.ino, name);
+        let expected = if committed {
+            Errno::ETIMEDOUT
+        } else {
+            Errno::EINVAL
+        };
+        assert_eq!(errno(rename().unwrap_err()), expected);
+        assert_eq!(mount.lookup_item(&src)?.is_some(), !committed);
+        assert_eq!(mount.lookup_item(&dst)?.is_some(), committed);
+        if committed {
+            let target = root.join("folder/note");
+            assert_eq!(fs::read(&target)?, b"saved");
+            fs::write(&target, b"another editor")?;
+            assert_eq!(errno(rename().unwrap_err()), Errno::ENOENT);
+            assert_eq!(fs::read(target)?, b"another editor");
+            assert!(!root.join("note").exists());
+        } else {
+            assert_eq!(fs::read(root.join("note"))?, b"saved");
+            assert!(!root.join("folder/note").exists());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn empty_file_renamed_before_dispatch_uploads_only_the_new_name() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("remote");
+    fs::create_dir(&root)?;
+    let mount = Mount::new(
+        Box::new(Local(root.clone())),
+        Cache::open(&tmp.path().join("state"), 0)?,
+        true,
+        Duration::from_secs(60),
+    )?
+    .with_write_back()?;
+    let file = mount
+        .cache
+        .acquire(&*mount.drive, "/new", None, true, true)?;
+    mount.cache.enqueue("/new", &file, None)?;
+    mount.cache.release("/new")?;
+    let parent = INodeNo(1);
+    mount.change_name(
+        Some((parent, OsStr::new("new"), RenameFlags::empty())),
+        parent,
+        OsStr::new("note"),
+    )?;
+    assert!(mount.cache.queued("/new")?.is_none());
+    drop(mount);
+    assert_eq!(fs::read(root.join("note"))?, b"");
+    assert!(!root.join("new").exists());
+    Ok(())
+}
+
+#[test]
+fn queued_child_blocks_parent_rename_until_cancelled() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("remote");
+    let state = tmp.path().join("state");
+    fs::create_dir_all(root.join("before"))?;
+    let mount = Mount::new(
+        Box::new(Local(root.clone())),
+        Cache::open(&state, 0)?,
+        true,
+        Duration::from_secs(60),
+    )?
+    .with_write_back()?;
+    let parent = INodeNo(1);
+    let name = OsStr::new("before");
+    let folder = mount.child(parent, name)?;
+    assert!(mount.lookup_item(&folder)?.unwrap().folder);
+    // Journal the child without scheduling a worker, so dispatch cannot win.
+    let path = "/before/note";
+    let file = mount.cache.acquire(&*mount.drive, path, None, true, true)?;
+    file.write_all_at(b"saved", 0)?;
+    mount.cache.enqueue(path, &file, None)?;
+    mount.cache.release(path)?;
+    let rename = || {
+        mount.change_name(
+            Some((parent, name, RenameFlags::empty())),
+            parent,
+            OsStr::new("after"),
+        )
+    };
+    assert_eq!(errno(rename().unwrap_err()), Errno::EBUSY);
+    let queued = mount.cache.queued(path)?.unwrap();
+    assert_eq!(fs::read(mount.cache.blobs.join(queued.blob))?, b"saved");
+    assert!(!root.join("after").exists());
+    mount.change_name(None, folder.ino, OsStr::new("note"))?;
+    rename()?;
+    drop(mount);
+    let cache = Cache::open(&state, 0)?;
+    cache.bind(&Local(root.clone()))?;
+    assert!(cache.pending()?.is_empty());
+    assert!(cache.pending_deletes()?.is_empty());
+    assert!(!root.join("before").exists());
+    assert_eq!(fs::read_dir(root.join("after"))?.count(), 0);
+    Ok(())
 }
