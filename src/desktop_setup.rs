@@ -49,6 +49,46 @@ fn open_browser(url: &str) -> Result<()> {
     reply(Reply::Browser { url: url.into() })
 }
 
+// Even if the selected access mode still has a matching token from a
+// previous registration, switching the profile requires a new sign-in.
+fn apply_registration_change(settings: &Settings, account: &mut Account) -> bool {
+    let changed = settings.local.is_none()
+        && !account.matches_registration(&settings.setup_client_id(), &settings.tenant);
+    account.fresh |= changed;
+    changed
+}
+
+#[test]
+fn registration_switch_requires_fresh_login_independent_of_the_keyring_slot() {
+    let profile = Settings {
+        client_id: Some("abc".into()),
+        tenant: "example.org".into(),
+        ..Default::default()
+    };
+    for (id, tenant, changed) in [
+        ("abc", "example.org", false),
+        ("ABC", "Example.ORG", false),
+        ("def", "example.org", true),
+        ("abc", "common", true),
+    ] {
+        let mut account = Account {
+            client_id: id.into(),
+            tenant: tenant.into(),
+            site: None,
+            mode: Mode::ReadOnly,
+            shared_folders: None,
+            remember: true,
+            fresh: false,
+            browser: false,
+        };
+        assert_eq!(apply_registration_change(&profile, &mut account), changed);
+        assert_eq!(account.fresh, changed);
+        account.fresh = true;
+        apply_registration_change(&profile, &mut account);
+        assert!(account.fresh);
+    }
+}
+
 fn sign_in(settings: &mut Settings, state: &Path, account: Account) -> Result<Option<Graph>> {
     settings.mode = account.mode;
     settings.shared_folders = account.shared_folders.unwrap_or(settings.shared_folders);
@@ -246,13 +286,14 @@ fn session(profile: Option<&str>, create: bool, override_state: Option<PathBuf>)
             managed,
         })?;
     }
-    let Request::Connect(account) = request()? else {
+    let Request::Connect(mut account) = request()? else {
         bail!("Expected sign-in settings")
     };
     ensure!(
         !exists || account.site.is_none(),
         "Use a new profile for a different SharePoint library"
     );
+    let changed_registration = apply_registration_change(&settings, &mut account);
     let mut graph = sign_in(&mut settings, &state, account)?;
     reply(Reply::Connected {
         supports_indexing: true,
@@ -281,7 +322,10 @@ fn session(profile: Option<&str>, create: bool, override_state: Option<PathBuf>)
                     (options, true)
                 } else {
                     ensure!(
-                        exists && !managed && original.mountpoint.is_some(),
+                        exists
+                            && !managed
+                            && !changed_registration
+                            && original.mountpoint.is_some(),
                         "Reopen the profile to check its mount settings."
                     );
                     (saved.clone(), false)
@@ -357,13 +401,13 @@ fn session(profile: Option<&str>, create: bool, override_state: Option<PathBuf>)
             cache.bind_for_setup(&mut graph, publishing, |graph| {
                 unchanged()?;
                 if settings.remember {
-                    graph.remember_after_bind(&state, write).with_context(|| {
+                    return graph.remember_after_bind(&state, write, save_profile).with_context(|| {
                         if !exists {
-                            "Could not save sign-in. Keep the cache. In Activity choose Set up profile for this account, unlock the keyring or clear Remember sign-in, and use the same drive and folder."
+                            "Could not save the profile or sign-in. Keep the cache. In Activity choose Set up profile for this account, unlock the keyring or clear Remember sign-in, and use the same drive and folder."
                         } else {
-                            "Could not save sign-in. Unlock the keyring and configure this profile again."
+                            "Could not save the profile or sign-in. Check the configuration and keyring, then retry."
                         }
-                    })?;
+                    });
                 }
                 save_profile()
             })?;

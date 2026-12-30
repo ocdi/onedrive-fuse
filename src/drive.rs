@@ -198,6 +198,15 @@ pub struct Shortcut {
 
 pub type Shortcuts = BTreeMap<String, Shortcut>;
 
+pub(crate) const SMALL_SHARED_FILE: usize = 64 * 1024;
+
+/// Single-use result of a shortcut check. Never persist or log the Graph
+/// metadata: it can contain a signed download URL.
+pub struct SharedRead {
+    pub(crate) link: Shortcut,
+    pub(crate) metadata: Option<Result<serde_json::Value>>,
+}
+
 pub struct Change {
     pub id: String,
     pub parent: Option<String>,
@@ -397,6 +406,20 @@ pub trait Drive: Send + Sync {
     fn verify_shortcut(&self, _path: &str, _link: &Shortcut) -> Result<()> {
         bail!(error(libc::EOPNOTSUPP))
     }
+    fn prepare_shared_read(
+        &self,
+        alias: &str,
+        link: &Shortcut,
+        _probe: Option<&Item>,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<SharedRead> {
+        check()?;
+        self.verify_shortcut(alias, link)?;
+        Ok(SharedRead {
+            link: link.clone(),
+            metadata: None,
+        })
+    }
     /// None means this destination requires ordinary listing checks.
     fn shared_delta(&self, _link: &Shortcut, _cursor: Option<&str>) -> Result<Option<SharedDelta>> {
         Ok(None)
@@ -417,6 +440,20 @@ pub trait Drive: Send + Sync {
         _folder_id: &str,
     ) -> Result<Box<dyn Drive>> {
         bail!(error(libc::EROFS))
+    }
+    /// Fill `dest`. If the server ignored Range for a small shared file,
+    /// also return the verified complete file for read-ahead and accounting.
+    fn prepared_shared_range(
+        &self,
+        read: SharedRead,
+        path: &str,
+        item: &Item,
+        offset: u64,
+        dest: &mut [u8],
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<Option<Vec<u8>>> {
+        self.shared_range(&read.link, path, item, offset, dest, check)?;
+        Ok(None)
     }
     /// Fill a verified range. Check that the caller still wants the data
     /// between network operations, especially before starting the download.

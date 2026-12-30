@@ -69,6 +69,18 @@ if you want the panel icon.
 ## General settings
 
 Use the gear in **Manage profiles** or choose **Settings** in the tray.
+
+Under **General**, **Start tray icon at login** is on by default. The first
+time you run OneDrive Activity, it creates a per-user XDG autostart entry
+for the current executable. At desktop login the tray starts silently,
+even if the panel is still loading. Changes take effect at the next login
+and apply to all profiles. Each profile's mount service remains independent.
+
+**Install video optimisation rules** is off by default. It helps Files
+identify [camera sidecars](../docs/nautilus.md#video-optimisation-rules)
+by name without reading their contents. The rules apply across your
+desktop. Untick the box to remove them.
+
 Find your saved profile and choose **Configure profile**. Switch directly between
 **Account**, **Folders**, and **Storage and startup**. Choose **Review changes**.
 A stopped profile stays stopped unless you select **Mount now**.
@@ -146,6 +158,12 @@ use a device code, enable shared folders or choose extra steps after sign-in.
    unchecked to fetch files on demand. Existing pins are preserved. Choose
    **Continue in background** during an offline download to close the wizard.
    If you selected **Mount now**, the mount starts when the download finishes.
+
+**Configure profile → Account → Sign-in options** shows the profile’s application
+ID and tenant. Changing either starts a fresh sign-in for the same drive.
+If you keep **Remember sign-in** selected, saving replaces the saved
+sign-in for the selected access mode. Cancelling before saving preserves
+the old sign-in. Use **Add profile** for another account or library.
 
 Use **Back** during sign-in to retry without losing your choices. If consent
 is blocked, ask your administrator to approve the application. If the

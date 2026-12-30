@@ -41,6 +41,12 @@ struct Saved {
     refresh: String,
 }
 
+impl Saved {
+    fn matches(&self, client_id: &str, authority: &str) -> bool {
+        self.app.eq_ignore_ascii_case(client_id) && self.authority.eq_ignore_ascii_case(authority)
+    }
+}
+
 pub(crate) struct Credential(Account);
 
 /// Upload URLs are bearer capabilities. Keep them in a separate keyring
@@ -152,13 +158,21 @@ impl Credential {
         Ok((saved.app, tenant.to_owned()))
     }
 
+    // Setup can prompt for a replacement. Still check keyring access before
+    // opening a browser, and leave the old entry untouched until Finish.
+    pub fn load_for_setup(&self, client_id: &str, authority: &str) -> Result<Option<String>> {
+        Ok(self
+            .saved()?
+            .filter(|s| s.matches(client_id, authority))
+            .map(|s| s.refresh))
+    }
+
     pub fn load(&self, client_id: &str, authority: &str) -> Result<Option<String>> {
         let Some(saved) = self.saved()? else {
             return Ok(None);
         };
         ensure!(
-            saved.app.eq_ignore_ascii_case(client_id)
-                && saved.authority.eq_ignore_ascii_case(authority),
+            saved.matches(client_id, authority),
             "This profile has a saved sign-in for another app or tenant. Use a different --profile or run logout first."
         );
         Ok(Some(saved.refresh))
@@ -176,6 +190,27 @@ impl Credential {
             .map_err(|_| anyhow::anyhow!(UNAVAILABLE))?;
         event!("auth refresh token saved in Secret Service");
         Ok(())
+    }
+
+    // The cache lock serializes setup for this state directory. Only undo
+    // the keyring write if the profile rename has not taken place.
+    pub fn store_for_setup<T>(
+        &self,
+        app: &str,
+        authority: &str,
+        refresh: &str,
+        publish: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        let previous = self.saved()?;
+        self.store(app, authority, refresh)?;
+        publish().or_else(|error| {
+            match previous {
+                Some(old) => self.store(&old.app, &old.authority, &old.refresh),
+                None => self.remove(),
+            }
+            .context("Profile was not saved and the previous sign-in could not be restored. Unlock the keyring and sign in again.")?;
+            Err(error)
+        })
     }
 
     fn remove(&self) -> Result<()> {
@@ -216,12 +251,46 @@ mod tests {
     }
 
     #[test]
+    fn failed_profile_publication_restores_the_previous_sign_in() -> Result<()> {
+        for existing in [false, true] {
+            let store = Credential::mock();
+            if existing {
+                store.store("original", "common", "first")?;
+            }
+            let result = store.store_for_setup("new", "consumers", "second", || -> Result<()> {
+                assert_eq!(store.load("new", "consumers")?.as_deref(), Some("second"));
+                anyhow::bail!("Configuration busy")
+            });
+            assert_eq!(result.unwrap_err().to_string(), "Configuration busy");
+            assert_eq!(
+                store.load("original", "common")?.as_deref(),
+                existing.then_some("first")
+            );
+            store.store_for_setup("new", "consumers", "second", || Ok(()))?;
+            assert_eq!(store.load("new", "consumers")?.as_deref(), Some("second"));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn credential_rotation_and_tenant_isolation() -> Result<()> {
         let credential = Credential::mock();
         assert!(credential.load("app", "consumers")?.is_none());
         credential.store("app", "consumers", "first")?;
         assert!(credential.load("app", "organizations").is_err());
         assert!(credential.load("other", "consumers").is_err());
+        // Cancelling setup after a switch must leave the original token usable.
+        assert!(credential.load_for_setup("other", "consumers")?.is_none());
+        assert!(credential.load_for_setup("app", "organizations")?.is_none());
+        assert_eq!(
+            credential.load_for_setup("APP", "Consumers")?.as_deref(),
+            Some("first")
+        );
+        assert!(
+            Credential::malformed_mock()
+                .load_for_setup("app", "consumers")
+                .is_err()
+        );
         credential.store("app", "consumers", "second")?;
         assert_eq!(
             credential.load("app", "consumers")?.as_deref(),
@@ -303,7 +372,20 @@ mod tests {
                 .load("app", "organizations")?
                 .is_none()
         );
+        Credential::new(&personal, true)?.store("app", "consumers", "write-only")?;
+        Credential::new(&work, false)?.store("other", "organizations", "work-only")?;
         forget(&personal)?;
+        assert!(
+            Credential::new(&personal, true)?
+                .load("app", "consumers")?
+                .is_none()
+        );
+        assert_eq!(
+            Credential::new(&work, false)?
+                .load("other", "organizations")?
+                .as_deref(),
+            Some("work-only")
+        );
         assert!(
             Credential::new(&personal, false)?
                 .load("app", "consumers")?

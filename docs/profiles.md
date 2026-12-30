@@ -174,7 +174,10 @@ other applications.
 `remember = true` or `--remember` stores the refresh token with its
 application ID and authority in Linux Secret Service, such as GNOME
 Keyring. Access tokens stay in memory. Read-only and writable sign-ins
-use separate entries. Keep the same tenant on later mounts and syncs.
+use separate entries for each state directory. A saved sign-in is only
+reused for the same application ID and tenant. Follow the
+[registration change steps](setup.md#change-the-registration-for-an-existing-profile)
+to switch either value.
 `--no-remember` skips the keyring for a single command.
 
 A locked or unavailable keyring can cause an error. There is no plaintext

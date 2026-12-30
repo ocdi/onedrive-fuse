@@ -18,7 +18,8 @@ use std::{
 const WORKERS: usize = 6;
 const MAX_PENDING: usize = 128;
 const MAX_WINDOWS: usize = 32;
-const FIRST: usize = 64 * 1024;
+const FIRST: usize = crate::drive::SMALL_SHARED_FILE;
+const PROBE: usize = 4096;
 const MAX_SPAN: usize = 1024 * 1024;
 
 struct Read {
@@ -107,12 +108,18 @@ impl State {
         if ttl.is_zero() {
             return read.count;
         }
-        let mut span = FIRST;
+        // Bound speculative bytes for small sidecars. Keep the existing
+        // startup window and ramp for larger files (including playback).
+        let mut span = if read.offset == 0 && read.entry.item.size <= FIRST as u64 {
+            PROBE
+        } else {
+            FIRST
+        };
         if let Some(i) = self.windows.iter().position(|w| w.fh == read.fh) {
             let old = self.windows.remove(i).unwrap();
             if old.ino == read.entry.ino && old.next == read.offset && Instant::now() < old.expires
             {
-                span = (old.bytes.len() * 4).min(MAX_SPAN);
+                span = (old.bytes.len() * 4).clamp(FIRST, MAX_SPAN);
             }
         }
         (read.entry.item.size - read.offset).min(span.max(read.count) as u64) as usize
@@ -316,16 +323,23 @@ impl Queue {
             let Some(reply) = running.reply else { continue };
             match result {
                 Ok((bytes, path)) => {
+                    // A server that ignored Range supplied a verified whole
+                    // file even if the caller started in the middle.
+                    let start = if bytes.len() as u64 == read.entry.item.size {
+                        0
+                    } else {
+                        read.offset
+                    };
                     if let Some(path) = path {
                         let download = state.downloads.entry(read.fh).or_insert_with(|| Download {
                             path: String::new(),
                             coverage: DownloadCoverage::default(),
                         });
                         download.path = path;
-                        download.coverage.retrieved(read.offset, span);
+                        download.coverage.retrieved(start, bytes.len());
                         state.delivered(&read);
                     }
-                    if !ttl.is_zero() && span <= MAX_SPAN {
+                    if !ttl.is_zero() && bytes.len() <= MAX_SPAN {
                         if state.windows.len() == MAX_WINDOWS {
                             state.windows.pop_front();
                         }
@@ -333,14 +347,15 @@ impl Queue {
                             fh: read.fh,
                             ino: read.entry.ino,
                             epoch,
-                            start: read.offset,
+                            start,
                             bytes: bytes.clone(),
                             next: read.offset + read.count as u64,
                             expires: Instant::now() + ttl,
                         });
                     }
                     drop(state);
-                    reply.data(&bytes[..read.count]);
+                    let index = (read.offset - start) as usize;
+                    reply.data(&bytes[index..index + read.count]);
                 }
                 Err(e) => {
                     shared.read_epoch.fetch_add(1, Ordering::Release);
@@ -370,7 +385,10 @@ impl Queue {
             Ok(())
         };
         check()?;
-        let (alias, link) = shared.verified_alias(drive, entry)?;
+        let probe = (read.offset == 0 && entry.item.size <= FIRST as u64).then_some(&entry.item);
+        let (alias, prepared) = shared.check_aliases(entry, |path, link| {
+            drive.prepare_shared_read(path, link, probe, &check)
+        })?;
         check()?;
         // The owner's path alone is ambiguous. Show the verified shortcut
         // and store the same drive-scoped key as an ordinary download.
@@ -382,9 +400,9 @@ impl Queue {
                 .start(&path, false, entry.item.size, read.offset, partial)
         });
         let mut bytes = vec![0; span];
-        drive
-            .shared_range(
-                &link,
+        let full = drive
+            .prepared_shared_range(
+                prepared,
                 &entry.path,
                 &entry.item,
                 read.offset,
@@ -403,7 +421,7 @@ impl Queue {
         let absolute = cache
             .as_ref()
             .and_then(|cache| crate::scope::absolute(cache.root(), &path).ok());
-        Ok((Arc::new(bytes), absolute))
+        Ok((Arc::new(full.unwrap_or(bytes)), absolute))
     }
 }
 

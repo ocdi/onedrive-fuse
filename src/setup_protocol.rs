@@ -39,6 +39,13 @@ pub struct Account {
     pub browser: bool,
 }
 
+impl Account {
+    pub fn matches_registration(&self, client_id: &str, tenant: &str) -> bool {
+        self.client_id.trim().eq_ignore_ascii_case(client_id.trim())
+            && self.tenant.trim().eq_ignore_ascii_case(tenant.trim())
+    }
+}
+
 #[derive(Clone, PartialEq, Deserialize, Serialize)]
 pub struct Options {
     pub folder: String,
