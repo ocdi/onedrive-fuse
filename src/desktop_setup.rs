@@ -222,13 +222,25 @@ fn session(profile: Option<&str>, create: bool, override_state: Option<PathBuf>)
             managed,
         })?;
     }
-    let Request::Connect(account) = request()? else {
+    let Request::Connect(mut account) = request()? else {
         bail!("Expected sign-in settings")
     };
     ensure!(
         !exists || account.site.is_none(),
         "Use a new profile for a different SharePoint library"
     );
+    // Even if the other access mode still has a matching token from a
+    // previous registration, switching the profile requires a new sign-in.
+    let changed_registration = settings.local.is_none()
+        && (!settings
+            .setup_client_id()
+            .trim()
+            .eq_ignore_ascii_case(account.client_id.trim())
+            || !settings
+                .tenant
+                .trim()
+                .eq_ignore_ascii_case(account.tenant.trim()));
+    account.fresh |= changed_registration;
     let mut graph = sign_in(&mut settings, &state, account)?;
     reply(Reply::Connected {
         supports_indexing: true,
@@ -257,7 +269,10 @@ fn session(profile: Option<&str>, create: bool, override_state: Option<PathBuf>)
                     (options, true)
                 } else {
                     ensure!(
-                        exists && !managed && original.mountpoint.is_some(),
+                        exists
+                            && !managed
+                            && !changed_registration
+                            && original.mountpoint.is_some(),
                         "Reopen the profile to check its mount settings."
                     );
                     (saved.clone(), false)

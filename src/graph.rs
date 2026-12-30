@@ -392,8 +392,12 @@ impl Auth {
         };
         let scope = target.scope(write);
         let credential = open(slot).context(Issue::Keyring)?;
-        let tokens = if let Some(store) = &credential
-            && let Some(refresh) = store.load(&client_id, &saved_authority).context(Issue::Keyring).map_err(|e| {
+        let saved = match &credential {
+            Some(store) if desktop => store.load_for_setup(&client_id, &saved_authority),
+            Some(store) => store.load(&client_id, &saved_authority),
+            None => Ok(None),
+        };
+        let tokens = if let Some(refresh) = saved.context(Issue::Keyring).map_err(|e| {
                 if verify {
                     anyhow::anyhow!("Cannot use this saved sign-in. Check the keyring, profile, app and tenant, or retry verification with --no-remember in a terminal.").context(Issue::Keyring)
                 } else if desktop {

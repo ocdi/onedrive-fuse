@@ -161,7 +161,7 @@ impl Form {
             account.append(&shared_folders);
             account.append(&shared_note);
             account.append(&remember);
-            account.append(&note("Continue reuses a remembered sign-in when available. Read-only and writable access use separate sign-ins. Microsoft may ask you to approve new permissions."));
+            account.append(&note("Read-only and writable access use separate sign-ins. Changing the application ID or tenant requires a new sign-in. Microsoft may ask you to approve new permissions."));
         }
         let fresh = CheckButton::with_label("Sign in again instead of using the saved account");
         fresh.set_visible(!create);

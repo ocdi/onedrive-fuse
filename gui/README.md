@@ -138,6 +138,12 @@ use a device code, enable shared folders or choose extra steps after sign-in.
    **Continue in background** during an offline download to close the wizard.
    If you selected **Mount now**, the mount starts when the download finishes.
 
+**Configure profile → Sign-in options** shows the profile’s own application
+ID and tenant. Changing either starts a fresh sign-in for the same drive.
+If you keep **Remember sign-in** selected, **Finish** replaces the saved
+sign-in for the selected access mode. Cancelling before Finish preserves
+the old sign-in. Use **Add profile** for another account or library.
+
 Use **Back** during sign-in to retry without losing your choices. If consent
 is blocked, ask your administrator to approve the application. If the
 keyring is unavailable, unlock it or clear **Remember sign-in**.

@@ -58,7 +58,7 @@ enum Command {
         /// Also choose registration, remote folder, cache and logging settings.
         #[arg(long)]
         advanced: bool,
-        /// Use a custom Microsoft application registration.
+        /// Use a public application ID. Defaults to the existing profile, ONEDRIVE_CLIENT_ID or the built-in registration. Run logout before switching a remembered registration.
         #[arg(long)]
         client_id: Option<String>,
         /// Use a specific Microsoft tenant or directory ID.

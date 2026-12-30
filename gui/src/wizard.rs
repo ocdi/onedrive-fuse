@@ -795,7 +795,9 @@ mod tests {
             wizard.show(Step::Loading);
             wizard.message(profile(tenant, library)).unwrap();
             assert_eq!(wizard.next.label().as_deref(), Some("Continue"));
-            assert_eq!(wizard.form.account(false).unwrap().tenant, tenant);
+            let account = wizard.form.account(false).unwrap();
+            assert_eq!(account.tenant, tenant);
+            assert_eq!(account.client_id, "00001111-aaaa-2222-bbbb-3333cccc4444");
             wizard.show(Step::SigningIn);
             let browser = wizard.show_code("TEST-CODE", Some(url)).unwrap();
             assert_eq!(browser, url);

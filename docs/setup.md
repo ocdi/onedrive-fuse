@@ -20,6 +20,29 @@ for browser sign-in. Domain verification and [publisher verification](https://le
 are separate. Tenant policies can still require administrator approval.
 For older clients that prompt for an ID, paste the public ID above.
 
+## Change the registration for an existing profile
+
+Keep the same OneDrive account or SharePoint library. To use a different
+drive, create a new profile. Stop the mount and its login service first.
+
+In **OneDrive Activity → Configure profile → Sign-in options**, change the
+application ID or tenant. Sign in again and choose **Finish**. Cancelling
+before Finish leaves the previous settings and remembered sign-in in place.
+
+For CLI setup, remove the old remembered sign-ins first. For example, to
+switch the `work` profile to an organization’s public app, replace the
+placeholders below with its application and directory IDs.
+
+```sh
+onedrive-fuse --profile work logout
+onedrive-fuse --profile work setup --client-id APP_ID --tenant DIRECTORY_ID
+```
+
+Omit `--profile work` for the default profile. [Logout](profiles.md#remembered-sign-in)
+removes both access modes’ saved sign-ins and upload session URLs. It keeps
+the profile, cache and pending edits. Sign in when prompted during service
+installation or the next interactive mount.
+
 ## Register a Microsoft application
 
 This is optional. You can also use a public client ID supplied by your
