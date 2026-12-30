@@ -574,6 +574,11 @@ fn main() -> Result<()> {
         println!(
             "Skipped the delay for {saves} save(s). Uploads run in the background; check status for completion."
         );
+        if saves == 0 {
+            println!(
+                "Sync Now only advances completed saves. If a file stays open for editing, save and close it, then check status again."
+            );
+        }
         return Ok(());
     }
     if let Command::Resolve {
@@ -685,8 +690,14 @@ fn main() -> Result<()> {
             for job in report.moves {
                 println!("move-{}\t{:?} -> {:?}", job.state, job.source, job.path);
             }
+            let editing = report.files.iter().any(|entry| entry.state == "editing");
             for entry in report.files {
                 println!("{}\t{:?}", entry.state, entry.path);
+            }
+            if editing {
+                println!(
+                    "editing: waiting for the application to finish writing. Save and close the file to allow upload."
+                );
             }
             for job in report.deletes {
                 let kind = if job.folder { "folder" } else { "file" };

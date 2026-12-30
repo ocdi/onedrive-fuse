@@ -1,0 +1,56 @@
+//! OnlyOffice Desktop Editors rewrites a locked DOCX, then ftruncates to
+//! the exact byte count, retaining the writer without fsync. Recognize only
+//! complete packages at that boundary. Any uncertainty leaves the ordinary
+//! flush/fsync/release path in charge.
+use anyhow::{Result, ensure};
+use std::{
+    fs::File,
+    io::{self, Cursor, Read},
+    os::unix::fs::FileExt,
+};
+
+pub(super) fn complete(file: &File, size: u64) -> Result<()> {
+    // Bound work on untrusted input while holding the inode. Require the
+    // single-disk, comment-free classic ZIP footer emitted by OnlyOffice.
+    ensure!((22..=32 * 1024 * 1024).contains(&size));
+    let mut footer = [0; 22];
+    file.read_exact_at(&mut footer, size - 22)?;
+    ensure!(&footer[..8] == b"PK\x05\x06\0\0\0\0" && footer[20..] == [0, 0]);
+    let count = u16::from_le_bytes([footer[10], footer[11]]) as usize;
+    ensure!(count <= 4096 && footer[8..10] == footer[10..12]);
+    let length = u32::from_le_bytes(footer[12..16].try_into()?) as u64;
+    let start = u32::from_le_bytes(footer[16..20].try_into()?) as u64;
+    ensure!(start + length == size - 22 && length <= 1024 * 1024);
+
+    let mut bytes = vec![0; size as usize];
+    file.read_exact_at(&mut bytes, 0)?;
+    let mut archive = zip::ZipArchive::new(Cursor::new(bytes))?;
+    ensure!(archive.offset() == 0 && archive.central_directory_start() == start);
+    ensure!(archive.len() == count && !archive.has_overlapping_files()?);
+    for name in [
+        "[Content_Types].xml",
+        "_rels/.rels",
+        "word/document.xml",
+        "docProps/app.xml",
+    ] {
+        ensure!(archive.by_name(name)?.size() > 0);
+    }
+    // Read through EOF for CRC verification. Cap actual output as well as
+    // declared sizes; never extract archive paths onto the filesystem.
+    let mut remaining = 64 * 1024 * 1024;
+    for i in 0..count {
+        let entry = archive.by_index(i)?;
+        let len = entry.size();
+        ensure!(len <= remaining);
+        remaining -= len;
+        if entry.name() == "docProps/app.xml" {
+            ensure!(len <= 64 * 1024);
+            let mut app = String::new();
+            entry.take(len + 1).read_to_string(&mut app)?;
+            ensure!(app.len() as u64 == len && app.contains("<Application>ONLYOFFICE/"));
+        } else {
+            ensure!(io::copy(&mut entry.take(len + 1), &mut io::sink())? == len);
+        }
+    }
+    Ok(())
+}
