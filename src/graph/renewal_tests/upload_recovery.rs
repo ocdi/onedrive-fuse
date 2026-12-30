@@ -74,6 +74,53 @@ fn run_upload(
 }
 
 #[test]
+fn expired_session_without_refresh_token_preserves_edit_until_manual_retry() -> Result<()> {
+    let (server, graph, row) = upload_fixture()?;
+    let tmp = tempfile::tempdir()?;
+    let state = tmp.path().join("state");
+    let cache = Cache::open(&state, 0)?;
+    cache.bind(&graph)?;
+    let bytes = b"saved bytes";
+    let mut file = cache.acquire(&graph, "/file", Some(&item(&row)?), true, true)?;
+    file.write_all(bytes)?;
+    cache.enqueue("/file", &file, None)?;
+    drop(file);
+    cache.release("/file")?;
+
+    {
+        let mut auth = graph.auth.lock();
+        auth.tokens.expires_in = 0;
+        auth.tokens.refresh_token = None;
+    }
+    // run_upload rejects any connection, including an attempted token exchange.
+    let start = Instant::now();
+    let err = run_upload(&cache, &graph, &server, || Ok(()))?.unwrap_err();
+    assert!(start.elapsed() < Duration::from_secs(2));
+    assert_eq!(graph.health.issue(), Some(Issue::SignIn));
+    assert!(format!("{err:#}").contains("Remount to sign in again"));
+    drop(cache);
+
+    // Simulate a remount with a fresh login to the same drive.
+    let (server, graph, _) = upload_fixture()?;
+    let cache = Cache::open(&state, 0)?;
+    cache.bind(&graph)?;
+    let pending = cache.pending()?;
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].state, "pending");
+    assert_eq!(std::fs::read(cache.blobs.join(&pending[0].blob))?, bytes);
+    run_upload(&cache, &graph, &server, || {
+        destination(&server, &row)?;
+        session(&server, "retry")?;
+        let mut uploaded = Vec::new();
+        let put = chunk(&server, "retry", &mut uploaded, bytes.len())?;
+        assert_eq!(uploaded, bytes);
+        reply(put, 200, &committed(&row, &uploaded).to_string())
+    })??;
+    assert!(cache.pending()?.is_empty());
+    Ok(())
+}
+
+#[test]
 fn foreground_lock_check_requires_confirmed_absence_and_skips_throttle_retries() -> Result<()> {
     let (server, graph, _) = upload_fixture()?;
     let addr = server.local_addr()?;
