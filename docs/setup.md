@@ -41,8 +41,12 @@ onedrive-fuse --profile work setup --client-id APP_ID --tenant DIRECTORY_ID
 
 Omit `--profile work` for the default profile. [Logout](profiles.md#remembered-sign-in)
 removes both access modes’ saved sign-ins and upload session URLs. It keeps
-the profile, cache and pending edits. Sign in when prompted during service
-installation or the next interactive mount.
+the profile, cache and pending edits.
+
+Before the next interactive mount, unset `ONEDRIVE_CLIENT_ID` and
+`ONEDRIVE_TENANT` or update them to match the new registration. These
+environment variables override the values saved by setup. Sign in when
+prompted during service installation or the next interactive mount.
 
 ## Register a Microsoft application
 
