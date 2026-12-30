@@ -964,9 +964,14 @@ impl Cache {
 
     // Startup retries the recorded unlink if cleanup fails after commit.
     fn cleanup_superseded(&self, blob: String) {
-        if fs::remove_file(self.blobs.join(&blob)).is_err()
-            || self.finish_evictions([blob]).is_err()
-        {
+        self.cleanup_superseded_batch(vec![blob]);
+    }
+
+    fn cleanup_superseded_batch(&self, mut blobs: Vec<String>) {
+        let count = blobs.len();
+        blobs.retain(|blob| fs::remove_file(self.blobs.join(blob)).is_ok());
+        let deferred = blobs.len() != count;
+        if (!blobs.is_empty() && self.finish_evictions(blobs).is_err()) || deferred {
             event!("superseded revision cleanup deferred");
         }
     }
@@ -1515,10 +1520,16 @@ impl Cache {
             "Outstanding edit"
         );
         // Keep the old extents readable if SQLite rolls back the install.
-        let obsolete = db
+        let mut obsolete = db
             .prepare("SELECT blob FROM ranges WHERE path=?")?
             .query_map([path], |row| row.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
+        if let Some(old) = old {
+            obsolete.push(old.blob);
+        }
+        for blob in &obsolete {
+            Self::record_superseded(&db, blob)?;
+        }
         db.execute("DELETE FROM ranges WHERE path=?", [path])?;
         db.execute(
             "INSERT OR REPLACE INTO files VALUES (?,?,?,?,?,?,?,?,1)",
@@ -1541,15 +1552,11 @@ impl Cache {
         }
         db.commit()?;
         let (file, _) = tmp.keep()?;
-        for blob in obsolete {
-            let _ = fs::remove_file(self.blobs.join(blob));
-        }
         if let Some(item) = remote.filter(|_| !editing) {
             DownloadEvent::new(path, item, item.size, item.size).record(&conn);
         }
-        if let Some(old) = old {
-            let _ = fs::remove_file(self.blobs.join(old.blob));
-        }
+        drop(conn);
+        self.cleanup_superseded_batch(obsolete);
         Ok(file)
     }
 
@@ -2221,6 +2228,51 @@ impl Cache {
 mod tests {
     use super::*;
     use crate::drive::Local;
+
+    #[test]
+    fn install_retries_failed_range_cleanup_on_reopen() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let state = tmp.path().join("state");
+        let drive = Local(tmp.path().join("remote"));
+        fs::create_dir(&drive.0)?;
+        fs::write(drive.0.join("a"), b"contents")?;
+        let item = &drive.list("/")?["a"];
+        let cache = Cache::open(&state, 1 << 20)?;
+        cache.bind(&drive)?;
+        cache.read_range(&drive, "/a", item, &mut Window::default(), 0, &mut [0; 4])?;
+        let blob: String =
+            cache
+                .db
+                .lock()
+                .query_row("SELECT blob FROM ranges WHERE path='/a'", [], |r| r.get(0))?;
+        let path = cache.blobs.join(&blob);
+        // Make unlink fail even when the test runs as root.
+        fs::remove_file(&path)?;
+        fs::create_dir(&path)?;
+        let staged = cache.stage(&drive, "/a", Some(item), false)?;
+        cache.install("/a", Some(item), false, staged)?;
+        assert!(
+            cache
+                .db
+                .lock()
+                .prepare("SELECT 1 FROM evicted_blobs WHERE blob=?")?
+                .exists([&blob])?
+        );
+        drop(cache);
+        fs::remove_dir(&path)?;
+        fs::write(&path, b"obsolete")?;
+        let cache = Cache::open(&state, 1 << 20)?;
+        assert!(!path.exists());
+        assert!(
+            !cache
+                .db
+                .lock()
+                .prepare("SELECT 1 FROM evicted_blobs")?
+                .exists([])?
+        );
+        assert!(cache.cached("/a", Some(item), false)?.is_some());
+        Ok(())
+    }
 
     #[test]
     fn lock_recreation_preserves_version_and_never_cancels_claimed_deletes() -> Result<()> {
