@@ -10,7 +10,11 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use tempfile::NamedTempFile;
 
-pub use crate::setup_protocol::{Indexing, Mode};
+pub use crate::setup_protocol::{Indexing, Mode, VideoDownloads};
+
+fn balanced(mode: &VideoDownloads) -> bool {
+    *mode == VideoDownloads::Balanced
+}
 
 fn allow_indexing(value: &Indexing) -> bool {
     *value == Indexing::Allow
@@ -70,6 +74,8 @@ pub struct Settings {
     pub shared_folders: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub cloud_thumbnails: bool,
+    #[serde(skip_serializing_if = "balanced")]
+    pub video_downloads: VideoDownloads,
     #[serde(skip_serializing_if = "default_thumbnail_limit")]
     pub thumbnail_limit: std::num::NonZeroU16,
     pub local_only: Vec<String>,
@@ -100,6 +106,7 @@ impl Default for Settings {
             indexing: Indexing::Allow,
             shared_folders: false,
             cloud_thumbnails: false,
+            video_downloads: VideoDownloads::default(),
             thumbnail_limit: crate::setup_protocol::DEFAULT_THUMBNAIL_LIMIT,
             local_only: Vec::new(),
             ignore_file: None,

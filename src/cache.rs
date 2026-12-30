@@ -370,6 +370,7 @@ pub struct Cache {
     pub(crate) lookup: Mutex<Connection>,
     pub(crate) blobs: PathBuf,
     pub(crate) limit: u64,
+    pub(crate) video_downloads: crate::setup_protocol::VideoDownloads,
     capacity: capacity::Capacity,
     // Fields drop in declaration order. Keep exclusive ownership through
     // both SQLite closes and any final WAL checkpoint.
@@ -610,6 +611,7 @@ impl Cache {
             lookup: Mutex::new(lookup),
             blobs,
             limit,
+            video_downloads: Default::default(),
             capacity: Default::default(),
         })
     }
@@ -1835,14 +1837,20 @@ impl Cache {
         offset: u64,
         dest: &mut [u8],
     ) -> Result<usize> {
-        let count =
-            self.read_range_with(path, item, window, offset, dest, |source, start, bytes| {
-                drive.read_range(source, item, start, bytes)
-            })?;
+        let count = self.read_range_with(
+            path,
+            item,
+            window,
+            offset,
+            dest,
+            false,
+            |source, start, bytes| drive.read_range(source, item, start, bytes),
+        )?;
         window.download.delivered(offset, count);
         Ok(count)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn read_range_with(
         &self,
         path: &str,
@@ -1850,6 +1858,7 @@ impl Cache {
         window: &mut Window,
         offset: u64,
         dest: &mut [u8],
+        video_probe: bool,
         fetch: impl Fn(&str, u64, &mut [u8]) -> Result<()>,
     ) -> Result<usize> {
         self.relative(path)?;
@@ -1862,7 +1871,13 @@ impl Cache {
                 .as_ref()
                 .is_none_or(|e| pos < e.start || pos >= e.end())
             {
-                let planned = window.plan(pos, (count - done) as u64, item.size, self.limit);
+                let requested = (count - done) as u64;
+                let planned = if video_probe {
+                    // Avoid both the small-file shortcut and streaming read-ahead.
+                    pos..pos + requested.max(HEADER).min(item.size - pos)
+                } else {
+                    window.plan(pos, requested, item.size, self.limit)
+                };
                 let get = |start, bytes: &mut [u8]| {
                     let source = self.move_source(path)?;
                     let source = self.relative(source.as_deref().unwrap_or(path))?;

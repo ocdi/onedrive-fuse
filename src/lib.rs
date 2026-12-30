@@ -22,6 +22,7 @@ pub mod moves;
 pub mod offline;
 mod online;
 mod scope;
+pub mod setup_protocol;
 mod shared_edits;
 pub mod sharing;
 pub mod shutdown;

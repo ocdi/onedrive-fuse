@@ -427,16 +427,32 @@ queue. A worker checks for cancellation between network requests; closing
 a tab does not guarantee Linux interrupts a preview.
 
 For [completed pins](#automatic-refresh) the first read requests the whole
-file. For videos, the first nonempty read also waits for a complete local
-copy, even if it asks for only a few bytes at the end. This includes reads
-by desktop thumbnailers. Opening a file without reading downloads nothing.
-Uncached videos use one content download; partially cached videos reuse
-verified ranges and download the gaps. The copy remains eligible for eviction.
+file. For unpinned videos, choose **Video downloads** in profile settings
+or set [`video_downloads`](profiles.md) before mounting:
+
+- **Conservative** fetches ranges with limited read-ahead for all readers,
+  including players. Seeking can take more network requests.
+- **Balanced** (default) uses ranges for recognized thumbnailers and
+  downloads the whole video for other readers, including VLC.
+- **Aggressive** downloads the whole video even for thumbnail generation.
+
+Opening a file without reading downloads nothing. With full downloads,
+the first nonempty read waits for a complete local copy, even if it asks
+for only a few bytes at the end. Uncached videos use one content download;
+partially cached videos reuse verified ranges and download the gaps.
+The copy remains eligible for eviction.
 
 This applies to `.mp4`, `.m4v`, `.mov`, `.mts`, `.m2ts`, `.mkv`, `.avi`,
 `.webm`, `.mpeg`, `.mpg`, `.wmv`, `.3gp`, `.flv` and `.vob` (case insensitive),
 including [shared files](sharing.md) with buffering enabled. A zero cache
 limit, an oversized file or insufficient staging space keeps range reads.
+
+Balanced recognizes `gst-video-thumbnailer`, `totem-video-thumbnailer`
+and `ffmpegthumbnailer`. A later player read still fetches the missing bytes, even if
+the player asks for the same header. The mount checks the executable name
+through `/proc` using the FUSE request's PID. An unknown or inaccessible
+executable gets a full download in Balanced mode. Multiple range reads
+can still transfer the entire file. These modes do not cap network speed.
 
 For other on-demand reads, the first request determines how much
 data the mount fetches:

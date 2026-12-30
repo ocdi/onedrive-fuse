@@ -8,6 +8,7 @@ use onedrive_fuse::{
         Shortcuts, Version, error, split,
     },
     fs::Mount,
+    setup_protocol::VideoDownloads,
 };
 use std::{
     collections::BTreeMap,
@@ -310,7 +311,7 @@ impl Drive for Drives {
         }
         drop(blocked);
         check()?;
-        if path.starts_with("/preview") {
+        if path.starts_with("/preview") || path == "/clip.mp4" {
             self.access.bytes.fetch_add(dest.len(), Ordering::Relaxed);
         }
         self.read_range(path, item, offset, dest)
@@ -338,6 +339,15 @@ impl Drive for Drives {
 }
 
 fn mount(home: &Path, access: &Arc<Access>, ttl: Duration) -> Result<Mount> {
+    mount_videos(home, access, ttl, VideoDownloads::default())
+}
+
+fn mount_videos(
+    home: &Path,
+    access: &Arc<Access>,
+    ttl: Duration,
+    mode: VideoDownloads,
+) -> Result<Mount> {
     let drive = Drives {
         mine: Local(home.join("mine")),
         owner: Local(home.join("owner")),
@@ -345,7 +355,7 @@ fn mount(home: &Path, access: &Arc<Access>, ttl: Duration) -> Result<Mount> {
     };
     Mount::new(
         Box::new(drive),
-        Cache::open(&home.join("state"), 1 << 20)?,
+        Cache::open(&home.join("state"), 1 << 20)?.with_video_downloads(mode),
         false,
         ttl,
     )?
@@ -1447,6 +1457,74 @@ fn sequential_sidecar_probes_only_fetch_the_prefix() -> Result<()> {
     assert_eq!(access.bytes.load(Ordering::Relaxed), 7 * 4096 + data.len());
     drop(file);
     session.umount_and_join()?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires /dev/fuse and fusermount3"]
+fn video_download_modes_for_probes_and_players() -> Result<()> {
+    const TEST: &str = "video_download_modes_for_probes_and_players";
+    use VideoDownloads::*;
+    let content: Vec<_> = (0..400_000).map(|n| (n % 251) as u8).collect();
+    if let Some(path) = std::env::var_os("ONEDRIVE_TEST_VIDEO_PROBE") {
+        let mut header = [0; 4096];
+        File::open(path)?.read_exact_at(&mut header, 0)?;
+        assert_eq!(header, content[..4096]);
+        return Ok(());
+    }
+    for mode in [Conservative, Balanced, Aggressive] {
+        let (tmp, access) = fixture()?;
+        let home = tmp.path();
+        let m = home.join("mnt");
+        fs::write(home.join("mine/clip.mp4"), &content)?;
+        fs::write(home.join("owner/a/clip.MTS"), &content)?;
+        // Exercise the real FUSE PID lookup without depending on installed codecs.
+        let probe = home.join("gst-video-thumbnailer");
+        fs::copy(std::env::current_exe()?, &probe)?;
+        let fs = mount_videos(home, &access, Duration::from_secs(60), mode)?;
+        let session = fuser::Session::new(fs, &m, &fuser::Config::default())?.spawn()?;
+        for path in ["clip.mp4", "Projects/clip.MTS"] {
+            let path = m.join(path);
+            let player = File::open(&path)?;
+            let before = access.bytes.load(Ordering::Relaxed);
+            let full = access.full.load(Ordering::Relaxed);
+            for _ in 0..2 {
+                let output = std::process::Command::new(&probe)
+                    .args(["--ignored", "--exact", TEST])
+                    .env("ONEDRIVE_TEST_VIDEO_PROBE", &path)
+                    .output()?;
+                assert!(output.status.success(), "{output:?}");
+                assert_eq!(
+                    access.full.load(Ordering::Relaxed) - full,
+                    usize::from(mode == Aggressive)
+                );
+                if mode != Aggressive {
+                    assert!(
+                        (4096..=16384).contains(&(access.bytes.load(Ordering::Relaxed) - before))
+                    );
+                }
+            }
+            let mut header = [0; 8];
+            player.read_exact_at(&mut header, 0)?;
+            assert_eq!(header, content[..8]);
+            let ranged = access.bytes.load(Ordering::Relaxed) - before;
+            match mode {
+                Conservative => assert!((4096..=16384).contains(&ranged)),
+                Balanced => assert_eq!(ranged, content.len()),
+                Aggressive => assert_eq!(ranged, 0),
+            }
+            assert_eq!(fs::read(path)?, content);
+            assert_eq!(
+                access.bytes.load(Ordering::Relaxed) - before,
+                if mode == Aggressive { 0 } else { content.len() }
+            );
+            assert_eq!(
+                access.full.load(Ordering::Relaxed) - full,
+                usize::from(mode == Aggressive)
+            );
+        }
+        session.umount_and_join()?;
+    }
     Ok(())
 }
 

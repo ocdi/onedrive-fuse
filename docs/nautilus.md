@@ -256,7 +256,7 @@ Files without preview information in this fallback listing are skipped
 until a normal folder refresh.
 
 Older cached listings may lack preview information. For JPEG, PNG, HEIC,
-HEIF and WebP files (any extension case), the client offers a temporary
+HEIF, WebP and MP4 files (any extension case), the client offers a temporary
 link and checks with OneDrive when the desktop opens it. This avoids
 waiting for a folder refresh. If the listing already reports that a file
 has no usable preview, the client skips it. Other formats with unknown

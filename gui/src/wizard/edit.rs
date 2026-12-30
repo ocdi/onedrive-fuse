@@ -130,6 +130,8 @@ impl Editor {
                     || original.cache_free_percent.is_some()
                     || options.cache_free_percent.is_none())
                 && (original.no_trash.is_some() || options.no_trash == before.1.no_trash)
+                && (original.video_downloads.is_some()
+                    || options.video_downloads == before.1.video_downloads)
                 && (original.cloud_thumbnails.is_some()
                     || options.cloud_thumbnails == before.1.cloud_thumbnails)
                 && (original.thumbnail_limit.is_some()

@@ -460,7 +460,7 @@ pub(super) fn eligible(path: &str, item: &Item) -> bool {
             name.rsplit_once('.').is_some_and(|(_, ext)| {
                 matches!(
                     ext.to_ascii_lowercase().as_str(),
-                    "jpg" | "jpeg" | "png" | "heic" | "heif" | "webp"
+                    "jpg" | "jpeg" | "png" | "heic" | "heif" | "webp" | "mp4"
                 )
             })
         })

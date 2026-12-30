@@ -74,6 +74,12 @@ again; it rewrites the file after confirmation.
   on online mounts. OneDrive requests delegated `Files.Read.All` for reading
   or `Files.ReadWrite.All` for editing. Shared saves always wait for Microsoft.
   The default is `false`.
+- `video_downloads = "balanced"` sets the [video read policy](cache.md#how-reads-use-the-cache).
+  Balanced uses ranges for recognized thumbnailers and full downloads for
+  players. Use `"conservative"` for ranges or `"aggressive"` for full
+  downloads across all readers. Override it for one session with
+  `mount --video-downloads conservative`. Older clients reject this key;
+  remove it before downgrading. Omitting it selects Balanced.
 - `cloud_thumbnails = true` enables experimental [OneDrive thumbnails](nautilus.md#experimental-onedrive-thumbnails)
   for online mounts. The default is `false`. Upgrade the service before
   adding this key, or try `mount --cloud-thumbnails` for one session.

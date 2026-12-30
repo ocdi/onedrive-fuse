@@ -24,6 +24,7 @@ const PROBE: usize = 4096;
 const MAX_SPAN: usize = 4 * 1024 * 1024;
 
 struct Read {
+    video_probe: bool,
     fh: FileHandle,
     entry: Arc<Entry>,
     offset: u64,
@@ -67,13 +68,18 @@ struct Download {
     coverage: DownloadCoverage,
 }
 
+struct Verification {
+    epoch: u64,
+    probe_only: bool,
+}
+
 #[derive(Default)]
 struct State {
     history: Option<DownloadSender>,
     downloads: HashMap<FileHandle, Download>,
     pending: Vec<Job>,
     running: HashMap<FileHandle, Running>,
-    verified: HashMap<INodeNo, u64>,
+    verified: HashMap<INodeNo, Verification>,
     windows: VecDeque<Window>,
     hits: u64,
     cancelled: u64,
@@ -112,7 +118,18 @@ impl State {
     }
 
     fn hit(&mut self, read: &Read, shared: &Shared) -> Option<(Arc<Vec<u8>>, usize)> {
-        self.cached(read, shared.read_epoch.load(Ordering::Acquire), read.count)
+        let epoch = shared.read_epoch.load(Ordering::Acquire);
+        // Probe windows can satisfy other probes. A player must first
+        // stage the remaining gaps, even if its header is already here.
+        if !read.video_probe
+            && self
+                .verified
+                .get(&read.entry.ino)
+                .is_some_and(|v| v.epoch == epoch && v.probe_only)
+        {
+            return None;
+        }
+        self.cached(read, epoch, read.count)
     }
 
     fn remember(&mut self, window: Window) {
@@ -131,6 +148,9 @@ impl State {
     // Read ahead only within the gap, even for a request spanning multiple ranges.
     fn span(&self, read: &Read, epoch: u64) -> usize {
         let mut end = read.entry.item.size;
+        if read.video_probe {
+            return (end - read.offset).min(read.count.max(PROBE) as u64) as usize;
+        }
         let mut span = if read.offset == 0 && end <= FIRST as u64 {
             PROBE
         } else {
@@ -203,7 +223,7 @@ impl Pool {
 
     pub(crate) fn submit(
         &self,
-        id: RequestId,
+        req: &fuser::Request,
         ino: INodeNo,
         fh: FileHandle,
         offset: u64,
@@ -220,6 +240,10 @@ impl Pool {
             return reply.data(&[]);
         }
         let read = Read {
+            video_probe: self.shared.cache.upgrade().is_some_and(|cache| {
+                cache.video(&entry.path, &entry.item)
+                    && crate::fs::reads::range_video(cache.video_downloads, req.pid())
+            }),
             fh,
             entry,
             offset,
@@ -235,7 +259,11 @@ impl Pool {
             drop(state);
             return reply.error(Errno::EAGAIN);
         }
-        state.pending.push(Job { id, read, reply });
+        state.pending.push(Job {
+            id: req.request_id(),
+            read,
+            reply,
+        });
         self.queue.ready.notify_one();
     }
 
@@ -357,8 +385,13 @@ impl Queue {
                         reply.error(Errno::ESTALE);
                         continue;
                     }
-                    if current && buffered && !fetched.is_empty() {
-                        state.verified.insert(read.entry.ino, epoch);
+                    if current && buffered {
+                        let previous = state.verified.get(&read.entry.ino);
+                        let probe_only = read.video_probe
+                            && previous.is_none_or(|v| v.epoch != epoch || v.probe_only);
+                        state
+                            .verified
+                            .insert(read.entry.ino, Verification { epoch, probe_only });
                     }
                     for (window, path) in fetched {
                         if let Some(path) = path {
@@ -406,8 +439,14 @@ impl Queue {
             .cache
             .upgrade()
             .filter(|cache| buffered && cache.limit > 0);
-        let mut verified = self.state.lock().verified.get(&read.entry.ino) == Some(&epoch);
-        if !verified
+        let mut verified = self
+            .state
+            .lock()
+            .verified
+            .get(&read.entry.ino)
+            .is_some_and(|v| v.epoch == epoch && (read.video_probe || !v.probe_only));
+        if !read.video_probe
+            && !verified
             && let Some(cache) = &cache
             && cache.video(&read.entry.path, &read.entry.item)
             && !drive.offline()
@@ -423,6 +462,7 @@ impl Queue {
         }
         while out.len() < read.count {
             let part = Read {
+                video_probe: read.video_probe,
                 fh: read.fh,
                 entry: read.entry.clone(),
                 offset: read.offset + out.len() as u64,
@@ -635,6 +675,7 @@ mod tests {
             .write()
             .register(INodeNo(1), "key", "/video", None, item);
         let read = Read {
+            video_probe: false,
             fh: FileHandle(1),
             entry,
             offset: 4096,

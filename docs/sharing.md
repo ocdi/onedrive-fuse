@@ -178,8 +178,8 @@ conflict review leave these copies alone. See [ADR 0013](adr/0013-shared-writes.
   downloads. [Shared listings](#browsing-during-previews) are due for a
   check on access after 15 seconds or a shorter `ttl`. Recent names and
   counts can appear immediately, including after a remount.
-  [Videos](cache.md#how-reads-use-the-cache) download in full on first
-  read when buffering and space permit. Verified ranges and videos share
+  [Video downloads](cache.md#how-reads-use-the-cache) follow the profile's
+  policy when buffering and space permit. Verified ranges and videos share
   the profile's disk cache budget and eviction
   policy. A separate in-memory buffer holds up to 64 MiB or 256 ranges.
   After a remount the first use of retained bytes checks the shortcut

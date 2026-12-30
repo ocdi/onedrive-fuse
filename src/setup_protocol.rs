@@ -26,6 +26,25 @@ pub enum Indexing {
     Allow,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum VideoDownloads {
+    Conservative,
+    #[default]
+    Balanced,
+    Aggressive,
+}
+
+impl VideoDownloads {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Conservative => "conservative",
+            Self::Balanced => "balanced",
+            Self::Aggressive => "aggressive",
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Deserialize, Serialize)]
 pub struct Account {
     pub client_id: String,
@@ -58,6 +77,7 @@ pub struct Options {
     pub no_trash: Option<bool>,
     pub indexing: Option<Indexing>,
     pub cloud_thumbnails: Option<bool>,
+    pub video_downloads: Option<VideoDownloads>,
     pub thumbnail_limit: Option<std::num::NonZeroU16>,
     pub pin: bool,
     pub login: bool,

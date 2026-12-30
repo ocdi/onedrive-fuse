@@ -2,6 +2,7 @@
 //! window hits local even when every range worker is waiting for Graph.
 use super::{Cache, Contents, Drive, Index, Mount, WRITER, WriteBack, errno, error};
 use crate::cache::{DownloadEvent, DownloadSender};
+use crate::setup_protocol::VideoDownloads;
 use anyhow::Result;
 use fuser::{Errno, FileHandle, INodeNo, ReplyData, RequestId};
 use parking_lot::{Condvar, Mutex, RwLock};
@@ -23,10 +24,28 @@ struct Request {
 }
 
 struct Job {
+    pid: u32,
     ino: INodeNo,
     offset: u64,
     size: usize,
     request: Request,
+}
+
+// FUSE supplies the issuing thread's host PID even inside bubblewrap.
+// Worker thread names can differ from the executable. This is a cache
+// hint only; never use it for access control or log the executable path.
+pub(super) fn range_video(mode: VideoDownloads, pid: u32) -> bool {
+    match mode {
+        VideoDownloads::Conservative => return true,
+        VideoDownloads::Aggressive => return false,
+        VideoDownloads::Balanced => {}
+    }
+    std::fs::read_link(format!("/proc/{pid}/exe")).is_ok_and(|exe| {
+        matches!(
+            exe.file_name().and_then(|name| name.to_str()),
+            Some("gst-video-thumbnailer" | "totem-video-thumbnailer" | "ffmpegthumbnailer")
+        )
+    })
 }
 
 #[derive(Default)]
@@ -378,6 +397,11 @@ impl Mount {
                 Ok(Some(buf))
             }
             Contents::Ranged(item, window) => {
+                // A previous probe may have populated the window while a
+                // player still needs to promote even this exact range.
+                if live.check_pin && self.cache.video(&n.path, item) {
+                    return Ok(None);
+                }
                 let hit = window.read_cached(offset, size, item.size)?;
                 if let (Some(bytes), Some(watch)) = (&hit, &mut live.watch) {
                     watch.record(offset, bytes.len());
@@ -395,7 +419,7 @@ impl Mount {
 
     pub(super) fn read_file(
         &self,
-        id: RequestId,
+        req: &fuser::Request,
         ino: INodeNo,
         fh: FileHandle,
         offset: u64,
@@ -414,11 +438,12 @@ impl Mount {
             return reply.error(Errno::EAGAIN);
         }
         state.pending.push(Job {
+            pid: req.pid(),
             ino,
             offset,
             size,
             request: Request {
-                id,
+                id: req.request_id(),
                 fh,
                 reply: Some(reply),
             },
@@ -511,6 +536,7 @@ impl Queue {
                 self.ready.wait(&mut state);
             };
             let Job {
+                pid,
                 ino,
                 offset,
                 size,
@@ -520,7 +546,8 @@ impl Queue {
             drop(state);
             let mut buf = vec![0; size];
             let mut claimed = None;
-            let result = reader.read_at(
+            let result = reader.read_from(
+                pid,
                 ino,
                 offset,
                 &mut buf,
@@ -555,8 +582,21 @@ impl Queue {
 }
 
 impl Reader {
+    #[cfg(test)]
     fn read_at(
         &self,
+        ino: INodeNo,
+        offset: u64,
+        buf: &mut [u8],
+        wanted: &dyn Fn() -> Result<()>,
+        claim: impl FnMut() -> bool,
+    ) -> Result<usize> {
+        self.read_from(std::process::id(), ino, offset, buf, wanted, claim)
+    }
+
+    fn read_from(
+        &self,
+        pid: u32,
         ino: INodeNo,
         offset: u64,
         buf: &mut [u8],
@@ -578,6 +618,7 @@ impl Reader {
                 .map(|_| error(libc::EAGAIN));
             // Wait for actual I/O before staging a pin or video. Opening
             // and inspecting file attributes alone cost no content bytes.
+            let mut probe = false;
             if live.check_pin
                 && download_error.is_none()
                 && let Contents::Ranged(item, _) = &live.contents
@@ -588,10 +629,13 @@ impl Reader {
                     f.path == n.path && f.item.version == item.version && f.item.size == item.size
                 });
                 let video = self.cache.video(&n.path, item);
+                probe = video && range_video(self.cache.video_downloads, pid);
                 if !n.unlinked
                     && !self.drive.offline()
                     && !self.drive.disconnected()
-                    && (shared.is_some() || video || self.cache.covered_by_pin(&n.path)?)
+                    && (shared.is_some()
+                        || (video && !probe)
+                        || self.cache.covered_by_pin(&n.path)?)
                     && self.cache.move_source(&n.path)?.is_none()
                 {
                     // The read pool serializes requests per inode. Release
@@ -728,7 +772,8 @@ impl Reader {
                     }
                 }
                 let live = guard.as_mut().unwrap();
-                live.check_pin = live.retry_until.is_some();
+                live.check_pin = (probe && self.cache.video_downloads == VideoDownloads::Balanced)
+                    || live.retry_until.is_some();
             }
             let live = guard.as_mut().unwrap();
             let result = match &mut live.contents {
@@ -742,12 +787,16 @@ impl Reader {
                     return Ok(count);
                 }
                 Contents::Ranged(item, window) => {
+                    let limited = probe
+                        || (self.cache.video_downloads == VideoDownloads::Conservative
+                            && self.cache.video(&n.path, item));
                     let read = self.cache.read_range_with(
                         &n.path,
                         item,
                         window,
                         offset,
                         buf,
+                        limited,
                         |path, start, bytes| {
                             if download_error.is_some() {
                                 return Err(error(libc::ENETDOWN));

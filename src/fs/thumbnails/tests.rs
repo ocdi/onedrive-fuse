@@ -774,8 +774,11 @@ fn cached_photos_offer_thumbnails_before_the_listing_refreshes() -> Result<()> {
     let local = Local(root.join("remote"));
     fs::create_dir(&mount)?;
     fs::create_dir(&local.0)?;
-    let photos = ["one.JPG", "two.jpg", "three.JpEg"];
-    for file in photos.into_iter().chain(["skip.jpg", "other.txt"]) {
+    let photos = ["one.JPG", "two.jpg", "three.JpEg", "clip.Mp4"];
+    for file in photos
+        .into_iter()
+        .chain(["skip.jpg", "skip.mp4", "other.txt"])
+    {
         fs::write(local.0.join(file), b"original")?;
     }
     let calls = Arc::new(AtomicUsize::new(0));
@@ -785,6 +788,7 @@ fn cached_photos_offer_thumbnails_before_the_listing_refreshes() -> Result<()> {
         saved[name].as_object_mut().unwrap().remove("has_thumbnail");
     }
     saved["skip.jpg"]["has_thumbnail"] = serde_json::json!(false);
+    saved["skip.mp4"]["has_thumbnail"] = serde_json::json!(false);
     let mut main = Mount::new(
         Box::new(drive),
         Cache::open(&root.join("state"), 0)?,
@@ -812,6 +816,8 @@ fn cached_photos_offer_thumbnails_before_the_listing_refreshes() -> Result<()> {
     };
     assert_eq!(calls.load(Ordering::Relaxed), 0);
     fs::metadata(mount.join("skip.jpg"))?;
+    fs::metadata(mount.join("skip.mp4"))?;
+    assert!(!cache("skip.mp4").is_symlink());
     fs::metadata(mount.join("other.txt"))?;
     assert!(!cache("skip.jpg").is_symlink());
     assert!(!cache("other.txt").is_symlink());
@@ -821,7 +827,7 @@ fn cached_photos_offer_thumbnails_before_the_listing_refreshes() -> Result<()> {
         assert!(link.is_symlink(), "missing preview for {name}");
         assert_eq!(image::load_from_memory(&fs::read(&link)?)?.width(), 24);
     }
-    assert_eq!(calls.load(Ordering::Relaxed), 3);
+    assert_eq!(calls.load(Ordering::Relaxed), photos.len());
     session.umount_and_join()?;
     Ok(())
 }
