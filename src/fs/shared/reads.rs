@@ -193,10 +193,7 @@ impl State {
     // Read ahead only within the gap, even for a request spanning multiple ranges.
     fn span(&self, read: &Read, epoch: u64) -> usize {
         let mut end = read.entry.item.size;
-        if read.video_probe {
-            return (end - read.offset).min(read.count.max(PROBE) as u64) as usize;
-        }
-        let mut span = if read.offset == 0 && end <= FIRST as u64 {
+        let mut span = if read.video_probe || (read.offset == 0 && end <= FIRST as u64) {
             PROBE
         } else {
             FIRST
@@ -207,7 +204,7 @@ impl State {
             }
             if w.start > read.offset {
                 end = end.min(w.start);
-            } else if w.end() == read.offset {
+            } else if !read.video_probe && w.end() == read.offset {
                 span = span.max((w.bytes.len() * 4).min(MAX_SPAN));
             }
         }
@@ -764,6 +761,16 @@ mod tests {
         state.record_promotion(&read, Some(0), Promotion::Done);
         assert!(state.streaming.is_empty());
         assert!(state.hit(&read, &shared).is_some());
+    }
+
+    #[test]
+    fn video_probe_stops_at_the_next_buffered_window() {
+        let (_, mut state, mut read) = probe();
+        read.video_probe = true;
+        state.windows[0].start = read.offset + 2048;
+        assert_eq!(state.span(&read, 0), 2048);
+        read.offset = state.windows[0].end();
+        assert_eq!(state.span(&read, 0), PROBE);
     }
 
     #[test]
