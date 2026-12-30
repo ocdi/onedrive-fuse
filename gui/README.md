@@ -69,6 +69,13 @@ if you want the panel icon.
 ## General settings
 
 Use the gear in **Manage profiles** or choose **Settings** in the tray.
+
+Under **General**, **Start tray icon at login** is on by default. The first
+time you run OneDrive Activity, it creates a per-user XDG autostart entry
+for the current executable. At desktop login the tray starts silently,
+even if the panel is still loading. Changes take effect at the next login
+and apply to all profiles. Each profile's mount service remains independent.
+
 Find your saved profile and choose **Configure profile**. Switch directly between
 **Account**, **Folders**, and **Storage and startup**. Choose **Review changes**.
 A stopped profile stays stopped unless you select **Mount now**.

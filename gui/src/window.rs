@@ -45,6 +45,9 @@ fn settings(parent: &gtk::ApplicationWindow, state: &Snapshot, events: &Sender) 
         });
         button
     };
+    body.append(&label("General", "title-3"));
+    crate::autostart::append_setting(&body);
+    body.append(&gtk::Separator::new(Orientation::Horizontal));
     body.append(&label("Profiles", "title-3"));
     let mut any = false;
     for p in state
@@ -380,7 +383,7 @@ impl View {
     }
 }
 
-pub fn run(app: &gtk::Application, show: bool) {
+pub fn run(app: &gtk::Application, show: bool, login: bool) {
     let (events, rx) = async_channel::unbounded();
     crate::conflicts::register(app, &events);
     crate::auth::register(app, &events);
@@ -406,6 +409,10 @@ pub fn run(app: &gtk::Application, show: bool) {
         .spawn()
         .map_err(|err| eprintln!("Tray unavailable: {err}"))
         .ok();
+    if login && handle.is_none() {
+        app.quit();
+        return;
+    }
     window.set_hide_on_close(handle.is_some());
     window.connect_close_request(|window| {
         if !window.hides_on_close()
@@ -494,7 +501,7 @@ pub fn run(app: &gtk::Application, show: bool) {
                 }
                 Event::TrayAvailable(available) => {
                     window.set_hide_on_close(available);
-                    if !available {
+                    if !available && !login {
                         window.present();
                     }
                 }

@@ -1,6 +1,7 @@
 mod auth;
 #[path = "../../src/auth_status.rs"]
 mod auth_status;
+mod autostart;
 mod commands;
 #[path = "../../src/conflict_protocol.rs"]
 mod conflict_protocol;
@@ -72,11 +73,11 @@ enum Event {
 type Sender = async_channel::Sender<Event>;
 
 fn main() -> gtk::glib::ExitCode {
-    const USAGE: &str =
-        "Usage: onedrive-fuse-tray [--show]\n  --show    Open Manage profiles on launch";
+    const USAGE: &str = "Usage: onedrive-fuse-tray [--show | --autostart]\n  --show       Open Manage profiles on launch\n  --autostart  Start quietly at desktop login";
     let mut args = std::env::args().skip(1);
-    let show = match (args.next().as_deref(), args.next()) {
-        (None, _) => false,
+    let (show, login) = match (args.next().as_deref(), args.next()) {
+        (None, _) => (false, false),
+        (Some("--autostart"), None) => (false, true),
         (Some("--share-selection"), None) => {
             return if share::selection().is_ok() {
                 gtk::glib::ExitCode::SUCCESS
@@ -90,7 +91,7 @@ fn main() -> gtk::glib::ExitCode {
                 Err(_) => gtk::glib::ExitCode::FAILURE,
             };
         }
-        (Some("--show"), None) => true,
+        (Some("--show"), None) => (true, false),
         (Some("--help" | "-h"), None) => {
             println!("{USAGE}");
             return gtk::glib::ExitCode::SUCCESS;
@@ -103,13 +104,32 @@ fn main() -> gtk::glib::ExitCode {
     gtk::glib::set_application_name("OneDrive");
     let app = gtk::Application::builder()
         .application_id("io.github.ocdi.OneDriveFuse")
+        .flags(gtk::gio::ApplicationFlags::HANDLES_COMMAND_LINE)
         .build();
+    app.connect_command_line(|app, command| {
+        // A second login launch must not present the existing window.
+        if !command.is_remote() || command.arguments().len() == 1 {
+            app.activate();
+        }
+        gtk::glib::ExitCode::SUCCESS
+    });
     app.connect_activate(move |app| {
         if let Some(window) = app.windows().first() {
             window.present();
             return;
         }
-        window::run(app, show);
+        if !login {
+            gtk::gio::spawn_blocking(|| {
+                if let Err(e) = autostart::initialize() {
+                    eprintln!("Could not set up tray autostart: {e:#}");
+                }
+            });
+        }
+        window::run(app, show, login);
     });
-    app.run_with_args(&["onedrive-fuse-tray"])
+    let mut launch = vec!["onedrive-fuse-tray"];
+    if login {
+        launch.push("autostart");
+    }
+    app.run_with_args(&launch)
 }

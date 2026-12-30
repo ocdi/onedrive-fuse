@@ -1,0 +1,204 @@
+//! The XDG entry is the preference. Hidden=true preserves an explicit opt-out.
+use anyhow::{Context, Result, ensure};
+use gtk::{gio, glib, prelude::*};
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use tempfile::NamedTempFile;
+
+const GROUP: &str = "Desktop Entry";
+const OWNER: &str = "X-OneDriveFuse-Managed";
+
+fn path() -> Result<PathBuf> {
+    Ok(crate::profiles::config_home()?.join("autostart/io.github.ocdi.OneDriveFuse.desktop"))
+}
+
+fn read(path: &Path) -> Result<Option<bool>> {
+    match path.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+        Ok(meta) => ensure!(meta.is_file(), "Expected a regular autostart file"),
+    }
+    let entry = glib::KeyFile::new();
+    entry.load_from_file(path, glib::KeyFileFlags::NONE)?;
+    ensure!(
+        entry.boolean(GROUP, OWNER).unwrap_or(false),
+        "An existing login entry is managed outside OneDrive"
+    );
+    Ok(Some(
+        !entry.boolean(GROUP, "Hidden").unwrap_or(false)
+            && entry
+                .boolean(GROUP, "X-GNOME-Autostart-enabled")
+                .unwrap_or(true),
+    ))
+}
+
+fn write(path: &Path, exe: &Path, enabled: bool, replace: bool) -> Result<()> {
+    let exe = exe.to_str().context("Tray path is not UTF-8")?;
+    ensure!(!exe.contains(char::is_control), "Invalid tray path");
+    // Exec has its own quoting rules beneath the desktop file string escaping.
+    let mut command = String::from("\"");
+    for ch in exe.chars() {
+        match ch {
+            '"' | '`' | '$' | '\\' => command.push('\\'),
+            '%' => command.push('%'),
+            _ => {}
+        }
+        command.push(ch);
+    }
+    command.push_str("\" --autostart");
+    let entry = glib::KeyFile::new();
+    entry.set_string(GROUP, "Type", "Application");
+    entry.set_string(GROUP, "Name", "OneDrive Activity");
+    entry.set_string(GROUP, "Exec", &command);
+    entry.set_boolean(GROUP, OWNER, true);
+    entry.set_boolean(GROUP, "Hidden", !enabled);
+    let dir = path.parent().context("Missing autostart directory")?;
+    fs::create_dir_all(dir)?;
+    let mut file = NamedTempFile::new_in(dir)?;
+    file.write_all(entry.to_data().as_bytes())?;
+    file.as_file().sync_all()?;
+    if replace {
+        file.persist(path)?;
+    } else {
+        file.persist_noclobber(path)?;
+    }
+    Ok(())
+}
+
+pub fn initialize() -> Result<()> {
+    apply(&path()?, None).map(|_| ())
+}
+
+fn apply(path: &Path, change: Option<bool>) -> Result<bool> {
+    let current = read(path)?;
+    if let (Some(enabled), None) = (current, change) {
+        return Ok(enabled);
+    }
+    let enabled = change.unwrap_or(true);
+    write(path, &std::env::current_exe()?, enabled, current.is_some())?;
+    Ok(enabled)
+}
+
+pub fn append_setting(body: &gtk::Box) {
+    append(body, path());
+}
+
+fn append(body: &gtk::Box, path: Result<PathBuf>) {
+    let check = gtk::CheckButton::with_label("Start tray icon at login");
+    check.set_sensitive(false);
+    body.append(&check);
+    let error = crate::window::label("", "error");
+    error.set_wrap(true);
+    error.set_visible(false);
+    body.append(&error);
+    glib::spawn_future_local(async move {
+        let load = gio::spawn_blocking(move || {
+            let path = path?;
+            let enabled = read(&path)?.unwrap_or(false);
+            Ok::<_, anyhow::Error>((path, enabled))
+        });
+        let (path, enabled) = match load
+            .await
+            .unwrap_or_else(|_| anyhow::bail!("Login setting unavailable"))
+        {
+            Ok(state) => state,
+            Err(e) => {
+                error.set_text(&format!("Cannot read login setting: {e:#}"));
+                error.set_visible(true);
+                return;
+            }
+        };
+        check.set_active(enabled);
+        check.set_sensitive(true);
+        check.connect_toggled(move |check| {
+            if !check.is_sensitive() {
+                return;
+            }
+            check.set_sensitive(false);
+            error.set_visible(false);
+            let check = check.clone();
+            let error = error.clone();
+            let path = path.clone();
+            glib::spawn_future_local(async move {
+                let enabled = check.is_active();
+                let saved = gio::spawn_blocking(move || apply(&path, Some(enabled))).await;
+                if let Err(e) = saved.unwrap_or_else(|_| anyhow::bail!("Login setting unavailable"))
+                {
+                    check.set_active(!enabled);
+                    error.set_text(&format!("Cannot save login setting: {e:#}"));
+                    error.set_visible(true);
+                }
+                check.set_sensitive(true);
+            });
+        });
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[gtk::test]
+    #[ignore = "needs a GTK display"]
+    fn checkbox_saves_immediately_and_opt_out_survives_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("autostart/tray.desktop");
+        assert!(apply(&path, None).unwrap());
+        let body = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        append(&body, Ok(path.clone()));
+        let check = body
+            .first_child()
+            .unwrap()
+            .downcast::<gtk::CheckButton>()
+            .unwrap();
+        let wait = || {
+            while !check.is_sensitive() {
+                glib::MainContext::default().iteration(true);
+            }
+        };
+        wait();
+        assert!(check.is_active());
+        check.set_active(false);
+        wait();
+        assert!(!apply(&path, None).unwrap());
+        check.set_active(true);
+        wait();
+        assert!(apply(&path, None).unwrap());
+    }
+
+    #[test]
+    fn entry_round_trips_and_first_run_cannot_overwrite_opt_out() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("autostart/tray.desktop");
+        let exe = Path::new("/opt/My $Tray/100%/bin/onedrive-fuse-tray");
+        assert_eq!(read(&path)?, None);
+        write(&path, exe, true, false)?;
+        assert_eq!(read(&path)?, Some(true));
+        let entry = glib::KeyFile::new();
+        entry.load_from_file(&path, glib::KeyFileFlags::NONE)?;
+        let exec = entry.string(GROUP, "Exec")?;
+        assert_eq!(
+            exec,
+            r#""/opt/My \$Tray/100%%/bin/onedrive-fuse-tray" --autostart"#
+        );
+        write(&path, exe, false, true)?;
+        assert!(write(&path, exe, true, false).is_err());
+        assert_eq!(read(&path)?, Some(false));
+        write(&path, exe, true, true)?;
+        assert_eq!(read(&path)?, Some(true));
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_unmanaged_entries_and_links() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("tray.desktop");
+        fs::write(&path, "[Desktop Entry]\nName=Custom\n")?;
+        assert!(read(&path).is_err());
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&path, &link)?;
+        assert!(read(&link).is_err());
+        Ok(())
+    }
+}
