@@ -592,3 +592,64 @@ fn remove_profile_requires_confirmation_and_a_verified_saved_journal() -> Result
     assert!(!config.exists() && !root.join("index.sqlite").exists());
     Ok(())
 }
+
+#[test]
+fn removal_preserves_queued_data_in_another_profiles_linked_cache() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let home = tmp.path();
+    let config = home.join("config/onedrive-fuse");
+    fs::create_dir_all(config.join("profiles"))?;
+    for path in [
+        config.join("config.toml"),
+        config.join("profiles/personal.toml"),
+    ] {
+        fs::write(&path, "local = '~/source'\n")?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    }
+    let default = home.join(".local/state/onedrive-fuse");
+    let named = default.join("profiles/personal");
+    for root in [&default, &named] {
+        drop(onedrive_fuse::cache::Cache::open(root, 0)?);
+    }
+    fs::remove_dir(default.join("files"))?;
+    std::os::unix::fs::symlink(named.join("files"), default.join("files"))?;
+    let blob = default.join("files/.revision-queued");
+    fs::write(&blob, "edit")?;
+    rusqlite::Connection::open(default.join("index.sqlite"))?.execute_batch(
+        "INSERT INTO files VALUES('/a','/','.revision-queued',NULL,NULL,4,0,'queued',0)",
+    )?;
+    let output = client(home)
+        .args(["remove-profile", "--confirm"])
+        .output()?;
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("uses this cache directory"));
+    assert_eq!(fs::read(&blob)?, b"edit");
+    assert!(named.join("index.sqlite").is_file());
+    Ok(())
+}
+
+#[test]
+fn local_sync_cannot_rebind_a_profile_pending_removal() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let home = tmp.path();
+    let config = home.join("config/onedrive-fuse/profiles/personal.toml");
+    fs::create_dir_all(config.parent().unwrap())?;
+    fs::write(&config, "removal_pending = true\n")?;
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o600))?;
+    let source = home.join("source");
+    fs::create_dir(&source)?;
+    let state = home.join(".local/state/onedrive-fuse/profiles/personal");
+    drop(onedrive_fuse::cache::Cache::open(&state, 0)?);
+    let output = client(home)
+        .args(["sync", "--local"])
+        .arg(source)
+        .output()?;
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("removal was interrupted"));
+    let db = rusqlite::Connection::open(state.join("index.sqlite"))?;
+    assert!(
+        !db.query_row("SELECT EXISTS(SELECT 1 FROM drive)", [], |r| r
+            .get::<_, bool>(0))?
+    );
+    Ok(())
+}

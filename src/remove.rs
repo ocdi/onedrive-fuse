@@ -66,6 +66,8 @@ pub fn run(
 
 fn check_exclusive_state(profile: Option<&str>, root: &Path) -> Result<()> {
     let target = root.metadata().context("Cannot verify profile state.")?;
+    let files = root.join("files").symlink_metadata()?;
+    ensure!(files.is_dir(), "Invalid cache directory.");
     let check = |name: Option<&str>| -> Result<()> {
         let path = settings::path(name)?;
         if name == profile || !path.try_exists()? {
@@ -89,6 +91,18 @@ fn check_exclusive_state(profile: Option<&str>, root: &Path) -> Result<()> {
             (meta.dev(), meta.ino()) != (target.dev(), target.ino()),
             "Another saved profile uses this state directory. Separate the profiles before removal."
         );
+        // A sibling may point its blob store at this one even when its
+        // own journal and locks live in a separate state directory.
+        match other.join("files").metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            result => {
+                let sibling_files = result?;
+                ensure!(
+                    (sibling_files.dev(), sibling_files.ino()) != (files.dev(), files.ino()),
+                    "Another saved profile uses this cache directory. Separate the profiles before removal."
+                );
+            }
+        }
         Ok(())
     };
     check(None)?;

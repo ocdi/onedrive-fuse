@@ -673,12 +673,16 @@ fn main() -> Result<()> {
     }
     let limit = u64::from(settings.cache_mib) * 1024 * 1024;
     let check_profile = || -> Result<()> {
+        ensure!(
+            path.try_exists()? == configured,
+            "Profile changed while opening the cache."
+        );
         if let Some(original) = &snapshot {
-            ensure!(
-                path.try_exists()? == configured,
-                "Profile changed while opening the cache."
-            );
             original.check_snapshot(&path)?;
+        } else if configured {
+            // Local test commands ignore profile preferences, but cannot
+            // rebind a journal while its saved profile is being removed.
+            Settings::check_not_removing(&path)?;
         }
         Ok(())
     };

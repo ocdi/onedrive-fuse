@@ -193,6 +193,22 @@ impl Settings {
         Self::read(path, false)
     }
 
+    pub fn check_not_removing(path: &Path) -> Result<()> {
+        use std::io::Read;
+        let file = File::options()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)?;
+        ensure!(file.metadata()?.is_file(), "Unexpected profile file");
+        let mut prefix = Vec::new();
+        file.take(REMOVING.len() as u64).read_to_end(&mut prefix)?;
+        ensure!(
+            prefix != REMOVING.as_bytes(),
+            "Profile removal was interrupted. Retry remove-profile --confirm for this profile."
+        );
+        Ok(())
+    }
+
     pub fn for_removal(path: &Path) -> Result<Self> {
         Self::read(path, true).map_err(|_| {
             anyhow::anyhow!("Cannot read profile settings. Check the configuration before removal.")
