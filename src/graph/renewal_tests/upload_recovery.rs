@@ -2014,6 +2014,39 @@ fn remount_recovers_session_created_after_a_verified_lock_retry() -> Result<()> 
     let cache = Cache::open(&state, 0)?;
     cache.bind(&graph)?;
     let addr = server.local_addr()?;
+    for locked_probe in [true, false] {
+        std::thread::scope(|scope| -> Result<()> {
+            let worker = scope.spawn(|| {
+                LOOPBACK.set(Some(addr));
+                crate::writeback::with_queue_retry(|| cache.upload(&graph, "/file"))
+            });
+            destination(&server, &row)?;
+            let probe = receive(&server, "GET /v1.0/retry", None)?;
+            if locked_probe {
+                reply(probe, 423, "")?;
+            } else {
+                reply(
+                    probe,
+                    200,
+                    &json!({"nextExpectedRanges":[format!("{CHUNK}-")]}).to_string(),
+                )?;
+                reply(
+                    receive(&server, "GET /v1.0/drives/test/root:/file", Some("old"))?,
+                    423,
+                    "",
+                )?;
+            }
+            assert!(
+                worker
+                    .join()
+                    .unwrap()
+                    .unwrap_err()
+                    .is::<crate::drive::UploadLocked>()
+            );
+            assert_eq!(cache.pending()?[0].state, "pending");
+            Ok(())
+        })?;
+    }
     std::thread::scope(|scope| -> Result<()> {
         let worker = scope.spawn(|| {
             LOOPBACK.set(Some(addr));

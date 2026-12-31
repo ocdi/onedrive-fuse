@@ -875,6 +875,15 @@ fn expected_absence(operation: &str, status: StatusCode, body: &Value) -> bool {
 }
 
 #[derive(Debug)]
+struct ProbeLocked(Duration);
+
+impl std::fmt::Display for ProbeLocked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Upload check temporarily locked")
+    }
+}
+
+#[derive(Debug)]
 struct CommitCheckFailed;
 
 impl std::fmt::Display for CommitCheckFailed {
@@ -1237,6 +1246,8 @@ fn send_checked(
                 | "create_upload_session"
                 | "upload_empty"
                 | "upload_chunk"
+                | "upload_status"
+                | "check_commit"
         )
     {
         let after = response
@@ -1245,6 +1256,9 @@ fn send_checked(
             .and_then(|s| s.to_str().ok())
             .and_then(retry_after)
             .unwrap_or_default();
+        if matches!(operation, "upload_status" | "check_commit") {
+            return Err(err.context(ProbeLocked(Duration::from_secs(after))));
+        }
         return Err(err.context(crate::drive::UploadLocked(Duration::from_secs(after))));
     }
     Err(err)
@@ -2741,6 +2755,14 @@ impl Drive for Graph {
         } else {
             None
         };
+        // A locked probe can only reschedule a resume-only job. It never
+        // proves a refused PUT or authorizes a replacement session.
+        let precommit = |err: anyhow::Error| {
+            if resume_only && let Some(delay) = err.downcast_ref::<ProbeLocked>().map(|l| l.0) {
+                return err.context(crate::drive::UploadLocked(delay));
+            }
+            before_upload_commit(err)
+        };
         let mut resume = None;
         if let Some(url) = saved {
             match self.resume_offset(&url, size, false) {
@@ -2761,7 +2783,7 @@ impl Drive for Graph {
                         self.memory_sessions.lock().remove(&key);
                     }
                 }
-                Err(e) => return Err(before_upload_commit(e)),
+                Err(e) => return Err(precommit(e)),
             }
         }
         let (url, mut offset) = if let Some(saved) = resume {
@@ -2814,7 +2836,7 @@ impl Drive for Graph {
             // sending a committing chunk after a multi-part transfer.
             if end == size && (offset > 0 || failures > 0 || parent_id.is_some()) {
                 self.check_commit(path, version, parent_id, content.as_ref())
-                    .map_err(before_upload_commit)?;
+                    .map_err(precommit)?;
             }
             let result = self.transfer_checked(
                 "upload_chunk",
@@ -2838,7 +2860,7 @@ impl Drive for Graph {
                 Ok(response) => response,
                 // A failed lookup did not send a PUT. Do not probe or retry
                 // the upload session as if its response had been lost.
-                Err(e) if e.is::<CommitCheckFailed>() => return Err(before_upload_commit(e)),
+                Err(e) if e.is::<CommitCheckFailed>() => return Err(precommit(e)),
                 // Only a refused chunk establishes that this session did not
                 // commit. Never cancel on a lost response or a failed probe.
                 Err(e) if e.is::<crate::drive::UploadLocked>() => {
@@ -2879,13 +2901,9 @@ impl Drive for Graph {
                     }
                     std::thread::sleep(wait);
                     failures += 1;
-                    let confirmed = self.resume_offset(&url, size, end == size).map_err(|e| {
-                        if end < size {
-                            before_upload_commit(e)
-                        } else {
-                            e
-                        }
-                    })?;
+                    let confirmed = self
+                        .resume_offset(&url, size, end == size)
+                        .map_err(|e| if end < size { precommit(e) } else { e })?;
                     ensure!(
                         confirmed == offset || confirmed == end,
                         "Unexpected remote upload position"
@@ -3799,6 +3817,7 @@ mod tests {
             ("upload_chunk", true),
             ("create_upload_session", true),
             ("upload_status", false),
+            ("confirm_upload", false),
             ("move_file", false),
         ] {
             let err = std::thread::scope(|scope| -> Result<_> {
