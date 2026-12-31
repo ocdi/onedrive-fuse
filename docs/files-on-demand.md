@@ -24,11 +24,19 @@ how to read [supported video files](cache.md#how-reads-use-the-cache) that aren�
 - **Aggressive** requests the whole video even for thumbnails.
 
 Videos too large for the cache use range reads. Reopening a video can reuse
-the bytes still cached for that version. Shared files still require an online
-permission check, even with a green checkmark in GNOME Files.
+the bytes still cached for that version. For shared files, the green
+checkmark in GNOME Files means the file is fully cached. After a remount,
+OneDrive Fuse checks access and the file version online before reusing
+cached data. Reopening a file during the same mount can reuse verified
+data without another permission check.
 
-When a full download takes more than two seconds, OneDrive Activity shows
-the filename and progress. Choose **×** to hide the window and keep downloading,
+By default, OneDrive Activity shows one progress window for the oldest
+eligible full download after two seconds. Downloads needed to save an
+ordinary file skip the window. Opening a shared file for editing can still
+trigger it. To disable the window, clear **Settings → General → Show
+download progress after two seconds**.
+
+Choose **×** to hide the window and keep downloading,
 or **Cancel** to stop that download. Your player may report a read error.
 The cloud file stays intact.
 

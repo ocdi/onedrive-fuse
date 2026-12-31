@@ -6,8 +6,8 @@ how OneDrive Fuse handles saves when someone has a file locked online.
 
 ## Downloads and playback
 
-- OneDrive Activity shows progress for full downloads lasting more than two
-  seconds. Close the window to keep downloading or choose **Cancel** to stop
+- The optional progress window shows the oldest eligible full download
+  after two seconds. Close the window to keep downloading or choose **Cancel** to stop
   that transfer. The app opening the file may report a read error.
 - **Balanced**, the default for supported videos, normally downloads the
   whole video before playback. Choose **Conservative** to fetch parts as
@@ -15,8 +15,9 @@ how OneDrive Fuse handles saves when someone has a file locked online.
   large for the cache still load in parts. See the [video and cache guide](files-on-demand.md#videos).
 - Reopening a pinned file can reuse its cached copy. Small shared files
   need fewer requests. GNOME Files now marks fully cached shared files
-  with a green check, though opening them still requires an online
-  permission check.
+  with a green check. After a remount, OneDrive Fuse verifies access and
+  the file version online before reusing cached data. Reopening the file
+  during the same mount can reuse verified data without another check.
 - Optional file type rules reduce unnecessary downloads of [camera sidecar
   files](nautilus.md#video-optimisation-rules).
 
