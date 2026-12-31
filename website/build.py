@@ -29,6 +29,7 @@ descriptions = {
     "privacy": "Learn what OneDrive Fuse stores locally and sends to Microsoft.",
     "terms": "Read the terms for using OneDrive Fuse.",
     "404": "Find OneDrive Fuse downloads and documentation.",
+    "release-notes": "What changed in OneDrive Fuse v0.7.0 and how to upgrade your Linux desktop.",
     "files-on-demand": "Pin a folder, check download progress and test offline access before you travel.",
     "sharepoint-linux": "Find your SharePoint site URL and mount a document library with a work or school account.",
     "compare": "Compare OneDrive Fuse, onedriver, rclone, abraunegg/onedrive and Insync for offline access, file caching and local sync on Linux.",
@@ -65,7 +66,7 @@ for slug, title in {
     page(slug, f"{title} · OneDrive Fuse", f"<article>{body}</article>")
 
 # Share walkthroughs with the repository and keep other guides on GitHub.
-guides = ("files-on-demand", "sharepoint-linux", "compare")
+guides = ("release-notes", "files-on-demand", "sharepoint-linux", "compare")
 (out / "images").mkdir()
 for state in ("online", "pinned"):
     copy(root / f"docs/images/dolphin-{state}.png", out / "images")

@@ -36,8 +36,8 @@ Files of 1 MiB or more show a thin progress bar during sequential transfers.
 Seeking into a file shows a partial read without a percentage.
 
 When a full download takes more than two seconds, a small window shows
-the filename, percentage and byte counts. Choose **Sync status** to see
-that profile's activity. The window follows the oldest qualifying download
+the filename, percentage and byte counts. Open **Manage profiles → Sync status…**
+for the profile’s activity. The window follows the oldest qualifying download
 and disappears when none remain. Range reads and cloud thumbnail requests
 stay quiet. A video preview that triggers a full download can still appear.
 Choose **×** to dismiss just that download and let it continue. **Cancel**
