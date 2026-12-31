@@ -1883,6 +1883,32 @@ fn remount_resumes_only_the_original_exclusive_upload() -> Result<()> {
         }
         drop(cache);
         let cache = Cache::open(&state, 0)?;
+        if matches!(outcome, Expired) {
+            // A 423 before the session probe must not authorize a new POST
+            // when the subsequent remount discovers the session is gone.
+            cache.bind(&graph)?;
+            let addr = server.local_addr()?;
+            std::thread::scope(|scope| -> Result<()> {
+                let worker = scope.spawn(|| {
+                    LOOPBACK.set(Some(addr));
+                    crate::writeback::with_queue_retry(|| cache.upload(&graph, "/file"))
+                });
+                reply(
+                    receive(&server, "GET /v1.0/drives/test/root:/file", Some("old"))?,
+                    423,
+                    "",
+                )?;
+                assert!(
+                    worker
+                        .join()
+                        .unwrap()
+                        .unwrap_err()
+                        .is::<crate::drive::UploadLocked>()
+                );
+                assert_eq!(cache.pending()?[0].state, "pending");
+                Ok(())
+            })?;
+        }
         let mount = Mount::new(Box::new(graph), cache, true, Duration::ZERO)?;
         LOOPBACK.set(Some(server.local_addr()?));
         let mount = mount.with_write_back()?;
@@ -1945,5 +1971,67 @@ fn remount_resumes_only_the_original_exclusive_upload() -> Result<()> {
             }
         }
     }
+    Ok(())
+}
+
+#[test]
+fn remount_recovers_session_created_after_a_verified_lock_retry() -> Result<()> {
+    let (server, mut graph, mut row) = upload_fixture()?;
+    graph.sessions = Some(Sessions::mock());
+    row["name"] = json!("file");
+    row["cTag"] = json!("content");
+    let tmp = tempfile::tempdir()?;
+    let state = tmp.path().join("state");
+    let cache = Cache::open(&state, 0)?;
+    cache.bind(&graph)?;
+    let bytes = vec![42; CHUNK + 1];
+    let mut file = cache.acquire(&graph, "/file", Some(&item(&row)?), true, true)?;
+    file.write_all(&bytes)?;
+    cache.enqueue("/file", &file, None)?;
+    drop(file);
+    cache.release("/file")?;
+    let post = "POST /v1.0/drives/test/items/abc/createUploadSession";
+    assert!(
+        run_upload(&cache, &graph, &server, || {
+            destination(&server, &row)?;
+            reply(receive(&server, post, Some("old"))?, 423, "")
+        })?
+        .unwrap_err()
+        .is::<crate::drive::UploadLocked>()
+    );
+    row["eTag"] = json!("metadata");
+    let mut staged = Vec::new();
+    assert!(run_upload(&cache,&graph,&server,|| {
+        destination(&server,&row)?;
+        let (request, headers, _) = read_request(&server,post,Some("old"))?;
+        assert!(headers.contains("\r\nif-match: metadata\r\n"));
+        let session = json!({"uploadUrl":format!("{GRAPH}/retry?sig=test"),"expirationDateTime":"2099-01-01T00:00:00Z"});
+        reply(request,200,&session.to_string())?;
+        reply(chunk(&server,"retry",&mut staged,bytes.len())?,202,"{}")
+    })?.is_err());
+    assert_eq!(cache.pending()?[0].state, "pending");
+    drop(cache);
+    let cache = Cache::open(&state, 0)?;
+    cache.bind(&graph)?;
+    let addr = server.local_addr()?;
+    std::thread::scope(|scope| -> Result<()> {
+        let worker = scope.spawn(|| {
+            LOOPBACK.set(Some(addr));
+            crate::writeback::with_queue_retry(|| cache.upload(&graph, "/file"))
+        });
+        destination(&server, &row)?;
+        reply(
+            receive(&server, "GET /v1.0/retry", None)?,
+            200,
+            &json!({"nextExpectedRanges":[format!("{CHUNK}-")]}).to_string(),
+        )?;
+        destination(&server, &row)?;
+        let last = chunk(&server, "retry", &mut staged, bytes.len())?;
+        assert!(staged == bytes);
+        reply(last, 200, &committed(&row, &staged).to_string())?;
+        worker.join().unwrap()?;
+        Ok(())
+    })?;
+    assert!(cache.pending()?.is_empty());
     Ok(())
 }

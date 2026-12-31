@@ -1134,7 +1134,7 @@ impl Cache {
         db: &Connection,
         entry: &Entry,
     ) -> Result<Option<crate::drive::UploadContent>> {
-        let ("locked", Some(v)) = (entry.state.as_str(), &entry.version) else {
+        let Some(v) = &entry.version else {
             return Ok(None);
         };
         Ok(db
@@ -1177,7 +1177,9 @@ impl Cache {
         // Deleting the destination clears its verified content via a trigger.
         // Only carry it forward for a replacement with the same remote base.
         let locked = match &old {
-            Some(entry) if entry.version.as_ref() == target => Self::locked_content(&tx, entry)?,
+            Some(entry) if entry.state == "locked" && entry.version.as_ref() == target => {
+                Self::locked_content(&tx, entry)?
+            }
             _ => None,
         };
         self.clear_ranges(&tx, to)?;
@@ -2030,7 +2032,15 @@ impl Cache {
         let file = File::open(&blob)?;
         file.sync_all()?;
         let parent_id = Self::creation_parent(&self.db.lock(), path)?;
-        let locked = Self::locked_content(&self.db.lock(), &entry)?;
+        // A resumed lock retry may have created its session against a
+        // metadata-only eTag change. Recover that base only when the exact
+        // saved session is required. Manual sync still checks the original.
+        let resume_only = entry.state == "pending" && crate::writeback::queue_retry();
+        let locked = if entry.state == "locked" || resume_only {
+            Self::locked_content(&self.db.lock(), &entry)?
+        } else {
+            None
+        };
         self.mark(path, "pending")?;
         if crate::writeback::queue_retry()
             && entry.version.is_none()
@@ -2047,9 +2057,6 @@ impl Cache {
             0,
             false,
         );
-        // A remount may probe an interrupted session, but only explicit
-        // sync may restart an upload whose final outcome is unknown.
-        let resume_only = entry.state == "pending" && crate::writeback::queue_retry();
         let item = match drive.upload_revision(
             relative,
             entry.version.as_ref(),
@@ -2077,6 +2084,11 @@ impl Cache {
                     // manual retry of an uncertain commit stays pending.
                     self.mark(path, &entry.state)?;
                 } else if err.is::<crate::drive::UploadLocked>() {
+                    // A locked destination lookup says nothing about a
+                    // previous commit. Keep every automatic retry resume-only.
+                    if resume_only {
+                        return Err(err);
+                    }
                     // Preserve the original version and the last acknowledged
                     // blob. A new save can still use a private working copy.
                     let mut db = self.db.lock();
