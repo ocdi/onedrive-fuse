@@ -477,8 +477,18 @@ fn user_service_installs_and_removes_only_its_own_files() -> Result<()> {
         );
         Ok(())
     };
-    action("install")?;
     let unit = home.join("config/systemd/user/onedrive-fuse@personal.service");
+    let directory = fs::File::open(config.parent().unwrap())?;
+    directory.try_lock()?;
+    assert!(
+        action("install")
+            .unwrap_err()
+            .to_string()
+            .contains("Configuration busy")
+    );
+    assert!(!unit.exists());
+    drop(directory);
+    action("install")?;
     let binary = home.join(".local/lib/onedrive-fuse/onedrive-fuse@personal");
     let contents = fs::read_to_string(&unit)?;
     assert!(contents.contains("--profile=personal mount --non-interactive"));
@@ -503,6 +513,166 @@ fn user_service_installs_and_removes_only_its_own_files() -> Result<()> {
     assert!(
         home.join(".local/state/onedrive-fuse/profiles/personal/index.sqlite")
             .exists()
+    );
+    Ok(())
+}
+
+#[test]
+fn remove_profile_requires_confirmation_and_a_verified_saved_journal() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let home = tmp.path();
+    let config = home.join("config/onedrive-fuse/profiles/personal.toml");
+    fs::create_dir_all(config.parent().unwrap())?;
+    fs::write(&config, "local = '~/source'\nstate = '~/custom'\n")?;
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o600))?;
+    let root = home.join("custom/profiles/personal");
+    let remove = || client(home).args(["remove-profile", "--confirm"]).output();
+    assert!(!remove()?.status.success());
+    assert!(!root.exists());
+    drop(onedrive_fuse::cache::Cache::open(&root, 0)?);
+    assert!(
+        !client(home)
+            .arg("remove-profile")
+            .output()?
+            .status
+            .success()
+    );
+    assert!(
+        !client(home)
+            .args(["--state", "other", "remove-profile", "--confirm"])
+            .output()?
+            .status
+            .success()
+    );
+    assert!(config.is_file() && root.join("index.sqlite").is_file());
+    let default = home.join("config/onedrive-fuse/config.toml");
+    std::os::unix::fs::symlink(&root, home.join("alias"))?;
+    fs::write(&default, "state = '~/alias'\n")?;
+    fs::set_permissions(&default, fs::Permissions::from_mode(0o600))?;
+    let blocked = remove()?;
+    assert!(!blocked.status.success());
+    assert!(String::from_utf8_lossy(&blocked.stderr).contains("Another saved profile"));
+    assert!(config.exists() && root.join("index.sqlite").exists());
+    fs::write(&default, "tenant = 'PRIVATE_SENTINEL")?;
+    let blocked = remove()?;
+    assert!(!blocked.status.success());
+    let message = String::from_utf8_lossy(&blocked.stderr);
+    assert!(message.contains("unnamed default profile") && !message.contains("PRIVATE_SENTINEL"));
+    fs::remove_file(default)?;
+    let identity = || -> Result<String> {
+        Ok(onedrive_fuse::setup_protocol::removal_identity(
+            &config.metadata()?,
+            &root.join("index.sqlite").metadata()?,
+        ))
+    };
+    let confirmed = |expected: &str| {
+        client(home)
+            .args([
+                "remove-profile",
+                "--confirm",
+                "--expected-profile",
+                expected,
+            ])
+            .output()
+    };
+    let stale = identity()?;
+    let replacement = home.join("replacement");
+    fs::copy(&config, &replacement)?;
+    fs::rename(replacement, &config)?;
+    let blocked = confirmed(&stale)?;
+    assert!(!blocked.status.success());
+    assert!(String::from_utf8_lossy(&blocked.stderr).contains("Profile changed"));
+    assert!(config.exists() && root.join("index.sqlite").exists());
+    let output = confirmed(&identity()?)?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!config.exists() && !root.join("index.sqlite").exists());
+    Ok(())
+}
+
+#[test]
+fn removal_preserves_queued_data_in_another_profiles_linked_cache() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let home = tmp.path();
+    let config = home.join("config/onedrive-fuse");
+    fs::create_dir_all(config.join("profiles"))?;
+    for path in [
+        config.join("config.toml"),
+        config.join("profiles/personal.toml"),
+    ] {
+        fs::write(&path, "local = '~/source'\n")?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    }
+    let default = home.join(".local/state/onedrive-fuse");
+    let named = default.join("profiles/personal");
+    for root in [&default, &named] {
+        drop(onedrive_fuse::cache::Cache::open(root, 0)?);
+    }
+    let journal = default.join("index.sqlite");
+    fs::remove_file(&journal)?;
+    std::os::unix::fs::symlink(named.join("index.sqlite"), &journal)?;
+    let blocked = client(home)
+        .args(["remove-profile", "--confirm"])
+        .output()?;
+    assert!(!blocked.status.success());
+    assert!(String::from_utf8_lossy(&blocked.stderr).contains("uses this sync journal"));
+    for root in [&default, &named] {
+        drop(onedrive_fuse::cache::Cache::open(root, 0)?);
+        assert!(root.join("index.sqlite").is_file());
+    }
+    fs::remove_file(&journal)?;
+    drop(onedrive_fuse::cache::Cache::open(&default, 0)?);
+    fs::remove_dir(default.join("files"))?;
+    std::os::unix::fs::symlink(named.join("files"), default.join("files"))?;
+    let blob = default.join("files/.revision-queued");
+    fs::write(&blob, "edit")?;
+    rusqlite::Connection::open(default.join("index.sqlite"))?.execute_batch(
+        "INSERT INTO files VALUES('/a','/','.revision-queued',NULL,NULL,4,0,'queued',0)",
+    )?;
+    let output = client(home)
+        .args(["remove-profile", "--confirm"])
+        .output()?;
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("uses this cache directory"));
+    assert_eq!(fs::read(&blob)?, b"edit");
+    fs::remove_file(default.join("files"))?;
+    fs::create_dir(default.join("files"))?;
+    std::os::unix::fs::symlink(named.join("files/.revision-queued"), &blob)?;
+    let blocked = client(home)
+        .args(["remove-profile", "--confirm"])
+        .output()?;
+    assert!(!blocked.status.success());
+    assert!(String::from_utf8_lossy(&blocked.stderr).contains("links to files in this cache"));
+    assert_eq!(fs::read(&blob)?, b"edit");
+    assert!(named.join("index.sqlite").is_file());
+    Ok(())
+}
+
+#[test]
+fn local_sync_cannot_rebind_a_profile_pending_removal() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let home = tmp.path();
+    let config = home.join("config/onedrive-fuse/profiles/personal.toml");
+    fs::create_dir_all(config.parent().unwrap())?;
+    fs::write(&config, "removal_pending = true\n")?;
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o600))?;
+    let source = home.join("source");
+    fs::create_dir(&source)?;
+    let state = home.join(".local/state/onedrive-fuse/profiles/personal");
+    drop(onedrive_fuse::cache::Cache::open(&state, 0)?);
+    let output = client(home)
+        .args(["sync", "--local"])
+        .arg(source)
+        .output()?;
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("removal was interrupted"));
+    let db = rusqlite::Connection::open(state.join("index.sqlite"))?;
+    assert!(
+        !db.query_row("SELECT EXISTS(SELECT 1 FROM drive)", [], |r| r
+            .get::<_, bool>(0))?
     );
     Ok(())
 }

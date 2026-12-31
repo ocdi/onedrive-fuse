@@ -1,6 +1,7 @@
 mod baloo;
 mod desktop_setup;
 mod mountpoint;
+mod remove;
 mod service;
 mod settings;
 mod share;
@@ -194,6 +195,14 @@ enum Command {
     },
     /// Remove this profile's saved read and write credentials (unmount first).
     Logout,
+    /// Remove a stopped, fully synced profile and its local cache.
+    RemoveProfile {
+        /// Confirm deletion of settings, saved sign-in and cached copies.
+        #[arg(long, required = true)]
+        confirm: bool,
+        #[arg(long, hide = true)]
+        expected_profile: Option<String>,
+    },
     /// Save an unsynced file outside the cache and remove it from the queue.
     Rescue {
         /// Absolute path inside the mount, for example /notes.txt.
@@ -453,7 +462,16 @@ fn main() -> Result<()> {
         return action.run(profile);
     }
     let path = settings::path(profile)?;
-    let existing_setup = matches!(&cli.command, Command::Setup { .. }) && path.try_exists()?;
+    if let Command::RemoveProfile {
+        confirm,
+        expected_profile,
+    } = cli.command
+    {
+        ensure!(confirm, "Confirm profile removal with --confirm.");
+        return remove::run(profile, &path, cli.state, expected_profile.as_deref());
+    }
+    let configured = path.try_exists()?;
+    let existing_setup = matches!(&cli.command, Command::Setup { .. }) && configured;
     // Explicit local test mounts must never inherit a real profile's write access.
     let snapshot = match &cli.command {
         Command::Mount { source, .. }
@@ -654,12 +672,26 @@ fn main() -> Result<()> {
         return Ok(());
     }
     let limit = u64::from(settings.cache_mib) * 1024 * 1024;
+    let check_profile = || -> Result<()> {
+        ensure!(
+            path.try_exists()? == configured,
+            "Profile changed while opening the cache."
+        );
+        if let Some(original) = &snapshot {
+            original.check_snapshot(&path)?;
+        } else if configured {
+            // Local test commands ignore profile preferences, but cannot
+            // rebind a journal while its saved profile is being removed.
+            Settings::check_not_removing(&path)?;
+        }
+        Ok(())
+    };
     if matches!(
         cli.command,
         Command::Status { .. } | Command::Cache(CacheCommand::Stats)
     ) {
         // Migrate old databases and recover interrupted edits if unmounted.
-        if let Err(e) = Cache::try_open_for_diagnostics(&state, limit)
+        if let Err(e) = Cache::open_checked(&state, limit, false, check_profile)
             && e.downcast_ref::<std::fs::TryLockError>().is_none()
         {
             return Err(e);
@@ -735,7 +767,8 @@ fn main() -> Result<()> {
         print!("{}", Cache::stats(&state)?);
         return Ok(());
     }
-    let cache = Cache::open(&state, limit)?.with_free_percent(settings.cache_free_percent)?;
+    let cache = Cache::open_checked(&state, limit, true, check_profile)?
+        .with_free_percent(settings.cache_free_percent)?;
     // Setup may have published a new folder before we acquired the cache.
     let cache = if let Some(snapshot) = snapshot {
         snapshot.check_snapshot(&path)?;
@@ -762,6 +795,7 @@ fn main() -> Result<()> {
         Command::Cache(CacheCommand::Unpin { path }) => cache.unpin(&path)?,
         Command::DesktopSetup { .. }
         | Command::Setup { .. }
+        | Command::RemoveProfile { .. }
         | Command::Preview { .. }
         | Command::Status { .. }
         | Command::Service(_)

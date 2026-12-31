@@ -142,6 +142,13 @@ pub fn profile_actions(
             ));
         }
     }
+    if p.configured {
+        items.push((
+            "Remove profile…",
+            "user-trash",
+            Action::RemoveProfile(p.name.clone(), p.removal_identity.clone()),
+        ));
+    }
     items
 }
 

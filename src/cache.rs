@@ -70,6 +70,16 @@ const MAX_READ_AHEAD: u64 = 4 * 1024 * 1024;
 // Older clients unconditionally delete .working- files on startup.
 const REVISION_PREFIX: &str = ".revision-";
 
+/// Match tempfile::Builder's six random ASCII letters or digits. A prefix
+/// alone does not establish that an untracked file belongs to the cache.
+pub fn temporary_revision(name: &str) -> bool {
+    name.strip_prefix(REVISION_PREFIX)
+        .or_else(|| name.strip_prefix(".working-"))
+        .is_some_and(|suffix| {
+            suffix.len() == 6 && suffix.bytes().all(|b| b.is_ascii_alphanumeric())
+        })
+}
+
 /// The current range stays readable via its open descriptor even after LRU
 /// eviction. A seek starts small again so previews don't pull in large gaps.
 #[derive(Default)]
@@ -400,14 +410,55 @@ fn now() -> i64 {
 
 impl Cache {
     pub fn open(root: &Path, limit: u64) -> Result<Self> {
-        Self::open_inner(root, limit, true)
+        Self::open_checked(root, limit, true, || Ok(()))
     }
 
     pub fn try_open_for_diagnostics(root: &Path, limit: u64) -> Result<Self> {
-        Self::open_inner(root, limit, false)
+        Self::open_checked(root, limit, false, || Ok(()))
     }
 
-    fn open_inner(root: &Path, limit: u64, wait: bool) -> Result<Self> {
+    /// SQLite application ID reserved for empty removal journals ("ODFR").
+    pub const REMOVAL_ID: i32 = i32::from_be_bytes(*b"ODFR");
+
+    /// Called only while holding the lifecycle and cache locks. Restore
+    /// an index staged by a removal interrupted before final cleanup.
+    pub fn recover_removal(root: &Path) -> Result<PathBuf> {
+        let path = root.join("index.sqlite");
+        let staged = root.join("removing.sqlite");
+        match staged.symlink_metadata() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            meta => {
+                let meta = meta?;
+                ensure!(
+                    meta.is_file()
+                        && meta.nlink() == 1
+                        && matches!(path.symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound),
+                    "Ambiguous profile removal state"
+                );
+                // Inspect the SQLite header without opening an unrelated
+                // database or touching any of its journal sidecars.
+                let mut header = [0; 72];
+                File::open(&staged)?.read_exact_at(&mut header, 0)?;
+                ensure!(
+                    &header[..16] == b"SQLite format 3\0"
+                        && header[68..72] == Self::REMOVAL_ID.to_be_bytes(),
+                    "Unexpected file in the profile state directory. Check removing.sqlite before retrying."
+                );
+                fs::rename(staged, &path)?;
+                File::open(root)?.sync_all()?;
+            }
+        }
+        Ok(path)
+    }
+
+    /// Revalidate saved settings after waiting for lifecycle operations and
+    /// before creating a journal that would make a removed profile reappear.
+    pub fn open_checked(
+        root: &Path,
+        limit: u64,
+        wait: bool,
+        check: impl FnOnce() -> Result<()>,
+    ) -> Result<Self> {
         fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
@@ -432,9 +483,15 @@ impl Cache {
             })?;
         }
         lock.try_lock().context("State directory already in use")?;
+        check()?;
         let blobs = root.join("files");
         fs::create_dir_all(&blobs)?;
+        // A live index takes precedence. Only removal needs to check for
+        // staging-name collisions while a regular journal exists.
         let path = root.join("index.sqlite");
+        if !path.try_exists()? {
+            Self::recover_removal(root)?;
+        }
         let db = Connection::open(&path)?;
         // Directory monitors probe unrelated names while an editor fsyncs.
         // Let those lookups read the last committed state during a save.
@@ -568,7 +625,7 @@ impl Cache {
             for entry in fs::read_dir(&blobs)? {
                 let entry = entry?;
                 if let Some(name) = entry.file_name().to_str()
-                    && (name.starts_with(REVISION_PREFIX) || name.starts_with(".working-"))
+                    && temporary_revision(name)
                     && !referenced.exists([name])?
                 {
                     fs::remove_file(entry.path())?;
@@ -1495,7 +1552,9 @@ impl Cache {
             bail!(error(libc::ENETDOWN));
         }
         let version = remote.and_then(|m| m.version.as_ref());
-        let mut tmp = NamedTempFile::new_in(&self.blobs)?;
+        let mut tmp = tempfile::Builder::new()
+            .prefix(REVISION_PREFIX)
+            .tempfile_in(&self.blobs)?;
         event!("cache miss download={}", !editing);
         if !editing {
             let total = remote.context("Missing remote metadata")?.size;
@@ -1819,7 +1878,9 @@ impl Cache {
             });
         };
         let persisted = (|| -> io::Result<_> {
-            let mut tmp = NamedTempFile::new_in(&self.blobs)?;
+            let mut tmp = tempfile::Builder::new()
+                .prefix(REVISION_PREFIX)
+                .tempfile_in(&self.blobs)?;
             tmp.write_all(&bytes)?;
             tmp.as_file().sync_data()?;
             Ok(tmp)

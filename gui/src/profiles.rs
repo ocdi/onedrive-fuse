@@ -145,6 +145,7 @@ impl Snapshot {
 pub struct Profile {
     pub name: Option<String>,
     pub configured: bool,
+    pub removal_identity: String,
     pub managed: bool,
     pub update_service: bool,
     pub starting: Option<Instant>,
@@ -174,6 +175,47 @@ impl Profile {
         self.mount
             .as_ref()
             .filter(|path| self.live.is_some() && snapshot.folders.contains(path))
+    }
+
+    pub fn removal_title(&self) -> String {
+        let mut title = match &self.name {
+            Some(name) => format!("Remove profile “{name}”?"),
+            None => "Remove the unnamed default profile?".into(),
+        };
+        if let Some(folder) = &self.mount {
+            title.push_str(&format!("\n{}", folder.display()));
+        }
+        title
+    }
+
+    pub fn removal_blocker(&self) -> Option<&'static str> {
+        if self.starting.is_some() || self.stopping || self.applying {
+            Some("Wait for the profile operation to finish.")
+        } else if self.managed {
+            Some("Stop the service and choose Disable startup before removing this profile.")
+        } else if self.live.is_some() {
+            Some("Unmount the profile before removing it.")
+        } else if !self.configured || self.state.is_none() || self.problem.is_some() {
+            Some("Cannot verify the profile. Check its configuration and sync journal.")
+        } else if self.shared_recovery != 0 {
+            Some(
+                "Recover the shared edits first. Run status for this profile to locate the recovery copies. Verify each copy, then move its entire edit folder, including info.json, out of shared-edits.",
+            )
+        } else if self.cancelled != 0 {
+            Some(
+                "Review cancelled deletes in Sync status and retry 24 hours after the last cancellation.",
+            )
+        } else if self.unsynced != 0
+            || self.conflicts != 0
+            || self.incomplete_pins != 0
+            || self.auth_issue().is_some()
+        {
+            Some(
+                "Resolve outstanding issues in Sync status. If the list is empty, check previously selected drive folders.",
+            )
+        } else {
+            None
+        }
     }
 
     pub fn label(&self) -> &str {
@@ -552,6 +594,10 @@ pub fn valid_name(name: &str) -> bool {
 }
 
 pub(crate) fn private_file(path: &Path) -> Result<String> {
+    Ok(read_private(path)?.0)
+}
+
+fn read_private(path: &Path) -> Result<(String, fs::Metadata)> {
     let file = File::options()
         .read(true)
         .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32)
@@ -564,7 +610,7 @@ pub(crate) fn private_file(path: &Path) -> Result<String> {
             && meta.len() <= 1024 * 1024,
         "Unexpected profile file"
     );
-    Ok(io::read_to_string(file)?)
+    Ok((io::read_to_string(file)?, meta))
 }
 
 pub(crate) fn profile_client_id(path: &Path) -> Option<String> {
@@ -757,11 +803,14 @@ impl Paths {
             .is_ok_and(|s| s.starts_with("# Managed by onedrive-fuse service install\n"));
         p.kind = "Profile";
         p.configured = path.try_exists().context("Check configuration")?;
-        let cfg: Config = if p.configured {
-            toml::from_str(&private_file(&path).context("Check configuration")?)
-                .context("Check configuration")?
+        let (cfg, config_meta): (Config, _) = if p.configured {
+            let (text, meta) = read_private(&path).context("Check configuration")?;
+            (
+                toml::from_str(&text).context("Check configuration")?,
+                Some(meta),
+            )
         } else {
-            Config::default()
+            (Config::default(), None)
         };
         p.kind = if cfg.local.is_some() {
             "Local"
@@ -840,6 +889,13 @@ impl Paths {
             p.conflicts = journal.conflicts;
             if cfg.local.is_none() && journal.web_url.is_some() {
                 p.web_url = journal.web_url;
+            }
+            if let Some(config) = config_meta.filter(|_| journal.available) {
+                let index = state
+                    .join("index.sqlite")
+                    .symlink_metadata()
+                    .context("Journal unavailable")?;
+                p.removal_identity = crate::setup_protocol::removal_identity(&config, &index);
             }
             p.state = journal.available.then_some(state);
         }

@@ -191,6 +191,21 @@ pub fn run(action: Action) -> Result<()> {
             );
             unmount(path)?;
         }
+        Action::RemoveProfile(name, expected) => {
+            let result = cli(name.as_deref(), client()?)?
+                .args([
+                    "remove-profile",
+                    "--confirm",
+                    "--expected-profile",
+                    &expected,
+                ])
+                .output()?;
+            ensure!(
+                result.status.success(),
+                "Could not remove profile. {}",
+                String::from_utf8_lossy(&result.stderr).trim()
+            );
+        }
         Action::Service(name, verb @ ("start" | "stop" | "restart" | "uninstall" | "update")) => {
             let binary = if verb == "update" {
                 PathBuf::from(profiles::PACKAGE)
