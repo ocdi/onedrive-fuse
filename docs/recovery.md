@@ -218,8 +218,21 @@ the original tenant, drive ID and folder as applicable, for example
 use `onedrive-fuse --state "$demo/state" sync --local "$demo/remote"`.
 
 After a crash, an online `--write --write-back` remount also resumes
-queued saves, locked files and queued moves and reconciles interrupted folder creations. Review any
-file upload that was already in progress when the mount stopped.
+queued saves, locked files and queued moves and reconciles interrupted
+folder creations. With remembered sign-in, it checks interrupted multipart
+uploads in the background. If the saved session still matches the local
+file and destination, it continues at the offset OneDrive confirms.
+The server must report one continuous missing range through the end of the
+file. If it reports gaps, the client keeps the local copy pending.
+
+For a new file, an empty entry at the destination may appear during the
+upload. The client can continue the original exclusive session but never
+replaces the empty file on the strength of its size alone. A name collision
+or changed destination leaves the local copy available for conflict review.
+
+If the session is missing or expired, the mount won't start a new upload
+for an uncertain save. If the file stays `pending`, check the online copy,
+stop the mount and run `sync` as above.
 
 After upgrading, a queued new file in a subfolder may lack a recorded
 folder ID. The mount leaves it `pending` to avoid uploading into a replaced
@@ -236,8 +249,9 @@ honor `Retry-After`; waits over 30 seconds are left for a later attempt.
 After a lost chunk response the client checks the upload session before
 resending. With remembered sign-in, Secret Service also stores session
 URLs for uploads larger than one chunk. `sync --remember` can resume a
-valid session if the local bytes and remote version are unchanged. Expired
-sessions restart. `logout` removes the saved session URLs.
+valid session if the local bytes and remote version are unchanged. Explicit
+`sync` can restart an expired session after checking the destination.
+`logout` removes the saved session URLs.
 
 ## Rescue a file
 

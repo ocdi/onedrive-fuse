@@ -1675,3 +1675,275 @@ fn vanished_session_after_lost_final_response_rechecks_destination_on_restart() 
     }
     Ok(())
 }
+
+#[test]
+fn editor_upload_crash_between_fragments_or_before_final_reply() -> Result<()> {
+    use crate::fs::Mount;
+    use std::os::unix::process::ExitStatusExt;
+
+    // Child does not reap itself on drop. Also clean up when a request
+    // assertion panics or the fixture returns early with an I/O error.
+    struct UploadChild(std::process::Child);
+    impl Drop for UploadChild {
+        fn drop(&mut self) {
+            if !matches!(self.0.try_wait(), Ok(Some(_))) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+    }
+
+    const CHILD: &str = "ONEDRIVE_FUSE_TEST_UPLOAD_PORT";
+    let (server, graph, mut row) = upload_fixture()?;
+    row["name"] = json!("file");
+    let mut bytes = vec![42; CHUNK];
+    bytes.extend_from_slice(b"last editor fragment");
+    if let Ok(port) = std::env::var(CHILD) {
+        LOOPBACK.set(Some(([127, 0, 0, 1], port.parse::<u16>()?).into()));
+        let cache = Cache::open(Path::new("state"), 16 * 1024 * 1024)?;
+        cache.bind(&graph)?;
+        let original = item(&row)?;
+        cache.store_directory("/", &Listing::from([("file".into(), original.clone())]))?;
+        let mut staged = tempfile::NamedTempFile::new_in(&cache.blobs)?;
+        staged.write_all(b"old")?;
+        cache.install("/file", Some(&original), false, staged)?;
+        cache.release("/file")?;
+        let mount = if std::env::var_os("ONEDRIVE_FUSE_TEST_REPLACE").is_some() {
+            Mount::new(cache.offline()?, cache, true, Duration::MAX)?.with_write_back()?
+        } else {
+            let (_, online, _) = upload_fixture()?;
+            Mount::new(Box::new(online), cache, true, Duration::MAX)?
+        };
+        return mount.exercise_editor_upload(&bytes, &graph);
+    }
+
+    for replace in [false, true] {
+        for commit in [false, true] {
+            let tmp = tempfile::tempdir()?;
+            let mut cmd = std::process::Command::new(std::env::current_exe()?);
+            cmd.current_dir(tmp.path())
+                .args([
+                    "--exact",
+                    std::thread::current().name().unwrap(),
+                    "--nocapture",
+                ])
+                .env(CHILD, server.local_addr()?.port().to_string())
+                .env_remove("ONEDRIVE_FUSE_TEST_REPLACE");
+            if replace {
+                cmd.env("ONEDRIVE_FUSE_TEST_REPLACE", "1");
+            }
+            let mut child = UploadChild(cmd.spawn()?);
+            let mut remote = b"old".to_vec();
+            let mut version = row.clone();
+            // Keep the connection open until SIGKILL. No error handler or
+            // graceful shutdown can update the journal after this point.
+            destination(&server, &row)?;
+            session(&server, "interrupted")?;
+            let mut staged = Vec::new();
+            let first = chunk(&server, "interrupted", &mut staged, bytes.len())?;
+            assert!(staged == bytes[..CHUNK]);
+            reply(
+                first,
+                202,
+                &json!({"nextExpectedRanges":[format!("{CHUNK}-")]}).to_string(),
+            )?;
+            let blocked = if commit {
+                destination(&server, &row)?;
+                let last = chunk(&server, "interrupted", &mut staged, bytes.len())?;
+                assert!(staged == bytes);
+                remote = staged;
+                version = committed(&row, &remote);
+                last
+            } else {
+                receive(&server, "GET /v1.0/drives/test/root:/file", Some("old"))?
+            };
+            child.0.kill()?;
+            let status = child.0.wait()?;
+            drop(blocked);
+            assert_eq!(status.signal(), Some(libc::SIGKILL));
+
+            let cache = Cache::open(&tmp.path().join("state"), 0)?;
+            cache.bind(&graph)?;
+            let pending = cache.pending()?;
+            assert_eq!(pending.len(), 1);
+            assert_eq!(pending[0].path, "/file");
+            assert_eq!(pending[0].state, "pending");
+            assert!(std::fs::read(cache.blobs.join(&pending[0].blob))? == bytes);
+            let retry = run_upload(&cache, &graph, &server, || {
+                destination(&server, &version)?;
+                if commit {
+                    return Ok(());
+                }
+                assert_eq!(remote, b"old");
+                session(&server, "retry")?;
+                let mut staged = Vec::new();
+                let first = chunk(&server, "retry", &mut staged, bytes.len())?;
+                reply(
+                    first,
+                    202,
+                    &json!({"nextExpectedRanges":[format!("{CHUNK}-")]}).to_string(),
+                )?;
+                destination(&server, &row)?;
+                let last = chunk(&server, "retry", &mut staged, bytes.len())?;
+                remote = staged;
+                reply(last, 200, &committed(&row, &remote).to_string())
+            })?;
+            if commit {
+                assert!(retry.is_err());
+                assert_eq!(cache.pending()?[0].state, "conflict");
+                let rescue = tmp.path().join("recovered");
+                cache.rescue("/file", &rescue)?;
+                assert!(std::fs::read(rescue)? == bytes);
+            } else {
+                retry?;
+            }
+            assert!(remote == bytes);
+            assert!(cache.pending()?.is_empty());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn remount_resumes_only_the_original_exclusive_upload() -> Result<()> {
+    use crate::fs::Mount;
+    use Outcome::*;
+    #[derive(Clone, Copy, Debug)]
+    enum Outcome {
+        Missing,
+        Empty,
+        Expired,
+        EmptyExpired,
+        Competing,
+        NameTaken,
+        ChangedBlob,
+        AmbiguousOffset,
+        NoKeyring,
+    }
+    for outcome in [
+        Missing,
+        Empty,
+        Expired,
+        EmptyExpired,
+        Competing,
+        NameTaken,
+        ChangedBlob,
+        AmbiguousOffset,
+        NoKeyring,
+    ] {
+        let (server, mut graph, mut row) = upload_fixture()?;
+        graph.sessions = (!matches!(outcome, NoKeyring)).then(Sessions::mock);
+        row["name"] = json!("file");
+        let tmp = tempfile::tempdir()?;
+        let state = tmp.path().join("state");
+        let cache = Cache::open(&state, 0)?;
+        cache.bind(&graph)?;
+        let mut bytes = vec![42; CHUNK];
+        bytes.extend_from_slice(b"last bytes");
+        let mut file = cache.acquire(&graph, "/file", None, true, true)?;
+        file.write_all(&bytes)?;
+        cache.enqueue("/file", &file, None)?;
+        drop(file);
+        cache.release("/file")?;
+        let absent = || {
+            reply(
+                receive(&server, "GET /v1.0/drives/test/root:/file", Some("old"))?,
+                404,
+                "{}",
+            )
+        };
+        let mut staged = Vec::new();
+        let failure = run_upload(&cache, &graph, &server, || {
+            absent()?;
+            let (post, headers, body) = read_request(
+                &server,
+                "POST /v1.0/drives/test/root:/file:/createUploadSession",
+                Some("old"),
+            )?;
+            assert!(headers.contains("\r\nif-none-match: *\r\n"));
+            assert_eq!(
+                serde_json::from_slice::<Value>(&body)?["item"]["@microsoft.graph.conflictBehavior"],
+                "fail"
+            );
+            let session = json!({
+                "uploadUrl": format!("{GRAPH}/video?sig=test"),
+                "expirationDateTime": "2099-01-01T00:00:00Z"
+            });
+            reply(post, 200, &session.to_string())?;
+            let first = chunk(&server, "video", &mut staged, bytes.len())?;
+            // The server kept the first fragment, but its progress reply was incomplete.
+            reply(first, 202, "{}")
+        })?;
+        assert!(failure.is_err());
+        let pending = cache.pending()?;
+        assert_eq!(pending[0].state, "pending");
+        if matches!(outcome, ChangedBlob) {
+            bytes.push(1);
+            std::fs::write(cache.blobs.join(&pending[0].blob), &bytes)?;
+        }
+        drop(cache);
+        let cache = Cache::open(&state, 0)?;
+        let mount = Mount::new(Box::new(graph), cache, true, Duration::ZERO)?;
+        LOOPBACK.set(Some(server.local_addr()?));
+        let mount = mount.with_write_back()?;
+        LOOPBACK.set(None);
+        std::thread::scope(|scope| -> Result<()> {
+            let worker = scope.spawn(|| mount.recover_saved_files("/file"));
+            match outcome {
+                Empty | EmptyExpired | NameTaken => destination(&server, &committed(&row, b""))?,
+                Competing => destination(&server, &row)?,
+                NoKeyring => (),
+                _ => absent()?,
+            }
+            if !matches!(outcome, Competing | ChangedBlob | NoKeyring) {
+                let probe = receive(&server, "GET /v1.0/video", None)?;
+                if matches!(outcome, Expired | EmptyExpired) {
+                    reply(probe, 404, "{}")?;
+                } else if matches!(outcome, AmbiguousOffset) {
+                    reply(probe, 200, r#"{"nextExpectedRanges":["0-1","4-"]}"#)?;
+                } else {
+                    let range = if matches!(outcome, Empty) {
+                        format!("{CHUNK}-{}", bytes.len() - 1)
+                    } else {
+                        format!("{CHUNK}-")
+                    };
+                    reply(
+                        probe,
+                        200,
+                        &json!({"nextExpectedRanges":[range]}).to_string(),
+                    )?;
+                    let last = chunk(&server, "video", &mut staged, bytes.len())?;
+                    assert!(staged == bytes);
+                    if matches!(outcome, NameTaken) {
+                        reply(last, 409, r#"{"error":{"code":"nameAlreadyExists"}}"#)?;
+                    } else {
+                        reply(last, 201, &committed(&row, &staged).to_string())?;
+                    }
+                }
+            }
+            worker.join().unwrap()?;
+            Ok(())
+        })?;
+        server.set_nonblocking(true)?;
+        assert_eq!(
+            server.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        let pending = mount.cache.pending()?;
+        match outcome {
+            Missing | Empty => assert!(pending.is_empty(), "{outcome:?}"),
+            _ => {
+                assert_eq!(pending.len(), 1);
+                let expected =
+                    if matches!(outcome, Expired | ChangedBlob | AmbiguousOffset | NoKeyring) {
+                        "pending"
+                    } else {
+                        "conflict"
+                    };
+                assert_eq!(pending[0].state, expected, "{outcome:?}");
+                assert!(std::fs::read(mount.cache.blobs.join(&pending[0].blob))? == bytes);
+            }
+        }
+    }
+    Ok(())
+}

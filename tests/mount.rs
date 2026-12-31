@@ -2108,6 +2108,86 @@ fn write_back_combines_editor_saves_and_drains_on_exit() -> Result<()> {
 
 #[test]
 #[ignore = "requires /dev/fuse and fusermount3"]
+fn editor_replacement_survives_crash_before_upload() -> Result<()> {
+    for competing_edit in [false, true] {
+        let tmp = write_back_fixture()?;
+        let root = tmp.path();
+        let mount = root.join("mnt");
+        let notes = mount.join("notes");
+        let temp = mount.join(".goutputstream-ABC123");
+        let remote = root.join("remote/notes");
+        // Prime the listing and contents, then prevent any upload race.
+        assert!(
+            client(root)
+                .arg("--state")
+                .arg(root.join("state"))
+                .args(["cache", "pin", "/notes", "--local"])
+                .arg(root.join("remote"))
+                .status()?
+                .success()
+        );
+        let mut cmd = client(root);
+        cmd.arg("--state")
+            .arg(root.join("state"))
+            .args(["mount", "--offline", "--write", "--write-back"])
+            .arg(&mount);
+        let mut offline = start_command(cmd, mount.clone())?;
+        let reader = File::open(&notes)?;
+        let mut writer = File::create(&temp)?;
+        writer.write_all(b"local revision")?;
+        writer.sync_all()?;
+        fs::rename(&temp, &notes)?;
+        let mut original = [0; 6];
+        reader.read_exact_at(&mut original, 0)?;
+        assert_eq!(&original, b"before");
+        // Skip close and graceful queue draining after the acknowledged rename.
+        offline.child.kill()?;
+        offline.child.wait()?;
+        drop(writer);
+        drop(reader);
+        assert_eq!(fs::read(&remote)?, b"before");
+        if competing_edit {
+            fs::write(&remote, b"other device revision")?;
+        }
+        {
+            let _session = start_cached(root).inspect_err(|_| {
+                let _ = Command::new("fusermount3").arg("-uz").arg(&mount).status();
+            })?;
+            assert_eq!(fs::read(&notes)?, b"local revision");
+            assert!(!temp.try_exists()?);
+            // Require recovery during the session, before shutdown drains the queue.
+            let expected = if competing_edit {
+                "conflict"
+            } else {
+                "0 unsynced file(s)"
+            };
+            wait_status(root, expected, 1)?;
+        }
+        assert_eq!(fs::read_dir(root.join("remote"))?.count(), 1);
+        if competing_edit {
+            assert!(status(root)?.contains("conflict"));
+            let rescued = root.join("rescued");
+            assert!(
+                client(root)
+                    .arg("--state")
+                    .arg(root.join("state"))
+                    .args(["rescue", "/notes"])
+                    .arg(&rescued)
+                    .status()?
+                    .success()
+            );
+            assert_eq!(fs::read(rescued)?, b"local revision");
+            assert_eq!(fs::read(&remote)?, b"other device revision");
+        } else {
+            assert_eq!(fs::read(&remote)?, b"local revision");
+        }
+        assert_eq!(status(root)?, "0 unsynced file(s)\n");
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires /dev/fuse and fusermount3"]
 fn write_back_recovers_the_last_fsync_after_a_crash() -> Result<()> {
     let tmp = write_back_fixture()?;
     let root = tmp.path();

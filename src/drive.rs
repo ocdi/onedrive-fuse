@@ -562,6 +562,23 @@ pub trait Drive: Send + Sync {
     ) -> Result<Item> {
         self.upload_in(path, version, source, parent_id)
     }
+    /// Only backends with persistent multipart sessions can recover an
+    /// uncertain upload automatically. Never start a new upload in this mode.
+    fn can_resume_upload(&self, _source: &Path) -> bool {
+        false
+    }
+    fn upload_revision(
+        &self,
+        path: &str,
+        version: Option<&Version>,
+        source: &Path,
+        parent_id: Option<&str>,
+        locked: Option<&UploadContent>,
+        resume_only: bool,
+    ) -> Result<Item> {
+        ensure!(!resume_only, "No resumable upload session");
+        self.upload_with_lock(path, version, source, parent_id, locked)
+    }
     /// Best-effort cleanup after the lock and local save are durable.
     fn cleanup_locked_upload(&self, _err: &anyhow::Error) {}
     fn set_modified(&self, _path: &str, _version: &Version, _time: SystemTime) -> Result<Item> {

@@ -11,7 +11,7 @@ const RENEWED: &str = r#"{"access_token":"new","refresh_token":"rotated","expire
 
 // Redirect only the mock upload worker, after URL validation and authorization.
 thread_local! {
-    static LOOPBACK: std::cell::Cell<Option<std::net::SocketAddr>> = const { std::cell::Cell::new(None) };
+    pub(crate) static LOOPBACK: std::cell::Cell<Option<std::net::SocketAddr>> = const { std::cell::Cell::new(None) };
 }
 
 pub(super) fn route(builder: RequestBuilder) -> Result<RequestBuilder> {

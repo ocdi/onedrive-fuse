@@ -712,6 +712,17 @@ impl Mount {
         Ok(self)
     }
 
+    fn schedule_saved_files(&self, uploads: &WriteBack) -> Result<()> {
+        for entry in self.cache.pending()? {
+            if entry.state == "queued" {
+                uploads.save(&entry.path, None, false);
+            } else if entry.queued() || self.cache.can_resume(&*self.drive, &entry) {
+                uploads.schedule(&entry.path);
+            }
+        }
+        Ok(())
+    }
+
     pub fn with_write_back(mut self) -> Result<Self> {
         self.writable()?;
         if self.drive.offline() {
@@ -731,7 +742,11 @@ impl Mount {
             Some(link) => link.probe(None, || check.probe_connection()),
             None => check.probe_connection(),
         };
+        #[cfg(test)]
+        let loopback = crate::graph::LOOPBACK.get();
         self.uploads = Some(Arc::new(WriteBack::start(probe, move |job| {
+            #[cfg(test)]
+            crate::graph::LOOPBACK.set(loopback);
             let path = job.path.as_str();
             let names = namespace.read();
             if job.yield_if_paused() {
@@ -912,7 +927,7 @@ impl Mount {
                 l.upload_deferred = l.failed || !job.defer_writing_temp();
                 return Ok(());
             }
-            if cache.queued(path)?.is_none() || job.yield_if_paused() {
+            if !cache.background_upload(&*drive, path)? || job.yield_if_paused() {
                 return Ok(());
             }
             // Keep this inode stable during the upload. Do not block unrelated
@@ -944,7 +959,7 @@ impl Mount {
             if let Err(err) = publish() {
                 if let Some(deferred) = err.downcast_ref::<crate::drive::UploadDeferred>() {
                     job.reconnect(deferred.0);
-                    if cache.queued(path)?.is_none() {
+                    if !cache.background_upload(&*drive, path)? {
                         return Err(err);
                     }
                     return Ok(());
@@ -2767,13 +2782,8 @@ impl Filesystem for Mount {
                     uploads.schedule(&job.path);
                 }
             }
-            for entry in self.cache.pending().map_err(io::Error::other)? {
-                if entry.state == "queued" {
-                    uploads.save(&entry.path, None, false);
-                } else if entry.queued() {
-                    uploads.schedule(&entry.path);
-                }
-            }
+            self.schedule_saved_files(uploads)
+                .map_err(io::Error::other)?;
         }
         if let Some(refresh) = &self.refresh {
             refresh.queue.warm(self);
