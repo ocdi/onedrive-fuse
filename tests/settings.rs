@@ -554,7 +554,31 @@ fn remove_profile_requires_confirmation_and_a_verified_saved_journal() -> Result
     assert!(String::from_utf8_lossy(&blocked.stderr).contains("Another saved profile"));
     assert!(config.exists() && root.join("index.sqlite").exists());
     fs::remove_file(default)?;
-    let output = remove()?;
+    let identity = || -> Result<String> {
+        Ok(onedrive_fuse::setup_protocol::removal_identity(
+            &config.metadata()?,
+            &root.join("index.sqlite").metadata()?,
+        ))
+    };
+    let confirmed = |expected: &str| {
+        client(home)
+            .args([
+                "remove-profile",
+                "--confirm",
+                "--expected-profile",
+                expected,
+            ])
+            .output()
+    };
+    let stale = identity()?;
+    let replacement = home.join("replacement");
+    fs::copy(&config, &replacement)?;
+    fs::rename(replacement, &config)?;
+    let blocked = confirmed(&stale)?;
+    assert!(!blocked.status.success());
+    assert!(String::from_utf8_lossy(&blocked.stderr).contains("Profile changed"));
+    assert!(config.exists() && root.join("index.sqlite").exists());
+    let output = confirmed(&identity()?)?;
     assert!(
         output.status.success(),
         "{}",

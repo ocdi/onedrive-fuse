@@ -74,7 +74,7 @@ fn settings(
         note.set_max_width_chars(48);
         row.append(&note);
         for (title, _, action) in tray::profile_actions(p, state) {
-            if matches!(action, Action::Setup(_) | Action::RemoveProfile(_)) {
+            if matches!(action, Action::Setup(_) | Action::RemoveProfile(..)) {
                 let button = shortcut(title, action);
                 button.set_halign(Align::Start);
                 row.append(&button);
@@ -670,7 +670,7 @@ pub fn run(app: &gtk::Application, show: bool, login: bool) {
                     let _ = wake.try_send(());
                 }
                 Event::Action(
-                    action @ (Action::RemoveProfile(_)
+                    action @ (Action::RemoveProfile(..)
                     | Action::Service(_, "uninstall" | "confirm-update")),
                 ) => {
                     window.present();
@@ -679,7 +679,7 @@ pub fn run(app: &gtk::Application, show: bool, login: bool) {
                         continue;
                     }
                     let (name, removal_title) = match &action {
-                        Action::RemoveProfile(name) => {
+                        Action::RemoveProfile(name, expected) => {
                             let Some(p) = current.profiles.iter().find(|p| &p.name == name) else {
                                 let _ = events.try_send(Event::Error(
                                     "This profile is no longer available.".into(),
@@ -688,6 +688,12 @@ pub fn run(app: &gtk::Application, show: bool, login: bool) {
                             };
                             if let Some(message) = p.removal_blocker() {
                                 let _ = events.try_send(Event::Error(message.into()));
+                                continue;
+                            }
+                            if expected.is_empty() || expected != &p.removal_identity {
+                                let _ = events.try_send(Event::Error(
+                                    "Profile changed. Refresh and review it again.".into(),
+                                ));
                                 continue;
                             }
                             (name, Some(p.removal_title()))
@@ -727,7 +733,7 @@ pub fn run(app: &gtk::Application, show: bool, login: bool) {
                         .build();
                     dialog.add_button("Cancel", gtk::ResponseType::Cancel);
                     let accept = dialog.add_button(button, gtk::ResponseType::Accept);
-                    if matches!(action, Action::RemoveProfile(_)) {
+                    if matches!(action, Action::RemoveProfile(..)) {
                         accept.add_css_class("destructive-action");
                     }
                     dialog_actions(&dialog, gtk::ResponseType::Cancel);

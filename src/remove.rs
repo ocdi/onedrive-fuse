@@ -6,7 +6,12 @@ use std::fs::{self, File};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
-pub fn run(profile: Option<&str>, path: &Path, override_state: Option<PathBuf>) -> Result<()> {
+pub fn run(
+    profile: Option<&str>,
+    path: &Path,
+    override_state: Option<PathBuf>,
+    expected: Option<&str>,
+) -> Result<()> {
     let service = Service::new(profile)?;
     let settings = Settings::load(path)?;
     ensure!(
@@ -35,6 +40,16 @@ pub fn run(profile: Option<&str>, path: &Path, override_state: Option<PathBuf>) 
         &settings,
         &root,
         || {
+            if let Some(expected) = expected {
+                let identity = crate::setup_protocol::removal_identity(
+                    &path.symlink_metadata()?,
+                    &root.join("index.sqlite").symlink_metadata()?,
+                );
+                ensure!(
+                    identity == expected,
+                    "Profile changed. Refresh and review it again."
+                );
+            }
             check_exclusive_state(profile, &root)?;
             service.managed()
         },
@@ -93,10 +108,6 @@ fn remove(
         .context("Configuration busy. Retry removal later.")?;
     ensure!(path.try_exists()?, "No saved profile to remove.");
     settings.check_snapshot(path)?;
-    ensure!(
-        !managed()?,
-        "Stop the service and disable login startup before removing this profile."
-    );
     if let Some(mount) = &settings.mountpoint {
         ensure!(
             !crate::mountpoint::is_ours(mount)?,
@@ -122,6 +133,10 @@ fn remove(
         .context("Cannot verify profile lock.")?;
     lock.try_lock()
         .context("Profile in use. Unmount it before removal.")?;
+    ensure!(
+        !managed()?,
+        "Stop the service and disable login startup before removing this profile."
+    );
     ensure!(
         auth_status::startup(root).is_none(),
         "Resolve the sign-in issue before removal."

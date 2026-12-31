@@ -191,9 +191,14 @@ pub fn run(action: Action) -> Result<()> {
             );
             unmount(path)?;
         }
-        Action::RemoveProfile(name) => {
+        Action::RemoveProfile(name, expected) => {
             let result = cli(name.as_deref(), client()?)?
-                .args(["remove-profile", "--confirm"])
+                .args([
+                    "remove-profile",
+                    "--confirm",
+                    "--expected-profile",
+                    &expected,
+                ])
                 .output()?;
             ensure!(
                 result.status.success(),

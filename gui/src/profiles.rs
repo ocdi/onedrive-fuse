@@ -145,6 +145,7 @@ impl Snapshot {
 pub struct Profile {
     pub name: Option<String>,
     pub configured: bool,
+    pub removal_identity: String,
     pub managed: bool,
     pub update_service: bool,
     pub starting: Option<Instant>,
@@ -588,6 +589,10 @@ pub fn valid_name(name: &str) -> bool {
 }
 
 pub(crate) fn private_file(path: &Path) -> Result<String> {
+    Ok(read_private(path)?.0)
+}
+
+fn read_private(path: &Path) -> Result<(String, fs::Metadata)> {
     let file = File::options()
         .read(true)
         .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32)
@@ -600,7 +605,7 @@ pub(crate) fn private_file(path: &Path) -> Result<String> {
             && meta.len() <= 1024 * 1024,
         "Unexpected profile file"
     );
-    Ok(io::read_to_string(file)?)
+    Ok((io::read_to_string(file)?, meta))
 }
 
 pub(crate) fn profile_client_id(path: &Path) -> Option<String> {
@@ -793,11 +798,14 @@ impl Paths {
             .is_ok_and(|s| s.starts_with("# Managed by onedrive-fuse service install\n"));
         p.kind = "Profile";
         p.configured = path.try_exists().context("Check configuration")?;
-        let cfg: Config = if p.configured {
-            toml::from_str(&private_file(&path).context("Check configuration")?)
-                .context("Check configuration")?
+        let (cfg, config_meta): (Config, _) = if p.configured {
+            let (text, meta) = read_private(&path).context("Check configuration")?;
+            (
+                toml::from_str(&text).context("Check configuration")?,
+                Some(meta),
+            )
         } else {
-            Config::default()
+            (Config::default(), None)
         };
         p.kind = if cfg.local.is_some() {
             "Local"
@@ -876,6 +884,13 @@ impl Paths {
             p.conflicts = journal.conflicts;
             if cfg.local.is_none() && journal.web_url.is_some() {
                 p.web_url = journal.web_url;
+            }
+            if let Some(config) = config_meta.filter(|_| journal.available) {
+                let index = state
+                    .join("index.sqlite")
+                    .symlink_metadata()
+                    .context("Journal unavailable")?;
+                p.removal_identity = crate::setup_protocol::removal_identity(&config, &index);
             }
             p.state = journal.available.then_some(state);
         }

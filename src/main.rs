@@ -200,6 +200,8 @@ enum Command {
         /// Confirm deletion of settings, saved sign-in and cached copies.
         #[arg(long, required = true)]
         confirm: bool,
+        #[arg(long, hide = true)]
+        expected_profile: Option<String>,
     },
     /// Save an unsynced file outside the cache and remove it from the queue.
     Rescue {
@@ -460,9 +462,13 @@ fn main() -> Result<()> {
         return action.run(profile);
     }
     let path = settings::path(profile)?;
-    if let Command::RemoveProfile { confirm } = cli.command {
+    if let Command::RemoveProfile {
+        confirm,
+        expected_profile,
+    } = cli.command
+    {
         ensure!(confirm, "Confirm profile removal with --confirm.");
-        return remove::run(profile, &path, cli.state);
+        return remove::run(profile, &path, cli.state, expected_profile.as_deref());
     }
     let existing_setup = matches!(&cli.command, Command::Setup { .. }) && path.try_exists()?;
     // Explicit local test mounts must never inherit a real profile's write access.

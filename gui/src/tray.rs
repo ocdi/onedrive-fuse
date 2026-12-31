@@ -146,7 +146,7 @@ pub fn profile_actions(
         items.push((
             "Remove profile…",
             "user-trash",
-            Action::RemoveProfile(p.name.clone()),
+            Action::RemoveProfile(p.name.clone(), p.removal_identity.clone()),
         ));
     }
     items
