@@ -58,6 +58,11 @@ before installing their replacements. The new desktop ID is
 `io.github.ocdi.Pilvora`. The optional GNOME Shell extension is
 `pilvora-download@ocdi.github.io`. Sign out and back in to reload extensions.
 
+**During setup, answer no** if asked to install a systemd user service to
+mount now and at login. This starts the mount immediately if accepted.
+Wait until you have restored and checked your local-only rules before
+running the suggested mount command or installing the service.
+
 Reuse the same profile name, Microsoft account, drive, remote folder and mount location.
 
 - **OneDrive** — run `pilvora setup` for the default profile or `pilvora --profile work setup` for a named profile.
