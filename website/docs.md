@@ -8,15 +8,15 @@
 
 ## Check transfers and conflicts
 
-Open **OneDrive Activity** to see **Manage profiles**. Choose **Sync status…** for a profile or click the tray cloud. **All activity** shows pending work and partial reads. Choose **Completed** for finished transfers.
+Open **Pilvora** to see **Manage profiles**. Choose **Sync status…** for a profile or click the tray cloud. **All activity** shows pending work and partial reads. Choose **Completed** for finished transfers.
 
 ## Connect a drive
 
-1. [Install OneDrive Fuse](/download) and open **OneDrive Activity → Add profile**.
+1. [Install Pilvora](/download) and open **Pilvora → Add profile**.
 2. Choose an empty folder outside other sync folders. Select **Read only** to browse without changing cloud files.
 3. Choose **Sign in with Microsoft** and finish in your browser. Return to the wizard, review the profile and select **Finish → Open folder**.
 
-OneDrive Fuse includes a public application ID. If your organization requires its own ID, enter it under **Advanced settings** before signing in. See [Microsoft permissions and registration](docs/setup.md) for approval requirements and older versions.
+Pilvora includes a public application ID. If your organization requires its own ID, enter it under **Advanced settings** before signing in. See [Microsoft permissions and registration](docs/setup.md) for approval requirements and older versions.
 
 For terminal setup, run `onedrive-fuse setup`.
 

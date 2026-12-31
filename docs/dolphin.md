@@ -18,7 +18,7 @@ sudo make -C dolphin install
 ```
 
 Restart Dolphin completely, including any background process. Check
-**Configure Dolphin → Context Menu → OneDrive FUSE** if the menu is
+**Configure Dolphin → Context Menu → Pilvora** if the menu is
 disabled. The optional `onedrive-fuse-tray` executable must be on Dolphin's
 `PATH` for conflict review. The tray need not be running.
 

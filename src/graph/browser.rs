@@ -148,11 +148,11 @@ fn wait(listener: TcpListener, host: &str, state: &str, timeout: Duration) -> Re
         let (status, text) = match reply {
             Some(Callback::Code(_)) => (
                 "200 OK",
-                "Return to OneDrive Activity to finish signing in. You can close this tab.",
+                "Return to Pilvora to finish signing in. You can close this tab.",
             ),
             Some(Callback::Denied) => (
                 "200 OK",
-                "Sign-in was not completed. Return to OneDrive Activity to try again.",
+                "Sign-in was not completed. Return to Pilvora to try again.",
             ),
             None => ("400 Bad Request", "This sign-in request is not valid."),
         };

@@ -392,7 +392,7 @@ impl Form {
         account.append(&advanced);
         let privacy = gtk::LinkButton::with_label(
             "https://onedrive-fuse.ocdi.au/privacy",
-            "How OneDrive Fuse handles your data",
+            "How Pilvora handles your data",
         );
         privacy.set_halign(Align::Start);
         account.append(&privacy);

@@ -15,6 +15,7 @@ origin = "https://onedrive-fuse.ocdi.au"
 if out.exists():
     rmtree(out)
 copytree(site / "static", out)
+copy(root / "gui/pilvora.svg", out / "logo.svg")
 for state in ("cloud", "pinned", "downloaded"):
     copy(root / f"nautilus/icons/onedrive-fuse-{state}.svg", out / f"{state}.svg")
 
@@ -23,16 +24,16 @@ layout = Template((site / "layout.html").read_text())
 
 descriptions = {
     "index": "Mount OneDrive or SharePoint on Linux, open files on demand and pin folders for offline access with this open-source client.",
-    "download": "Install OneDrive Fuse on Ubuntu, Debian, Fedora or Arch Linux. Verify your x86_64 or aarch64 package and start read-only.",
+    "download": "Install Pilvora on Ubuntu, Debian, Fedora or Arch Linux. Verify your x86_64 or aarch64 package and start read-only.",
     "docs": "Connect a Microsoft account and manage offline files in GNOME Files or KDE Dolphin.",
-    "support": "Get help with OneDrive Fuse and report problems safely.",
-    "privacy": "Learn what OneDrive Fuse stores locally and sends to Microsoft.",
-    "terms": "Read the terms for using OneDrive Fuse.",
-    "404": "Find OneDrive Fuse downloads and documentation.",
+    "support": "Get help with Pilvora and report problems safely.",
+    "privacy": "Learn what Pilvora stores locally and sends to Microsoft.",
+    "terms": "Read the terms for using Pilvora.",
+    "404": "Find Pilvora downloads and documentation.",
     "release-notes": "What changed in OneDrive Fuse v0.7.0 and how to upgrade your Linux desktop.",
     "files-on-demand": "Pin a folder, check download progress and test offline access before you travel.",
     "sharepoint-linux": "Find your SharePoint site URL and mount a document library with a work or school account.",
-    "compare": "Compare OneDrive Fuse, onedriver, rclone, abraunegg/onedrive and Insync for offline access, file caching and local sync on Linux.",
+    "compare": "Compare Pilvora, onedriver, rclone, abraunegg/onedrive and Insync for offline access, file caching and local sync on Linux.",
 }
 urls = []
 
@@ -51,7 +52,7 @@ def page(slug, title, content):
     (out / f"{slug}.html").write_text(html)
 
 
-page("index", "OneDrive and SharePoint for Linux · OneDrive Fuse", (site / "home.html").read_text())
+page("index", "OneDrive and SharePoint for Linux · Pilvora", (site / "home.html").read_text())
 for slug, title in {
     "download": "Download for Linux",
     "docs": "Documentation",
@@ -63,7 +64,7 @@ for slug, title in {
     source = root / "PRIVACY.md" if slug == "privacy" else site / f"{slug}.md"
     body = markdown.markdown(source.read_text())
     body = body.replace('href="docs/', f'href="{repo}/blob/main/docs/')
-    page(slug, f"{title} · OneDrive Fuse", f"<article>{body}</article>")
+    page(slug, f"{title} · Pilvora", f"<article>{body}</article>")
 
 # Share walkthroughs with the repository and keep other guides on GitHub.
 guides = ("release-notes", "files-on-demand", "sharepoint-linux", "compare")
@@ -88,7 +89,7 @@ for slug in guides:
         body, flags=re.S,
     )
     body = re.sub(r'href="([\w-]+)\.md(?=["#])', guide_link, body)
-    page(slug, f"{title} · OneDrive Fuse", f"<article>{body}</article>")
+    page(slug, f"{title} · Pilvora", f"<article>{body}</article>")
 
 entries = "".join(f"  <url><loc>{url}</loc></url>\n" for url in urls)
 (out / "sitemap.xml").write_text(

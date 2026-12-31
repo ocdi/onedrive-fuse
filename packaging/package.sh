@@ -45,9 +45,10 @@ install -Dm755 "${CARGO_TARGET_DIR:-target}/release/onedrive-fuse" "$stage/bin/o
 install -Dm755 "${CARGO_TARGET_DIR:-gui/target}/release/onedrive-fuse-tray" "$stage/bin/onedrive-fuse-tray"
 strip --strip-unneeded "$stage"/bin/*
 install -Dm644 "gui/$desktop" "$stage/share/applications/$desktop"
+install -Dm644 gui/pilvora.svg "$stage/share/icons/hicolor/scalable/apps/${desktop%.desktop}.svg"
 sh nautilus/install.sh "$stage/share"
 sh gui/gnome/install.sh "$stage/share"
-for doc in LICENSE README.md PRIVACY.md ROADMAP.md docs/*.md docs/adr/*.md docs/images/dolphin-*.png gui/README.md packaging/README.md; do
+for doc in LICENSE README.md PRIVACY.md ROADMAP.md docs/*.md docs/adr/*.md docs/images/dolphin-*.png gui/pilvora.svg gui/README.md packaging/README.md; do
     install -Dm644 "$doc" "$stage/share/doc/onedrive-fuse/$doc"
 done
 
@@ -78,6 +79,7 @@ for kind in rpm pkg.tar.zst tar.gz; do
 done
 for tree in "$work"/{deb,rpm,pkg.tar.zst}/usr "$work/tar.gz/$stem"; do
     diff -qr "$stage" "$tree"
+    cmp gui/pilvora.svg "$tree/share/icons/hicolor/scalable/apps/${desktop%.desktop}.svg"
     cmp LICENSE "$tree/share/doc/onedrive-fuse/LICENSE"
     for file in onedrive-download@ocdi.github.io/{extension.js,metadata.json}; do
         cmp "gui/gnome/$file" "$tree/share/gnome-shell/extensions/$file"

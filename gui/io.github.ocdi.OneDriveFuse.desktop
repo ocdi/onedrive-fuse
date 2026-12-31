@@ -1,9 +1,9 @@
 [Desktop Entry]
 Type=Application
-Name=OneDrive Activity
+Name=Pilvora
 Comment=View transfers and manage OneDrive and SharePoint mounts
 Exec=onedrive-fuse-tray --show
-Icon=folder-remote
+Icon=io.github.ocdi.OneDriveFuse
 Terminal=false
 Categories=Network;FileTransfer;
 Keywords=OneDrive;SharePoint;Sync;Cloud;

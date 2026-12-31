@@ -11,19 +11,28 @@ pub fn cloud(status: Status, size: i32) -> Icon {
     cr.scale(f64::from(size) / 32.0, f64::from(size) / 32.0);
     cr.set_line_cap(LineCap::Round);
     cr.set_line_join(LineJoin::Round);
-    cr.move_to(8.0, 25.0);
-    cr.curve_to(-0.5, 25.0, -1.0, 13.5, 6.2, 12.0);
-    cr.curve_to(7.5, 0.7, 23.4, 0.1, 25.4, 12.4);
-    cr.curve_to(33.2, 13.8, 32.0, 25.0, 24.5, 25.0);
+    // Simplify the three Pilvora ribbons for small panel icons.
+    let sky = LinearGradient::new(5.0, 6.0, 19.0, 18.0);
+    sky.add_color_stop_rgb(0.0, 0.47, 1.0, 0.88);
+    sky.add_color_stop_rgb(1.0, 0.0, 0.65, 0.78);
+    cr.move_to(1.0, 20.0);
+    cr.curve_to(0.2, 16.0, 2.5, 12.0, 6.3, 11.5);
+    cr.curve_to(10.0, 1.0, 21.0, 1.5, 24.0, 10.0);
+    cr.line_to(12.0, 20.0);
     cr.close_path();
-    let sky = LinearGradient::new(10.0, 4.0, 18.0, 25.0);
-    sky.add_color_stop_rgb(0.0, 0.31, 0.84, 1.0);
-    sky.add_color_stop_rgb(1.0, 0.05, 0.39, 0.91);
     cr.set_source(&sky).unwrap();
-    cr.fill_preserve().unwrap();
-    cr.set_line_width(1.1);
-    cr.set_source_rgba(1.0, 1.0, 1.0, 0.85);
-    cr.stroke().unwrap();
+    cr.fill().unwrap();
+    cr.move_to(1.0, 20.0);
+    cr.curve_to(10.0, 21.0, 14.0, 9.0, 24.0, 9.5);
+    cr.curve_to(34.0, 10.0, 33.0, 25.0, 24.0, 24.0);
+    cr.close_path();
+    cr.set_source_rgb(1.0, 0.48, 0.04);
+    cr.fill().unwrap();
+    cr.move_to(1.0, 20.0);
+    cr.curve_to(11.0, 20.0, 16.0, 13.0, 26.0, 21.0);
+    cr.curve_to(16.0, 16.0, 10.0, 32.0, 1.0, 20.0);
+    cr.set_source_rgb(0.05, 0.46, 1.0);
+    cr.fill().unwrap();
     cr.arc(23.5, 22.5, 7.6, 0.0, TAU);
     let (r, g, b) = match status {
         Status::Stopped => (0.32, 0.38, 0.46),

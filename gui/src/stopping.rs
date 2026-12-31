@@ -59,7 +59,7 @@ pub(crate) struct Progress {
 impl Progress {
     pub(crate) fn new(parent: &impl IsA<gtk::Window>, profile: &str, verb: &str) -> Self {
         let dialog = Dialog::builder()
-            .title("OneDrive")
+            .title("Pilvora")
             .transient_for(parent)
             .destroy_with_parent(true)
             .hide_on_close(true)

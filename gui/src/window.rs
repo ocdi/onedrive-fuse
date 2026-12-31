@@ -218,7 +218,7 @@ fn profile_row(p: &Profile, state: &Snapshot, events: &Sender, delta: &Label) ->
     }
     if p.update_service && !p.stopping {
         body.append(&label(
-            "This service is using a different copy of OneDrive Fuse.",
+            "This service is using a different copy of Pilvora.",
             "warning",
         ));
     }
@@ -291,7 +291,7 @@ impl View {
     fn new(app: &gtk::Application, events: &Sender) -> Self {
         let window = gtk::ApplicationWindow::builder()
             .application(app)
-            .title("OneDrive · Manage profiles")
+            .title("Pilvora · Manage profiles")
             .default_width(500)
             .default_height(540)
             .build();
@@ -537,7 +537,7 @@ pub fn run(app: &gtk::Application, show: bool, login: bool) {
                         .modal(true)
                         .destroy_with_parent(true)
                         .message_type(gtk::MessageType::Error)
-                        .text("OneDrive")
+                        .text("Pilvora")
                         .secondary_text(message)
                         .buttons(gtk::ButtonsType::Close)
                         .build();

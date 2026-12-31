@@ -182,7 +182,7 @@ impl Tray for Indicator {
     }
 
     fn title(&self) -> String {
-        "OneDrive".into()
+        "Pilvora".into()
     }
 
     fn tray_unavailable(&self, _: ksni::Error) -> bool {
@@ -214,7 +214,7 @@ impl Tray for Indicator {
 
     fn menu(&self) -> Vec<Item> {
         let mut items = vec![
-            info(&format!("OneDrive  ·  {}", self.snapshot.summary())),
+            info(&format!("Pilvora  ·  {}", self.snapshot.summary())),
             button("Sync status…", "view-refresh", Action::SyncStatus),
             button("Manage profiles…", "preferences-system-users", Action::Show),
         ];

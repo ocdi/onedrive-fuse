@@ -680,7 +680,7 @@ pub fn selection() -> Result<()> {
         paths.len() == 1 && paths[0].starts_with('/'),
         "Select one item"
     );
-    glib::set_application_name("OneDrive");
+    glib::set_application_name("Pilvora");
     gtk::init()?;
     glib::MainContext::default().block_on(run(device, paths.into_iter().next().unwrap()));
     Ok(())

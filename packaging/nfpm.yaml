@@ -12,8 +12,8 @@ license: MIT
 archlinux:
   packager: ocdi <ocdi@users.noreply.github.com>
 description: |-
-  On-demand OneDrive and SharePoint mounts for Linux
-  Includes the FUSE client and the OneDrive Activity desktop application.
+  Pilvora — on-demand OneDrive and SharePoint mounts for Linux
+  Includes the FUSE client and desktop application.
 
 overrides:
   deb:
@@ -66,6 +66,9 @@ contents:
     file_info: { mode: 0644 }
   - src: share/gnome-shell/extensions/onedrive-download@ocdi.github.io/
     dst: /usr/share/gnome-shell/extensions/onedrive-download@ocdi.github.io/
+    type: tree
+  - src: share/icons/hicolor/scalable/apps/
+    dst: /usr/share/icons/hicolor/scalable/apps/
     type: tree
   - src: share/icons/hicolor/scalable/emblems/
     dst: /usr/share/icons/hicolor/scalable/emblems/

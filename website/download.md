@@ -1,7 +1,9 @@
-# Download OneDrive Fuse
+# Download Pilvora
+
+Pilvora was previously called OneDrive Fuse. The package and command remain `onedrive-fuse`. Older releases list the launcher as **OneDrive Activity**. Your profiles and settings carry over.
 
 Choose a Linux package from the [latest GitHub release](https://github.com/ocdi/onedrive-fuse/releases/latest).
-Each includes the command-line client, OneDrive Activity and the optional GNOME Files extension.
+Each includes the command-line client, the Pilvora desktop app and the optional GNOME Files extension.
 Already installed? [Check the upgrade steps](#upgrade) before replacing the package.
 
 ## Choose your package
@@ -30,15 +32,19 @@ The optional [KDE Dolphin plugins](docs/dolphin.md) require a separate build fro
 <h2 id="upgrade">Upgrade an existing installation</h2>
 
 1. Let transfers finish, save your work and close files and tabs on the mount.
-2. Install the new package and restart **OneDrive Activity**. Choose **Update service…** if offered for a profile, or [restart its mount service](docs/profiles.md#upgrade-an-installed-service). Both the tray and the mount need the update to show download controls.
+2. Install the new package and restart **Pilvora**. Choose **Update service…** if offered for a profile, or [restart its mount service](docs/profiles.md#upgrade-an-installed-service). Both the tray and the mount need the update to show download controls.
 3. **Using GNOME Files?** Run `nautilus -q` and reopen Files. This closes all Files windows and loads the updated extension. Until you restart Files, a fully downloaded shared file may still show **Online only**.
+
+**Using GNOME download placement?** Version 1 only recognises the old window title. If you installed a per-user copy, refresh it with `./update.sh --gnome-only` from the updated checkout or recopy the extension from the new tar archive. Sign out and back in to load the new version.
+
+If you installed the launcher manually, [refresh the launcher and icon](https://github.com/ocdi/onedrive-fuse/blob/main/gui/README.md#optional-desktop-launcher) to see Pilvora in your app menu.
 
 ## First mount
 
-OneDrive Fuse includes a Microsoft application ID. Most users can sign in directly without registering an app or copying an ID.
+Pilvora includes a Microsoft application ID. Most users can sign in directly without registering an app or copying an ID.
 
-Open **OneDrive Activity → Add profile** or run `onedrive-fuse setup`. Follow the [setup guide](/docs) or [connect a SharePoint library](/sharepoint-linux).
+Open **Pilvora → Add profile** or run `onedrive-fuse setup`. Follow the [setup guide](/docs) or [connect a SharePoint library](/sharepoint-linux).
 
-OneDrive Fuse is in beta. New profiles default to write-back: saves upload in the background and deletions affect OneDrive. Try disposable files first or choose **Read only** to browse without making changes. Review the [privacy policy](/privacy) before signing in.
+Pilvora is in beta. New profiles default to write-back: saves upload in the background and deletions affect OneDrive. Try disposable files first or choose **Read only** to browse without making changes. Review the [privacy policy](/privacy) before signing in.
 
 If an older release asks for a client ID, use the [public ID in the Microsoft setup guide](docs/setup.md) or the ID supplied by your organization.

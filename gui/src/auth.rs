@@ -73,7 +73,7 @@ pub fn notify(app: &impl IsA<gio::Application>, old: &Snapshot, new: &Snapshot) 
             app.withdraw_notification(&id);
             return;
         };
-        let notification = gio::Notification::new(&format!("OneDrive · {}", issue.title()));
+        let notification = gio::Notification::new(&format!("Pilvora · {}", issue.title()));
         notification.set_body(Some(&format!(
             "{} · {}",
             profile.label(),
@@ -167,7 +167,7 @@ mod tests {
                     let note = glib::VariantDict::new(Some(&args.child_value(2)));
                     assert_eq!(
                         note.lookup::<String>("title")?.as_deref(),
-                        Some("OneDrive · Sign-in refresh delayed")
+                        Some("Pilvora · Sign-in refresh delayed")
                     );
                 }
             }

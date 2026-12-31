@@ -1,4 +1,4 @@
-# OneDrive FUSE roadmap
+# Pilvora roadmap
 
 Keep personal, work and SharePoint libraries separate. Fetch file contents
 on demand and preserve unsynced changes through crashes, conflicts and cache
@@ -60,7 +60,7 @@ maintenance.
 
 ## v0.6.0 (beta)
 
-1. [x] Simplify first-run setup with the [OneDrive Fuse application](docs/setup.md)
+1. [x] Simplify first-run setup with the [Pilvora application](docs/setup.md)
    and default new profiles to write-back. Preserve existing profiles'
    access modes and custom registrations.
 2. [x] [Resume queued saves](docs/cache.md#connection-lost-during-write-back)

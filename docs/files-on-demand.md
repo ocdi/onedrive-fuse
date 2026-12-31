@@ -5,10 +5,10 @@ on a flight. Here's how to prepare it without downloading the whole drive.
 
 ## Open a file online
 
-OneDrive Fuse includes a Microsoft application ID. If an older release
+Pilvora includes a Microsoft application ID. If an older release
 asks for one, see the [setup guide](setup.md).
 
-1. [Install OneDrive Fuse](https://onedrive-fuse.ocdi.au/download). Open **OneDrive Activity → Add profile**. Choose an empty folder outside any existing sync folder and select **Read only**. Leave the full offline download option off.
+1. [Install Pilvora](https://onedrive-fuse.ocdi.au/download). Open **Pilvora → Add profile**. Choose an empty folder outside any existing sync folder and select **Read only**. Leave the full offline download option off.
 2. Choose **Sign in with Microsoft** and finish in your browser. Return to the wizard, select **Finish → Open folder** and browse to a small test document.
 3. Open it in your usual app. The client fetches the bytes the app reads. Some apps and previewers read the entire file.
 
@@ -26,11 +26,11 @@ how to read [supported video files](cache.md#how-reads-use-the-cache) that aren�
 Videos too large for the cache use range reads. Reopening a video can reuse
 the bytes still cached for that version. For shared files, the green
 checkmark in GNOME Files means the file is fully cached. After a remount,
-OneDrive Fuse checks access and the file version online before reusing
+Pilvora checks access and the file version online before reusing
 cached data. Reopening a file during the same mount can reuse verified
 data without another permission check.
 
-By default, OneDrive Activity shows one progress window for the oldest
+By default, Pilvora shows one progress window for the oldest
 eligible full download after two seconds. Downloads needed to save an
 ordinary file skip the window. Opening a shared file for editing can still
 trigger it. To disable the window, clear **Settings → General → Show

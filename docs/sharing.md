@@ -110,7 +110,7 @@ work as ordinary folders.
    or `Files.ReadWrite.All` for either writable mode. These permissions cover
    files the signed-in account can access across drives. The owner still
    decides what you can edit. Your organization may require administrator approval.
-2. In **OneDrive Activity → Add profile**, choose file access and check
+2. In **Pilvora → Add profile**, choose file access and check
    **Enable shared folder shortcuts** before signing in. Select the drive
    root or an ordinary folder containing the shortcut.
 3. For an existing profile, [upgrade the client and service](profiles.md#upgrade-an-installed-service),

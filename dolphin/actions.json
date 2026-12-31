@@ -1,6 +1,6 @@
 {
     "KPlugin": {
-        "Name": "OneDrive FUSE",
+        "Name": "Pilvora",
         "Description": "Check availability and manage offline copies",
         "MimeTypes": ["application/octet-stream", "inode/directory"]
     }

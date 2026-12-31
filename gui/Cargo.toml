@@ -4,7 +4,7 @@ version = "0.7.0"
 edition = "2024"
 rust-version = "1.89"
 license = "MIT"
-description = "Linux tray menu and activity window for onedrive-fuse"
+description = "Pilvora desktop app and tray for onedrive-fuse"
 
 [dependencies]
 anyhow = "1"

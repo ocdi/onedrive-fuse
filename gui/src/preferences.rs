@@ -257,7 +257,7 @@ impl Preferences {
             format!("Leave blank to use the ID from {source}.")
         } else {
             client.set_placeholder_text(Some(DEFAULT_CLIENT_ID));
-            "Leave blank to use the built-in OneDrive Fuse application.".into()
+            "Leave blank to use the built-in Pilvora application.".into()
         };
         body.append(&client);
         let help = label(&hint, "dim-label");

@@ -8,13 +8,13 @@ a local sync folder.
 
 | Client | How files arrive | What you can use offline | After the client stops |
 | --- | --- | --- | --- |
-| **OneDrive Fuse** | Reads parts of files on demand | Pin whole folders. New profiles use write-back by default online. | Remount offline to use the cache. Offline edits require explicit write access. |
+| **Pilvora** | Reads parts of files on demand | Pin whole folders. New profiles use write-back by default online. | Remount offline to use the cache. Offline edits require explicit write access. |
 | [onedriver](https://github.com/jstaf/onedriver) | Downloads files on demand | Read previously opened files when the connection drops | Remount to use the cache |
 | [rclone mount](https://rclone.org/commands/rclone_mount/) | Streams data or caches ranges with `--vfs-cache-mode full` | For a complete offline folder, use [rclone copy](https://rclone.org/commands/rclone_copy/) before leaving | Local copies remain; the mount closes |
 | [abraunegg/onedrive](https://github.com/abraunegg/onedrive) | Syncs files selected by filters | Read and edit synced files locally | Synced files remain |
 | [Insync](https://www.insynchq.com/onedrive) | Selective sync through a desktop app | Read and edit locally synced files | Synced files remain |
 
-## OneDrive Fuse on the desktop
+## Pilvora on the desktop
 
 | Task | What happens | What to check |
 | --- | --- | --- |
@@ -36,7 +36,7 @@ See the [release notes](https://github.com/ocdi/onedrive-fuse/releases) for chan
 
 ## Browse a large drive and keep selected files offline
 
-**OneDrive Fuse** mounts your drive as a Linux folder. Many apps can read just
+**Pilvora** mounts your drive as a Linux folder. Many apps can read just
 part of a file. Video playback can wait for a full download. Pin a folder to keep complete
 copies for offline use. The mount must be running to access them through that folder.
 Try the [files on demand walkthrough](files-on-demand.md).
