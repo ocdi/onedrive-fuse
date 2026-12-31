@@ -26,6 +26,24 @@ the upload journal. Named profiles append `profiles/<name>/` to that base.
 Keep the state private and outside other sync trees. It includes
 [unencrypted data](cache.md#disk-space-and-eviction).
 
+## Remove a profile
+
+In **Manage profiles**, check **Sync status** and finish any pending work.
+Unmount the profile, or choose **Stop service** followed by **Disable startup…**.
+Choose **Remove profile…** and confirm. For a stopped named profile, the
+equivalent terminal command is `onedrive-fuse --profile work remove-profile --confirm`.
+
+Removal locks the saved profile and checks its entire local journal, including
+changes outside the selected folder. It does not contact OneDrive. A missing
+or unreadable journal, unfinished setup, pending changes, conflicts, incomplete
+offline downloads, shared recovery copies or local-only directories block
+removal. Cancelled delete notices expire after 24 hours. Move local-only data
+elsewhere and remove the empty local-only directories through the mount first.
+
+Removal clears saved sign-in, settings, the journal and indexed cached copies,
+including offline downloads. Cloud files, the mount folder and unrelated files
+stay in place. The desktop keyring must be accessible for cloud profiles.
+
 ## Profile settings
 
 Choose **Configure profile…** in Settings or the tray menu, then **Review changes**.

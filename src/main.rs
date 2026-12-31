@@ -1,6 +1,7 @@
 mod baloo;
 mod desktop_setup;
 mod mountpoint;
+mod remove;
 mod service;
 mod settings;
 mod share;
@@ -194,6 +195,12 @@ enum Command {
     },
     /// Remove this profile's saved read and write credentials (unmount first).
     Logout,
+    /// Remove a stopped, fully synced profile and its local cache.
+    RemoveProfile {
+        /// Confirm deletion of settings, saved sign-in and cached copies.
+        #[arg(long, required = true)]
+        confirm: bool,
+    },
     /// Save an unsynced file outside the cache and remove it from the queue.
     Rescue {
         /// Absolute path inside the mount, for example /notes.txt.
@@ -453,6 +460,10 @@ fn main() -> Result<()> {
         return action.run(profile);
     }
     let path = settings::path(profile)?;
+    if let Command::RemoveProfile { confirm } = cli.command {
+        ensure!(confirm, "Confirm profile removal with --confirm.");
+        return remove::run(profile, &path, cli.state);
+    }
     let existing_setup = matches!(&cli.command, Command::Setup { .. }) && path.try_exists()?;
     // Explicit local test mounts must never inherit a real profile's write access.
     let snapshot = match &cli.command {
@@ -762,6 +773,7 @@ fn main() -> Result<()> {
         Command::Cache(CacheCommand::Unpin { path }) => cache.unpin(&path)?,
         Command::DesktopSetup { .. }
         | Command::Setup { .. }
+        | Command::RemoveProfile { .. }
         | Command::Preview { .. }
         | Command::Status { .. }
         | Command::Service(_)

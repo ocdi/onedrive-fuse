@@ -49,6 +49,7 @@ enum Action {
     Defaults,
     Setup(Option<String>),
     Mount(Option<String>),
+    RemoveProfile(Option<String>),
     Unmount(PathBuf),
     UnmountForRemount {
         path: PathBuf,

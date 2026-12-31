@@ -506,3 +506,41 @@ fn user_service_installs_and_removes_only_its_own_files() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn remove_profile_requires_confirmation_and_a_verified_saved_journal() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let home = tmp.path();
+    let config = home.join("config/onedrive-fuse/profiles/personal.toml");
+    fs::create_dir_all(config.parent().unwrap())?;
+    fs::write(&config, "local = '~/source'\nstate = '~/custom'\n")?;
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o600))?;
+    let root = home.join("custom/profiles/personal");
+    let remove = || client(home).args(["remove-profile", "--confirm"]).output();
+    assert!(!remove()?.status.success());
+    assert!(!root.exists());
+    drop(onedrive_fuse::cache::Cache::open(&root, 0)?);
+    assert!(
+        !client(home)
+            .arg("remove-profile")
+            .output()?
+            .status
+            .success()
+    );
+    assert!(
+        !client(home)
+            .args(["--state", "other", "remove-profile", "--confirm"])
+            .output()?
+            .status
+            .success()
+    );
+    assert!(config.is_file() && root.join("index.sqlite").is_file());
+    let output = remove()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!config.exists() && !root.join("index.sqlite").exists());
+    Ok(())
+}

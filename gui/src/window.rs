@@ -73,9 +73,9 @@ fn settings(
         note.set_wrap(true);
         note.set_max_width_chars(48);
         row.append(&note);
-        for (_, _, action) in tray::profile_actions(p, state) {
-            if let Action::Setup(_) = action {
-                let button = shortcut("Configure profile…", action);
+        for (title, _, action) in tray::profile_actions(p, state) {
+            if matches!(action, Action::Setup(_) | Action::RemoveProfile(_)) {
+                let button = shortcut(title, action);
                 button.set_halign(Align::Start);
                 row.append(&button);
             }
@@ -669,26 +669,53 @@ pub fn run(app: &gtk::Application, show: bool, login: bool) {
                     status.as_ref().unwrap().present(&current, target);
                     let _ = wake.try_send(());
                 }
-                Event::Action(Action::Service(name, verb @ ("uninstall" | "confirm-update"))) => {
+                Event::Action(
+                    action @ (Action::RemoveProfile(_)
+                    | Action::Service(_, "uninstall" | "confirm-update")),
+                ) => {
                     window.present();
                     if let Some(dialog) = setup.upgrade() {
                         dialog.present();
                         continue;
                     }
+                    let (name, verb) = match &action {
+                        Action::RemoveProfile(name) => {
+                            let Some(p) = current.profiles.iter().find(|p| &p.name == name) else {
+                                let _ = events.try_send(Event::Error(
+                                    "This profile is no longer available.".into(),
+                                ));
+                                continue;
+                            };
+                            if let Some(message) = p.removal_blocker() {
+                                let _ = events.try_send(Event::Error(message.into()));
+                                continue;
+                            }
+                            (name, "remove")
+                        }
+                        Action::Service(name, verb) => (name, *verb),
+                        _ => unreachable!(),
+                    };
                     let profile = name.as_deref().unwrap_or("Default");
-                    let (title, detail, button, command) = if verb == "confirm-update" {
+                    let (title, detail, button, command) = if verb == "remove" {
+                        (
+                            format!("Remove profile “{profile}”?"),
+                            "This checks sync again, then removes settings, saved sign-in and cached copies, including offline downloads. Your cloud files and mount folder stay in place.",
+                            "Remove profile",
+                            action.clone(),
+                        )
+                    } else if verb == "confirm-update" {
                         (
                             format!("Update service for {profile}?"),
                             "Use the system package for this profile and future upgrades. Close open files and leave mounted folders first. A running service will restart. A stopped service will stay stopped.",
                             "Update service",
-                            "update",
+                            Action::Service(name.clone(), "update"),
                         )
                     } else {
                         (
                             format!("Disable login startup for {profile}?"),
                             "This removes the profile’s systemd user service. Your profile, saved sign-in, cached files and pending edits will stay on this computer.",
                             "Disable startup",
-                            "uninstall",
+                            action.clone(),
                         )
                     };
                     let dialog = gtk::MessageDialog::builder()
@@ -699,13 +726,16 @@ pub fn run(app: &gtk::Application, show: bool, login: bool) {
                         .secondary_text(detail)
                         .build();
                     dialog.add_button("Cancel", gtk::ResponseType::Cancel);
-                    dialog.add_button(button, gtk::ResponseType::Accept);
+                    let accept = dialog.add_button(button, gtk::ResponseType::Accept);
+                    if verb == "remove" {
+                        accept.add_css_class("destructive-action");
+                    }
                     dialog_actions(&dialog, gtk::ResponseType::Cancel);
                     let events = events.clone();
                     dialog.connect_response(move |dialog, response| {
                         if response == gtk::ResponseType::Accept {
-                            let action = Action::Service(name.clone(), command);
-                            if command == "update" {
+                            let action = command.clone();
+                            if matches!(action, Action::Service(_, "update")) {
                                 send(&events, action);
                             } else {
                                 dispatch(action, &events);
@@ -858,6 +888,7 @@ mod tests {
         assert!(find("Storage settings…").is_empty());
         assert_eq!(find("Defaults for new profiles…").len(), 1);
         assert_eq!(find("Add profile…").len(), 1);
+        assert_eq!(find("Remove profile…").len(), 2);
         let configure = find("Configure profile…");
         assert_eq!(configure.len(), 2);
         configure[0].emit_clicked();
