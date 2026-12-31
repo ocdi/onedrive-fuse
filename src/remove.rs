@@ -240,7 +240,7 @@ fn remove(
         );
         if !blobs.contains(&name) {
             ensure!(
-                name.starts_with(".revision-") || name.starts_with(".working-"),
+                onedrive_fuse::cache::temporary_revision(&name),
                 "Untracked files in the cache. Review and move them elsewhere before removing this profile."
             );
             blobs.insert(name);
@@ -480,9 +480,14 @@ mod tests {
             .is_err()
         );
         assert!(path.exists() && index.exists() && blob.exists());
-        fs::write(state.join("files/unknown"), "keep")?;
-        assert!(attempt().unwrap_err().to_string().contains("Untracked"));
-        fs::remove_file(state.join("files/unknown"))?;
+        for name in ["unknown", ".working-personal-notes.txt", ".revision-a.b123"] {
+            let file = state.join("files").join(name);
+            fs::write(&file, "keep")?;
+            assert!(attempt().unwrap_err().to_string().contains("Untracked"));
+            drop(Cache::open(&state, 0)?);
+            assert_eq!(fs::read(&file)?, b"keep");
+            fs::remove_file(file)?;
+        }
         fs::write(state.join("files/.revision-abcdef"), "partial")?;
         fs::write(state.join("files/deferred"), "old")?;
         Connection::open(&index)?.execute_batch(

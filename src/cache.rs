@@ -70,6 +70,16 @@ const MAX_READ_AHEAD: u64 = 4 * 1024 * 1024;
 // Older clients unconditionally delete .working- files on startup.
 const REVISION_PREFIX: &str = ".revision-";
 
+/// Match tempfile::Builder's six random ASCII letters or digits. A prefix
+/// alone does not establish that an untracked file belongs to the cache.
+pub fn temporary_revision(name: &str) -> bool {
+    name.strip_prefix(REVISION_PREFIX)
+        .or_else(|| name.strip_prefix(".working-"))
+        .is_some_and(|suffix| {
+            suffix.len() == 6 && suffix.bytes().all(|b| b.is_ascii_alphanumeric())
+        })
+}
+
 /// The current range stays readable via its open descriptor even after LRU
 /// eviction. A seek starts small again so previews don't pull in large gaps.
 #[derive(Default)]
@@ -615,7 +625,7 @@ impl Cache {
             for entry in fs::read_dir(&blobs)? {
                 let entry = entry?;
                 if let Some(name) = entry.file_name().to_str()
-                    && (name.starts_with(REVISION_PREFIX) || name.starts_with(".working-"))
+                    && temporary_revision(name)
                     && !referenced.exists([name])?
                 {
                     fs::remove_file(entry.path())?;
