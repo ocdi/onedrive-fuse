@@ -94,7 +94,12 @@ fn collect(
 // Only patch a complete snapshot, and only if *every* change affecting it
 // is unambiguous. Use the original index for identity checks throughout the
 // round. A rename, folder or partial row falls back to a full refresh.
-fn patch_files(tx: &rusqlite::Transaction<'_>, dir: &str, changes: &[&Change]) -> Result<bool> {
+fn patch_files(
+    cache: &Cache,
+    tx: &rusqlite::Transaction<'_>,
+    dir: &str,
+    changes: &[&Change],
+) -> Result<bool> {
     if changes.is_empty() || changes.iter().any(|c| !c.deleted && c.file.is_none()) {
         return Ok(false);
     }
@@ -164,6 +169,7 @@ fn patch_files(tx: &rusqlite::Transaction<'_>, dir: &str, changes: &[&Change]) -
         }
         edits.push((name, change));
     }
+    cache.reuse_listing(tx, dir, &listing)?;
     // Don't advance the full listing's age on a single member update.
     tx.execute(
         "UPDATE directories SET listing=? WHERE path=?",
@@ -299,7 +305,7 @@ impl Cache {
             }
             if !ambiguous.contains(path)
                 && let Some(changes) = edits.get(path)
-                && patch_files(&tx, path, changes)?
+                && patch_files(self, &tx, path, changes)?
             {
                 patched += 1;
                 continue;
@@ -889,6 +895,60 @@ mod tests {
         assert_eq!(apply(None, true)?.len(), paths.len());
         assert!(cache.needs_refresh("/unrelated/sub")?);
         assert!(cache.browse_snapshot("/changed/sub")?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn metadata_delta_keeps_an_uploaded_file_but_never_rebases_an_edit() -> Result<()> {
+        use crate::drive::FileContent;
+        use std::io::Write;
+        let tmp = tempfile::tempdir()?;
+        let drive = Local(tmp.path().join("remote"));
+        fs::create_dir(&drive.0)?;
+        let cache = Cache::open(&tmp.path().join("state"), 10_000)?;
+        cache.bind(&drive)?;
+        cache.store_directory("/", &drive.list("/")?)?;
+        let mut file = cache.acquire(&drive, "/clip", None, true, true)?;
+        file.write_all(b"video")?;
+        cache.enqueue("/clip", &file, None)?;
+        drop(file);
+        cache.release("/clip")?;
+        fs::write(drive.0.join("clip"), b"video")?;
+        let mut item = drive.list("/")?.remove("clip").unwrap();
+        item.content = Some(Box::new(FileContent {
+            tag: Some("content".into()),
+            sha1: None,
+            quick_xor: None,
+        }));
+        cache.commit_upload("/clip", &item)?;
+        let apply = |item: &crate::drive::Item| {
+            let id = item.version.as_ref().unwrap().id.clone();
+            let mut change = page(&id, Some("root"), false).changes.remove(0);
+            change.name = Some("clip".into());
+            change.file = Some(item.clone());
+            cache.apply_delta(
+                "root",
+                Batch {
+                    changes: HashMap::from([(id, change)]),
+                    cursor: "next".into(),
+                    reset: false,
+                },
+            )
+        };
+        item.version.as_mut().unwrap().etag = "metadata".into();
+        apply(&item)?;
+        assert_eq!(Some(cache.cached_version("/clip")?), item.version);
+        let file = cache.cached("/clip", Some(&item), true)?.unwrap();
+        let base = item.version.clone();
+        item.version.as_mut().unwrap().etag = "while-open".into();
+        apply(&item)?;
+        assert_eq!(Some(cache.cached_version("/clip")?), base);
+        cache.start_edit("/clip")?;
+        cache.enqueue("/clip", &file, None)?;
+        cache.release("/clip")?;
+        item.version.as_mut().unwrap().etag = "after-edit".into();
+        apply(&item)?;
+        assert_eq!(cache.queued("/clip")?.unwrap().version, base);
         Ok(())
     }
 

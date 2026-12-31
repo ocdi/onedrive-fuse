@@ -653,6 +653,7 @@ fn item(row: &Value) -> Result<Item> {
         .as_str()
         .and_then(|s| OffsetDateTime::parse(s, &Rfc3339).ok());
     Ok(Item {
+        content: integrity::content(row),
         has_thumbnail: row
             .get("thumbnails")
             .map(|_| thumbnails::url(row).is_some()),
@@ -2126,7 +2127,7 @@ impl Drive for Graph {
     fn delta_page(&self, link: Option<&str>) -> Result<DeltaPage> {
         // A single drive-wide cursor covers every cached view of the drive.
         let initial = format!(
-            "{}/root/delta?token=latest&$select=id,name,parentReference,deleted,size,eTag,lastModifiedDateTime,fileSystemInfo,file,folder,remoteItem,shared",
+            "{}/root/delta?token=latest&$select=id,name,parentReference,deleted,size,eTag,cTag,lastModifiedDateTime,fileSystemInfo,file,folder,remoteItem,shared",
             self.base
         );
         let request = self

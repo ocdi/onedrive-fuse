@@ -38,6 +38,7 @@ pub(crate) fn init(db: &Connection) -> Result<()> {
 fn folder(created: i64) -> Item {
     Item {
         shared: false,
+        content: None,
         has_thumbnail: None,
         folder: true,
         version: None,
@@ -304,7 +305,7 @@ impl Cache {
         let mut db = self.db.lock();
         let tx = db.transaction()?;
         Self::store_member(&tx, path, item)?;
-        Self::store_listing(&tx, path, children)?;
+        self.store_listing(&tx, path, children)?;
         if let Some(v) = &item.version {
             // The parent may never have been listed (e.g. a zero-TTL
             // mount queued this folder). Record the confirmed ID without

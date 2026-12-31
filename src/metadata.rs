@@ -138,7 +138,7 @@ impl Cache {
                 return Err(crate::drive::error(libc::ESTALE));
             }
         }
-        let detached = Self::store_listing(&tx, path, entries)?;
+        let detached = self.store_listing(&tx, path, entries)?;
         if let Some(links) = links {
             tx.execute(
                 "INSERT INTO directory_links VALUES(?,?)",
@@ -150,10 +150,12 @@ impl Cache {
     }
 
     pub(crate) fn store_listing(
+        &self,
         tx: &Transaction<'_>,
         path: &str,
         entries: &Listing,
     ) -> Result<Vec<String>> {
+        self.reuse_listing(tx, path, entries)?;
         let bytes = serde_json::to_vec(entries)?;
         let detached = crate::scope::reconcile_listing(tx, path, entries)?;
         tx.execute(

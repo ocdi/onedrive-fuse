@@ -1276,6 +1276,9 @@ impl Mount {
                         other => other?,
                     };
                     Index::forget(&self.index, &self.cache, self.shared.as_deref(), &detached);
+                    if self.refresh.is_some() {
+                        self.pin_queue.check_listing(&dir.path, &items);
+                    }
                 } else if self.write {
                     let detached = self.cache.observe_folders(&dir.path, &items);
                     Index::forget(&self.index, &self.cache, self.shared.as_deref(), &detached);
@@ -1305,6 +1308,7 @@ impl Mount {
         }
         if n.path == self.cache.root() {
             return Ok(Some(Item {
+                content: None,
                 has_thumbnail: None,
                 shared: false,
                 version: None,
@@ -1381,6 +1385,7 @@ impl Mount {
         let mut attr = self.item_attr(
             ino,
             Item {
+                content: None,
                 has_thumbnail: None,
                 shared: false,
                 size: 0,

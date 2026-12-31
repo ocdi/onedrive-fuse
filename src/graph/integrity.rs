@@ -18,6 +18,31 @@ fn hashes(row: &Value) -> (Option<&str>, Option<&str>) {
     )
 }
 
+pub(super) fn content(row: &Value) -> Option<Box<crate::drive::FileContent>> {
+    if !row["file"].is_object()
+        || !row["folder"].is_null()
+        || !row["remoteItem"].is_null()
+        || !row["deleted"].is_null()
+        || !super::single_tag(row["eTag"].as_str()?)
+    {
+        return None;
+    }
+    let tag = row["cTag"].as_str().filter(|t| super::single_tag(t));
+    let (sha1, quick_xor) = hashes(row);
+    if (tag.is_none() && sha1.is_none())
+        || sha1.is_some_and(|s| s.len() != 40 || !s.bytes().all(|b| b.is_ascii_hexdigit()))
+        || quick_xor
+            .is_some_and(|s| s.len() != 28 || !STANDARD.decode(s).is_ok_and(|b| b.len() == 20))
+    {
+        return None;
+    }
+    Some(Box::new(crate::drive::FileContent {
+        tag: tag.map(str::to_owned),
+        sha1: sha1.map(str::to_ascii_lowercase),
+        quick_xor: quick_xor.map(str::to_owned),
+    }))
+}
+
 pub(super) fn check_full_range(bytes: &[u8], row: &Value) -> Result<()> {
     if hashes(row) != (None, None) {
         copy_checked(bytes, io::sink(), bytes.len() as u64, row, |_| Ok(()))?;
@@ -56,11 +81,20 @@ impl crate::drive::FileHashes {
     }
 
     pub(crate) fn verify(&self, file: &mut File, size: u64) -> Result<bool> {
+        self.verify_while(file, size, || Ok(()))
+    }
+
+    pub(crate) fn verify_while(
+        &self,
+        file: &mut File,
+        size: u64,
+        check: impl Fn() -> Result<()>,
+    ) -> Result<bool> {
         let expected = (self.sha1.as_deref(), self.quick_xor.as_deref());
         if expected == (None, None) {
             return Ok(false);
         }
-        copy_with_hashes(file, io::sink(), size, expected, |_| Ok(()))?;
+        copy_with_hashes(file, io::sink(), size, expected, |_| check())?;
         Ok(true)
     }
 }
@@ -113,6 +147,23 @@ fn copy_with_hashes(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn content_evidence_requires_an_ordinary_file_and_valid_tags_or_hashes() {
+        let mut row = json!({"file":{}, "eTag":"revision", "cTag":"content"});
+        assert_eq!(content(&row).unwrap().tag.as_deref(), Some("content"));
+        for key in ["folder", "remoteItem", "deleted"] {
+            row[key] = json!({});
+            assert!(content(&row).is_none());
+            row[key] = Value::Null;
+        }
+        row["cTag"] = json!("*");
+        assert!(content(&row).is_none());
+        row["file"]["hashes"]["sha1Hash"] = json!("A".repeat(40));
+        assert_eq!(content(&row).unwrap().sha1.unwrap(), "a".repeat(40));
+        row["file"]["hashes"]["quickXorHash"] = json!("invalid");
+        assert!(content(&row).is_none());
+    }
 
     #[test]
     fn cancellation_stops_before_the_next_chunk() {

@@ -664,6 +664,9 @@ impl Actions {
             shared.publish(&self.cache, dir, &listing, links)?;
             changed |= shared.revision.load(Ordering::Acquire) != before;
         }
+        if self.browse.is_some() && matches!(source, Fetch::Prefetch(..)) {
+            self.pin_queue.check_listing(dir, &listing);
+        }
         *cached = Some((Some(Instant::now()), listing.clone()));
         node.verified_generation
             .store(generation, Ordering::Release);
