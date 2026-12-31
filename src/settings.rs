@@ -194,7 +194,9 @@ impl Settings {
     }
 
     pub fn for_removal(path: &Path) -> Result<Self> {
-        Self::read(path, true)
+        Self::read(path, true).map_err(|_| {
+            anyhow::anyhow!("Cannot read profile settings. Check the configuration before removal.")
+        })
     }
 
     // The caller holds the settings directory lock. Publish this before

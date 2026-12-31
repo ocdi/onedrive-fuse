@@ -593,6 +593,12 @@ fn removal_requires_a_stopped_profile_with_a_clean_journal() {
     assert!(p.removal_blocker().is_some());
     p.state = Some("state".into());
     assert!(p.removal_blocker().is_none());
+    p.unsynced = 1;
+    assert!(p.removal_blocker().unwrap().contains("previously selected"));
+    p.shared_recovery = 1;
+    assert!(p.removal_blocker().unwrap().contains("recovery copies"));
+    p.shared_recovery = 0;
+    p.unsynced = 0;
     for blocked in [
         Profile {
             managed: true,

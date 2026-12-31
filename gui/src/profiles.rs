@@ -197,17 +197,22 @@ impl Profile {
             Some("Unmount the profile before removing it.")
         } else if !self.configured || self.state.is_none() || self.problem.is_some() {
             Some("Cannot verify the profile. Check its configuration and sync journal.")
+        } else if self.shared_recovery != 0 {
+            Some(
+                "Recover the shared edits first. Run status for this profile to locate the recovery copies, then move them outside the shared-edits directory.",
+            )
         } else if self.cancelled != 0 {
             Some(
                 "Review cancelled deletes in Sync status and retry 24 hours after the last cancellation.",
             )
         } else if self.unsynced != 0
             || self.conflicts != 0
-            || self.shared_recovery != 0
             || self.incomplete_pins != 0
             || self.auth_issue().is_some()
         {
-            Some("Open Sync status and resolve outstanding issues before removing this profile.")
+            Some(
+                "Resolve outstanding issues in Sync status. If the list is empty, check previously selected drive folders.",
+            )
         } else {
             None
         }

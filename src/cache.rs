@@ -407,6 +407,9 @@ impl Cache {
         Self::open_checked(root, limit, false, || Ok(()))
     }
 
+    /// SQLite application ID reserved for empty removal journals ("ODFR").
+    pub const REMOVAL_ID: i32 = i32::from_be_bytes(*b"ODFR");
+
     /// Called only while holding the lifecycle and cache locks. Restore
     /// an index staged by a removal interrupted before final cleanup.
     pub fn recover_removal(root: &Path) -> Result<PathBuf> {
@@ -415,9 +418,21 @@ impl Cache {
         match staged.symlink_metadata() {
             Err(e) if e.kind() == io::ErrorKind::NotFound => (),
             meta => {
+                let meta = meta?;
                 ensure!(
-                    meta?.is_file() && !path.try_exists()?,
+                    meta.is_file()
+                        && meta.nlink() == 1
+                        && matches!(path.symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound),
                     "Ambiguous profile removal state"
+                );
+                // Inspect the SQLite header without opening an unrelated
+                // database or touching any of its journal sidecars.
+                let mut header = [0; 72];
+                File::open(&staged)?.read_exact_at(&mut header, 0)?;
+                ensure!(
+                    &header[..16] == b"SQLite format 3\0"
+                        && header[68..72] == Self::REMOVAL_ID.to_be_bytes(),
+                    "Unexpected file in the profile state directory. Check removing.sqlite before retrying."
                 );
                 fs::rename(staged, &path)?;
                 File::open(root)?.sync_all()?;

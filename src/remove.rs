@@ -71,7 +71,16 @@ fn check_exclusive_state(profile: Option<&str>, root: &Path) -> Result<()> {
         if name == profile || !path.try_exists()? {
             return Ok(());
         }
-        let other = state_path(Settings::for_removal(&path)?.state, name)?;
+        let sibling = Settings::for_removal(&path).map_err(|_| {
+            let label = name.map_or_else(
+                || "the unnamed default profile".to_string(),
+                |name| format!("profile “{name}”"),
+            );
+            anyhow::anyhow!(
+                "Cannot verify shared state. Check the settings for {label} before retrying."
+            )
+        })?;
+        let other = state_path(sibling.state, name)?;
         let meta = match other.metadata() {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             result => result?,
@@ -243,6 +252,9 @@ fn replace_with_empty_index(root: &Path, index: &Path) -> Result<()> {
     let cache = blank.path().join("cache");
     drop(crate::Cache::open(&cache, 0)?);
     let fresh = cache.join("index.sqlite");
+    let db = Connection::open(&fresh)?;
+    db.pragma_update(None, "application_id", crate::Cache::REMOVAL_ID)?;
+    db.close().map_err(|(_, e)| e)?;
     File::open(&fresh)?.sync_all()?;
     fs::rename(fresh, index)?;
     File::open(root)?.sync_all()?;
@@ -299,6 +311,21 @@ fn verify(tx: &Connection) -> Result<std::collections::BTreeSet<String>> {
 mod tests {
     use super::*;
     use onedrive_fuse::cache::Cache;
+
+    #[test]
+    fn unrelated_database_is_never_recovered_as_a_profile() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().join("state");
+        drop(Cache::open(&root, 0)?);
+        let index = root.join("index.sqlite");
+        let unrelated = root.join("removing.sqlite");
+        fs::rename(&index, &unrelated)?;
+        let before = fs::read(&unrelated)?;
+        assert!(Cache::open(&root, 0).is_err());
+        assert!(!index.exists());
+        assert_eq!(fs::read(unrelated)?, before);
+        Ok(())
+    }
 
     #[test]
     fn rejects_unfinished_work_across_the_whole_journal() -> Result<()> {

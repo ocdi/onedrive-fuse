@@ -553,6 +553,11 @@ fn remove_profile_requires_confirmation_and_a_verified_saved_journal() -> Result
     assert!(!blocked.status.success());
     assert!(String::from_utf8_lossy(&blocked.stderr).contains("Another saved profile"));
     assert!(config.exists() && root.join("index.sqlite").exists());
+    fs::write(&default, "tenant = 'PRIVATE_SENTINEL")?;
+    let blocked = remove()?;
+    assert!(!blocked.status.success());
+    let message = String::from_utf8_lossy(&blocked.stderr);
+    assert!(message.contains("unnamed default profile") && !message.contains("PRIVATE_SENTINEL"));
     fs::remove_file(default)?;
     let identity = || -> Result<String> {
         Ok(onedrive_fuse::setup_protocol::removal_identity(
