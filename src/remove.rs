@@ -199,24 +199,36 @@ fn verify(tx: &Connection) -> Result<Vec<String>> {
         tx.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))? == "ok",
         "Cannot verify the sync journal."
     );
-    let issue: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM files WHERE state IS NOT 'clean')
+    for (condition, message) in [
+        (
+            "EXISTS(SELECT 1 FROM setup_pending)",
+            "Setup was interrupted. Mount this profile online to finish setup, then unmount and retry.",
+        ),
+        (
+            "EXISTS(SELECT 1 FROM files WHERE state IS NOT 'clean')
          OR EXISTS(SELECT 1 FROM pending_dirs)
          OR EXISTS(SELECT 1 FROM pending_moves)
          OR EXISTS(SELECT 1 FROM pending_deletes)
-         OR EXISTS(SELECT 1 FROM upload_parent_conflicts)
-         OR EXISTS(SELECT 1 FROM setup_pending)
-         OR EXISTS(SELECT 1 FROM pins WHERE complete IS NOT 1)
-         OR EXISTS(SELECT 1 FROM pin_failures)
-         OR EXISTS(SELECT 1 FROM delete_notices WHERE at>=unixepoch()-86400)
-         OR EXISTS(SELECT 1 FROM local_dirs)",
-        [],
-        |row| row.get(0),
-    )?;
-    ensure!(
-        !issue,
-        "Resolve outstanding changes, conflicts, incomplete downloads or recent cancelled deletes. Check Sync status."
-    );
+         OR EXISTS(SELECT 1 FROM upload_parent_conflicts)",
+            "Resolve pending changes and conflicts in Sync status. If the list is empty, check the previously selected drive folder.",
+        ),
+        (
+            "EXISTS(SELECT 1 FROM pins WHERE complete IS NOT 1)
+         OR EXISTS(SELECT 1 FROM pin_failures)",
+            "Offline downloads are incomplete. Finish or unpin them. If Sync status is empty, configure the profile to include the previously selected drive folder.",
+        ),
+        (
+            "EXISTS(SELECT 1 FROM delete_notices WHERE at>=unixepoch()-86400)",
+            "A delete was cancelled. Review the changes and retry 24 hours after the cancellation.",
+        ),
+        (
+            "EXISTS(SELECT 1 FROM local_dirs)",
+            "Move local-only files elsewhere and remove the empty directories through the mount.",
+        ),
+    ] {
+        let blocked: bool = tx.query_row(&format!("SELECT {condition}"), [], |row| row.get(0))?;
+        ensure!(!blocked, "{message}");
+    }
     let blobs = tx
         .prepare("SELECT blob FROM files UNION SELECT blob FROM ranges UNION SELECT blob FROM evicted_blobs")?
         .query_map([], |row| row.get::<_, String>(0))?
@@ -239,6 +251,18 @@ mod tests {
         let state = tmp.path().join("state");
         drop(Cache::open(&state, 0)?);
         let db = Connection::open(state.join("index.sqlite"))?;
+        let tx = db.unchecked_transaction()?;
+        tx.execute_batch(
+            "INSERT INTO mount_scope VALUES(1,'drive','/selected');
+            INSERT INTO pins VALUES('/previous/file',0)",
+        )?;
+        assert!(
+            verify(&tx)
+                .unwrap_err()
+                .to_string()
+                .contains("previously selected drive folder")
+        );
+        tx.rollback()?;
         for sql in [
             "INSERT INTO files VALUES('/a','/','a',NULL,NULL,1,0,'editing',0)",
             "INSERT INTO files VALUES('/a','/','a',NULL,NULL,1,0,'conflict',0)",

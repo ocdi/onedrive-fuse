@@ -176,6 +176,17 @@ impl Profile {
             .filter(|path| self.live.is_some() && snapshot.folders.contains(path))
     }
 
+    pub fn removal_title(&self) -> String {
+        let mut title = match &self.name {
+            Some(name) => format!("Remove profile “{name}”?"),
+            None => "Remove the unnamed default profile?".into(),
+        };
+        if let Some(folder) = &self.mount {
+            title.push_str(&format!("\n{}", folder.display()));
+        }
+        title
+    }
+
     pub fn removal_blocker(&self) -> Option<&'static str> {
         if self.starting.is_some() || self.stopping || self.applying {
             Some("Wait for the profile operation to finish.")
@@ -185,11 +196,14 @@ impl Profile {
             Some("Unmount the profile before removing it.")
         } else if !self.configured || self.state.is_none() || self.problem.is_some() {
             Some("Cannot verify the profile. Check its configuration and sync journal.")
+        } else if self.cancelled != 0 {
+            Some(
+                "Review cancelled deletes in Sync status and retry 24 hours after the last cancellation.",
+            )
         } else if self.unsynced != 0
             || self.conflicts != 0
             || self.shared_recovery != 0
             || self.incomplete_pins != 0
-            || self.cancelled != 0
             || self.auth_issue().is_some()
         {
             Some("Open Sync status and resolve outstanding issues before removing this profile.")

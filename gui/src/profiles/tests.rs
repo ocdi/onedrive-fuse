@@ -626,3 +626,16 @@ fn removal_requires_a_stopped_profile_with_a_clean_journal() {
         assert!(blocked.removal_blocker().is_some());
     }
 }
+
+#[test]
+fn removal_distinguishes_the_unnamed_profile_from_one_named_default() {
+    let mut profile = Profile {
+        mount: Some("fixture-folder".into()),
+        ..Default::default()
+    };
+    let unnamed = profile.removal_title();
+    profile.name = Some("Default".into());
+    let named = profile.removal_title();
+    assert_ne!(unnamed, named);
+    assert!(unnamed.contains("fixture-folder") && named.contains("fixture-folder"));
+}

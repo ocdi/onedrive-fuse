@@ -678,7 +678,7 @@ pub fn run(app: &gtk::Application, show: bool, login: bool) {
                         dialog.present();
                         continue;
                     }
-                    let (name, verb) = match &action {
+                    let (name, removal_title) = match &action {
                         Action::RemoveProfile(name) => {
                             let Some(p) = current.profiles.iter().find(|p| &p.name == name) else {
                                 let _ = events.try_send(Event::Error(
@@ -690,20 +690,20 @@ pub fn run(app: &gtk::Application, show: bool, login: bool) {
                                 let _ = events.try_send(Event::Error(message.into()));
                                 continue;
                             }
-                            (name, "remove")
+                            (name, Some(p.removal_title()))
                         }
-                        Action::Service(name, verb) => (name, *verb),
+                        Action::Service(name, _) => (name, None),
                         _ => unreachable!(),
                     };
                     let profile = name.as_deref().unwrap_or("Default");
-                    let (title, detail, button, command) = if verb == "remove" {
+                    let (title, detail, button, command) = if let Some(title) = removal_title {
                         (
-                            format!("Remove profile “{profile}”?"),
+                            title,
                             "This checks sync again, then removes settings, saved sign-in and cached copies, including offline downloads. Your cloud files and mount folder stay in place.",
                             "Remove profile",
                             action.clone(),
                         )
-                    } else if verb == "confirm-update" {
+                    } else if matches!(action, Action::Service(_, "confirm-update")) {
                         (
                             format!("Update service for {profile}?"),
                             "Use the system package for this profile and future upgrades. Close open files and leave mounted folders first. A running service will restart. A stopped service will stay stopped.",
@@ -727,7 +727,7 @@ pub fn run(app: &gtk::Application, show: bool, login: bool) {
                         .build();
                     dialog.add_button("Cancel", gtk::ResponseType::Cancel);
                     let accept = dialog.add_button(button, gtk::ResponseType::Accept);
-                    if verb == "remove" {
+                    if matches!(action, Action::RemoveProfile(_)) {
                         accept.add_css_class("destructive-action");
                     }
                     dialog_actions(&dialog, gtk::ResponseType::Cancel);
