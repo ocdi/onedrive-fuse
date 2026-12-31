@@ -1145,6 +1145,9 @@ impl Mount {
                     shared.publish(&self.cache, &dir.path, &snapshot.items, &links)?;
                 }
                 event!("directory disk hit entries={}", snapshot.items.len());
+                if age.is_some_and(|a| a < ttl) {
+                    self.pin_queue.check_listing(&dir.path, &snapshot.items);
+                }
                 let stamp = age.and_then(|age| Instant::now().checked_sub(age));
                 *cached = Some((stamp, snapshot.items));
             }
@@ -1166,6 +1169,9 @@ impl Mount {
                 && let Some((age, items)) = self.cache.directory(&dir.path, ttl)?
             {
                 event!("directory disk hit entries={}", items.len());
+                if self.refresh.is_some() {
+                    self.pin_queue.check_listing(&dir.path, &items);
+                }
                 *cached = Some((
                     Some(Instant::now().checked_sub(age).unwrap_or_else(Instant::now)),
                     items,

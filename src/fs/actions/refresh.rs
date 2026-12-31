@@ -792,6 +792,34 @@ mod tests {
             actions.refresh(&work, &AtomicBool::new(false))?;
             assert!(mount.cache.current_copy("/clip", &listing["clip"])?);
         }
+        // Simulate a restart after a new listing was saved but before
+        // background verification ran. Neither disk hit needs the network.
+        drop(actions);
+        drop(mount);
+        for browse in [true, false] {
+            let cache = Cache::open(&tmp.path().join("state"), 10 << 20)?;
+            let drive = Local(tmp.path().join("remote"));
+            cache.bind(&drive)?;
+            listing
+                .get_mut("clip")
+                .unwrap()
+                .version
+                .as_mut()
+                .unwrap()
+                .etag = format!("disk-{browse}");
+            cache.store_directory("/", &listing)?;
+            drop(cache);
+            let cache = Cache::open(&tmp.path().join("state"), 10 << 20)?;
+            cache.bind(&drive)?;
+            let mut mount = Mount::new(Box::new(drive), cache, false, BATCH)?;
+            mount.refresh = Some(crate::fs::browse::Refresh::start(&mount)?);
+            let root = mount.index.lock().nodes[0].clone();
+            mount.with_listing(&root, browse, |items| assert_eq!(items, &listing))?;
+            assert!(mount.pin_queue.pending.lock().1.checks.contains("/"));
+            let work = mount.pin_queue.next(Instant::now()).unwrap();
+            Actions::new(&mount).refresh(&work, &AtomicBool::new(false))?;
+            assert!(mount.cache.current_copy("/clip", &listing["clip"])?);
+        }
         Ok(())
     }
 
