@@ -14,7 +14,7 @@ a local sync folder.
 | [abraunegg/onedrive](https://github.com/abraunegg/onedrive) | Syncs files selected by filters | Read and edit synced files locally | Synced files remain |
 | [Insync](https://www.insynchq.com/onedrive) | Selective sync through a desktop app | Read and edit locally synced files | Synced files remain |
 
-## OneDrive Fuse 0.6.0 on the desktop
+## OneDrive Fuse on the desktop
 
 | Task | What happens | What to check |
 | --- | --- | --- |
@@ -22,6 +22,8 @@ a local sync folder.
 | Preview a photo library | GNOME Files and Dolphin can use [cloud thumbnails](nautilus.md#experimental-onedrive-thumbnails) instead of reading each original. | Look for **OneDrive thumbnails in Files and Dolphin** in **Storage and startup**. It's experimental and off by default. Missing previews can still trigger downloads. |
 | Limit background downloads | New profiles exclude the whole drive from GNOME LocalSearch and KDE Baloo by default. [Search indexing controls](profiles.md#background-search-indexing) also let you exclude selected folders. | KDE requires the optional Dolphin helper. Excluded files may be missing from desktop search. Existing profiles keep their settings. |
 | Browse nested folders | Cached listings survive remounts. [Directory prefetch](cache.md#directory-refresh) loads nearby folder names without downloading file contents. | Prefetch requires delta tracking. Cached listings can briefly be out of date. |
+| Play a video | By default, playback requests a full download when the video fits in the cache. OneDrive Activity lets you cancel long downloads. | Choose [Conservative](cache.md#how-reads-use-the-cache) for range reads. Seeking can require more requests. |
+| Adjust a saved profile | [Configure profile…](profiles.md#profile-settings) lets you review changes before restarting a mount. | For some storage changes, choose **Save for next mount** to keep working. |
 | Take a folder offline | Right-click to pin the folder and its contents. | Enable the [GNOME Files extension](nautilus.md) or build the [Dolphin plugins](dolphin.md) separately. |
 | Lose your connection while editing | An online [write-back mount](cache.md#connection-lost-during-write-back) can resume queued uploads when the connection returns. | Check `onedrive-fuse status` for conflicts. Shared shortcuts require a connection for edits. |
 | Save repeatedly in LibreOffice | [Write-back](filesystem.md) can batch quick saves into one upload. | Run `onedrive-fuse sync-now` to request an earlier upload. Check completion before switching devices. |
@@ -34,8 +36,8 @@ See the [release notes](https://github.com/ocdi/onedrive-fuse/releases) for chan
 
 ## Browse a large drive and keep selected files offline
 
-**OneDrive Fuse** mounts your drive as a Linux folder. Apps can read part of a
-large file without waiting for a full download. Pin a folder to keep complete
+**OneDrive Fuse** mounts your drive as a Linux folder. Many apps can read just
+part of a file. Video playback can wait for a full download. Pin a folder to keep complete
 copies for offline use. The mount must be running to access them through that folder.
 Try the [files on demand walkthrough](files-on-demand.md).
 
