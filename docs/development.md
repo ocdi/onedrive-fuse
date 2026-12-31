@@ -115,6 +115,21 @@ handles open. On restart, the journal must contain one complete local save.
   must report a conflict without uploading again. Rescuing the local copy
   must recover the exact saved bytes.
 
+Run the eight write-back wake cases with:
+
+```sh
+cargo test --locked --lib editor_save_survives_suspend
+```
+
+The test keeps the reader and writer open on the same client after a direct
+save or temporary-file replacement. It disconnects only the fixture and
+advances its authentication clock by 12 hours. No host suspend, network
+change or live account is needed. On reconnect the client must renew the
+token and check the destination before uploading. An unchanged destination
+accepts one upload. A competing edit or revoked read or write access must
+leave the [acknowledged save recoverable](recovery.md#recover-unsynced-changes)
+after reopening the journal.
+
 The regular suite also covers other interruption points without a kernel mount:
 
 - [Cache tests](../src/cache.rs) abort the rename transaction and reopen the

@@ -1732,6 +1732,160 @@ fn vanished_session_after_lost_final_response_rechecks_destination_on_restart() 
     Ok(())
 }
 
+fn editor_cache(state: &Path, graph: &Graph, row: &Value) -> Result<Cache> {
+    let cache = Cache::open(state, 16 * 1024 * 1024)?;
+    cache.bind(graph)?;
+    let original = item(row)?;
+    cache.store_directory("/", &Listing::from([("file".into(), original.clone())]))?;
+    let mut staged = tempfile::NamedTempFile::new_in(&cache.blobs)?;
+    staged.write_all(b"old")?;
+    cache.install("/file", Some(&original), false, staged)?;
+    cache.release("/file")?;
+    Ok(cache)
+}
+
+#[test]
+fn editor_save_survives_suspend_and_access_changes() -> Result<()> {
+    use crate::fs::Mount;
+    use Outcome::*;
+
+    #[derive(Clone, Copy, Debug)]
+    enum Outcome {
+        Unchanged,
+        CompetingEdit,
+        ReadRevoked,
+        WriteRevoked,
+    }
+
+    for replace in [false, true] {
+        for outcome in [Unchanged, CompetingEdit, ReadRevoked, WriteRevoked] {
+            let (server, graph, mut row) = upload_fixture()?;
+            row["name"] = json!("file");
+            let tmp = tempfile::tempdir()?;
+            let state = tmp.path().join("state");
+            let cache = editor_cache(&state, &graph, &row)?;
+            let original = item(&row)?;
+            let saved = b"local revision";
+            let auth = graph.auth.clone();
+            let link = graph.health.network.clone();
+            let addr = server.local_addr()?;
+            // Confine the redirect to this mount and its background workers.
+            let mount = std::thread::spawn(move || -> Result<Mount> {
+                LOOPBACK.set(Some(addr));
+                let mount =
+                    Mount::new(Box::new(graph), cache, true, Duration::MAX)?.with_write_back()?;
+                mount.queue_disconnected_save(saved, replace)?;
+                Ok(mount)
+            })
+            .join()
+            .unwrap()?;
+            let pending = mount.cache.pending()?;
+            assert_eq!(pending.len(), 1);
+            assert_eq!(pending[0].path, "/file");
+            assert_eq!(pending[0].state, "queued");
+            assert_eq!(pending[0].version, original.version);
+            assert_eq!(
+                std::fs::read(mount.cache.blobs.join(&pending[0].blob))?,
+                saved
+            );
+
+            // Only this fixture's token clock advances. The same mount and
+            // write-back workers must recover without a restart or manual sync.
+            assert!(link.disconnected());
+            auth.lock().suspended = Duration::from_secs(12 * 3600);
+            let mut remote = b"old".to_vec();
+            if matches!(outcome, CompetingEdit) {
+                remote = b"another writer".to_vec();
+                row = committed(&row, &remote);
+            }
+            link.manager(Some(true));
+            reply(receive(&server, "POST /token", None)?, 200, RENEWED)?;
+            reply(
+                receive(&server, "GET /v1.0/drives/test/root", Some("new"))?,
+                200,
+                r#"{"id":"root"}"#,
+            )?;
+            let get = receive(&server, "GET /v1.0/drives/test/root:/file", Some("new"))?;
+            let denied = r#"{"error":{"code":"accessDenied"}}"#;
+            match outcome {
+                ReadRevoked => reply(get, 403, denied)?,
+                CompetingEdit => reply(get, 200, &row.to_string())?,
+                WriteRevoked | Unchanged => {
+                    reply(get, 200, &row.to_string())?;
+                    let (post, headers, _) = read_request(
+                        &server,
+                        "POST /v1.0/drives/test/items/abc/createUploadSession",
+                        Some("new"),
+                    )?;
+                    assert!(headers.contains("\r\nif-match: original\r\n"));
+                    if matches!(outcome, WriteRevoked) {
+                        reply(post, 403, denied)?;
+                    } else {
+                        reply(
+                            post,
+                            200,
+                            &json!({"uploadUrl": format!("{GRAPH}/wake?sig=test")}).to_string(),
+                        )?;
+                        let mut bytes = Vec::new();
+                        let put = chunk(&server, "wake", &mut bytes, saved.len())?;
+                        assert_eq!(bytes, saved);
+                        remote = bytes;
+                        reply(put, 200, &committed(&row, &remote).to_string())?;
+                    }
+                }
+            }
+            mount.wait_for_editor_save();
+            assert!(!link.disconnected());
+            let expected = match outcome {
+                Unchanged => None,
+                CompetingEdit => Some("conflict"),
+                ReadRevoked | WriteRevoked => Some("pending"),
+            };
+            let pending = mount.cache.pending()?;
+            assert_eq!(pending.len(), usize::from(expected.is_some()));
+            assert_eq!(pending.first().map(|e| e.state.as_str()), expected);
+            assert!(mount.auth_reporter()().is_none());
+            drop(mount);
+            server.set_nonblocking(true)?;
+            assert_eq!(
+                server.accept().unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+
+            let cache = Cache::open(&state, 16 << 20)?;
+            let (_, online, _) = upload_fixture()?;
+            cache.bind(&online)?;
+            let pending = cache.pending()?;
+            if matches!(outcome, Unchanged) {
+                assert_eq!(remote, saved);
+                assert!(pending.is_empty());
+                let uploaded = item(&committed(&row, saved))?;
+                let file = cache.cached("/file", Some(&uploaded), false)?.unwrap();
+                assert_eq!(std::io::read_to_string(file)?.as_bytes(), saved);
+                cache.release("/file")?;
+            } else {
+                let conflict = matches!(outcome, CompetingEdit);
+                assert_eq!(
+                    remote,
+                    if conflict {
+                        &b"another writer"[..]
+                    } else {
+                        b"old"
+                    }
+                );
+                assert_eq!(pending.len(), 1);
+                assert_eq!(pending[0].path, "/file");
+                assert_eq!(Some(pending[0].state.as_str()), expected);
+                let rescue = tmp.path().join("rescued");
+                cache.rescue("/file", &rescue)?;
+                assert_eq!(std::fs::read(rescue)?, saved);
+                assert!(cache.pending()?.is_empty());
+            }
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn editor_upload_crash_between_fragments_or_before_final_reply() -> Result<()> {
     use crate::fs::Mount;
@@ -1756,14 +1910,7 @@ fn editor_upload_crash_between_fragments_or_before_final_reply() -> Result<()> {
     bytes.extend_from_slice(b"last editor fragment");
     if let Ok(port) = std::env::var(CHILD) {
         LOOPBACK.set(Some(([127, 0, 0, 1], port.parse::<u16>()?).into()));
-        let cache = Cache::open(Path::new("state"), 16 * 1024 * 1024)?;
-        cache.bind(&graph)?;
-        let original = item(&row)?;
-        cache.store_directory("/", &Listing::from([("file".into(), original.clone())]))?;
-        let mut staged = tempfile::NamedTempFile::new_in(&cache.blobs)?;
-        staged.write_all(b"old")?;
-        cache.install("/file", Some(&original), false, staged)?;
-        cache.release("/file")?;
+        let cache = editor_cache(Path::new("state"), &graph, &row)?;
         let mount = if std::env::var_os("ONEDRIVE_FUSE_TEST_REPLACE").is_some() {
             Mount::new(cache.offline()?, cache, true, Duration::MAX)?.with_write_back()?
         } else {

@@ -9,7 +9,7 @@ mod upload_recovery;
 
 const RENEWED: &str = r#"{"access_token":"new","refresh_token":"rotated","expires_in":3600}"#;
 
-// Redirect only the mock upload worker, after URL validation and authorization.
+// Redirect only fixture requests, after URL validation and authorization.
 thread_local! {
     pub(crate) static LOOPBACK: std::cell::Cell<Option<std::net::SocketAddr>> = const { std::cell::Cell::new(None) };
 }
@@ -43,6 +43,7 @@ fn setup() -> Result<(TcpListener, Client, Mutex<Auth>)> {
             expires_in: 3600,
         },
         issued: boottime(),
+        suspended: Duration::ZERO,
     };
     Ok((server, http, Mutex::new(auth)))
 }

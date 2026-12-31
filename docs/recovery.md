@@ -21,6 +21,14 @@ It [resumes queued saves](cache.md#connection-lost-during-write-back) when
 the connection returns. Check `status` again for conflicts or uncertain
 operations requiring review.
 
+After waking from sleep, leave the client running while it reconnects and
+renews an expired sign-in. If someone else edited the file, [review the
+conflict](#review-file-conflicts). If OneDrive denies access to the file or
+refuses the upload, the save can remain `pending` even when the drive is
+online. Stop the mount and [rescue the local copy](#rescue-a-file) if you
+need it immediately. Otherwise, restore access and compare the online copy
+before running `sync` with the mount stopped.
+
 **Before downgrading**, use the current version to sync outstanding changes
 or [rescue unsynced files](#rescue-a-file). Stop the mount and check
 `onedrive-fuse status` to confirm the queue is empty before letting an older

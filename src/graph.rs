@@ -125,6 +125,8 @@ struct Auth {
     scope: &'static str,
     tokens: Tokens,
     issued: Duration,
+    #[cfg(test)]
+    suspended: Duration,
 }
 
 #[derive(Default)]
@@ -447,6 +449,8 @@ impl Auth {
             scope,
             tokens,
             issued: boottime(),
+            #[cfg(test)]
+            suspended: Duration::ZERO,
         })
     }
 
@@ -561,13 +565,20 @@ impl Auth {
             .context(Issue::SignIn)
     }
 
+    fn now(&self) -> Duration {
+        let now = boottime();
+        #[cfg(test)]
+        let now = now + self.suspended;
+        now
+    }
+
     fn authorize(
         &mut self,
         http: &Client,
         request: RequestBuilder,
         rejected: Option<Duration>,
     ) -> Result<(RequestBuilder, Option<Duration>)> {
-        if renew_token(self.issued, self.tokens.expires_in, rejected, boottime()) {
+        if renew_token(self.issued, self.tokens.expires_in, rejected, self.now()) {
             self.tokens = self.health.network.renew(|| {
                 Self::refresh(
                     http,
@@ -577,7 +588,7 @@ impl Auth {
                     self.refresh_token()?,
                 )
             })?;
-            self.issued = boottime();
+            self.issued = self.now();
             self.save()?;
         }
         Ok((
@@ -2123,7 +2134,7 @@ impl Drive for Graph {
             |request, _| {
                 let auth = self.auth.try_lock().context("Authorization in progress")?;
                 ensure!(
-                    !renew_token(auth.issued, auth.tokens.expires_in, None, boottime()),
+                    !renew_token(auth.issued, auth.tokens.expires_in, None, auth.now()),
                     "Waiting for token renewal"
                 );
                 Ok((request.bearer_auth(&auth.tokens.access_token), None))
