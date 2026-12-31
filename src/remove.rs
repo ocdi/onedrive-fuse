@@ -66,8 +66,6 @@ pub fn run(
 
 fn check_exclusive_state(profile: Option<&str>, root: &Path) -> Result<()> {
     let target = root.metadata().context("Cannot verify profile state.")?;
-    let files = root.join("files").symlink_metadata()?;
-    ensure!(files.is_dir(), "Invalid cache directory.");
     let check = |name: Option<&str>| -> Result<()> {
         let path = settings::path(name)?;
         if name == profile || !path.try_exists()? {
@@ -91,17 +89,20 @@ fn check_exclusive_state(profile: Option<&str>, root: &Path) -> Result<()> {
             (meta.dev(), meta.ino()) != (target.dev(), target.ino()),
             "Another saved profile uses this state directory. Separate the profiles before removal."
         );
-        // A sibling may point its blob store at this one even when its
-        // own journal and locks live in a separate state directory.
-        match other.join("files").metadata() {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-            result => {
-                let sibling_files = result?;
-                ensure!(
-                    (sibling_files.dev(), sibling_files.ino()) != (files.dev(), files.ino()),
-                    "Another saved profile uses this cache directory. Separate the profiles before removal."
-                );
-            }
+        // Siblings may link individual cache components across state roots.
+        for (entry, label) in [
+            ("files", "cache directory"),
+            ("index.sqlite", "sync journal"),
+        ] {
+            let sibling = match other.join(entry).metadata() {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                result => result?,
+            };
+            let own = root.join(entry).symlink_metadata()?;
+            ensure!(
+                (sibling.dev(), sibling.ino()) != (own.dev(), own.ino()),
+                "Another saved profile uses this {label}. Separate the profiles before removal."
+            );
         }
         Ok(())
     };
@@ -159,6 +160,7 @@ fn remove(
         .context("Cannot verify profile lock.")?;
     lock.try_lock()
         .context("Profile in use. Unmount it before removal.")?;
+    let index = crate::Cache::recover_removal(root)?;
     ensure!(
         !managed()?,
         "Stop the service and disable login startup before removing this profile."
@@ -186,7 +188,6 @@ fn remove(
             ),
         }
     }
-    let index = crate::Cache::recover_removal(root)?;
     let journal = index.symlink_metadata()?;
     ensure!(
         journal.is_file() && journal.nlink() == 1,

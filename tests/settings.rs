@@ -611,6 +611,20 @@ fn removal_preserves_queued_data_in_another_profiles_linked_cache() -> Result<()
     for root in [&default, &named] {
         drop(onedrive_fuse::cache::Cache::open(root, 0)?);
     }
+    let journal = default.join("index.sqlite");
+    fs::remove_file(&journal)?;
+    std::os::unix::fs::symlink(named.join("index.sqlite"), &journal)?;
+    let blocked = client(home)
+        .args(["remove-profile", "--confirm"])
+        .output()?;
+    assert!(!blocked.status.success());
+    assert!(String::from_utf8_lossy(&blocked.stderr).contains("uses this sync journal"));
+    for root in [&default, &named] {
+        drop(onedrive_fuse::cache::Cache::open(root, 0)?);
+        assert!(root.join("index.sqlite").is_file());
+    }
+    fs::remove_file(&journal)?;
+    drop(onedrive_fuse::cache::Cache::open(&default, 0)?);
     fs::remove_dir(default.join("files"))?;
     std::os::unix::fs::symlink(named.join("files"), default.join("files"))?;
     let blob = default.join("files/.revision-queued");
