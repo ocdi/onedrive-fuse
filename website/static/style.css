@@ -93,3 +93,26 @@ footer p {font-size:13px;margin:0}
   .features h2 {font-size:22px}
   article {margin-top:34px}
 }
+
+.highlights .dark {display:none}
+@media (prefers-color-scheme:dark) {
+  body {background:#0d1726;color:#edf4ff}
+  p,.row {color:#bdcde0}
+  a,em {color:#83bdff}
+  .github,.actions a,figure {background:#192a40;color:#edf4ff}
+  .github,.actions a,article img,.matrix,.matrix td,.release,footer {border-color:#364b64}
+  .actions .primary {background:#1260d6;border-color:#3986f2}
+  .actions a:hover,.github:hover {filter:brightness(1.15)}
+  .hero {
+    background-image:url(landscape.svg),linear-gradient(#0d1726,#254879 65%,#5577a2);
+    background-blend-mode:multiply;
+  }
+  aside,.toolbar,.start,code,.matrix tr:nth-child(even) {background:#132236}
+  aside,.toolbar,.labels {border-color:#364b64}
+  aside strong {background:#234674;color:#d0e7ff}
+  .row span:first-child {color:#edf4ff}
+  .row:nth-child(odd),.matrix th {background:#20344e}
+  .highlights .light {display:none}
+  .highlights .dark {display:block}
+  .highlights img {filter:drop-shadow(0 8px 14px #0004)}
+}
