@@ -448,7 +448,7 @@ fn session(profile: Option<&str>, create: bool, override_state: Option<PathBuf>)
     if options.login {
         drop(cache);
         service
-            .enable_verified(profile, options.mount)
+            .enable_verified(profile, options.mount, &settings)
             .context("Profile saved, but login service setup failed")?;
     } else if options.mount {
         // Stay in this process: even memory-only sign-ins need just one

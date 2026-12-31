@@ -225,7 +225,7 @@ WantedBy=default.target
             )?;
             cache.bind(&*drive)?;
         }
-        self.enable_verified(profile, true)?;
+        self.enable_verified(profile, true, &settings)?;
         println!(
             "Enabled {} for this user. Check startup with systemctl --user status {}",
             self.unit, self.unit
@@ -340,7 +340,21 @@ WantedBy=default.target
 
     /// Both setup paths have already bound the account to the cache and
     /// saved its credentials. Never start an interactive login in systemd.
-    pub(crate) fn enable_verified(&self, profile: Option<&str>, now: bool) -> Result<()> {
+    pub(crate) fn enable_verified(
+        &self,
+        profile: Option<&str>,
+        now: bool,
+        snapshot: &Settings,
+    ) -> Result<()> {
+        // The cache lock must be released before systemd starts the mount.
+        // Serialize publication with profile removal across that handoff.
+        let path = settings::path(profile)?;
+        let directory = File::open(path.parent().context("Missing configuration directory")?)?;
+        directory
+            .try_lock()
+            .context("Configuration busy. Retry service setup later.")?;
+        ensure!(path.try_exists()?, "Profile removed during service setup.");
+        snapshot.check_snapshot(&path)?;
         self.install_files(profile)?;
         if now {
             systemctl(&["enable", "--now", &self.unit])

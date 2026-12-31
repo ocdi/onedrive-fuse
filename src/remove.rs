@@ -143,6 +143,11 @@ fn remove(
         }
     }
     let index = crate::Cache::recover_removal(root)?;
+    let journal = index.symlink_metadata()?;
+    ensure!(
+        journal.is_file() && journal.nlink() == 1,
+        "Removal requires a regular sync journal with no other hard links."
+    );
     let db = Connection::open_with_flags(
         &index,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
@@ -180,7 +185,9 @@ fn remove(
     }
     File::open(&files)?.sync_all()?;
     settings.check_snapshot(path)?;
-    // A crash before settings removal leaves a recoverable, empty index.
+    // Never leave account identity, history or listings in the retry file,
+    // even if settings deletion succeeds and final cleanup is interrupted.
+    replace_with_empty_index(root, &index)?;
     let saved = root.join("removing.sqlite");
     fs::rename(&index, &saved)?;
     lifecycle.sync_all()?;
@@ -191,6 +198,18 @@ fn remove(
     directory.sync_all()?;
     fs::remove_file(saved)?;
     lifecycle.sync_all()?;
+    Ok(())
+}
+
+fn replace_with_empty_index(root: &Path, index: &Path) -> Result<()> {
+    // Build a complete, verifiable journal before atomically retiring the old one.
+    let blank = tempfile::tempdir_in(root)?;
+    let cache = blank.path().join("cache");
+    drop(crate::Cache::open(&cache, 0)?);
+    let fresh = cache.join("index.sqlite");
+    File::open(&fresh)?.sync_all()?;
+    fs::rename(fresh, index)?;
+    File::open(root)?.sync_all()?;
     Ok(())
 }
 
@@ -314,6 +333,10 @@ mod tests {
             fs::remove_file(folder.join("copy"))?;
         }
         let index = state.join("index.sqlite");
+        let alias = tmp.path().join("linked.sqlite");
+        fs::hard_link(&index, &alias)?;
+        assert!(attempt().unwrap_err().to_string().contains("hard links"));
+        fs::remove_file(alias)?;
         let blob = state.join("files/blob");
         fs::write(&blob, "data")?;
         Connection::open(&index)?
@@ -360,9 +383,16 @@ mod tests {
             |r| r.get::<_, bool>(0)
         )?);
         fs::rename(moved, &path)?;
+        Connection::open(&index)?.execute("INSERT INTO drive VALUES('previous')", [])?;
+        replace_with_empty_index(&state, &index)?;
         fs::rename(&index, state.join("removing.sqlite"))?;
         drop(Cache::open(&state, 0)?);
         assert!(index.exists() && !state.join("removing.sqlite").exists());
+        assert!(!Connection::open(&index)?.query_row(
+            "SELECT EXISTS(SELECT 1 FROM drive)",
+            [],
+            |r| r.get::<_, bool>(0)
+        )?);
         let sibling = state.join("profiles/work");
         drop(Cache::open(&sibling, 0)?);
         fs::write(state.join("unrelated"), "keep")?;

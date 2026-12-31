@@ -477,8 +477,18 @@ fn user_service_installs_and_removes_only_its_own_files() -> Result<()> {
         );
         Ok(())
     };
-    action("install")?;
     let unit = home.join("config/systemd/user/onedrive-fuse@personal.service");
+    let directory = fs::File::open(config.parent().unwrap())?;
+    directory.try_lock()?;
+    assert!(
+        action("install")
+            .unwrap_err()
+            .to_string()
+            .contains("Configuration busy")
+    );
+    assert!(!unit.exists());
+    drop(directory);
+    action("install")?;
     let binary = home.join(".local/lib/onedrive-fuse/onedrive-fuse@personal");
     let contents = fs::read_to_string(&unit)?;
     assert!(contents.contains("--profile=personal mount --non-interactive"));
