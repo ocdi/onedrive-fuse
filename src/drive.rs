@@ -99,6 +99,19 @@ impl std::fmt::Display for RetryAfter {
 #[derive(Debug)]
 pub struct UploadLocked(pub Duration);
 
+/// Remote content verified against the original version before a lock refusal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UploadContent {
+    pub(crate) tag: String,
+    pub(crate) size: i64,
+}
+
+impl std::fmt::Display for UploadContent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Verified remote content before lock")
+    }
+}
+
 impl std::fmt::Display for UploadLocked {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("File locked online")
@@ -539,6 +552,18 @@ pub trait Drive: Send + Sync {
     ) -> Result<Item> {
         self.upload(path, version, source)
     }
+    fn upload_with_lock(
+        &self,
+        path: &str,
+        version: Option<&Version>,
+        source: &Path,
+        parent_id: Option<&str>,
+        _locked: Option<&UploadContent>,
+    ) -> Result<Item> {
+        self.upload_in(path, version, source, parent_id)
+    }
+    /// Best-effort cleanup after the lock and local save are durable.
+    fn cleanup_locked_upload(&self, _err: &anyhow::Error) {}
     fn set_modified(&self, _path: &str, _version: &Version, _time: SystemTime) -> Result<Item> {
         bail!(error(libc::EOPNOTSUPP))
     }

@@ -74,6 +74,76 @@ fn run_upload(
 }
 
 #[test]
+fn rejected_session_cleanup_does_not_request_sign_in() -> Result<()> {
+    let (server, graph, _) = upload_fixture()?;
+    let addr = server.local_addr()?;
+    std::thread::scope(|scope| -> Result<()> {
+        let (done, returned) = std::sync::mpsc::channel();
+        let worker = scope.spawn(move || {
+            LOOPBACK.set(Some(addr));
+            let cleanup = graph
+                .cancel_upload_session(&format!("{GRAPH}/locked"))
+                .unwrap();
+            done.send(()).unwrap();
+            cleanup.join().unwrap();
+            assert_eq!(graph.health.issue(), None);
+        });
+        let delete = receive(&server, "DELETE /v1.0/locked", Some("old"))?;
+        returned.recv_timeout(Duration::from_secs(2))?;
+        reply(delete, 401, "")?;
+        worker.join().unwrap();
+        Ok(())
+    })
+}
+
+#[test]
+fn locked_chunk_cancels_only_the_session_and_preserves_the_save() -> Result<()> {
+    for status in [204, 409, 429, 0] {
+        let (server, graph, row) = upload_fixture()?;
+        graph.health.network.enable_for_test();
+        let tmp = tempfile::tempdir()?;
+        let cache = Cache::open(&tmp.path().join("state"), 0)?;
+        cache.bind(&graph)?;
+        let mut file = cache.acquire(&graph, "/file", Some(&item(&row)?), true, true)?;
+        file.write_all(b"edit")?;
+        cache.enqueue("/file", &file, None)?;
+        cache.release("/file")?;
+        let err = run_upload(&cache, &graph, &server, || {
+            destination(&server, &row)?;
+            session(&server, "locked")?;
+            let mut put = chunk(&server, "locked", &mut Vec::new(), 4)?;
+            put.write_all(b"HTTP/1.1 423 Locked\r\nRetry-After: 45\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?;
+            drop(put);
+            let cancel = receive(&server, "DELETE /v1.0/locked", None)?;
+            assert_eq!(Cache::live_report(&tmp.path().join("state"))?.files[0].state, "locked");
+            if status == 0 {
+                drop(cancel);
+                return Ok(());
+            }
+            reply(cancel, status, "")
+        })?.unwrap_err();
+        assert!(!graph.health.network.disconnected());
+        assert!(!format!("{err:?}").contains("sig=test"));
+        assert_eq!(
+            err.downcast_ref::<crate::drive::UploadLocked>().unwrap().0,
+            Duration::from_secs(45)
+        );
+        assert_eq!(cache.pending()?[0].state, "locked");
+        let saved = run_upload(&cache, &graph, &server, || {
+            destination(&server, &row)?;
+            session(&server, "fresh")?;
+            let mut bytes = Vec::new();
+            let put = chunk(&server, "fresh", &mut bytes, 4)?;
+            assert_eq!(bytes, b"edit");
+            reply(put, 200, &committed(&row, &bytes).to_string())
+        })??;
+        assert_eq!(saved.version.unwrap().etag, "saved");
+        assert!(cache.pending()?.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
 fn expired_session_without_refresh_token_preserves_edit_until_manual_retry() -> Result<()> {
     let (server, graph, row) = upload_fixture()?;
     let tmp = tempfile::tempdir()?;
@@ -117,6 +187,226 @@ fn expired_session_without_refresh_token_preserves_edit_until_manual_retry() -> 
         reply(put, 200, &committed(&row, &uploaded).to_string())
     })??;
     assert!(cache.pending()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn locked_multipart_forgets_cancelled_session_before_retry() -> Result<()> {
+    for remembered in [false, true] {
+        let (server, mut graph, row) = upload_fixture()?;
+        graph.sessions = remembered.then(Sessions::mock);
+        let tmp = tempfile::tempdir()?;
+        let state = tmp.path().join("state");
+        let mut cache = Cache::open(&state, 0)?;
+        cache.bind(&graph)?;
+        let mut file = cache.acquire(&graph, "/file", Some(&item(&row)?), true, true)?;
+        let data = vec![42; CHUNK + 1];
+        file.write_all(&data)?;
+        cache.enqueue("/file", &file, None)?;
+        cache.release("/file")?;
+        let addr = server.local_addr()?;
+        for name in ["locked", "fresh"] {
+            if name == "fresh" && remembered {
+                drop(cache);
+                cache = Cache::open(&state, 0)?;
+                cache.bind(&graph)?;
+            }
+            std::thread::scope(|scope| -> Result<()> {
+                let worker = scope.spawn(|| {
+                    LOOPBACK.set(Some(addr));
+                    crate::writeback::with_queue_retry(|| cache.upload(&graph, "/file"))
+                });
+                destination(&server, &row)?;
+                let post = receive(
+                    &server,
+                    "POST /v1.0/drives/test/items/abc/createUploadSession",
+                    Some("old"),
+                )?;
+                reply(post, 200, &json!({"uploadUrl":format!("{GRAPH}/{name}?sig=test"),"expirationDateTime":"2099-01-01T00:00:00Z"}).to_string())?;
+                let mut bytes = Vec::new();
+                let first = chunk(&server, name, &mut bytes, data.len())?;
+                reply(
+                    first,
+                    202,
+                    &json!({"nextExpectedRanges":[format!("{CHUNK}-")]}).to_string(),
+                )?;
+                destination(&server, &row)?;
+                let last = chunk(&server, name, &mut bytes, data.len())?;
+                if name == "locked" {
+                    reply(last, 423, "")?;
+                    reply(receive(&server, "DELETE /v1.0/locked", None)?, 204, "")?;
+                    assert!(
+                        worker
+                            .join()
+                            .unwrap()
+                            .unwrap_err()
+                            .is::<crate::drive::UploadLocked>()
+                    );
+                } else {
+                    reply(last, 200, &committed(&row, &bytes).to_string())?;
+                    worker.join().unwrap()?;
+                }
+                Ok(())
+            })?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn locked_empty_put_rechecks_content_after_remount() -> Result<()> {
+    let (server, graph, mut row) = upload_fixture()?;
+    row["name"] = json!("file");
+    row["cTag"] = json!("original-content");
+    let tmp = tempfile::tempdir()?;
+    let state = tmp.path().join("state");
+    let cache = Cache::open(&state, 0)?;
+    cache.bind(&graph)?;
+    let file = cache.acquire(&graph, "/file", Some(&item(&row)?), true, true)?;
+    cache.enqueue("/file", &file, None)?;
+    cache.release("/file")?;
+    let put = "PUT /v1.0/drives/test/items/abc/content";
+    let err = run_upload(&cache, &graph, &server, || {
+        destination(&server, &row)?;
+        reply(receive(&server, put, Some("old"))?, 423, "")
+    })?
+    .unwrap_err();
+    assert!(err.is::<crate::drive::UploadLocked>());
+    drop(cache);
+    let cache = Cache::open(&state, 0)?;
+    cache.bind(&graph)?;
+    row["eTag"] = json!("metadata");
+    run_upload(&cache, &graph, &server, || {
+        destination(&server, &row)?;
+        let (request, headers, bytes) = read_request(&server, put, Some("old"))?;
+        assert!(headers.contains("\r\nif-match: metadata\r\n"));
+        assert!(bytes.is_empty());
+        let mut saved = committed(&row, &bytes);
+        saved["lastModifiedDateTime"] = json!(crate::utc_millis(file.metadata()?.modified()?));
+        reply(request, 200, &saved.to_string())
+    })??;
+    Ok(())
+}
+
+#[test]
+fn locked_upload_retries_metadata_changes_across_restart_and_repeated_locks() -> Result<()> {
+    let (server, graph, mut row) = upload_fixture()?;
+    row["name"] = json!("file");
+    row["cTag"] = json!("\"c:abc,1\"");
+    let tmp = tempfile::tempdir()?;
+    let state = tmp.path().join("state");
+    let cache = Cache::open(&state, 0)?;
+    cache.bind(&graph)?;
+    let mut file = cache.acquire(&graph, "/file", Some(&item(&row)?), true, true)?;
+    file.write_all(b"edit")?;
+    cache.enqueue("/file", &file, None)?;
+    cache.release("/file")?;
+    let err = run_upload(&cache, &graph, &server, || {
+        destination(&server, &row)?;
+        session(&server, "first")?;
+        reply(chunk(&server, "first", &mut Vec::new(), 4)?, 423, "")?;
+        reply(receive(&server, "DELETE /v1.0/first", None)?, 204, "")
+    })?
+    .unwrap_err();
+    assert!(err.is::<crate::drive::UploadLocked>());
+    let (mut newer, working) = cache.working_copy("/file", true)?.unwrap();
+    newer.write_all(b"newer edit")?;
+    cache.enqueue("/file", &newer, Some(working))?;
+    drop(cache);
+    let cache = Cache::open(&state, 0)?;
+    cache.bind(&graph)?;
+    for tag in ["metadata1", "metadata2"] {
+        assert_eq!(cache.pending()?[0].state, "locked");
+        row["eTag"] = json!(tag);
+        let result = run_upload(&cache, &graph, &server, || {
+            destination(&server, &row)?;
+            let (post, headers, _) = read_request(
+                &server,
+                "POST /v1.0/drives/test/items/abc/createUploadSession",
+                Some("old"),
+            )?;
+            assert!(headers.contains(&format!("\r\nif-match: {tag}\r\n")));
+            if tag == "metadata1" {
+                return reply(post, 423, "");
+            }
+            reply(
+                post,
+                200,
+                &json!({"uploadUrl":format!("{GRAPH}/retry?sig=test")}).to_string(),
+            )?;
+            let mut bytes = Vec::new();
+            let put = chunk(&server, "retry", &mut bytes, 11)?;
+            assert_eq!(bytes, b"replacement");
+            reply(put, 200, &committed(&row, &bytes).to_string())
+        })?;
+        if tag == "metadata1" {
+            assert!(result.unwrap_err().is::<crate::drive::UploadLocked>());
+            // Some editors save a new file and rename it over the locked one.
+            let mut temp = cache.acquire(&graph, "/temp", None, true, true)?;
+            temp.write_all(b"replacement")?;
+            cache.enqueue("/temp", &temp, None)?;
+            cache.release("/temp")?;
+            let base = cache.queued("/file")?.unwrap().version;
+            cache.retarget("/temp", "/file", base.as_ref())?;
+            assert!(
+                cache
+                    .db
+                    .lock()
+                    .prepare("SELECT 1 FROM locked_content WHERE path='/file'")?
+                    .exists([])?
+            );
+        } else {
+            assert_eq!(result?.version.unwrap().etag, "saved");
+        }
+    }
+    assert!(cache.pending()?.is_empty());
+    assert!(
+        !cache
+            .db
+            .lock()
+            .prepare("SELECT 1 FROM locked_content")?
+            .exists([])?
+    );
+    Ok(())
+}
+
+#[test]
+fn locked_upload_rejects_changed_or_unverifiable_targets() -> Result<()> {
+    for (key, value) in [
+        ("id", json!("other")),
+        ("name", json!("File")),
+        ("size", json!(4)),
+        ("cTag", json!("different")),
+        ("cTag", Value::Null),
+        ("cTag", json!("*")),
+        ("eTag", json!("*")),
+    ] {
+        let (server, graph, mut row) = upload_fixture()?;
+        row["name"] = json!("file");
+        row["cTag"] = json!("original-content");
+        let tmp = tempfile::tempdir()?;
+        let cache = Cache::open(&tmp.path().join("state"), 0)?;
+        cache.bind(&graph)?;
+        cache
+            .acquire(&graph, "/file", Some(&item(&row)?), true, true)?
+            .write_all(b"edit")?;
+        let err = run_upload(&cache, &graph, &server, || {
+            destination(&server, &row)?;
+            let post = receive(
+                &server,
+                "POST /v1.0/drives/test/items/abc/createUploadSession",
+                Some("old"),
+            )?;
+            reply(post, 423, "")
+        })?
+        .unwrap_err();
+        assert!(err.is::<crate::drive::UploadLocked>());
+        row["eTag"] = json!("new");
+        row[key] = value;
+        let result = run_upload(&cache, &graph, &server, || destination(&server, &row))?;
+        assert!(result.is_err());
+        assert_eq!(cache.pending()?[0].state, "conflict");
+    }
     Ok(())
 }
 

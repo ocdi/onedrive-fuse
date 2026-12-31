@@ -458,6 +458,18 @@ impl Cache {
             CREATE INDEX IF NOT EXISTS by_parent ON files(parent,state);
             CREATE TABLE IF NOT EXISTS creation_parents(path TEXT PRIMARY KEY,id TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS upload_parent_conflicts(path TEXT PRIMARY KEY);
+            CREATE TABLE IF NOT EXISTS locked_content(
+                path TEXT PRIMARY KEY, id TEXT NOT NULL, etag TEXT NOT NULL,
+                ctag TEXT NOT NULL, size INTEGER NOT NULL
+            );
+            CREATE TRIGGER IF NOT EXISTS clear_locked_content AFTER UPDATE OF state,path,id,etag ON files
+                WHEN old.state IN ('locked','pending') AND
+                    (new.state NOT IN ('locked','pending') OR old.path!=new.path
+                     OR old.id IS NOT new.id OR old.etag IS NOT new.etag)
+                BEGIN DELETE FROM locked_content WHERE path=old.path; END;
+            CREATE TRIGGER IF NOT EXISTS delete_locked_content AFTER DELETE ON files
+                WHEN old.state IN ('locked','pending')
+                BEGIN DELETE FROM locked_content WHERE path=old.path; END;
             CREATE TRIGGER IF NOT EXISTS clear_parent_conflict AFTER DELETE ON files WHEN old.state='conflict'
                 BEGIN DELETE FROM upload_parent_conflicts WHERE path=old.path; END;
             CREATE TRIGGER IF NOT EXISTS resolve_parent_conflict AFTER UPDATE OF state,path,blob ON files WHEN old.state='conflict'
@@ -1108,6 +1120,27 @@ impl Cache {
         Ok(())
     }
 
+    fn locked_content(
+        db: &Connection,
+        entry: &Entry,
+    ) -> Result<Option<crate::drive::UploadContent>> {
+        let ("locked", Some(v)) = (entry.state.as_str(), &entry.version) else {
+            return Ok(None);
+        };
+        Ok(db
+            .query_row(
+                "SELECT ctag,size FROM locked_content WHERE path=? AND id=? AND etag=?",
+                params![entry.path, v.id, v.etag],
+                |row| {
+                    Ok(crate::drive::UploadContent {
+                        tag: row.get(0)?,
+                        size: row.get(1)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
     /// Fold an editor's never-uploaded temporary file into its final name.
     /// Either the old names or the new save survive a crash, never a gap.
     pub(crate) fn retarget(&self, from: &str, to: &str, target: Option<&Version>) -> Result<()> {
@@ -1131,6 +1164,12 @@ impl Cache {
                 parent_id = Some(id);
             }
         }
+        // Deleting the destination clears its verified content via a trigger.
+        // Only carry it forward for a replacement with the same remote base.
+        let locked = match &old {
+            Some(entry) if entry.version.as_ref() == target => Self::locked_content(&tx, entry)?,
+            _ => None,
+        };
         self.clear_ranges(&tx, to)?;
         tx.execute("DELETE FROM files WHERE path=?", [to])?;
         // An editor's temporary name can change on every save. The lock
@@ -1154,6 +1193,12 @@ impl Cache {
             ],
         )?;
         ensure!(count == 1, "Missing queued temporary file");
+        if let (Some(v), Some(content)) = (target, locked) {
+            tx.execute(
+                "INSERT INTO locked_content VALUES (?,?,?,?,?)",
+                params![to, v.id, v.etag, content.tag, content.size],
+            )?;
+        }
         tx.execute("DELETE FROM creation_parents WHERE path=?", [from])?;
         if let Some(id) = parent_id {
             tx.execute(
@@ -1961,6 +2006,7 @@ impl Cache {
         let file = File::open(&blob)?;
         file.sync_all()?;
         let parent_id = Self::creation_parent(&self.db.lock(), path)?;
+        let locked = Self::locked_content(&self.db.lock(), &entry)?;
         self.mark(path, "pending")?;
         if crate::writeback::queue_retry()
             && entry.version.is_none()
@@ -1977,11 +2023,12 @@ impl Cache {
             0,
             false,
         );
-        let item = match drive.upload_in(
+        let item = match drive.upload_with_lock(
             relative,
             entry.version.as_ref(),
             &blob,
             parent_id.as_deref(),
+            locked.as_ref(),
         ) {
             Ok(item) => item,
             Err(err) => {
@@ -2004,8 +2051,30 @@ impl Cache {
                 } else if err.is::<crate::drive::UploadLocked>() {
                     // Preserve the original version and the last acknowledged
                     // blob. A new save can still use a private working copy.
-                    self.mark(path, "locked")?;
+                    let mut db = self.db.lock();
+                    let tx = db.transaction()?;
+                    ensure!(
+                        tx.execute("UPDATE files SET state='locked' WHERE path=?", [path])? == 1,
+                        "Missing upload"
+                    );
+                    // A second lock during the initial GET has no new proof.
+                    // Retain the verified base across saves and remounts.
+                    if let (Some(v), Some(content)) = (
+                        entry.version.as_ref(),
+                        err.downcast_ref::<crate::drive::UploadContent>()
+                            .or(locked.as_ref()),
+                    ) {
+                        tx.execute(
+                            "INSERT OR REPLACE INTO locked_content VALUES (?,?,?,?,?)",
+                            params![path, v.id, v.etag, content.tag, content.size],
+                        )?;
+                    } else {
+                        tx.execute("DELETE FROM locked_content WHERE path=?", [path])?;
+                    }
+                    tx.commit()?;
+                    drop(db);
                     event!("upload locked; edit retained");
+                    drive.cleanup_locked_upload(&err);
                 } else if matches!(code, Some(libc::ESTALE | libc::EEXIST)) {
                     if err.is::<crate::drive::UploadParentChanged>() {
                         let mut db = self.db.lock();

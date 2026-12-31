@@ -394,7 +394,7 @@ fn read_with_pin(
                 "conflict" if resolvable => format!("{action} conflict"),
                 "conflict" => format!("{action} conflict · Run onedrive-fuse status for recovery options."),
                 "interrupted" => "Interrupted edit · The local file may be incomplete. Stop the mount and use onedrive-fuse rescue to inspect it.".into(),
-                "locked" => "Upload · File locked online".into(),
+                "locked" => "Upload pending · Locked online · The last save is stored locally. Online write-back retries automatically. Unfinished edits pause retries until you save or close the file.".into(),
                 _ => format!("{action} · {state}"),
             };
             let item = Row {
@@ -639,17 +639,20 @@ mod tests {
         let tmp = tempfile::tempdir()?;
         let db = Connection::open(tmp.path().join("index.sqlite"))?;
         db.execute_batch("CREATE TABLE mount_scope(path); INSERT INTO mount_scope VALUES('/scope');
-            CREATE TABLE files(path,state); INSERT INTO files VALUES('/scope/doc','queued'),('/scope/skip','clean');
+            CREATE TABLE files(path,state); INSERT INTO files VALUES('/scope/doc','queued'),('/scope/skip','clean'),('/scope/report','locked');
             CREATE TABLE pending_moves(path,state,source); INSERT INTO pending_moves VALUES('/scope/new','moving','/scope/old');
             CREATE TABLE pending_deletes(path,state,folder); INSERT INTO pending_deletes VALUES('/scope/folder','queued',1);
             CREATE TABLE delete_notices(path,reason,at); INSERT INTO delete_notices VALUES('/scope/kept','unsupported',unixepoch());")?;
         let report = read(tmp.path())?;
         assert_eq!(report.cancelled.len(), 1);
         assert!(report.cancelled[0].at.is_some());
-        assert_eq!(report.operations.len(), 3);
+        assert_eq!(report.operations.len(), 4);
+        assert!(report.conflicts.is_empty());
         let text = format!("{report:?}");
         for expected in [
             "Upload · queued",
+            "Upload pending · Locked online",
+            "Unfinished edits pause retries until you save or close the file",
             "Move · moving",
             "Delete folder · queued",
             "/old",

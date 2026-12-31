@@ -668,6 +668,8 @@ mod tests {
                             size: 1,
                             alternative: format!("/{id} (2)"),
                             overwrite_size: None,
+                            local_modified: None,
+                            online_modified: None,
                             can_overwrite_local: false,
                         })
                         .collect();

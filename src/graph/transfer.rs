@@ -57,6 +57,64 @@ fn audience(url: &Url, sharepoint: Option<&SharePoint>) -> Result<Audience> {
 }
 
 impl Graph {
+    // The upload caller can hold filesystem locks. Never wait for a DELETE,
+    // refresh credentials, or change mount health for optional cleanup.
+    pub(super) fn cancel_upload_session(&self, raw: &str) -> Result<std::thread::JoinHandle<()>> {
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+        static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+        struct Slot;
+        impl Drop for Slot {
+            fn drop(&mut self) {
+                ACTIVE.fetch_sub(1, Relaxed);
+            }
+        }
+        let url = Url::parse(raw)?;
+        let sp = self.sharepoint.try_lock().context("Transfer host busy")?;
+        let target = audience(&url, sp.as_ref())?;
+        let request = self.http.delete(url).timeout(Duration::from_secs(5));
+        let request = match target {
+            Audience::Anonymous => request,
+            Audience::Graph => {
+                let auth = self.auth.try_lock().context("Token busy")?;
+                ensure!(
+                    !renew_token(auth.issued, auth.tokens.expires_in, None, boottime()),
+                    "Token expiring"
+                );
+                request.bearer_auth(&auth.tokens.access_token)
+            }
+            Audience::SharePoint => {
+                let (issued, lifetime, token) = sp
+                    .as_ref()
+                    .and_then(|s| s.token.as_ref())
+                    .context("No cached token")?;
+                ensure!(
+                    !renew_token(*issued, *lifetime, None, boottime()),
+                    "Token expiring"
+                );
+                request.bearer_auth(token)
+            }
+        };
+        drop(sp);
+        #[cfg(test)]
+        let request = super::renewal_tests::route(request)?;
+        ACTIVE
+            .fetch_update(Relaxed, Relaxed, |n| (n < 8).then_some(n + 1))
+            .map_err(|_| anyhow::anyhow!("Cleanup busy"))?;
+        let slot = Slot;
+        Ok(std::thread::Builder::new()
+            .name("cancel-upload".into())
+            .spawn(move || {
+                let _slot = slot;
+                match request.send() {
+                    Ok(response) => event!(
+                        "graph operation=cancel_upload_session http={}",
+                        response.status().as_u16()
+                    ),
+                    Err(_) => event!("graph operation=cancel_upload_session transport_error"),
+                }
+            })?)
+    }
+
     pub(super) fn transfer(
         &self,
         operation: &'static str,
