@@ -5,6 +5,23 @@ This is a breaking change for OneDrive Fuse installations. New installations
 can start with [setup](setup.md). Existing users should finish the steps
 below **before starting Pilvora**. There is no automatic migration.
 
+## What’s new
+
+- **Resume interrupted uploads.** After a crash, remount online with
+  write-back and remembered sign-in enabled. Pilvora can continue a large
+  upload from the point OneDrive confirms if the saved session still matches
+  the file and destination. If it cannot verify the next step, Pilvora keeps
+  the local copy for [recovery](recovery.md).
+- **Avoid repeat downloads.** When only a file’s metadata changes, Pilvora
+  can verify and reuse a complete cached copy instead of downloading it
+  again. This works even for large videos and leaves unsynced edits alone.
+- **Remove a stopped profile.** In **Manage profiles**, choose **Remove
+  profile…** to clear local settings, saved sign-in and cached copies,
+  including offline downloads. Pilvora blocks removal if it finds pending
+  changes, conflicts or local-only directories. Cloud files and the mount
+  folder stay in place. [Review the removal checks](profiles.md#remove-a-profile)
+  before using this option. Skip it when migrating.
+
 ## Moving from OneDrive Fuse
 
 1. With the old client, close open files and wait for transfers to finish.
