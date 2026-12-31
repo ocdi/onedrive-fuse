@@ -431,7 +431,7 @@ impl Report {
         }
         if self.counts.contains_key(&Status::Conflict) {
             text.push_str(
-                "Review conflicts in OneDrive Activity. Keep both if you need both versions.\n",
+                "Review conflicts in Sync status. Keep both if you need both versions.\n",
             );
         }
         if self.counts.contains_key(&Status::Pending) {
