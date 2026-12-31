@@ -22,10 +22,11 @@ how OneDrive Fuse handles saves when someone has a file locked online.
 
 ## Saving and syncing
 
-- If OneDrive locks a file, your local save stays queued. OneDrive Fuse
-  can retry an upload after a metadata change if it verifies that the
-  remote file and its contents still match. Check **Sync status**
-  to see when an unfinished edit is delaying a retry.
+- In online write-back mode, a locked upload stays queued. OneDrive Fuse
+  can retry after a metadata change if it verifies that the remote file
+  and its contents still match. **Sync status** explains how unfinished
+  edits can pause retries. Failed saves through shared folder shortcuts
+  may require [manual recovery](sharing.md#recover-a-failed-save).
 - Completed OnlyOffice DOCX saves can upload while the document stays open.
 - If a folder deletion is blocked, the error explains where recycled files go.
 
