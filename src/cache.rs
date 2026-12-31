@@ -407,6 +407,25 @@ impl Cache {
         Self::open_inner(root, limit, false)
     }
 
+    /// Called only while holding the lifecycle and cache locks. Restore
+    /// an index staged by a removal interrupted before final cleanup.
+    pub fn recover_removal(root: &Path) -> Result<PathBuf> {
+        let path = root.join("index.sqlite");
+        let staged = root.join("removing.sqlite");
+        match staged.symlink_metadata() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            meta => {
+                ensure!(
+                    meta?.is_file() && !path.try_exists()?,
+                    "Ambiguous profile removal state"
+                );
+                fs::rename(staged, &path)?;
+                File::open(root)?.sync_all()?;
+            }
+        }
+        Ok(path)
+    }
+
     fn open_inner(root: &Path, limit: u64, wait: bool) -> Result<Self> {
         fs::DirBuilder::new()
             .recursive(true)
@@ -434,7 +453,7 @@ impl Cache {
         lock.try_lock().context("State directory already in use")?;
         let blobs = root.join("files");
         fs::create_dir_all(&blobs)?;
-        let path = root.join("index.sqlite");
+        let path = Self::recover_removal(root)?;
         let db = Connection::open(&path)?;
         // Directory monitors probe unrelated names while an editor fsyncs.
         // Let those lookups read the last committed state during a save.

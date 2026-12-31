@@ -1,9 +1,9 @@
 //! Verify the stopped profile without running cache recovery or creating a journal.
-use crate::{Settings, auth_status, service::Service, state_path};
+use crate::{Settings, auth_status, service::Service, settings, state_path};
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OpenFlags};
 use std::fs::{self, File};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 pub fn run(profile: Option<&str>, path: &Path, override_state: Option<PathBuf>) -> Result<()> {
@@ -14,11 +14,30 @@ pub fn run(profile: Option<&str>, path: &Path, override_state: Option<PathBuf>) 
         "Remove the state override before removing a profile. Use the state saved in its settings."
     );
     let root = state_path(settings.state.clone(), profile)?;
+    // Setup publishes default and named profiles under different locks.
+    // Hold both across the alias check and removal.
+    let base = settings::config_home()?.join("onedrive-fuse");
+    let other = if profile.is_some() {
+        base
+    } else {
+        base.join("profiles")
+    };
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&other)?;
+    let other_dir = File::open(other)?;
+    other_dir
+        .try_lock()
+        .context("Configuration busy. Retry removal later.")?;
     remove(
         path,
         &settings,
         &root,
-        || service.managed(),
+        || {
+            check_exclusive_state(profile, &root)?;
+            service.managed()
+        },
         |state| {
             if settings.local.is_none() {
                 onedrive_fuse::credentials::forget(state)?;
@@ -27,6 +46,37 @@ pub fn run(profile: Option<&str>, path: &Path, override_state: Option<PathBuf>) 
         },
     )?;
     println!("Removed the local profile. Cloud files and the mount folder are unchanged.");
+    Ok(())
+}
+
+fn check_exclusive_state(profile: Option<&str>, root: &Path) -> Result<()> {
+    let target = root.metadata().context("Cannot verify profile state.")?;
+    let check = |name: Option<&str>| -> Result<()> {
+        let path = settings::path(name)?;
+        if name == profile || !path.try_exists()? {
+            return Ok(());
+        }
+        let other = state_path(Settings::load(&path)?.state, name)?;
+        let meta = match other.metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            result => result?,
+        };
+        ensure!(
+            (meta.dev(), meta.ino()) != (target.dev(), target.ino()),
+            "Another saved profile uses this state directory. Separate the profiles before removal."
+        );
+        Ok(())
+    };
+    check(None)?;
+    let profiles = settings::path(None)?.with_file_name("profiles");
+    for entry in fs::read_dir(profiles)? {
+        let name = entry?.file_name();
+        if let Some(name) = name.to_str().and_then(|s| s.strip_suffix(".toml"))
+            && crate::profile_name(name).is_ok()
+        {
+            check(Some(name))?;
+        }
+    }
     Ok(())
 }
 
@@ -92,7 +142,7 @@ fn remove(
             ),
         }
     }
-    let index = root.join("index.sqlite");
+    let index = crate::Cache::recover_removal(root)?;
     let db = Connection::open_with_flags(
         &index,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
@@ -111,26 +161,35 @@ fn remove(
     // that prevents the switch must block removal before sign-out.
     let mode: String = db.query_row("PRAGMA journal_mode=DELETE", [], |r| r.get(0))?;
     ensure!(mode == "delete", "Sync journal busy. Retry later.");
-    db.close().map_err(|(_, e)| e)?;
-    // Keep a link until the configuration is gone. If unlinking the
-    // configuration fails, the journal must remain available for retry.
-    let backup = tempfile::tempdir_in(root)?;
-    let saved = backup.path().join("index.sqlite");
-    fs::hard_link(&index, &saved)?;
     forget(&root.canonicalize()?)?;
+    // Retire pins and record every unlink atomically. If interrupted, normal
+    // cache recovery can finish eviction without advertising missing copies.
+    let tx = db.unchecked_transaction()?;
+    tx.execute_batch(
+        "INSERT OR IGNORE INTO evicted_blobs SELECT blob FROM files;
+        INSERT OR IGNORE INTO evicted_blobs SELECT blob FROM ranges;
+        DELETE FROM pins; DELETE FROM files; DELETE FROM ranges;",
+    )?;
+    tx.commit()?;
+    db.close().map_err(|(_, e)| e)?;
     for blob in blobs {
         match fs::remove_file(files.join(blob)) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
             result => result.context("Could not clear cached copies. Retry profile removal.")?,
         }
     }
-    fs::remove_file(&index)?;
+    File::open(&files)?.sync_all()?;
+    settings.check_snapshot(path)?;
+    // A crash before settings removal leaves a recoverable, empty index.
+    let saved = root.join("removing.sqlite");
+    fs::rename(&index, &saved)?;
+    lifecycle.sync_all()?;
     if let Err(error) = fs::remove_file(path) {
-        fs::hard_link(&saved, &index).context("Could not restore the sync journal")?;
+        fs::rename(&saved, &index).context("Could not restore the sync journal")?;
         return Err(error).context("Cannot remove settings. Check permissions and retry.");
     }
     directory.sync_all()?;
-    backup.close()?;
+    fs::remove_file(saved)?;
     lifecycle.sync_all()?;
     Ok(())
 }
@@ -159,7 +218,7 @@ fn verify(tx: &Connection) -> Result<Vec<String>> {
         "Resolve outstanding changes, conflicts, incomplete downloads or recent cancelled deletes. Check Sync status."
     );
     let blobs = tx
-        .prepare("SELECT blob FROM files UNION SELECT blob FROM ranges")?
+        .prepare("SELECT blob FROM files UNION SELECT blob FROM ranges UNION SELECT blob FROM evicted_blobs")?
         .query_map([], |row| row.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     ensure!(
@@ -248,6 +307,11 @@ mod tests {
             .is_err()
         );
         assert!(path.exists() && index.exists() && blob.exists());
+        fs::write(state.join("files/deferred"), "old")?;
+        Connection::open(&index)?.execute_batch(
+            "INSERT INTO pins VALUES('/a',1);
+            INSERT INTO evicted_blobs VALUES('deferred')",
+        )?;
         // Simulate a configuration directory change after verification.
         let moved = tmp.path().join("moved.toml");
         assert!(
@@ -264,7 +328,17 @@ mod tests {
             .is_err()
         );
         assert!(index.is_file());
+        assert!(!state.join("files/deferred").exists());
+        assert!(!blob.exists());
+        assert!(!Connection::open(&index)?.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pins) OR EXISTS(SELECT 1 FROM files)",
+            [],
+            |r| r.get::<_, bool>(0)
+        )?);
         fs::rename(moved, &path)?;
+        fs::rename(&index, state.join("removing.sqlite"))?;
+        drop(Cache::open(&state, 0)?);
+        assert!(index.exists() && !state.join("removing.sqlite").exists());
         let sibling = state.join("profiles/work");
         drop(Cache::open(&sibling, 0)?);
         fs::write(state.join("unrelated"), "keep")?;

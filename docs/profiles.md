@@ -37,12 +37,15 @@ Removal locks the saved profile and checks its entire local journal, including
 changes outside the selected folder. It does not contact OneDrive. A missing
 or unreadable journal, unfinished setup, pending changes, conflicts, incomplete
 offline downloads, shared recovery copies or local-only directories block
-removal. Cancelled delete notices expire after 24 hours. Move local-only data
+removal. Two saved profiles sharing a state directory also block removal.
+Cancelled delete notices expire after 24 hours. Move local-only data
 elsewhere and remove the empty local-only directories through the mount first.
 
 Removal clears saved sign-in, settings, the journal and indexed cached copies,
 including offline downloads. Cloud files, the mount folder and unrelated files
 stay in place. The desktop keyring must be accessible for cloud profiles.
+If cleanup is interrupted, retry the terminal command. You may need to sign
+in again and reselect offline downloads if you keep the profile instead.
 
 ## Profile settings
 

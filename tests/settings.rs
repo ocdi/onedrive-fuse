@@ -535,6 +535,15 @@ fn remove_profile_requires_confirmation_and_a_verified_saved_journal() -> Result
             .success()
     );
     assert!(config.is_file() && root.join("index.sqlite").is_file());
+    let default = home.join("config/onedrive-fuse/config.toml");
+    std::os::unix::fs::symlink(&root, home.join("alias"))?;
+    fs::write(&default, "state = '~/alias'\n")?;
+    fs::set_permissions(&default, fs::Permissions::from_mode(0o600))?;
+    let blocked = remove()?;
+    assert!(!blocked.status.success());
+    assert!(String::from_utf8_lossy(&blocked.stderr).contains("Another saved profile"));
+    assert!(config.exists() && root.join("index.sqlite").exists());
+    fs::remove_file(default)?;
     let output = remove()?;
     assert!(
         output.status.success(),
