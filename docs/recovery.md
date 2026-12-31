@@ -66,6 +66,12 @@ leave that private copy behind.
 | Version changed / Not listed online | Check OneDrive for a rename, replacement, deletion or change in access. Absence from a listing does not prove deletion. |
 | Copy unavailable / Size/checksum mismatch | Keep the cache and protect any edits. Check local storage and compare a separate copy from OneDrive before replacing anything. |
 
+For a complete, clean cached file, `--details` distinguishes a different item
+ID from an eTag change on the same item. In the latter case it compares
+the local size and any supported checksums from the online listing without
+downloading the file. Even a checksum match leaves the cached version
+unchanged and reports **Version changed**.
+
 The command exits nonzero for attention items or an incomplete scan. An
 exit status of zero can include metadata-only, online-only and range entries.
 Pending deletions require attention. Cancelled deletion notices remain in
