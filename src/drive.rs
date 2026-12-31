@@ -135,6 +135,9 @@ pub struct Version {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Item {
     pub version: Option<Version>,
+    /// Optional identity of the file contents, independent of metadata edits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<Box<FileContent>>,
     /// None means the snapshot has no preview information. A checked file
     /// without a usable preview must remain distinct from a legacy entry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -172,6 +175,7 @@ impl Item {
         let m = file.metadata()?;
         Ok(Self {
             version: None,
+            content: None,
             has_thumbnail: None,
             shared: false,
             folder: false,
@@ -182,6 +186,14 @@ impl Item {
 }
 
 pub type Listing = BTreeMap<String, Item>;
+
+/// Only validated file metadata belongs in persistent directory snapshots.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct FileContent {
+    pub(crate) tag: Option<String>,
+    pub(crate) sha1: Option<String>,
+    pub(crate) quick_xor: Option<String>,
+}
 
 /// Transient verification data. Never persist Graph responses or URLs.
 #[derive(Default)]
@@ -562,6 +574,23 @@ pub trait Drive: Send + Sync {
     ) -> Result<Item> {
         self.upload_in(path, version, source, parent_id)
     }
+    /// Only backends with persistent multipart sessions can recover an
+    /// uncertain upload automatically. Never start a new upload in this mode.
+    fn can_resume_upload(&self, _source: &Path) -> bool {
+        false
+    }
+    fn upload_revision(
+        &self,
+        path: &str,
+        version: Option<&Version>,
+        source: &Path,
+        parent_id: Option<&str>,
+        locked: Option<&UploadContent>,
+        resume_only: bool,
+    ) -> Result<Item> {
+        ensure!(!resume_only, "No resumable upload session");
+        self.upload_with_lock(path, version, source, parent_id, locked)
+    }
     /// Best-effort cleanup after the lock and local save are durable.
     fn cleanup_locked_upload(&self, _err: &anyhow::Error) {}
     fn set_modified(&self, _path: &str, _version: &Version, _time: SystemTime) -> Result<Item> {
@@ -672,6 +701,7 @@ impl Local {
         ensure!(m.is_file() || m.is_dir(), "Unsupported file type");
         Ok(Item {
             shared: false,
+            content: None,
             has_thumbnail: None,
             version: Some(Version {
                 id: format!("{}:{}", m.dev(), m.ino()),

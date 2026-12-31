@@ -600,6 +600,67 @@ mod tests {
     }
 
     #[test]
+    fn a_new_etag_keeps_the_badge_only_for_matching_file_content() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let local = Local(tmp.path().join("remote"));
+        fs::create_dir(&local.0)?;
+        let names = [
+            "same",
+            "replaced",
+            "changed",
+            "resized",
+            "unknown",
+            "truncated",
+        ];
+        for name in names {
+            fs::write(local.0.join(name), "video")?;
+        }
+        let cache = Cache::open(&tmp.path().join("state"), 10000)?;
+        cache.bind(&local)?;
+        let mut items = local.list("/")?;
+        for (name, item) in &mut items {
+            item.content = Some(Box::new(crate::drive::FileContent {
+                tag: Some("bytes".into()),
+                sha1: None,
+                quick_xor: None,
+            }));
+            let path = format!("/{name}");
+            cache.acquire(&local, &path, Some(item), false, false)?;
+            cache.release(&path)?;
+        }
+        cache.store_directory("/", &items)?;
+        for (name, item) in &mut items {
+            let v = item.version.as_mut().unwrap();
+            v.etag = "new".into();
+            match name.as_str() {
+                "replaced" => v.id.push('x'),
+                "changed" => item.content.as_mut().unwrap().tag = Some("other".into()),
+                "resized" => item.size += 1,
+                "unknown" => item.content = None,
+                "truncated" => {
+                    let blob: String = cache.db.lock().query_row(
+                        "SELECT blob FROM files WHERE path='/truncated'",
+                        [],
+                        |r| r.get(0),
+                    )?;
+                    fs::write(cache.blobs.join(blob), b"")?;
+                }
+                _ => (),
+            }
+        }
+        cache.store_directory("/", &items)?;
+        let states = Source::new(&cache, false, true).directory(&cache.db.lock(), "/")?;
+        for name in names {
+            assert_eq!(
+                states[name],
+                if name == "same" { "cached" } else { "online" },
+                "{name}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn availability_requires_matching_versions_and_whole_files_or_ranges() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let local = Local(tmp.path().join("remote"));

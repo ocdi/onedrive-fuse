@@ -29,6 +29,8 @@ mod integrity;
 mod move_parents;
 #[cfg(test)]
 mod renewal_tests;
+#[cfg(test)]
+pub(crate) use renewal_tests::LOOPBACK;
 mod shared;
 mod sharing;
 mod target;
@@ -651,6 +653,7 @@ fn item(row: &Value) -> Result<Item> {
         .as_str()
         .and_then(|s| OffsetDateTime::parse(s, &Rfc3339).ok());
     Ok(Item {
+        content: integrity::content(row),
         has_thumbnail: row
             .get("thumbnails")
             .map(|_| thumbnails::url(row).is_some()),
@@ -869,6 +872,15 @@ fn expected_absence(operation: &str, status: StatusCode, body: &Value) -> bool {
     matches!(operation, CHECK_NEW_UPLOAD | CHECK_LOCK)
         && status == StatusCode::NOT_FOUND
         && body["error"]["code"] == "itemNotFound"
+}
+
+#[derive(Debug)]
+struct ProbeLocked(Duration);
+
+impl std::fmt::Display for ProbeLocked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Upload check temporarily locked")
+    }
 }
 
 #[derive(Debug)]
@@ -1234,6 +1246,9 @@ fn send_checked(
                 | "create_upload_session"
                 | "upload_empty"
                 | "upload_chunk"
+                | "upload_status"
+                | "check_commit"
+                | MOVE_PARENT
         )
     {
         let after = response
@@ -1242,6 +1257,9 @@ fn send_checked(
             .and_then(|s| s.to_str().ok())
             .and_then(retry_after)
             .unwrap_or_default();
+        if matches!(operation, "upload_status" | "check_commit" | MOVE_PARENT) {
+            return Err(err.context(ProbeLocked(Duration::from_secs(after))));
+        }
         return Err(err.context(crate::drive::UploadLocked(Duration::from_secs(after))));
     }
     Err(err)
@@ -1623,15 +1641,37 @@ fn resume_offset(data: &Value, size: u64) -> Result<u64> {
     let ranges = data["nextExpectedRanges"]
         .as_array()
         .context("Missing session ranges")?;
-    ensure!(
-        ranges.len() == 1 && ranges[0].as_str().is_some_and(|v| v.ends_with('-')),
-        "Ambiguous upload session ranges"
-    );
-    let offset = text_range(data).context("Invalid session offset")?;
+    let [range] = ranges.as_slice() else {
+        bail!(
+            "Expected one remaining upload range, received {}. Local copy kept",
+            ranges.len()
+        );
+    };
+    let (start, end) = range
+        .as_str()
+        .and_then(|s| s.split_once('-'))
+        .context("Invalid upload range")?;
+    let number = |s: &str| -> Result<u64> {
+        ensure!(
+            s.bytes().all(|b| b.is_ascii_digit()),
+            "Invalid upload range"
+        );
+        s.parse().context("Invalid upload range")
+    };
+    let offset = number(start)?;
     ensure!(
         offset < size && offset % (CHUNK as u64) == 0,
-        "Unexpected session offset"
+        "Unexpected upload offset {offset} for {size} bytes"
     );
+    // Graph may spell the remaining suffix as either "start-" or
+    // "start-last". A shorter range could lead us to resend accepted bytes.
+    if !end.is_empty() {
+        let last = number(end)?;
+        ensure!(
+            last == size - 1,
+            "Upload range {offset}-{last} does not end at the last byte of {size} bytes"
+        );
+    }
     Ok(offset)
 }
 
@@ -1824,6 +1864,13 @@ fn upload_json(response: Response) -> Result<Value> {
 // Only use at stages before a committing PUT. An interrupted response
 // after the final chunk must not make a second upload eligible.
 fn before_upload_commit(err: anyhow::Error) -> anyhow::Error {
+    // Keep the existing session. A queued save remains retryable, while
+    // the journal keeps an uncertain save pending and resume-only.
+    if crate::writeback::queue_retry()
+        && let Some(delay) = err.downcast_ref::<ProbeLocked>().map(|l| l.0)
+    {
+        return err.context(crate::drive::UploadLocked(delay));
+    }
     if let Some(after) = err.downcast_ref::<crate::drive::RetryAfter>() {
         let delay = after.0;
         return err.context(crate::drive::UploadDeferred(delay));
@@ -2102,7 +2149,7 @@ impl Drive for Graph {
     fn delta_page(&self, link: Option<&str>) -> Result<DeltaPage> {
         // A single drive-wide cursor covers every cached view of the drive.
         let initial = format!(
-            "{}/root/delta?token=latest&$select=id,name,parentReference,deleted,size,eTag,lastModifiedDateTime,fileSystemInfo,file,folder,remoteItem,shared",
+            "{}/root/delta?token=latest&$select=id,name,parentReference,deleted,size,eTag,cTag,lastModifiedDateTime,fileSystemInfo,file,folder,remoteItem,shared",
             self.base
         );
         let request = self
@@ -2515,6 +2562,22 @@ impl Drive for Graph {
         parent_id: Option<&str>,
         locked: Option<&UploadContent>,
     ) -> Result<Item> {
+        self.upload_revision(path, version, source, parent_id, locked, false)
+    }
+
+    fn can_resume_upload(&self, source: &Path) -> bool {
+        self.sessions.is_some() && source.metadata().is_ok_and(|m| m.len() > CHUNK as u64)
+    }
+
+    fn upload_revision(
+        &self,
+        path: &str,
+        version: Option<&Version>,
+        source: &Path,
+        parent_id: Option<&str>,
+        locked: Option<&UploadContent>,
+        resume_only: bool,
+    ) -> Result<Item> {
         let operation = if version.is_none() {
             CHECK_NEW_UPLOAD
         } else {
@@ -2522,6 +2585,7 @@ impl Drive for Graph {
         };
         let mut content = None;
         let mut exact_name = false;
+        let mut empty_file = false;
         let current = match self.get(operation, &endpoint(&self.root, path, "")) {
             Ok(row) => {
                 // A same-named item in a replacement folder cannot be
@@ -2540,6 +2604,8 @@ impl Drive for Graph {
                 }
                 content = UploadContent::from_row(&row);
                 exact_name = row["name"].as_str() == Some(split(path).1);
+                empty_file =
+                    row["file"].is_object() && row["size"] == 0 && row["deleted"].is_null();
                 Some(item(&row)?)
             }
             Err(e)
@@ -2580,7 +2646,17 @@ impl Drive for Graph {
         } else {
             version
         };
-        check(current.as_ref(), version)?;
+        // A new upload may expose an empty name while its session is
+        // active. Never adopt that item's ID or eTag. Only the original
+        // exclusive ("fail") session may proceed, never a replacement.
+        let occupied = version.is_none()
+            && exact_name
+            && empty_file
+            && current.as_ref().is_some_and(|i| !i.folder)
+            && self.can_resume_upload(source);
+        if !occupied {
+            check(current.as_ref(), version)?;
+        }
         let retain_content = |err: anyhow::Error| {
             if err.is::<crate::drive::UploadLocked>()
                 && exact_name
@@ -2624,6 +2700,7 @@ impl Drive for Graph {
         let size = file.metadata()?.len();
         let mut progress = activity::UPLOAD.start(size);
         if size == 0 {
+            ensure!(!resume_only && !occupied, error(libc::ESTALE));
             // Upload sessions require nonempty byte ranges.
             let put = conditional(Method::PUT, "/content")?
                 .query(&[("@microsoft.graph.conflictBehavior", behavior)])
@@ -2712,6 +2789,11 @@ impl Drive for Graph {
         let (url, mut offset) = if let Some(saved) = resume {
             saved
         } else {
+            ensure!(!occupied, error(libc::ESTALE));
+            ensure!(
+                !resume_only,
+                "No active upload session. Check OneDrive and run sync while unmounted"
+            );
             event!("upload session requested conflict_behavior={behavior}");
             let session: Value = self
                 .send(
@@ -2865,7 +2947,7 @@ impl Drive for Graph {
                 return Ok(saved);
             }
             ensure!(
-                status == StatusCode::ACCEPTED && text_range(&data) == Some(end),
+                status == StatusCode::ACCEPTED && resume_offset(&data, size)? == end,
                 "Unexpected upload progress"
             );
             offset = end;
@@ -3185,15 +3267,6 @@ impl Graph {
         }
         Ok(None)
     }
-}
-
-fn text_range(data: &Value) -> Option<u64> {
-    data["nextExpectedRanges"][0]
-        .as_str()?
-        .split_once('-')?
-        .0
-        .parse()
-        .ok()
 }
 
 #[cfg(test)]
@@ -3748,6 +3821,7 @@ mod tests {
             ("upload_chunk", true),
             ("create_upload_session", true),
             ("upload_status", false),
+            ("confirm_upload", false),
             ("move_file", false),
         ] {
             let err = std::thread::scope(|scope| -> Result<_> {
@@ -3830,16 +3904,29 @@ mod tests {
         assert_eq!(retry_delay(0, Some("12")), Some(Duration::from_secs(12)));
         assert_eq!(retry_delay(0, Some("180")), None);
         assert_eq!(retry_delay(3, None), None);
-        assert!(resume_offset(&json!({"nextExpectedRanges":["1-"]}), 500).is_err());
-        assert!(resume_offset(&json!({"nextExpectedRanges":["0-","5-"]}), 500).is_err());
-        assert_eq!(
-            resume_offset(&json!({"nextExpectedRanges":["3276800-"]}), 5000000).unwrap(),
-            3276800
-        );
-        assert_eq!(
-            text_range(&json!({"nextExpectedRanges":["3276800-"]})),
-            Some(3276800)
-        );
-        assert_eq!(text_range(&json!({})), None);
+        for range in ["3276800-", "3276800-4999999"] {
+            assert_eq!(
+                resume_offset(&json!({"nextExpectedRanges":[range]}), 5_000_000).unwrap(),
+                CHUNK as u64
+            );
+        }
+        for ranges in [
+            json!([]),
+            json!(["0-", "5-"]),
+            json!(["0-4", "5-"]),
+            json!(["1-"]),
+            json!(["3276800-3276799"]),
+            json!(["3276800-4999998"]),
+            json!(["3276800-5000000"]),
+            json!(["6553600-"]),
+            json!(["0--"]),
+            json!(["+0-"]),
+            json!(["0-18446744073709551616"]),
+            json!([null]),
+        ] {
+            assert!(resume_offset(&json!({"nextExpectedRanges":ranges}), 5_000_000).is_err());
+        }
+        assert!(resume_offset(&json!({}), 500).is_err());
+        assert!(resume_offset(&json!({"nextExpectedRanges":["0-0"]}), 0).is_err());
     }
 }

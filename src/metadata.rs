@@ -138,22 +138,26 @@ impl Cache {
                 return Err(crate::drive::error(libc::ESTALE));
             }
         }
-        let detached = Self::store_listing(&tx, path, entries)?;
+        let mut reused = crate::cache::ReusedCopies::default();
+        let detached = self.store_listing(&tx, path, entries, &mut reused)?;
         if let Some(links) = links {
             tx.execute(
                 "INSERT INTO directory_links VALUES(?,?)",
                 params![path, serde_json::to_vec(links)?],
             )?;
         }
-        tx.commit()?;
+        reused.commit(tx, self)?;
         Ok(detached)
     }
 
     pub(crate) fn store_listing(
+        &self,
         tx: &Transaction<'_>,
         path: &str,
         entries: &Listing,
+        reused: &mut crate::cache::ReusedCopies,
     ) -> Result<Vec<String>> {
+        self.reuse_listing(tx, path, entries, reused)?;
         let bytes = serde_json::to_vec(entries)?;
         let detached = crate::scope::reconcile_listing(tx, path, entries)?;
         tx.execute(

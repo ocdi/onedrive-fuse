@@ -59,6 +59,10 @@ mod history;
 pub(crate) use capacity::{DiscardUpdate, DownloadLimit};
 pub(crate) use history::{DownloadEvent, DownloadSender};
 mod inventory;
+mod revalidate;
+pub(crate) use revalidate::ReusedCopies;
+pub(crate) type RecentReads =
+    Arc<Mutex<std::collections::BTreeMap<String, (std::time::Instant, Version)>>>;
 mod space;
 mod verify;
 pub use verify::VerificationReport;
@@ -374,6 +378,9 @@ pub struct Cache {
     pub(crate) deferred_space: Mutex<std::collections::HashSet<String>>,
     pub(crate) downloads: std::sync::Arc<crate::badges::Downloads>,
     pub(crate) pin_publish: Mutex<()>,
+    pub(crate) recent_reads: RecentReads,
+    mismatched_copies: Mutex<HashMap<String, Version>>,
+    verification_listing: Mutex<Option<revalidate::Snapshot>>,
     pub(crate) staged_updates: Arc<AtomicU64>,
     pub(crate) range_readers: Arc<RangeReaders>,
     pub(crate) scope: std::sync::OnceLock<String>,
@@ -661,6 +668,7 @@ impl Cache {
             }
             tx.commit()?;
         }
+        revalidate::track_listings(&db)?;
         let lookup = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         lifecycle.unlock()?;
         Ok(Self {
@@ -672,6 +680,9 @@ impl Cache {
             downloads: Default::default(),
             live: Default::default(),
             pin_publish: Mutex::default(),
+            recent_reads: Default::default(),
+            mismatched_copies: Mutex::default(),
+            verification_listing: Mutex::default(),
             staged_updates: Arc::default(),
             range_readers: Arc::default(),
             scope: Default::default(),
@@ -882,6 +893,15 @@ impl Cache {
 
     pub(crate) fn queued(&self, path: &str) -> Result<Option<Entry>> {
         Ok(Self::get(&self.db.lock(), path)?.filter(Entry::queued))
+    }
+
+    pub(crate) fn background_upload(&self, drive: &dyn Drive, path: &str) -> Result<bool> {
+        let entry = Self::get(&self.db.lock(), path)?;
+        Ok(entry.is_some_and(|e| e.queued() || self.can_resume(drive, &e)))
+    }
+
+    pub(crate) fn can_resume(&self, drive: &dyn Drive, entry: &Entry) -> bool {
+        entry.state == "pending" && drive.can_resume_upload(&self.blobs.join(&entry.blob))
     }
 
     pub(crate) fn cached_version(&self, path: &str) -> Result<Version> {
@@ -1181,7 +1201,7 @@ impl Cache {
         db: &Connection,
         entry: &Entry,
     ) -> Result<Option<crate::drive::UploadContent>> {
-        let ("locked", Some(v)) = (entry.state.as_str(), &entry.version) else {
+        let Some(v) = &entry.version else {
             return Ok(None);
         };
         Ok(db
@@ -1224,7 +1244,9 @@ impl Cache {
         // Deleting the destination clears its verified content via a trigger.
         // Only carry it forward for a replacement with the same remote base.
         let locked = match &old {
-            Some(entry) if entry.version.as_ref() == target => Self::locked_content(&tx, entry)?,
+            Some(entry) if entry.state == "locked" && entry.version.as_ref() == target => {
+                Self::locked_content(&tx, entry)?
+            }
             _ => None,
         };
         self.clear_ranges(&tx, to)?;
@@ -1465,6 +1487,8 @@ impl Cache {
         // The profile can also hold data for folders outside this mount.
         self.relative(path)?;
         let version = remote.and_then(|m| m.version.as_ref());
+        // Foreground opens, truncation and pin publication hold filesystem
+        // locks. Leave full-file hashing to the refresh and pin workers.
         let db = self.db.lock();
         if let Some(e) = Self::get(&db, path)? {
             let blob = self.blobs.join(&e.blob);
@@ -2067,7 +2091,15 @@ impl Cache {
         let file = File::open(&blob)?;
         file.sync_all()?;
         let parent_id = Self::creation_parent(&self.db.lock(), path)?;
-        let locked = Self::locked_content(&self.db.lock(), &entry)?;
+        // A resumed lock retry may have created its session against a
+        // metadata-only eTag change. Recover that base only when the exact
+        // saved session is required. Manual sync still checks the original.
+        let resume_only = entry.state == "pending" && crate::writeback::queue_retry();
+        let locked = if entry.state == "locked" || resume_only {
+            Self::locked_content(&self.db.lock(), &entry)?
+        } else {
+            None
+        };
         self.mark(path, "pending")?;
         if crate::writeback::queue_retry()
             && entry.version.is_none()
@@ -2084,12 +2116,13 @@ impl Cache {
             0,
             false,
         );
-        let item = match drive.upload_with_lock(
+        let item = match drive.upload_revision(
             relative,
             entry.version.as_ref(),
             &blob,
             parent_id.as_deref(),
             locked.as_ref(),
+            resume_only,
         ) {
             Ok(item) => item,
             Err(err) => {
@@ -2110,6 +2143,11 @@ impl Cache {
                     // manual retry of an uncertain commit stays pending.
                     self.mark(path, &entry.state)?;
                 } else if err.is::<crate::drive::UploadLocked>() {
+                    // A locked destination lookup says nothing about a
+                    // previous commit. Keep every automatic retry resume-only.
+                    if resume_only {
+                        return Err(err);
+                    }
                     // Preserve the original version and the last acknowledged
                     // blob. A new save can still use a private working copy.
                     let mut db = self.db.lock();
@@ -2152,6 +2190,9 @@ impl Cache {
                         self.mark(path, "conflict")?;
                     }
                     event!("upload conflict; edit retained");
+                    return Err(err.context(
+                        "Upload conflict. Local copy kept. Review the destination in Sync status",
+                    ));
                 } else {
                     event!("upload failed; edit retained");
                 }
@@ -2542,6 +2583,53 @@ mod tests {
         assert_eq!(saved.version, item.version);
         assert_eq!(fs::read(cache.blobs.join(saved.blob))?, b"acknowledged");
         assert_eq!(cache.blobs.read_dir()?.count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn interrupted_editor_replacement_keeps_both_queued_saves_after_restart() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let state = tmp.path().join("state");
+        let drive = Local(tmp.path().join("remote"));
+        fs::create_dir(&drive.0)?;
+        let remote = drive.0.join("notes");
+        fs::write(&remote, b"original")?;
+        let item = &drive.list("/")?["notes"];
+        let saves = [("/notes", "first save"), ("/.save.tmp", "second save")];
+        {
+            let cache = Cache::open(&state, 0)?;
+            cache.bind(&drive)?;
+            let listing = drive.list("/")?;
+            for (path, text) in saves {
+                let file = cache.acquire(&drive, path, listing.get(&path[1..]), true, true)?;
+                file.write_all_at(text.as_bytes(), 0)?;
+                cache.enqueue(path, &file, None)?;
+                cache.release(path)?;
+            }
+            // Fail after deleting the destination and moving the temporary row.
+            cache.db.lock().execute_batch(
+                "CREATE TEMP TRIGGER interrupt_save AFTER UPDATE OF path ON files
+                 WHEN OLD.path='/.save.tmp' AND NEW.path='/notes'
+                 BEGIN SELECT RAISE(ABORT,'interrupted replacement'); END;",
+            )?;
+            let err = cache
+                .retarget("/.save.tmp", "/notes", item.version.as_ref())
+                .unwrap_err();
+            assert!(err.to_string().contains("interrupted replacement"), "{err}");
+        }
+        let cache = Cache::open(&state, 0)?;
+        cache.bind(&drive)?;
+        assert_eq!(cache.pending()?.len(), 2);
+        assert_eq!(cache.queued("/notes")?.unwrap().version, item.version);
+        assert!(cache.queued("/.save.tmp")?.unwrap().version.is_none());
+        for (path, text) in saves {
+            let rescued = tmp.path().join(&path[1..]);
+            cache.rescue(path, &rescued)?;
+            assert_eq!(fs::read(rescued)?, text.as_bytes());
+        }
+        assert!(cache.pending()?.is_empty());
+        assert_eq!(fs::read(remote)?, b"original");
+        assert_eq!(drive.list("/")?.len(), 1);
         Ok(())
     }
 

@@ -134,6 +134,14 @@ in the last 10 minutes on this mount, or has a complete cached copy.
 Complete sets of cached chunks count. A partial preview alone does not.
 These copies remain eligible for normal eviction.
 
+A metadata change can update the eTag without changing the file contents.
+For a closed, clean file with the same item ID and size, the client can
+reuse the complete local copy when the content tag and recorded checksums
+agree. If that evidence is missing, the client can check the local bytes
+against OneDrive's SHA-1 and any accompanying QuickXorHash. A QuickXorHash
+alone is insufficient. These local checks can restore **Fully downloaded**
+even for large videos. They leave unsynced edits and partial downloads alone.
+
 The default limit is **5 MiB per updated file**. Set `cache_refresh_mib = 10`
 in the profile or use `onedrive-fuse mount --cache-refresh-mib 10` to raise
 it to 10 MiB. Set it to `0` to disable automatic refresh of unpinned files.

@@ -83,6 +83,52 @@ cargo test --locked --lib fs::thumbnails -- --include-ignored  # also needs gio,
 cargo test --locked --lib secret_service_profiles -- --ignored  # also needs secret-tool (libsecret-tools)
 ```
 
+### Interrupted editor saves
+
+For [#37](https://github.com/ocdi/onedrive-fuse/issues/37), run the two
+process crash tests against disposable local drives with FUSE:
+
+```sh
+cargo test --locked --test mount -- --ignored write_back_recovers_the_last_fsync editor_replacement_survives_crash
+```
+
+The [mount tests](../tests/mount.rs) kill only the fixture client. A direct
+write should resume from the last successful fsync. A temporary file renamed
+over a pinned file offline should upload after remount. If another device
+edited the destination, expect a conflict instead. [Review the two versions](recovery.md#review-file-conflicts)
+or [rescue the local save](recovery.md#rescue-a-file) before discarding either.
+
+The [Graph crash test](../src/graph/renewal_tests/upload_recovery.rs)
+runs without FUSE or a Microsoft account. To run all four cases:
+
+```sh
+cargo test --locked --lib editor_upload_crash
+```
+
+A child process uploads a direct write during fsync or queues an offline
+temporary-file replacement for write-back. For each save method, the loopback
+server holds a request open while the test kills the child with both file
+handles open. On restart, the journal must contain one complete local save.
+
+- After the first fragment, retry must upload the full file.
+- After the server commits the final fragment but before it replies, retry
+  must report a conflict without uploading again. Rescuing the local copy
+  must recover the exact saved bytes.
+
+The regular suite also covers other interruption points without a kernel mount:
+
+- [Cache tests](../src/cache.rs) abort the rename transaction and reopen the
+  journal. Both queued files must still be recoverable under their original
+  names. A separate test covers restart after a remote commit.
+- [Reconnect tests](../src/fs/reconnect_tests.rs) pause the connection probe
+  while local and remote edits compete.
+- [Graph upload tests](../src/graph/renewal_tests/upload_recovery.rs) lose
+  fragment and final responses and check when a retry is safe. Run
+  `cargo test --locked --lib remount_resumes_only` to exercise the write-back
+  worker with a saved session and a reopened journal. It checks the next byte
+  range, empty and occupied destinations, expired sessions and changed local
+  data. The fixture uses a mock keyring and a loopback server.
+
 ## Live Graph delta test
 
 Use an **unmounted** profile with a remembered sign-in. Point the test at

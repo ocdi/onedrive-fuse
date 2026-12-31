@@ -471,3 +471,41 @@ fn queued_child_blocks_parent_rename_until_cancelled() -> Result<()> {
     assert_eq!(fs::read_dir(root.join("after"))?.count(), 0);
     Ok(())
 }
+
+// Exercise the same open, write, fsync and rename paths as a kernel mount.
+// The Graph crash fixture kills the process while these handles are still open.
+impl Mount {
+    pub(crate) fn exercise_editor_upload(&self, bytes: &[u8], online: &dyn Drive) -> Result<()> {
+        let parent = INodeNo(1);
+        let name = OsStr::new("file");
+        let target = self.child(parent, name)?;
+        let _reader = self.begin(&target, OpenFlags(libc::O_RDONLY), false)?;
+        let temp = OsStr::new(".save.tmp");
+        let replace = self.uploads.is_some();
+        let node = if replace {
+            self.child(parent, temp)?
+        } else {
+            target
+        };
+        let writer = self.begin(&node, OpenFlags(libc::O_WRONLY | libc::O_TRUNC), replace)?;
+        self.write_at(&node, 0, bytes)?;
+        // Synchronous fsync blocks in the upload. Offline write-back first
+        // acknowledges both the local save and the editor's replacement.
+        self.finish(&node, writer, false)?;
+        if replace {
+            self.change_name(Some((parent, temp, RenameFlags::empty())), parent, name)?;
+            assert!(self.cache.queued("/file")?.is_some());
+            crate::writeback::with_queue_retry(|| self.cache.upload(online, "/file"))?;
+        }
+        bail!("upload returned before simulated crash")
+    }
+}
+
+impl Mount {
+    pub(crate) fn recover_saved_files(&self, path: &str) -> Result<()> {
+        let uploads = self.uploads.as_ref().unwrap();
+        self.schedule_saved_files(uploads)?;
+        uploads.wait_for_folder(path);
+        Ok(())
+    }
+}

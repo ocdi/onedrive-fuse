@@ -11,7 +11,7 @@ const RENEWED: &str = r#"{"access_token":"new","refresh_token":"rotated","expire
 
 // Redirect only the mock upload worker, after URL validation and authorization.
 thread_local! {
-    static LOOPBACK: std::cell::Cell<Option<std::net::SocketAddr>> = const { std::cell::Cell::new(None) };
+    pub(crate) static LOOPBACK: std::cell::Cell<Option<std::net::SocketAddr>> = const { std::cell::Cell::new(None) };
 }
 
 pub(super) fn route(builder: RequestBuilder) -> Result<RequestBuilder> {
@@ -630,7 +630,15 @@ fn verify_uses_listing_hashes_without_downloading_or_repairing() -> Result<()> {
     row["parentReference"] = json!({"driveId":"test"});
     row["file"]["hashes"]["sha1Hash"] = json!("a9993e364706816aba3e25717850c26c9cd0d89d");
     let mut children = Vec::new();
-    for (name, bytes) in [("good", b"abc"), ("damaged", b"abd"), ("metadata", b"abc")] {
+    for (name, bytes) in [
+        ("good", b"abc"),
+        ("damaged", b"abd"),
+        ("retagged", b"abc"),
+        ("modified", b"abd"),
+        ("replaced", b"abc"),
+        ("metadata", b"abc"),
+        ("unknown", b"abc"),
+    ] {
         let path = format!("/{name}");
         row["name"] = json!(name);
         row["id"] = json!(name);
@@ -642,7 +650,13 @@ fn verify_uses_listing_hashes_without_downloading_or_repairing() -> Result<()> {
             .acquire(&graph, &path, Some(&entry), true, true)?
             .write_all(bytes)?;
         cache.commit_upload(&path, &entry)?;
-        children.push(row.clone());
+        let mut online = row.clone();
+        match name {
+            "retagged" | "modified" | "unknown" => online["eTag"] = json!("new"),
+            "replaced" => online["id"] = json!("other"),
+            _ => (),
+        }
+        children.push(online);
     }
     std::thread::scope(|s| -> Result<()> {
         let worker = s.spawn(move || {
@@ -657,6 +671,10 @@ fn verify_uses_listing_hashes_without_downloading_or_repairing() -> Result<()> {
             "Content verified\t\"/good\"",
             "Size/checksum mismatch\t\"/damaged\"",
             "Metadata only\t\"/metadata\"",
+            "Version changed\t\"/retagged\" (same item, eTag changed, checksums match)",
+            "Version changed\t\"/modified\" (same item, eTag changed, size or checksum mismatch)",
+            "Version changed\t\"/replaced\" (different item ID)",
+            "Version changed\t\"/unknown\" (same item, eTag changed, size matches, no supported checksum)",
         ] {
             assert!(report.text.contains(line), "{}", report.text);
         }
