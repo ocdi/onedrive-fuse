@@ -394,7 +394,7 @@ fn read_with_pin(
                 "conflict" if resolvable => format!("{action} conflict"),
                 "conflict" => format!("{action} conflict · Run onedrive-fuse status for recovery options."),
                 "interrupted" => "Interrupted edit · The local file may be incomplete. Stop the mount and use onedrive-fuse rescue to inspect it.".into(),
-                "locked" => "Upload pending · Locked online · Saved locally. Online write-back retries automatically.".into(),
+                "locked" => "Upload pending · Locked online · The last save is stored locally. Online write-back retries automatically. Unfinished edits pause retries until you save or close the file.".into(),
                 _ => format!("{action} · {state}"),
             };
             let item = Row {
@@ -652,6 +652,7 @@ mod tests {
         for expected in [
             "Upload · queued",
             "Upload pending · Locked online",
+            "Unfinished edits pause retries until you save or close the file",
             "Move · moving",
             "Delete folder · queued",
             "/old",

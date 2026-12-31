@@ -707,7 +707,7 @@ fn main() -> Result<()> {
             }
             if locked {
                 println!(
-                    "Upload pending: files locked online are saved locally. An online write-back mount retries automatically."
+                    "Upload pending: the last save is stored locally. Online write-back retries locked files automatically. Unfinished edits can delay retries. If a locked file stays pending, save and close it, then check status again."
                 );
             }
             if may_be_open {
