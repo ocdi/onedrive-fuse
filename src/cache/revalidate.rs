@@ -4,7 +4,64 @@ use super::*;
 use crate::drive::FileHashes;
 use std::os::unix::fs::OpenOptionsExt;
 
+// The state lock gives this connection exclusive write access. Track all
+// listing mutations (including invalidations) without a schema migration.
+pub(super) fn track_listings(db: &Connection) -> Result<()> {
+    db.execute_batch(
+        "CREATE TEMP TABLE listing_generation (value INTEGER NOT NULL);
+                      INSERT INTO listing_generation VALUES (0);",
+    )?;
+    for op in ["INSERT", "UPDATE", "DELETE"] {
+        db.execute_batch(&format!(
+            "CREATE TEMP TRIGGER listing_{op} AFTER {op} ON main.directories
+             BEGIN UPDATE listing_generation SET value=value+1; END;"
+        ))?;
+    }
+    Ok(())
+}
+
+fn generation(db: &Connection) -> Result<i64> {
+    Ok(db
+        .prepare_cached("SELECT value FROM listing_generation")?
+        .query_row([], |r| r.get(0))?)
+}
+
+pub(super) struct Snapshot {
+    dir: String,
+    generation: i64,
+    items: Listing,
+}
+
 impl Cache {
+    // Keep just the last directory. Parse outside both SQLite locks, then
+    // compare the generation again under the writer lock before publication.
+    fn verification_generation(&self, dir: &str, name: &str, item: &Item) -> Result<Option<i64>> {
+        let current = generation(&self.db.lock())?;
+        {
+            let memo = self.verification_listing.lock();
+            if let Some(snapshot) = memo.as_ref()
+                && snapshot.dir == dir
+                && snapshot.generation == current
+            {
+                return Ok((snapshot.items.get(name) == Some(item)).then_some(current));
+            }
+        }
+        let Some((checked, bytes)) = self.snapshot(dir)? else {
+            return Ok(None);
+        };
+        if checked < 0 {
+            return Ok(None);
+        }
+        let items: Listing = serde_json::from_slice(&bytes)?;
+        let matches = items.get(name) == Some(item);
+        *self.verification_listing.lock() = Some(Snapshot {
+            dir: dir.to_owned(),
+            generation: current,
+            items,
+        });
+        Ok(matches.then_some(current))
+    }
+
     // Called in the same transaction as the directory update. Only use a
     // prior content tag if that snapshot describes the exact cached version.
     pub(crate) fn reuse_listing(&self, db: &Connection, dir: &str, items: &Listing) -> Result<()> {
@@ -170,26 +227,18 @@ impl Cache {
                 return Ok(false);
             }
         }
+        let (dir, name) = split(path);
+        let Some(expected) = self.verification_generation(dir, name, item)? else {
+            return Ok(false);
+        };
         let db = self.db.lock();
         let stamp = |m: &fs::Metadata| (m.dev(), m.ino(), m.ctime(), m.ctime_nsec(), m.len());
-        if stamp(&fs::symlink_metadata(local)?) != stamp(&before)
+        if generation(&db)? != expected
+            || stamp(&fs::symlink_metadata(local)?) != stamp(&before)
             || !db
                 .prepare_cached("SELECT 1 FROM files WHERE path=? AND blob=?")?
                 .exists(params![path, blob])?
         {
-            return Ok(false);
-        }
-        let (dir, name) = split(path);
-        let listing = db
-            .query_row(
-                "SELECT listing FROM directories WHERE path=? AND checked>=0",
-                [dir],
-                |r| r.get::<_, Vec<u8>>(0),
-            )
-            .optional()?;
-        if !listing.is_some_and(|bytes| {
-            serde_json::from_slice::<Listing>(&bytes).is_ok_and(|l| l.get(name) == Some(item))
-        }) {
             return Ok(false);
         }
         Self::advance_copy(&db, path, &old, new, size)
@@ -293,6 +342,29 @@ mod tests {
             }
         }
         assert_eq!(checks.get(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn verification_snapshot_tracks_invalidation_and_replacement() -> Result<()> {
+        let (_tmp, cache, item) = fixture()?;
+        let old = cache.browse_snapshot("/")?.unwrap().items;
+        cache.store_directory("/", &Listing::from([("video".into(), item.clone())]))?;
+        let first = cache.verification_generation("/", "video", &item)?.unwrap();
+        assert_eq!(
+            cache.verification_generation("/", "video", &item)?,
+            Some(first)
+        );
+        cache.invalidate("/video")?;
+        assert_eq!(cache.verification_generation("/", "video", &item)?, None);
+        cache.store_directory("/", &old)?;
+        assert_eq!(cache.verification_generation("/", "video", &item)?, None);
+        assert_ne!(
+            cache
+                .verification_generation("/", "video", &old["video"])?
+                .unwrap(),
+            first
+        );
         Ok(())
     }
 

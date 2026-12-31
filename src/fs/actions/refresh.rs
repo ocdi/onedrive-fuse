@@ -171,6 +171,15 @@ impl Queue {
         true
     }
 
+    fn yield_checks_to_pins(&self, dir: &str) -> bool {
+        let mut pending = self.pending.lock();
+        if pending.0.is_none_or(|due| due > Instant::now()) {
+            return false;
+        }
+        pending.1.checks.insert(dir.to_owned());
+        true
+    }
+
     fn next(&self, earliest: Instant) -> Option<Work> {
         let mut pending = self.pending.lock();
         while !self.stop.load(Ordering::Acquire) {
@@ -196,7 +205,7 @@ impl Queue {
                     ..Work::default()
                 });
             }
-            if pending.0.is_none_or(|due| due.max(limit) > Instant::now())
+            if pending.0.is_none_or(|due| due > Instant::now())
                 && let Some(dir) = pending.1.checks.pop_first()
             {
                 return Some(Work {
@@ -502,9 +511,13 @@ impl Actions {
                 let Some(item) = listing.get(split(&path).1) else {
                     continue;
                 };
-                if item.folder
-                    || item.version.as_ref().is_none_or(|v| *v == old)
-                    || self.reuse_verified_copy(&path, item, stop)
+                if item.folder || item.version.as_ref().is_none_or(|v| *v == old) {
+                    continue;
+                }
+                if self.pin_queue.yield_to_pins(dirs, dir) {
+                    return Ok(busy);
+                }
+                if self.reuse_verified_copy(&path, item, stop)
                     || item.size > limit
                     || self.cache.current_copy(&path, item)?
                     || self.cache.covered_by_pin(&path)?
@@ -538,6 +551,9 @@ impl Actions {
                         && item.version.as_ref().is_some_and(|v| *v != old)
                         && !self.cache.local_only(&path)?
                     {
+                        if self.pin_queue.yield_checks_to_pins(dir) {
+                            return Ok(retry);
+                        }
                         self.reuse_verified_copy(&path, item, stop);
                     }
                 }
@@ -765,6 +781,23 @@ mod tests {
         assert_eq!(queue.pending.lock().1.cached_due, Some(deadline));
         queue.retry_cached(dirs, deadline, true);
         assert_eq!(queue.pending.lock().1.not_before, Some(deadline));
+    }
+
+    #[test]
+    fn due_pins_preempt_and_requeue_a_directory_checksum_scan() {
+        let queue = Queue::new(5);
+        let now = Instant::now();
+        assert!(!queue.yield_checks_to_pins("/photos"));
+        queue.add(false, ["/pin".into()].into_iter(), now);
+        assert!(queue.yield_checks_to_pins("/photos"));
+        assert_eq!(
+            queue.next(now).unwrap().dirs,
+            BTreeSet::from(["/pin".into()])
+        );
+        assert_eq!(
+            queue.next(now).unwrap().checks,
+            BTreeSet::from(["/photos".into()])
+        );
     }
 
     #[test]

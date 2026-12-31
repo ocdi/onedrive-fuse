@@ -366,6 +366,7 @@ pub struct Cache {
     pub(crate) downloads: std::sync::Arc<crate::badges::Downloads>,
     pub(crate) pin_publish: Mutex<()>,
     mismatched_copies: Mutex<HashMap<String, Version>>,
+    verification_listing: Mutex<Option<revalidate::Snapshot>>,
     pub(crate) staged_updates: Arc<AtomicU64>,
     pub(crate) range_readers: Arc<RangeReaders>,
     pub(crate) scope: std::sync::OnceLock<String>,
@@ -606,6 +607,7 @@ impl Cache {
             }
             tx.commit()?;
         }
+        revalidate::track_listings(&db)?;
         let lookup = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         lifecycle.unlock()?;
         Ok(Self {
@@ -618,6 +620,7 @@ impl Cache {
             live: Default::default(),
             pin_publish: Mutex::default(),
             mismatched_copies: Mutex::default(),
+            verification_listing: Mutex::default(),
             staged_updates: Arc::default(),
             range_readers: Arc::default(),
             scope: Default::default(),
