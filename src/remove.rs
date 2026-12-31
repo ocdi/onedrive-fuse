@@ -103,6 +103,27 @@ fn check_exclusive_state(profile: Option<&str>, root: &Path) -> Result<()> {
                 (sibling.dev(), sibling.ino()) != (own.dev(), own.ino()),
                 "Another saved profile uses this {label}. Separate the profiles before removal."
             );
+            if entry == "files" {
+                // Even separate stores can contain links to individual
+                // revisions. Only resolve links, not ordinary cached files.
+                for item in fs::read_dir(other.join(entry))? {
+                    let item = item?;
+                    if item.file_type()?.is_symlink() {
+                        let resolved = item
+                            .path()
+                            .canonicalize()
+                            .context("Cannot verify a symbolic link in another profile’s cache.")?;
+                        let parent = resolved
+                            .parent()
+                            .context("Invalid cache link")?
+                            .metadata()?;
+                        ensure!(
+                            (parent.dev(), parent.ino()) != (own.dev(), own.ino()),
+                            "Another saved profile links to files in this cache. Separate the profiles before removal."
+                        );
+                    }
+                }
+            }
         }
         Ok(())
     };

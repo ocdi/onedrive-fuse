@@ -638,6 +638,15 @@ fn removal_preserves_queued_data_in_another_profiles_linked_cache() -> Result<()
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("uses this cache directory"));
     assert_eq!(fs::read(&blob)?, b"edit");
+    fs::remove_file(default.join("files"))?;
+    fs::create_dir(default.join("files"))?;
+    std::os::unix::fs::symlink(named.join("files/.revision-queued"), &blob)?;
+    let blocked = client(home)
+        .args(["remove-profile", "--confirm"])
+        .output()?;
+    assert!(!blocked.status.success());
+    assert!(String::from_utf8_lossy(&blocked.stderr).contains("links to files in this cache"));
+    assert_eq!(fs::read(&blob)?, b"edit");
     assert!(named.join("index.sqlite").is_file());
     Ok(())
 }
