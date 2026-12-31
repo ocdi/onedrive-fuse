@@ -546,12 +546,14 @@ impl Mount {
                 link.watch_manager();
             }
         }
+        let pin_queue =
+            actions::PinQueue::new(DEFAULT_CACHE_REFRESH_MIB, cache.recent_reads.clone());
         Ok(Self {
             thumbnails: None,
             local: Overlay::load(&cache, Rules::new(Vec::new(), None)?)?,
             delta: None,
             refresh: None,
-            pin_queue: Arc::new(actions::PinQueue::new(DEFAULT_CACHE_REFRESH_MIB)),
+            pin_queue: Arc::new(pin_queue),
             next_directory: AtomicU64::new(1),
             directories: Mutex::default(),
             notifier: Arc::default(),

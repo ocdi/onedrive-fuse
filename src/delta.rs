@@ -99,6 +99,7 @@ fn patch_files(
     tx: &rusqlite::Transaction<'_>,
     dir: &str,
     changes: &[&Change],
+    reused: &mut crate::cache::ReusedCopies,
 ) -> Result<bool> {
     if changes.is_empty() || changes.iter().any(|c| !c.deleted && c.file.is_none()) {
         return Ok(false);
@@ -169,7 +170,7 @@ fn patch_files(
         }
         edits.push((name, change));
     }
-    cache.reuse_listing(tx, dir, &listing)?;
+    cache.reuse_listing(tx, dir, &listing, reused)?;
     // Don't advance the full listing's age on a single member update.
     tx.execute(
         "UPDATE directories SET listing=? WHERE path=?",
@@ -297,6 +298,7 @@ impl Cache {
                 }
             }
         }
+        let mut reused = crate::cache::ReusedCopies::default();
         let mut patched = 0;
         for path in &dirty {
             if detached.contains(path) {
@@ -305,7 +307,7 @@ impl Cache {
             }
             if !ambiguous.contains(path)
                 && let Some(changes) = edits.get(path)
-                && patch_files(self, &tx, path, changes)?
+                && patch_files(self, &tx, path, changes, &mut reused)?
             {
                 patched += 1;
                 continue;
@@ -319,7 +321,7 @@ impl Cache {
             "INSERT OR REPLACE INTO delta VALUES(1,?,unixepoch())",
             params![batch.cursor],
         )?;
-        tx.commit()?;
+        reused.commit(tx, self)?;
         event!(
             "delta complete changes={} invalidated={} reset={} patched={patched} root_changed={} full_refresh={full_refresh}",
             batch.changes.len(),
@@ -936,13 +938,18 @@ mod tests {
             )
         };
         item.version.as_mut().unwrap().etag = "metadata".into();
+        item.modified = std::time::UNIX_EPOCH + Duration::from_secs(1234567890);
         apply(&item)?;
         assert_eq!(Some(cache.cached_version("/clip")?), item.version);
         let file = cache.cached("/clip", Some(&item), true)?.unwrap();
         let base = item.version.clone();
+        let modified = file.metadata()?.modified()?;
+        assert_eq!(modified, item.modified);
+        item.modified += Duration::from_secs(60);
         item.version.as_mut().unwrap().etag = "while-open".into();
         apply(&item)?;
         assert_eq!(Some(cache.cached_version("/clip")?), base);
+        assert_eq!(file.metadata()?.modified()?, modified);
         cache.start_edit("/clip")?;
         cache.enqueue("/clip", &file, None)?;
         cache.release("/clip")?;

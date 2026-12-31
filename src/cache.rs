@@ -60,6 +60,9 @@ pub(crate) use capacity::{DiscardUpdate, DownloadLimit};
 pub(crate) use history::{DownloadEvent, DownloadSender};
 mod inventory;
 mod revalidate;
+pub(crate) use revalidate::ReusedCopies;
+pub(crate) type RecentReads =
+    Arc<Mutex<std::collections::BTreeMap<String, (std::time::Instant, Version)>>>;
 mod space;
 mod verify;
 pub use verify::VerificationReport;
@@ -365,6 +368,7 @@ pub struct Cache {
     pub(crate) deferred_space: Mutex<std::collections::HashSet<String>>,
     pub(crate) downloads: std::sync::Arc<crate::badges::Downloads>,
     pub(crate) pin_publish: Mutex<()>,
+    pub(crate) recent_reads: RecentReads,
     mismatched_copies: Mutex<HashMap<String, Version>>,
     verification_listing: Mutex<Option<revalidate::Snapshot>>,
     pub(crate) staged_updates: Arc<AtomicU64>,
@@ -619,6 +623,7 @@ impl Cache {
             downloads: Default::default(),
             live: Default::default(),
             pin_publish: Mutex::default(),
+            recent_reads: Default::default(),
             mismatched_copies: Mutex::default(),
             verification_listing: Mutex::default(),
             staged_updates: Arc::default(),

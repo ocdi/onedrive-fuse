@@ -32,6 +32,48 @@ pub(super) struct Snapshot {
     items: Listing,
 }
 
+// The database lock stays held from the first guarded update through
+// commit. Restore changed timestamps if the listing transaction rolls back.
+#[derive(Default)]
+pub(crate) struct ReusedCopies {
+    versions: Vec<(String, Version)>,
+    restore: Vec<(PathBuf, SystemTime)>,
+}
+
+fn open_blob(path: &Path) -> io::Result<File> {
+    File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+}
+
+impl Drop for ReusedCopies {
+    fn drop(&mut self) {
+        for (path, time) in self.restore.iter().rev() {
+            if open_blob(path).and_then(|f| f.set_modified(*time)).is_err() {
+                event!("cached timestamp rollback failed");
+            }
+        }
+    }
+}
+
+impl ReusedCopies {
+    pub(crate) fn commit(mut self, tx: rusqlite::Transaction<'_>, cache: &Cache) -> Result<()> {
+        tx.commit()?;
+        self.restore.clear();
+        if !self.versions.is_empty() {
+            // A metadata refresh is not a read. Keep the original expiry.
+            let mut recent = cache.recent_reads.lock();
+            for (path, version) in self.versions.drain(..) {
+                if let Some((_, old)) = recent.get_mut(&path) {
+                    *old = version;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Cache {
     // Keep just the last directory. Parse outside both SQLite locks, then
     // compare the generation again under the writer lock before publication.
@@ -64,7 +106,13 @@ impl Cache {
 
     // Called in the same transaction as the directory update. Only use a
     // prior content tag if that snapshot describes the exact cached version.
-    pub(crate) fn reuse_listing(&self, db: &Connection, dir: &str, items: &Listing) -> Result<()> {
+    pub(crate) fn reuse_listing(
+        &self,
+        db: &rusqlite::Transaction<'_>,
+        dir: &str,
+        items: &Listing,
+        reused: &mut ReusedCopies,
+    ) -> Result<()> {
         if !items
             .values()
             .any(|i| i.content.as_ref().is_some_and(|c| c.tag.is_some()))
@@ -137,31 +185,56 @@ impl Cache {
                     .symlink_metadata()
                     .is_ok_and(|m| m.is_file() && m.len() == item.size)
             {
-                Self::advance_copy(db, &path, &etag, new, size)?;
+                self.advance_copy(db, &path, &etag, item, reused)?;
             }
         }
         Ok(())
     }
 
     fn advance_copy(
-        db: &Connection,
+        &self,
+        db: &rusqlite::Transaction<'_>,
         path: &str,
         old: &str,
-        new: &Version,
-        size: i64,
+        item: &Item,
+        reused: &mut ReusedCopies,
     ) -> Result<bool> {
-        let changed = db
+        let new = item.version.as_ref().context("Missing cached version")?;
+        let Some(blob) = db
             .prepare_cached(
-                "UPDATE files SET etag=?1 WHERE path=?2 AND id=?3 AND etag=?4 AND size=?5
+                "SELECT blob FROM files WHERE path=?1 AND id=?2 AND etag=?3 AND size=?4
              AND state='clean' AND pinned=0
-             AND NOT EXISTS (SELECT 1 FROM pending_moves WHERE path=?2 OR source=?2)
-             AND NOT EXISTS (SELECT 1 FROM pending_deletes WHERE path=?2)",
+             AND NOT EXISTS (SELECT 1 FROM pending_moves WHERE path=?1 OR source=?1)
+             AND NOT EXISTS (SELECT 1 FROM pending_deletes WHERE path=?1)",
             )?
-            .execute(params![new.etag, path, new.id, old, size])?;
-        if changed == 1 {
-            event!("reused complete cached file after metadata change");
+            .query_row(params![path, new.id, old, i64::try_from(item.size)?], |r| {
+                r.get::<_, String>(0)
+            })
+            .optional()?
+        else {
+            return Ok(false);
+        };
+        let local = self.blobs.join(blob);
+        // An unusable blob must not prevent a directory refresh. Keep
+        // its old version so the ordinary download path can replace it.
+        let Ok(file) = open_blob(&local) else {
+            return Ok(false);
+        };
+        let Ok(previous) = file.metadata().and_then(|m| m.modified()) else {
+            return Ok(false);
+        };
+        if previous != item.modified {
+            if file.set_modified(item.modified).is_err() {
+                return Ok(false);
+            }
+            reused.restore.push((local, previous));
         }
-        Ok(changed == 1)
+        // The transaction and cache lock still protect the row checked above.
+        db.prepare_cached("UPDATE files SET etag=? WHERE path=?")?
+            .execute(params![new.etag, path])?;
+        reused.versions.push((path.into(), new.clone()));
+        event!("reused complete cached file after metadata change");
+        Ok(true)
     }
 
     // Legacy snapshots and some delta cursors lack a content tag. Check
@@ -198,10 +271,7 @@ impl Cache {
             return Ok(false);
         }
         let local = self.blobs.join(&blob);
-        let mut file = File::options()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(&local)?;
+        let mut file = open_blob(&local)?;
         let before = file.metadata()?;
         let hashes = FileHashes {
             sha1: content.sha1.clone(),
@@ -231,7 +301,7 @@ impl Cache {
         let Some(expected) = self.verification_generation(dir, name, item)? else {
             return Ok(false);
         };
-        let db = self.db.lock();
+        let mut db = self.db.lock();
         let stamp = |m: &fs::Metadata| (m.dev(), m.ino(), m.ctime(), m.ctime_nsec(), m.len());
         if generation(&db)? != expected
             || stamp(&fs::symlink_metadata(local)?) != stamp(&before)
@@ -241,7 +311,11 @@ impl Cache {
         {
             return Ok(false);
         }
-        Self::advance_copy(&db, path, &old, new, size)
+        let tx = db.transaction()?;
+        let mut reused = ReusedCopies::default();
+        let changed = self.advance_copy(&tx, path, &old, item, &mut reused)?;
+        reused.commit(tx, self)?;
+        Ok(changed)
     }
 }
 

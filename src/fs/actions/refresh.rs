@@ -35,15 +35,16 @@ struct Work {
 #[derive(Default)]
 pub(in crate::fs) struct Queue {
     limit: AtomicU64,
-    recent: Mutex<BTreeMap<String, (Instant, Version)>>,
+    recent: crate::cache::RecentReads,
     pending: Mutex<(Option<Instant>, Work)>,
     changed: Condvar,
     stop: AtomicBool,
 }
 
 impl Queue {
-    pub(in crate::fs) fn new(mib: u32) -> Self {
+    pub(in crate::fs) fn new(mib: u32, recent: crate::cache::RecentReads) -> Self {
         Self {
+            recent,
             limit: AtomicU64::new(u64::from(mib) << 20),
             ..Self::default()
         }
@@ -845,7 +846,7 @@ mod tests {
 
     #[test]
     fn only_throttled_cached_retries_delay_pins() {
-        let queue = Queue::new(5);
+        let queue = Queue::new(5, Default::default());
         let now = Instant::now();
         let deadline = now + RETRY;
         let dirs = BTreeSet::from(["/cached".into()]);
@@ -863,7 +864,7 @@ mod tests {
 
     #[test]
     fn due_pins_preempt_and_requeue_a_directory_checksum_scan() {
-        let queue = Queue::new(5);
+        let queue = Queue::new(5, Default::default());
         let now = Instant::now();
         assert!(!queue.yield_checks_to_pins("/photos"));
         queue.add(false, ["/pin".into()].into_iter(), now);
@@ -880,7 +881,7 @@ mod tests {
 
     #[test]
     fn due_pins_preempt_the_rest_of_a_cached_batch() {
-        let queue = Queue::new(5);
+        let queue = Queue::new(5, Default::default());
         let dirs = BTreeSet::from(["/a".into(), "/b".into(), "/c".into()]);
         let now = Instant::now();
         queue.add(false, ["/pin".into()].into_iter(), now);
@@ -897,7 +898,7 @@ mod tests {
 
     #[test]
     fn cached_changes_run_immediately_without_advancing_pins() {
-        let queue = Queue::new(5);
+        let queue = Queue::new(5, Default::default());
         let future = Instant::now() + BATCH;
         queue.add(true, ["/".into()].into_iter(), future);
         queue.changed_files(&HashSet::from(["/".into()]));
@@ -905,7 +906,7 @@ mod tests {
         assert_eq!(work.cached, BTreeSet::from(["/".into()]));
         assert!(!work.initial && work.dirs.is_empty());
         assert_eq!(queue.pending.lock().0, Some(future));
-        let disabled = Queue::new(0);
+        let disabled = Queue::new(0, Default::default());
         disabled.changed_files(&HashSet::from(["/".into()]));
         assert!(disabled.pending.lock().1.cached.is_empty());
     }
@@ -1049,6 +1050,77 @@ mod tests {
                 .cache
                 .current_copy("/recent", &mount.drive.list("/")?["recent"])?
         );
+        Ok(())
+    }
+
+    #[test]
+    fn reused_copies_keep_remote_time_and_do_not_download_again_after_eviction() -> Result<()> {
+        for tagged in [true, false] {
+            let tmp = tempfile::tempdir()?;
+            let drive = Local(tmp.path().join("remote"));
+            fs::create_dir(&drive.0)?;
+            fs::write(drive.0.join("notes"), b"abc")?;
+            let mut listing = drive.list("/")?;
+            listing.get_mut("notes").unwrap().content = Some(Box::new(crate::drive::FileContent {
+                tag: tagged.then(|| "content".into()),
+                sha1: Some("a9993e364706816aba3e25717850c26c9cd0d89d".into()),
+                quick_xor: None,
+            }));
+            let cache = Cache::open(&tmp.path().join("state"), 1 << 20)?;
+            cache.bind(&drive)?;
+            cache.store_directory("/", &listing)?;
+            let old = &listing["notes"];
+            cache.acquire(&drive, "/notes", Some(old), false, false)?;
+            cache.release("/notes")?;
+            let mount = Mount::new(Box::new(drive), cache, false, BATCH)?;
+            let actions = Actions::new(&mount);
+            let when = Instant::now() - Duration::from_secs(120);
+            let version = old.version.clone().unwrap();
+            mount.pin_queue.remember("/notes", version.clone(), when);
+            let old_time = old.modified;
+            let updated = listing.get_mut("notes").unwrap();
+            updated.version.as_mut().unwrap().etag = "metadata".into();
+            updated.modified = std::time::UNIX_EPOCH + Duration::from_secs(1234567890);
+            let cache = &mount.cache;
+            if tagged {
+                cache.db.lock().execute_batch(
+                    "CREATE TEMP TRIGGER reject_listing BEFORE INSERT ON directories
+                     BEGIN SELECT RAISE(ABORT,'failed listing'); END;",
+                )?;
+                assert!(cache.store_directory("/", &listing).is_err());
+                cache
+                    .db
+                    .lock()
+                    .execute_batch("DROP TRIGGER reject_listing")?;
+                assert_eq!(
+                    mount.pin_queue.recent.lock()["/notes"],
+                    (when, version.clone())
+                );
+                let mut prior = listing["notes"].clone();
+                prior.version = Some(version);
+                prior.modified = old_time;
+                let file = cache.cached("/notes", Some(&prior), false)?.unwrap();
+                assert_eq!(file.metadata()?.modified()?, old_time);
+                drop(file);
+                cache.release("/notes")?;
+            }
+            cache.store_directory("/", &listing)?;
+            let item = &listing["notes"];
+            if !tagged {
+                assert!(actions.reuse_verified_copy("/notes", item, &AtomicBool::new(false)));
+            }
+            assert_eq!(
+                mount.pin_queue.recent.lock()["/notes"],
+                (when, item.version.clone().unwrap())
+            );
+            let file = cache.cached("/notes", Some(item), false)?.unwrap();
+            assert_eq!(file.metadata()?.modified()?, item.modified);
+            drop(file);
+            cache.release("/notes")?;
+            cache.discard("/notes")?;
+            actions.refresh_cached(&changed("/").dirs, &AtomicBool::new(false))?;
+            assert!(!cache.current_copy("/notes", item)?);
+        }
         Ok(())
     }
 
