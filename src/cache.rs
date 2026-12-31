@@ -365,6 +365,7 @@ pub struct Cache {
     pub(crate) deferred_space: Mutex<std::collections::HashSet<String>>,
     pub(crate) downloads: std::sync::Arc<crate::badges::Downloads>,
     pub(crate) pin_publish: Mutex<()>,
+    mismatched_copies: Mutex<HashMap<String, Version>>,
     pub(crate) staged_updates: Arc<AtomicU64>,
     pub(crate) range_readers: Arc<RangeReaders>,
     pub(crate) scope: std::sync::OnceLock<String>,
@@ -616,6 +617,7 @@ impl Cache {
             downloads: Default::default(),
             live: Default::default(),
             pin_publish: Mutex::default(),
+            mismatched_copies: Mutex::default(),
             staged_updates: Arc::default(),
             range_readers: Arc::default(),
             scope: Default::default(),
@@ -1420,22 +1422,10 @@ impl Cache {
         // The profile can also hold data for folders outside this mount.
         self.relative(path)?;
         let version = remote.and_then(|m| m.version.as_ref());
-        let mut db = self.db.lock();
-        if let Some(mut e) = Self::get(&db, path)? {
-            if e.state == "clean"
-                && e.version.as_ref() != version
-                && let Some(item) = remote
-                && item.content.as_ref().is_some_and(|c| c.sha1.is_some())
-            {
-                // A foreground open may beat the background checksum check.
-                parking_lot::MutexGuard::unlocked(&mut db, || {
-                    self.verify_copy(path, item, || Ok(())).unwrap_or(false)
-                });
-                let Some(current) = Self::get(&db, path)? else {
-                    return Ok(None);
-                };
-                e = current;
-            }
+        // Foreground opens, truncation and pin publication hold filesystem
+        // locks. Leave full-file hashing to the refresh and pin workers.
+        let db = self.db.lock();
+        if let Some(e) = Self::get(&db, path)? {
             let blob = self.blobs.join(&e.blob);
             let dirty = e.state != "clean";
             if dirty && write && !e.queued() {

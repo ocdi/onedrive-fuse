@@ -137,6 +137,9 @@ impl Cache {
         else {
             return Ok(false);
         };
+        if self.mismatched_copies.lock().get(&blob) == Some(new) {
+            return Ok(false);
+        }
         let local = self.blobs.join(&blob);
         let mut file = File::options()
             .read(true)
@@ -147,11 +150,25 @@ impl Cache {
             sha1: content.sha1.clone(),
             quick_xor: content.quick_xor.clone(),
         };
-        if !before.is_file()
-            || before.len() != item.size
-            || !matches!(hashes.verify_while(&mut file, item.size, check), Ok(true))
-        {
+        if !before.is_file() || before.len() != item.size {
             return Ok(false);
+        }
+        match hashes.verify_while(&mut file, item.size, || {
+            check().map_err(|_| io::Error::from(io::ErrorKind::Interrupted).into())
+        }) {
+            Ok(true) => (),
+            Ok(false) => return Ok(false),
+            Err(err) if err.is::<io::Error>() => return Ok(false),
+            Err(_) => {
+                // A failed check can only suppress a future optimization.
+                // Do not reread a large stale copy on every directory refresh.
+                let mut misses = self.mismatched_copies.lock();
+                if misses.len() >= 256 {
+                    misses.clear();
+                }
+                misses.insert(blob, new.clone());
+                return Ok(false);
+            }
         }
         let db = self.db.lock();
         let stamp = |m: &fs::Metadata| (m.dev(), m.ino(), m.ctime(), m.ctime_nsec(), m.len());
@@ -245,6 +262,7 @@ mod tests {
                 cache.invalidate("/video")?;
             }
             if case == "match" {
+                assert!(cache.verify_copy("/video", &item, || Ok(()))?);
                 let mut file = cache.cached("/video", Some(&item), false)?.unwrap();
                 let mut bytes = Vec::new();
                 file.read_to_end(&mut bytes)?;
@@ -255,6 +273,26 @@ mod tests {
                 assert_eq!(cache.cached_version("/video")?, prior, "{case}");
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn changed_content_is_hashed_once_per_revision_and_never_by_cache_lookup() -> Result<()> {
+        let (_tmp, cache, mut item) = fixture()?;
+        item.content.as_mut().unwrap().sha1 = Some("0".repeat(40));
+        let checks = std::cell::Cell::new(0);
+        for revision in ["new", "newer"] {
+            item.version.as_mut().unwrap().etag = revision.into();
+            cache.store_directory("/", &Listing::from([("video".into(), item.clone())]))?;
+            assert!(cache.cached("/video", Some(&item), true)?.is_none());
+            for _ in 0..2 {
+                assert!(!cache.verify_copy("/video", &item, || {
+                    checks.set(checks.get() + 1);
+                    Ok(())
+                })?);
+            }
+        }
+        assert_eq!(checks.get(), 2);
         Ok(())
     }
 

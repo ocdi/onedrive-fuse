@@ -664,7 +664,7 @@ impl Actions {
             shared.publish(&self.cache, dir, &listing, links)?;
             changed |= shared.revision.load(Ordering::Acquire) != before;
         }
-        if self.browse.is_some() && matches!(source, Fetch::Prefetch(..)) {
+        if self.browse.is_some() && matches!(source, Fetch::Prefetch(..) | Fetch::Background(..)) {
             self.pin_queue.check_listing(dir, &listing);
         }
         *cached = Some((Some(Instant::now()), listing.clone()));
@@ -702,6 +702,11 @@ impl Actions {
     }
 
     fn pin_file(&self, path: &str, item: &Item, stop: &AtomicBool, mode: Download) -> Result<()> {
+        // Cached refreshes already checked before applying their size limit.
+        // Pin requests must verify at most once, outside the publication locks.
+        if mode != Download::Cached {
+            self.reuse_verified_copy(path, item, stop);
+        }
         // Staged updates can outlive the worker while a reader holds the
         // previous revision. Count them together against the fixed limit.
         let budget = if mode == Download::Cached {

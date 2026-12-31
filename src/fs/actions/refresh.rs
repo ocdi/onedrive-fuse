@@ -406,6 +406,15 @@ impl Cache {
 }
 
 impl Actions {
+    pub(super) fn reuse_verified_copy(&self, path: &str, item: &Item, stop: &AtomicBool) -> bool {
+        self.cache
+            .verify_copy(path, item, || {
+                ensure!(!stop.load(Ordering::Acquire), "Stopping");
+                Ok(())
+            })
+            .unwrap_or(false)
+    }
+
     fn refresh_cached(
         &self,
         dirs: &BTreeSet<String>,
@@ -495,13 +504,7 @@ impl Actions {
                 };
                 if item.folder
                     || item.version.as_ref().is_none_or(|v| *v == old)
-                    || self
-                        .cache
-                        .verify_copy(&path, item, || {
-                            ensure!(!stop.load(Ordering::Acquire), "Stopping");
-                            Ok(())
-                        })
-                        .unwrap_or(false)
+                    || self.reuse_verified_copy(&path, item, stop)
                     || item.size > limit
                     || self.cache.current_copy(&path, item)?
                     || self.cache.covered_by_pin(&path)?
@@ -535,10 +538,7 @@ impl Actions {
                         && item.version.as_ref().is_some_and(|v| *v != old)
                         && !self.cache.local_only(&path)?
                     {
-                        let _ = self.cache.verify_copy(&path, item, || {
-                            ensure!(!stop.load(Ordering::Acquire), "Stopping");
-                            Ok(())
-                        });
+                        self.reuse_verified_copy(&path, item, stop);
                     }
                 }
             }
