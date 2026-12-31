@@ -35,6 +35,10 @@ The optional [KDE Dolphin plugins](docs/dolphin.md) require a separate build fro
 2. Install the new package and restart **Pilvora**. Choose **Update service…** if offered for a profile, or [restart its mount service](docs/profiles.md#upgrade-an-installed-service). Both the tray and the mount need the update to show download controls.
 3. **Using GNOME Files?** Run `nautilus -q` and reopen Files. This closes all Files windows and loads the updated extension. Until you restart Files, a fully downloaded shared file may still show **Online only**.
 
+**Using GNOME download placement?** Version 1 only recognises the old window title. If you installed a per-user copy, refresh it with `./update.sh --gnome-only` from the updated checkout or recopy the extension from the new tar archive. Sign out and back in to load the new version.
+
+If you installed the launcher manually, [refresh the launcher and icon](https://github.com/ocdi/onedrive-fuse/blob/main/gui/README.md#optional-desktop-launcher) to see Pilvora in your app menu.
+
 ## First mount
 
 Pilvora includes a Microsoft application ID. Most users can sign in directly without registering an app or copying an ID.

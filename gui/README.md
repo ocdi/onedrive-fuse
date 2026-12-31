@@ -63,7 +63,9 @@ still works, and the desktop chooses its position.
 Debian, RPM and Arch packages install the extension system-wide. For a
 source checkout, run `./update.sh --gnome-only` to install it for your
 user without rebuilding or restarting anything. A user copy takes
-precedence over the system package.
+precedence over the system package. Version 1 only recognises the old
+download window title. If you installed it for your user, rerun
+`./update.sh --gnome-only` from the updated checkout before signing out.
 
 Sign out and back in, then run `gnome-extensions enable onedrive-download@ocdi.github.io`.
 Disable it with `gnome-extensions disable onedrive-download@ocdi.github.io`.
@@ -313,6 +315,12 @@ first. If the tray cannot restart, choose **Quit tray** and
 reopen it. Files stays open until you [reload the extension](../docs/nautilus.md#enable-the-extension).
 
 ## Optional desktop launcher
+
+If you installed the launcher manually, `update.sh` leaves it unchanged.
+To replace **OneDrive Activity** with **Pilvora**, rerun the two `install`
+commands below from the updated checkout. If you customised the launcher,
+install only the SVG and edit your existing desktop entry to use
+`Name=Pilvora` and `Icon=io.github.ocdi.OneDriveFuse`.
 
 Put both binaries in the same directory on your desktop session's `PATH`:
 
