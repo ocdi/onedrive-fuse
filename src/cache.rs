@@ -1120,6 +1120,27 @@ impl Cache {
         Ok(())
     }
 
+    fn locked_content(
+        db: &Connection,
+        entry: &Entry,
+    ) -> Result<Option<crate::drive::UploadContent>> {
+        let ("locked", Some(v)) = (entry.state.as_str(), &entry.version) else {
+            return Ok(None);
+        };
+        Ok(db
+            .query_row(
+                "SELECT ctag,size FROM locked_content WHERE path=? AND id=? AND etag=?",
+                params![entry.path, v.id, v.etag],
+                |row| {
+                    Ok(crate::drive::UploadContent {
+                        tag: row.get(0)?,
+                        size: row.get(1)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
     /// Fold an editor's never-uploaded temporary file into its final name.
     /// Either the old names or the new save survive a crash, never a gap.
     pub(crate) fn retarget(&self, from: &str, to: &str, target: Option<&Version>) -> Result<()> {
@@ -1143,6 +1164,12 @@ impl Cache {
                 parent_id = Some(id);
             }
         }
+        // Deleting the destination clears its verified content via a trigger.
+        // Only carry it forward for a replacement with the same remote base.
+        let locked = match &old {
+            Some(entry) if entry.version.as_ref() == target => Self::locked_content(&tx, entry)?,
+            _ => None,
+        };
         self.clear_ranges(&tx, to)?;
         tx.execute("DELETE FROM files WHERE path=?", [to])?;
         // An editor's temporary name can change on every save. The lock
@@ -1166,6 +1193,12 @@ impl Cache {
             ],
         )?;
         ensure!(count == 1, "Missing queued temporary file");
+        if let (Some(v), Some(content)) = (target, locked) {
+            tx.execute(
+                "INSERT INTO locked_content VALUES (?,?,?,?,?)",
+                params![to, v.id, v.etag, content.tag, content.size],
+            )?;
+        }
         tx.execute("DELETE FROM creation_parents WHERE path=?", [from])?;
         if let Some(id) = parent_id {
             tx.execute(
@@ -1973,25 +2006,7 @@ impl Cache {
         let file = File::open(&blob)?;
         file.sync_all()?;
         let parent_id = Self::creation_parent(&self.db.lock(), path)?;
-        let locked = if entry.state == "locked"
-            && let Some(v) = &entry.version
-        {
-            self.db
-                .lock()
-                .query_row(
-                    "SELECT ctag,size FROM locked_content WHERE path=? AND id=? AND etag=?",
-                    params![path, v.id, v.etag],
-                    |row| {
-                        Ok(crate::drive::UploadContent {
-                            tag: row.get(0)?,
-                            size: row.get(1)?,
-                        })
-                    },
-                )
-                .optional()?
-        } else {
-            None
-        };
+        let locked = Self::locked_content(&self.db.lock(), &entry)?;
         self.mark(path, "pending")?;
         if crate::writeback::queue_retry()
             && entry.version.is_none()

@@ -335,12 +335,26 @@ fn locked_upload_retries_metadata_changes_across_restart_and_repeated_locks() ->
                 &json!({"uploadUrl":format!("{GRAPH}/retry?sig=test")}).to_string(),
             )?;
             let mut bytes = Vec::new();
-            let put = chunk(&server, "retry", &mut bytes, 10)?;
-            assert_eq!(bytes, b"newer edit");
+            let put = chunk(&server, "retry", &mut bytes, 11)?;
+            assert_eq!(bytes, b"replacement");
             reply(put, 200, &committed(&row, &bytes).to_string())
         })?;
         if tag == "metadata1" {
             assert!(result.unwrap_err().is::<crate::drive::UploadLocked>());
+            // Some editors save a new file and rename it over the locked one.
+            let mut temp = cache.acquire(&graph, "/temp", None, true, true)?;
+            temp.write_all(b"replacement")?;
+            cache.enqueue("/temp", &temp, None)?;
+            cache.release("/temp")?;
+            let base = cache.queued("/file")?.unwrap().version;
+            cache.retarget("/temp", "/file", base.as_ref())?;
+            assert!(
+                cache
+                    .db
+                    .lock()
+                    .prepare("SELECT 1 FROM locked_content WHERE path='/file'")?
+                    .exists([])?
+            );
         } else {
             assert_eq!(result?.version.unwrap().etag, "saved");
         }
