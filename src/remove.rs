@@ -209,11 +209,20 @@ fn remove(
             ),
         }
     }
-    let journal = index.symlink_metadata()?;
-    ensure!(
-        journal.is_file() && journal.nlink() == 1,
-        "Removal requires a regular sync journal with no other hard links."
-    );
+    // SQLite may write its sidecars even before the first query completes.
+    for suffix in ["", "-shm", "-wal", "-journal"] {
+        let journal = match root
+            .join(format!("index.sqlite{suffix}"))
+            .symlink_metadata()
+        {
+            Err(e) if !suffix.is_empty() && e.kind() == std::io::ErrorKind::NotFound => continue,
+            result => result?,
+        };
+        ensure!(
+            journal.is_file() && journal.nlink() == 1,
+            "Removal requires regular sync journal files with no other hard links."
+        );
+    }
     let db = Connection::open_with_flags(
         &index,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
@@ -467,6 +476,13 @@ mod tests {
         fs::write(&blob, "data")?;
         Connection::open(&index)?
             .execute_batch("INSERT INTO files VALUES('/a','/','blob',NULL,NULL,4,0,'queued',1)")?;
+        for suffix in ["-shm", "-wal", "-journal"] {
+            let sidecar = state.join(format!("index.sqlite{suffix}"));
+            fs::hard_link(&blob, &sidecar)?;
+            assert!(attempt().unwrap_err().to_string().contains("hard links"));
+            assert_eq!(fs::read(&blob)?, b"data");
+            fs::remove_file(sidecar)?;
+        }
         assert!(attempt().is_err());
         Connection::open(&index)?.execute_batch("UPDATE files SET state='clean'")?;
         assert!(
