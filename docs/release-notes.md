@@ -10,9 +10,12 @@ below **before starting Pilvora**. There is no automatic migration.
 1. With the old client, close open files and wait for transfers to finish.
    Run `onedrive-fuse status --details` for every profile. Add
    `--profile work` immediately after the command for a named profile.
-   Resolve conflicts and [recover unsynced work](recovery.md) before continuing.
+   Resolve conflicts and [recover unsynced work with the old client](https://github.com/ocdi/pilvora/blob/v0.7.0/docs/recovery.md)
+   before continuing.
    If you cannot finish an upload, keep the old installation and state intact.
-2. Disable tray startup and quit the old tray. For each installed login service,
+2. In the old tray’s **Settings → General**, untick **Install video optimisation rules**
+   to remove any desktop-wide rules and disable **Start tray icon at login**.
+   Quit the tray. For each installed login service,
    run `onedrive-fuse service uninstall` with the appropriate profile.
    Unmount any manual mounts. Verify that all mounts are stopped. If you
    remembered a login, run `onedrive-fuse logout` for that profile to clear
@@ -38,9 +41,12 @@ before installing their replacements. The new desktop ID is
 `io.github.ocdi.Pilvora`. The optional GNOME Shell extension is
 `pilvora-download@ocdi.github.io`. Sign out and back in to reload extensions.
 
-Run `pilvora setup` or `pilvora --profile work setup` using the same profile
-name, Microsoft account, drive, remote folder and mount location. Sign in
-again. The old settings and keyring entries are not imported. Use the old
+Reuse the same profile name, Microsoft account, drive, remote folder and mount location.
+
+- **OneDrive** — run `pilvora setup` for the default profile or `pilvora --profile work setup` for a named profile.
+- **SharePoint** — run `pilvora --profile work setup --drive-id DRIVE_ID` using the old profile’s `drive_id`, or use `setup --sharepoint SITE_URL` and select the same document library.
+
+Sign in again when prompted. The old settings and keyring entries are not imported. Use the old
 configuration as a reference for access mode, indexing and offline settings.
 Check `pilvora status --details` before enabling login startup again with
 `pilvora service install`. Repeat for each profile.

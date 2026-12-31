@@ -439,6 +439,16 @@ fn manual_state_rename_keeps_named_profile_journal_and_cached_content() -> Resul
         text.contains("6 B") && text.contains("\"/example\""),
         "{text}"
     );
+    fs::remove_file(drive.0.join("example"))?;
+    let cache = Cache::open(
+        &home.join(".local/state/pilvora/profiles/demo"),
+        1024 * 1024,
+    )?;
+    cache.bind(&drive)?;
+    let file = cache.acquire(&drive, "/example", Some(&listing["example"]), false, false)?;
+    let mut bytes = [0; 6];
+    file.read_exact_at(&mut bytes, 0)?;
+    assert_eq!(&bytes, b"cached");
     assert!(!old.exists());
     Ok(())
 }
