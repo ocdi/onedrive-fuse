@@ -113,10 +113,21 @@ systemd journal can also expose private paths. Avoid forwarding all stderr.
   creating a file. Look for `upload committed` and confirm with `status`.
 - `itemNotFound` on an **existing** file can mean another device moved or
   deleted it. Check [the journal](recovery.md#read-the-journal).
+- Compare `upload versions stage=check_upload` events for the same `item`
+  before and after a lock. `expected_etag` is the saved base version;
+  `etag` and `ctag` describe the remote item and its content. With
+  `same_item=true`, a changed eTag with the same known cTag and size
+  suggests a metadata-only update. `unknown` means the comparison is
+  inconclusive. These fingerprints change when the client restarts.
+  `stage=check_commit` records the final check inside an upload session.
 - `operation=upload_chunk http=423` means OneDrive refused the data because
   the file was locked. A successful `create_upload_session` only means the
   session opened. `write-back locked retry_delay_s=…` shows the delay until
   the next [version-checked attempt](adr/0007-locked-uploads.md).
+  After a refused chunk, `operation=cancel_upload_session http=204` confirms
+  OneDrive discarded the temporary upload session. The local save stays
+  locked for retry even if cancellation fails. This doesn't release an
+  editor's lock or delete the online file.
 - `write-back folder queued` records a local creation. `write-back folder
   committed` means the remote parent is ready for its children. A folder
   conflict blocks that branch.

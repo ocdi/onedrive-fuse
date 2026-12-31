@@ -6,8 +6,8 @@ upload can block further writes. Some applications ignore errors on close.
 
 1. Check `onedrive-fuse status` while the mount is running. If uploads are
    active, follow them with `onedrive-fuse status --watch`.
-2. For a [file conflict](#review-file-conflicts), close the affected files
-   and review the versions while mounted. For `sync`, `rescue` or
+2. For a [file conflict](#review-file-conflicts), review the versions
+   while mounted. For `sync`, `rescue` or
    `cancel-move`, leave mounted directories and stop the mount. Use
    `onedrive-fuse service stop` for a service or Ctrl+C for a foreground
    mount. Wait for the client to exit, then check `status` again.
@@ -129,12 +129,12 @@ previous notice. Already recycled children must be restored separately.
 
 ## Review file conflicts
 
-Use an **online write-back mount** with the current client. Close the files
-first. Click the notification or open **Sync status** for the affected
+Use an **online write-back mount** with the current client.
+Click the notification or open **Sync status** for the affected
 profile in **OneDrive Activity**. Choose **Resolve…** beside a file at the
 top of **All activity**, or **Review all…** for multiple conflicts.
-Review compares your incoming copy
-with the current OneDrive listing.
+Review shows the size and last-modified time of your incoming copy and
+the current OneDrive version in your local time zone.
 
 If a new file's original folder disappeared or was replaced before upload,
 **Sync status** shows the saved file's path even if the folder is gone
@@ -158,7 +158,9 @@ reopen the review if your choices are reported as skipped.
   at the same path. It is unavailable for moves and missing targets.
   If the file is open, either version changes, or the download fails,
   the client keeps the conflict. Choose **Keep both** if you need the edit.
-- **Overwrite online** replaces the displayed OneDrive version. Check the paths
+- **Overwrite online** replaces the displayed OneDrive version. A completed
+  local save can stay open in your editor for this choice. Close the file
+  for moves, incomplete saves or other resolution choices. Check the paths
   in the confirmation. If someone changes the target before the version
   check, the client retains the conflict. For a move, Graph may need to
   upload the cached copy and recycle the source in separate steps.

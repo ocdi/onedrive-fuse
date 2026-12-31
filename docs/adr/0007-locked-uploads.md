@@ -18,7 +18,13 @@ shows an online lock on the file and its ancestors.
 Use the existing write-back queue to retry after 10 seconds, doubling
 the wait up to two minutes. Honor longer `Retry-After` delays during the
 mount. Release the worker and inode between attempts. Start each attempt
-with the usual version check. A changed target requires conflict review.
+with a version check. After a verified replacement is refused at session
+creation or chunk upload, retain the remote cTag and size alongside the
+original path, ID and eTag. A metadata-only change can advance `If-Match`
+when the same item and exact name still have that content and size.
+Keep the strict eTag check when no verified content was recorded. A changed
+target requires conflict review. Cancel a session after an explicit chunk
+lock refusal, keeping the local save and retry deadline even if cancellation fails.
 Leave waiting files in the journal at shutdown. A new online write-back
 mount starts with fresh timers.
 

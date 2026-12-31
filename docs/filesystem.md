@@ -21,15 +21,22 @@ Both writable modes allow one writer per file. Opening an existing file
 for editing generally needs a [full download](cache.md#how-reads-use-the-cache).
 Nonempty uploads use a Graph session with sequential 3.125 MiB fragments.
 Empty files use a single PUT. The client checks the remote version before
-uploading and sends conditional headers. An empty replacement and its retries
-require the original eTag (`If-Match`). A metadata change can therefore cause
-a conflict even if the content is unchanged. Write-back keeps the local edit.
+uploading and sends conditional headers. An empty PUT and its immediate
+replays require the same eTag (`If-Match`). Write-back keeps the local edit.
 
 If the eTag changes during a nonempty upload session, the final check can
 still pass when the file ID, path and size are unchanged and both valid
 content tags (`cTag`) match. Missing tags leave the original eTag check in force.
 
 ## Background uploads
+
+**Upload pending · Locked online** means OneDrive refused an upload and the
+local save is waiting for another attempt. Write-back retries after 10 seconds,
+doubling the delay up to two minutes unless OneDrive asks for longer.
+You can keep saving locally. If only the remote metadata changed, the client
+can retry with the new eTag after verifying the same path, file ID, name,
+content tag and size against the version checked before the lock. A different
+remote file or content still requires review.
 
 In write-back mode the client syncs the file and journal to local disk.
 The new bytes are immediately visible through the mount. **Other devices

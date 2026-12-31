@@ -291,6 +291,8 @@ struct Live {
     writer: bool,
     dirty: bool,
     failed: bool,
+    // Only a failed background upload can be resumed by conflict review.
+    upload_failed: bool,
     upload_deferred: bool,
     // Keep the acknowledged descriptor until the replacement commits so
     // rollback needs no allocation or reopen under disk pressure.
@@ -952,6 +954,7 @@ impl Mount {
                     return Ok(());
                 }
                 if let Some(live) = live.as_mut() {
+                    live.upload_failed = !live.failed;
                     live.failed = true;
                 }
                 job.clear_lock();
@@ -1680,6 +1683,7 @@ impl Mount {
                 writer: false,
                 dirty: create,
                 failed: false,
+                upload_failed: false,
                 upload_deferred: false,
                 working: None,
             });
@@ -1892,6 +1896,7 @@ impl Mount {
                 // a fresh writer from retrying once space is available.
                 if !live.dirty {
                     live.failed = false;
+                    live.upload_failed = false;
                 }
                 live.upload_deferred = false;
             }

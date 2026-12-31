@@ -588,6 +588,40 @@ fn onlyoffice_truncate_publishes_complete_saves_before_close() -> Result<()> {
     assert_eq!(document_state()?.as_deref(), Some("queued"));
     assert_eq!(onedrive_fuse::sync_now(&state)?, 1);
     wait_for_upload(&second)?;
+    // Keep the original editor handle across conflict resolution and a
+    // subsequent save. No close or explicit flush should be necessary.
+    use onedrive_fuse::conflict_protocol::{Choice, Reply, Request, send};
+    fs::write(&remote, b"changed online")?;
+    writer.write_all_at(&first, 0)?;
+    writer.set_len(first.len() as u64)?;
+    onedrive_fuse::sync_now(&state)?;
+    let start = Instant::now();
+    while document_state()?.as_deref() != Some("conflict") {
+        ensure!(start.elapsed() < Duration::from_secs(8), "No conflict");
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    let Reply::Review { files, .. } = send(&state, &Request::Review)? else {
+        anyhow::bail!("No conflict review");
+    };
+    assert_eq!(files.len(), 1);
+    assert!(files[0].local_modified.is_some());
+    assert!(files[0].online_modified.is_some());
+    let request = Request::Apply {
+        tickets: files.into_iter().map(|f| f.ticket).collect(),
+        choice: Choice::Overwrite,
+    };
+    assert!(matches!(
+        send(&state, &request)?,
+        Reply::Applied {
+            queued: 1,
+            skipped: 0
+        }
+    ));
+    wait_for_upload(&first)?;
+    writer.write_all_at(&second, 0)?;
+    writer.set_len(second.len() as u64)?;
+    onedrive_fuse::sync_now(&state)?;
+    wait_for_upload(&second)?;
     drop(writer);
     Ok(())
 }

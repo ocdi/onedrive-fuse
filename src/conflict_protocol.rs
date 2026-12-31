@@ -41,6 +41,9 @@ pub struct Conflict {
     pub size: u64,
     pub alternative: String,
     pub overwrite_size: Option<u64>,
+    // Unix seconds; older mounts omit both fields.
+    pub local_modified: Option<i64>,
+    pub online_modified: Option<i64>,
     // Older mounts can only queue uploads.
     #[serde(default)]
     pub can_overwrite_local: bool,

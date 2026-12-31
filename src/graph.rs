@@ -1,6 +1,6 @@
 use crate::auth_status::Issue;
 use crate::credentials::{Credential, Sessions};
-use crate::drive::{Change, DeltaPage};
+use crate::drive::{Change, DeltaPage, UploadContent};
 use crate::drive::{Drive, Item, Listing, Replacement, Version, check, error, split, valid_name};
 use crate::{activity, boottime};
 use anyhow::{Context, Result, bail, ensure};
@@ -668,15 +668,8 @@ fn item(row: &Value) -> Result<Item> {
     })
 }
 
-// Only compare content within an upload whose initial eTag was verified.
-// A folder cTag describes its children, and a shortcut has a separate owner.
-#[derive(PartialEq, Eq)]
-struct UploadContent {
-    tag: String,
-    size: u64,
-}
-
 impl UploadContent {
+    // A folder cTag describes its children, and a shortcut has a separate owner.
     fn from_row(row: &Value) -> Option<Self> {
         if !row["file"].is_object()
             || !row["folder"].is_null()
@@ -687,9 +680,55 @@ impl UploadContent {
         }
         Some(Self {
             tag: row["cTag"].as_str().filter(|tag| single_tag(tag))?.into(),
-            size: row["size"].as_u64()?,
+            size: row["size"].as_i64().filter(|n| *n >= 0)?,
         })
     }
+}
+
+// Graph tags may embed item IDs. Allow comparisons across retries in one
+// process without recording raw tags or stable identifiers.
+fn upload_versions(
+    expected: &Version,
+    observed: &Version,
+    content: Option<&UploadContent>,
+) -> String {
+    use std::hash::{BuildHasher, RandomState};
+    static KEY: std::sync::LazyLock<RandomState> = std::sync::LazyLock::new(RandomState::new);
+    let fingerprint = |value: &str| format!("{:016x}", KEY.hash_one(value));
+    format!(
+        "item={} same_item={} expected_etag={} etag={} ctag={} size={}",
+        fingerprint(&expected.id),
+        expected.id == observed.id,
+        fingerprint(&expected.etag),
+        fingerprint(&observed.etag),
+        content.map_or_else(|| "unknown".into(), |c| fingerprint(&c.tag)),
+        content.map_or_else(|| "unknown".into(), |c| c.size.to_string()),
+    )
+}
+
+#[test]
+fn upload_diagnostics_distinguish_metadata_and_content_changes() {
+    let base = Version {
+        id: "private-item".into(),
+        etag: "private-original".into(),
+    };
+    let mut current = base.clone();
+    let mut content = UploadContent {
+        tag: "private-content".into(),
+        size: 12,
+    };
+    let first = upload_versions(&base, &current, Some(&content));
+    current.etag = "private-new".into();
+    let retry = upload_versions(&base, &current, Some(&content));
+    assert!(!retry.contains("private"));
+    assert_ne!(first, retry);
+    assert_eq!(
+        first.split_once(" ctag=").unwrap().1,
+        retry.split_once(" ctag=").unwrap().1
+    );
+    content.tag.push('2');
+    assert_ne!(retry, upload_versions(&base, &current, Some(&content)));
+    assert!(upload_versions(&base, &current, None).contains("ctag=unknown"));
 }
 
 fn matching_folder(row: &Value, name: &str) -> Result<Item> {
@@ -1019,7 +1058,7 @@ fn send_checked(
             && !network.is_some_and(|n| n.disconnected())
             && !matches!(
                 operation,
-                "socket_io" | "reconnect" | "thumbnail" | CHECK_LOCK
+                "socket_io" | "reconnect" | "thumbnail" | "cancel_upload_session" | CHECK_LOCK
             )
             && !(crate::writeback::queue_retry()
                 && matches!(
@@ -1516,11 +1555,18 @@ impl Graph {
         }
         let current = item(&row)?;
         let observed = current.version.as_ref().context("Missing item version")?;
+        let after = UploadContent::from_row(&row);
+        if operation == "check_commit" {
+            event!(
+                "upload versions stage=check_commit {}",
+                upload_versions(version, observed, after.as_ref())
+            );
+        }
         if observed.id != version.id || !row["remoteItem"].is_null() || !row["deleted"].is_null() {
             bail!(error(libc::ESTALE));
         }
         if let Some(before) = content
-            && let Some(after) = UploadContent::from_row(&row)
+            && let Some(after) = after
         {
             ensure!(before == &after, error(libc::ESTALE));
             if observed.etag != version.etag {
@@ -2427,12 +2473,24 @@ impl Drive for Graph {
         source: &Path,
         parent_id: Option<&str>,
     ) -> Result<Item> {
+        self.upload_with_lock(path, version, source, parent_id, None)
+    }
+
+    fn upload_with_lock(
+        &self,
+        path: &str,
+        version: Option<&Version>,
+        source: &Path,
+        parent_id: Option<&str>,
+        locked: Option<&UploadContent>,
+    ) -> Result<Item> {
         let operation = if version.is_none() {
             CHECK_NEW_UPLOAD
         } else {
             "check_upload"
         };
         let mut content = None;
+        let mut exact_name = false;
         let current = match self.get(operation, &endpoint(&self.root, path, "")) {
             Ok(row) => {
                 // A same-named item in a replacement folder cannot be
@@ -2450,6 +2508,7 @@ impl Drive for Graph {
                     bail!(error(libc::EEXIST));
                 }
                 content = UploadContent::from_row(&row);
+                exact_name = row["name"].as_str() == Some(split(path).1);
                 Some(item(&row)?)
             }
             Err(e)
@@ -2461,7 +2520,46 @@ impl Drive for Graph {
             }
             Err(e) => return Err(before_upload_commit(e)),
         };
+        if let Some(expected) = version
+            && let Some(observed) = current.as_ref().and_then(|item| item.version.as_ref())
+        {
+            event!(
+                "upload versions stage=check_upload {}",
+                upload_versions(expected, observed, content.as_ref())
+            );
+        }
+        // Only a previously verified, explicitly refused upload may advance
+        // its If-Match across attempts. A fresh lookup alone is insufficient.
+        let version = if let (Some(before), Some(expected), Some(observed)) = (
+            locked,
+            version,
+            current.as_ref().and_then(|i| i.version.as_ref()),
+        ) {
+            ensure!(
+                exact_name
+                    && expected.id == observed.id
+                    && content.as_ref() == Some(before)
+                    && single_tag(&observed.etag),
+                error(libc::ESTALE)
+            );
+            if expected.etag != observed.etag {
+                event!("locked upload retry: eTag changed with unchanged file content");
+            }
+            Some(observed)
+        } else {
+            version
+        };
         check(current.as_ref(), version)?;
+        let retain_content = |err: anyhow::Error| {
+            if err.is::<crate::drive::UploadLocked>()
+                && exact_name
+                && version.is_some_and(|v| single_tag(&v.etag))
+                && let Some(verified) = &content
+            {
+                return err.context(verified.clone());
+            }
+            err
+        };
         let behavior = if version.is_some() { "replace" } else { "fail" };
         let (parent, name) = split(path);
         let create_root = if let Some(id) = parent_id {
@@ -2582,6 +2680,7 @@ impl Drive for Graph {
         let (url, mut offset) = if let Some(saved) = resume {
             saved
         } else {
+            event!("upload session requested conflict_behavior={behavior}");
             let session: Value = self
                 .send(
                     "create_upload_session",
@@ -2590,7 +2689,8 @@ impl Drive for Graph {
                         .json(&upload_body(behavior, meta.modified()?)),
                 )
                 .and_then(upload_json)
-                .map_err(before_upload_commit)?;
+                .map_err(before_upload_commit)
+                .map_err(retain_content)?;
             let url = text(&session, "uploadUrl")?.to_owned();
             if let Some(store) = sessions {
                 let expiry =
@@ -2610,6 +2710,16 @@ impl Drive for Graph {
                 entries.insert(key.clone(), (url.clone(), Instant::now()));
             }
             (url, 0)
+        };
+        let forget_session = || {
+            if memory {
+                self.memory_sessions.lock().remove(&key);
+            }
+            if let Some(store) = sessions
+                && store.update(&key, None).is_err()
+            {
+                event!("could not forget upload session");
+            }
         };
         file.seek(io::SeekFrom::Start(offset))?;
         progress.advance(offset);
@@ -2647,6 +2757,21 @@ impl Drive for Graph {
                 // A failed lookup did not send a PUT. Do not probe or retry
                 // the upload session as if its response had been lost.
                 Err(e) if e.is::<CommitCheckFailed>() => return Err(before_upload_commit(e)),
+                // Only a refused chunk establishes that this session did not
+                // commit. Never cancel on a lost response or a failed probe.
+                Err(e) if e.is::<crate::drive::UploadLocked>() => {
+                    forget_session();
+                    match self.transfer("cancel_upload_session", Method::DELETE, &url, |r| {
+                        r.timeout(Duration::from_secs(5))
+                    }) {
+                        Ok(response) if response.status() == StatusCode::NO_CONTENT => {
+                            event!("locked upload session cancelled");
+                        }
+                        _ => event!("locked upload session cancellation unconfirmed"),
+                    }
+                    // Cleanup cannot change the original lock or Retry-After.
+                    return Err(retain_content(e));
+                }
                 Err(e) if e.is::<crate::drive::UploadDeferred>() => return Err(e),
                 Err(e)
                     if end < size
@@ -2717,14 +2842,7 @@ impl Drive for Graph {
                 }
             })?;
             if end == size && matches!(status, StatusCode::OK | StatusCode::CREATED) {
-                if memory {
-                    self.memory_sessions.lock().remove(&key);
-                }
-                if let Some(store) = sessions
-                    && store.update(&key, None).is_err()
-                {
-                    event!("could not forget completed upload session");
-                }
+                forget_session();
                 let saved = self.upload_result(&data, name, version)?;
                 integrity::check_upload(&mut file, size, &data)?;
                 return Ok(saved);

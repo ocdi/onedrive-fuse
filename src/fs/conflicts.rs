@@ -1,7 +1,7 @@
 //! Only the mounted client may retarget journal rows and inodes. Review
 //! refreshes each affected remote directory once, outside FUSE locks. The
 //! selection filters the review. Decisions still take only one-use tickets.
-use super::{Index, Mount};
+use super::{Contents, Index, Mount};
 use crate::{
     cache::Cache,
     conflict_protocol::{Choice, Conflict, Reply, Request, socket},
@@ -206,6 +206,14 @@ fn sibling(name: &str, used: &mut HashSet<String>) -> String {
     unreachable!()
 }
 
+fn same_edit(current: &fs::Metadata, reviewed: &fs::Metadata) -> bool {
+    current.dev() == reviewed.dev()
+        && current.ino() == reviewed.ino()
+        && current.len() == reviewed.len()
+        && current.ctime() == reviewed.ctime()
+        && current.ctime_nsec() == reviewed.ctime_nsec()
+}
+
 impl Review {
     fn load(&mut self, roots: &[String]) -> Result<Reply> {
         self.tickets.clear();
@@ -225,7 +233,13 @@ impl Review {
             }
             if file.state == "conflict" {
                 let meta = cache.blobs.join(&file.blob).metadata()?;
-                entries.push((file.path, meta.len(), Some((file.blob, meta)), None));
+                entries.push((
+                    file.path,
+                    meta.len(),
+                    meta.modified().ok(),
+                    Some((file.blob, meta)),
+                    None,
+                ));
             } else if file.state == "interrupted" {
                 manual += 1;
             }
@@ -245,6 +259,7 @@ impl Review {
             entries.push((
                 job.path,
                 item.size,
+                Some(item.modified),
                 None,
                 Some((job.source, version, parent)),
             ));
@@ -257,7 +272,7 @@ impl Review {
         let mut files = Vec::new();
         let mut directories = HashMap::new();
         let mut reserved = HashMap::<String, HashSet<String>>::new();
-        for (path, size, edit, origin) in entries {
+        for (path, size, modified, edit, origin) in entries {
             let (parent, name) = split(&path);
             let mut source = None;
             let mut moving = None;
@@ -344,6 +359,13 @@ impl Review {
             let other = sibling(name, reserved.get_mut(parent).unwrap());
             let alternative = format!("{}/{other}", parent.trim_end_matches('/'));
             let ticket = format!("{nonce}:{}", files.len());
+            let seconds = |time: std::time::SystemTime| {
+                time.duration_since(std::time::UNIX_EPOCH)
+                    .ok()?
+                    .as_secs()
+                    .try_into()
+                    .ok()
+            };
             files.push(Conflict {
                 ticket: ticket.clone(),
                 path: cache.relative(&path)?.into(),
@@ -351,6 +373,8 @@ impl Review {
                 source,
                 alternative: cache.relative(&alternative)?.into(),
                 overwrite_size: target.map(|i| i.size),
+                local_modified: modified.and_then(seconds),
+                online_modified: target.and_then(|i| seconds(i.modified)),
                 can_overwrite_local: edit.is_some() && target.is_some(),
             });
             self.tickets.insert(
@@ -436,13 +460,7 @@ impl Review {
             // arrived while the verified bytes were being flushed to disk.
             ensure!(cache.snapshot(dir)? == previous, "Listing changed");
             let current = cache.blobs.join(&blob).metadata()?;
-            ensure!(
-                current.ino() == reviewed.ino()
-                    && current.len() == reviewed.len()
-                    && current.ctime() == reviewed.ctime()
-                    && current.ctime_nsec() == reviewed.ctime_nsec(),
-                "Local edit changed"
-            );
+            ensure!(same_edit(&current, &reviewed), "Local edit changed");
             cache.replace_conflict(path, &blob, &item, staged)?;
             if let Some((_, entries)) = listing.as_mut() {
                 entries.insert(name.into(), item);
@@ -477,16 +495,38 @@ impl Review {
             Choice::OverwriteLocal => anyhow::bail!("Local replacement cannot be uploaded"),
         };
         let mut index = self.index.lock();
-        for key in [path, dest] {
+        // Writes through an existing handle don't need the namespace lock.
+        // Hold live through the journal update and only resume a completed save.
+        let node = index.paths.get(path).cloned();
+        let mut guard = node
+            .as_ref()
+            .map(|n| n.live.try_lock().context("Busy"))
+            .transpose()?;
+        let open = guard.as_deref_mut().and_then(Option::as_mut);
+        if let Some(live) = open.as_ref() {
+            ensure!(
+                choice == Choice::Overwrite
+                    && job.moving.is_none()
+                    && !live.native
+                    && !live.dirty
+                    && live.working.is_none()
+                    && (!live.failed || live.upload_failed),
+                "File still open"
+            );
+            let (_, reviewed) = job.edit.as_ref().context("No reviewed edit")?;
+            let Contents::Complete(file) = &live.contents else {
+                anyhow::bail!("Incomplete file");
+            };
+            ensure!(same_edit(&file.metadata()?, reviewed), "Local edit changed");
+        }
+        if dest != path {
             ensure!(
                 index
                     .paths
-                    .get(key)
+                    .get(dest)
                     .is_none_or(|node| node.live.try_lock().is_some_and(|live| live.is_none())),
                 "File still open"
             );
-        }
-        if dest != path {
             cache.require_clean(dest)?;
             ensure!(index.open_descendant(dest).is_none(), "Destination in use");
             ensure!(
@@ -534,12 +574,13 @@ impl Review {
             }
             tx.execute(
                 "UPDATE files SET path=?,id=?,etag=?,state='queued'
-                 WHERE path=? AND state='conflict'",
+                  WHERE path=? AND state='conflict' AND blob=?",
                 params![
                     dest,
                     target.as_ref().map(|v| &v.id),
                     target.as_ref().map(|v| &v.etag),
-                    path
+                    path,
+                    job.edit.as_ref().context("Missing edit")?.0
                 ],
             )?
         };
@@ -548,6 +589,11 @@ impl Review {
             tx.execute("UPDATE directories SET checked=-2 WHERE path=?", [dir])?;
         }
         tx.commit()?;
+        if let Some(live) = open {
+            live.failed = false;
+            live.upload_failed = false;
+        }
+        drop(guard);
         drop(db);
         if dest != path {
             let parent = index.register(dir.into());
@@ -571,6 +617,63 @@ impl Review {
         event!("conflict decision queued choice={choice:?}");
         Ok(dest.clone())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn overwrite_online_resumes_completed_open_save() -> Result<()> {
+    use crate::drive::Local;
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("remote");
+    fs::create_dir(&root)?;
+    let remote = root.join("document");
+    fs::write(&remote, b"original")?;
+    let mount = Mount::new(
+        Box::new(Local(root)),
+        Cache::open(&tmp.path().join("state"), 0)?,
+        true,
+        Duration::ZERO,
+    )?
+    .with_write_back()?;
+    let uploads = mount.uploads.as_ref().unwrap();
+    let path = "/document";
+    let node = mount.index.lock().register(path.into());
+    let writer = mount.begin(&node, super::OpenFlags(libc::O_RDWR), false)?;
+    fs::write(&remote, b"changed remotely")?;
+    mount.write_at(&node, 0, b"my edits")?;
+    mount.finish(&node, writer, false)?;
+    uploads.wait_for_folder(path);
+    let mut review = Review {
+        cache: mount.cache.clone(),
+        drive: mount.drive.clone(),
+        index: mount.index.clone(),
+        namespace: mount.namespace.clone(),
+        notifier: mount.notifier.clone(),
+        tickets: HashMap::new(),
+    };
+    let ticket = |review: &mut Review| -> Result<Job> {
+        review.load(&[])?;
+        Ok(review.tickets.drain().next().context("Missing conflict")?.1)
+    };
+    let job = ticket(&mut review)?;
+    ensure!(review.queue(job, Choice::KeepBoth).is_err());
+    let job = ticket(&mut review)?;
+    ensure!(review.restore(job).is_err());
+    // A second remote change after review must still trigger a conflict.
+    let job = ticket(&mut review)?;
+    fs::write(&remote, b"new remote revision")?;
+    uploads.schedule(&review.queue(job, Choice::Overwrite)?);
+    uploads.wait_for_folder(path);
+    assert_eq!(fs::read(&remote)?, b"new remote revision");
+    let job = ticket(&mut review)?;
+    uploads.schedule(&review.queue(job, Choice::Overwrite)?);
+    uploads.wait_for_folder(path);
+    assert_eq!(fs::read(&remote)?, b"my edits");
+    mount.write_at(&node, 0, b"new edit")?;
+    mount.finish(&node, writer, true)?;
+    uploads.wait_for_folder(path);
+    assert_eq!(fs::read(remote)?, b"new edit");
+    Ok(())
 }
 
 #[cfg(test)]

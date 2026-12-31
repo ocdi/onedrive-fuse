@@ -701,8 +701,14 @@ fn main() -> Result<()> {
                 .files
                 .iter()
                 .any(|entry| matches!(entry.state.as_str(), "editing" | "queued"));
+            let locked = report.files.iter().any(|entry| entry.state == "locked");
             for entry in report.files {
                 println!("{}\t{:?}", entry.state, entry.path);
+            }
+            if locked {
+                println!(
+                    "Upload pending: files locked online are saved locally. An online write-back mount retries automatically."
+                );
             }
             if may_be_open {
                 println!(
