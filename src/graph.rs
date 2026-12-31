@@ -1058,7 +1058,7 @@ fn send_checked(
             && !network.is_some_and(|n| n.disconnected())
             && !matches!(
                 operation,
-                "socket_io" | "reconnect" | "thumbnail" | "cancel_upload_session" | CHECK_LOCK
+                "socket_io" | "reconnect" | "thumbnail" | CHECK_LOCK
             )
             && !(crate::writeback::queue_retry()
                 && matches!(
@@ -1842,6 +1842,24 @@ fn before_upload_commit(err: anyhow::Error) -> anyhow::Error {
     err
 }
 
+// The cancellation URL is a bearer capability. Keep it out of diagnostics.
+struct RefusedSession {
+    url: String,
+    key: Option<String>,
+}
+
+impl std::fmt::Display for RefusedSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Upload session refused a chunk")
+    }
+}
+
+impl std::fmt::Debug for RefusedSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
+}
+
 impl Drive for Graph {
     fn connectivity(&self) -> Option<&Arc<crate::drive::Connectivity>> {
         Some(&self.health.network)
@@ -2474,6 +2492,19 @@ impl Drive for Graph {
         parent_id: Option<&str>,
     ) -> Result<Item> {
         self.upload_with_lock(path, version, source, parent_id, None)
+            .inspect_err(|err| self.cleanup_locked_upload(err))
+    }
+
+    fn cleanup_locked_upload(&self, err: &anyhow::Error) {
+        let Some(RefusedSession { url, key }) = err.downcast_ref::<RefusedSession>() else {
+            return;
+        };
+        if let Some(key) = key {
+            self.forget_upload_session(key);
+        }
+        if self.cancel_upload_session(url).is_err() {
+            event!("locked upload session cancellation skipped");
+        }
     }
 
     fn upload_with_lock(
@@ -2603,7 +2634,8 @@ impl Drive for Graph {
                     // Replaying the PUT retains its original If-Match.
                     self.check_commit(path, version, parent_id, None)
                         .map_err(before_upload_commit)
-                })?
+                })
+                .map_err(retain_content)?
                 .json()
                 .map_err(reqwest::Error::without_url)?;
             let saved = self.upload_result(&row, name, version)?;
@@ -2711,16 +2743,6 @@ impl Drive for Graph {
             }
             (url, 0)
         };
-        let forget_session = || {
-            if memory {
-                self.memory_sessions.lock().remove(&key);
-            }
-            if let Some(store) = sessions
-                && store.update(&key, None).is_err()
-            {
-                event!("could not forget upload session");
-            }
-        };
         file.seek(io::SeekFrom::Start(offset))?;
         progress.advance(offset);
         let mut failures = 0;
@@ -2760,17 +2782,10 @@ impl Drive for Graph {
                 // Only a refused chunk establishes that this session did not
                 // commit. Never cancel on a lost response or a failed probe.
                 Err(e) if e.is::<crate::drive::UploadLocked>() => {
-                    forget_session();
-                    match self.transfer("cancel_upload_session", Method::DELETE, &url, |r| {
-                        r.timeout(Duration::from_secs(5))
-                    }) {
-                        Ok(response) if response.status() == StatusCode::NO_CONTENT => {
-                            event!("locked upload session cancelled");
-                        }
-                        _ => event!("locked upload session cancellation unconfirmed"),
-                    }
-                    // Cleanup cannot change the original lock or Retry-After.
-                    return Err(retain_content(e));
+                    return Err(retain_content(e.context(RefusedSession {
+                        url,
+                        key: (memory || sessions.is_some()).then_some(key),
+                    })));
                 }
                 Err(e) if e.is::<crate::drive::UploadDeferred>() => return Err(e),
                 Err(e)
@@ -2842,7 +2857,9 @@ impl Drive for Graph {
                 }
             })?;
             if end == size && matches!(status, StatusCode::OK | StatusCode::CREATED) {
-                forget_session();
+                if memory || sessions.is_some() {
+                    self.forget_upload_session(&key);
+                }
                 let saved = self.upload_result(&data, name, version)?;
                 integrity::check_upload(&mut file, size, &data)?;
                 return Ok(saved);
@@ -3018,6 +3035,16 @@ impl Drive for Graph {
 }
 
 impl Graph {
+    fn forget_upload_session(&self, key: &str) {
+        if let Some(store) = &self.sessions {
+            if store.update(key, None).is_err() {
+                event!("could not forget upload session");
+            }
+        } else {
+            self.memory_sessions.lock().remove(key);
+        }
+    }
+
     fn upload_result(&self, row: &Value, name: &str, version: Option<&Version>) -> Result<Item> {
         if self.owner.is_some() {
             shared::check_member(row, &self.drive_id, name)?;

@@ -2057,7 +2057,9 @@ impl Cache {
                         tx.execute("DELETE FROM locked_content WHERE path=?", [path])?;
                     }
                     tx.commit()?;
+                    drop(db);
                     event!("upload locked; edit retained");
+                    drive.cleanup_locked_upload(&err);
                 } else if matches!(code, Some(libc::ESTALE | libc::EEXIST)) {
                     if err.is::<crate::drive::UploadParentChanged>() {
                         let mut db = self.db.lock();

@@ -562,6 +562,8 @@ pub trait Drive: Send + Sync {
     ) -> Result<Item> {
         self.upload_in(path, version, source, parent_id)
     }
+    /// Best-effort cleanup after the lock and local save are durable.
+    fn cleanup_locked_upload(&self, _err: &anyhow::Error) {}
     fn set_modified(&self, _path: &str, _version: &Version, _time: SystemTime) -> Result<Item> {
         bail!(error(libc::EOPNOTSUPP))
     }
