@@ -191,7 +191,7 @@ Directory replacement and rename exchange are unsupported.
 
 ### Skip GNOME Trash
 
-On a writable mount, select **Skip Trash in GNOME Files** in Activity,
+On a writable mount, select **Skip Trash in GNOME Files** in **Configure profile…**,
 set `no_trash = true` in the [profile](profiles.md#profile-settings), or
 use `onedrive-fuse mount --no-trash` for one session. Use `mount --trash`
 to override a saved preference. Read-only mounts are unaffected.

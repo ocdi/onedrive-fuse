@@ -371,7 +371,7 @@ has elapsed since the last completed check. Otherwise it waits only the
 remaining time. Requests never wait for this check, and a burst of requests
 cannot start overlapping checks. Background programs that access the mount
 also count as activity. After failures, retries back off from at least
-30 seconds to 5 minutes (or the base if longer). Activity respects this
+30 seconds to 5 minutes (or the base if longer). Filesystem activity respects this
 backoff and longer `Retry-After` delays from Graph.
 
 The first poll obtains a

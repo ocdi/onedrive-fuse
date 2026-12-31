@@ -12,6 +12,10 @@ npx wrangler@4 dev --config website/wrangler.jsonc
 The build replaces `website/public/`. Edit `PRIVACY.md` at the repository
 root for the client policy. The other pages and template live here.
 The illustration uses fictional files and the project's Nautilus emblems.
+The homepage screenshots (`static/profiles.png` and `static/download.png`)
+show the GTK windows with fictional profiles and transfer data. Refresh both the
+light and `-dark.png` versions with the same disposable fixtures in GTK’s
+Adwaita and Adwaita:dark themes. The site follows the system color scheme.
 Edit the comparison and walkthroughs in `docs/compare.md`,
 `docs/files-on-demand.md` and `docs/sharepoint-linux.md`. The build publishes
 these at their filenames without `.md` and links other guides to GitHub main.

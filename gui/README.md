@@ -35,10 +35,12 @@ without jumping back to the top when a download arrives.
 Files of 1 MiB or more show a thin progress bar during sequential transfers.
 Seeking into a file shows a partial read without a percentage.
 
-When a full download takes more than two seconds, a small window shows
-the filename, percentage and byte counts. Choose **Sync status** to see
-that profile's activity. The window follows the oldest qualifying download
-and disappears when none remain. Range reads and cloud thumbnail requests
+By default, a small window shows the filename, percentage and byte counts
+for the oldest eligible full download after two seconds. Open **Manage
+profiles → Sync status…** for the profile’s activity. The window disappears
+when no eligible downloads remain. Downloads needed to save an ordinary
+file skip the window. Opening a shared file for editing can still trigger it.
+Range reads and cloud thumbnail requests
 stay quiet. A video preview that triggers a full download can still appear.
 Choose **×** to dismiss just that download and let it continue. **Cancel**
 stops the current transfer at the next download checkpoint. A pending
@@ -321,7 +323,7 @@ install -Dm644 gui/io.github.ocdi.OneDriveFuse.desktop \
   "${XDG_DATA_HOME:-$HOME/.local/share}/applications/io.github.ocdi.OneDriveFuse.desktop"
 ```
 
-The launcher opens **OneDrive Activity**. Installing it does not enable
+The **OneDrive Activity** launcher opens **Manage profiles**. Installing it does not enable
 autostart or install any mount services.
 
 ## Tests

@@ -407,7 +407,7 @@ fn session(profile: Option<&str>, create: bool, override_state: Option<PathBuf>)
                 if settings.remember {
                     return graph.remember_after_bind(&state, write, save_profile).with_context(|| {
                         if !exists {
-                            "Could not save the profile or sign-in. Keep the cache. In Activity choose Set up profile for this account, unlock the keyring or clear Remember sign-in, and use the same drive and folder."
+                            "Could not save the profile or sign-in. Keep the cache. In Manage profiles choose Set up profile for this account, unlock the keyring or clear Remember sign-in, and use the same drive and folder."
                         } else {
                             "Could not save the profile or sign-in. Check the configuration and keyring, then retry."
                         }
