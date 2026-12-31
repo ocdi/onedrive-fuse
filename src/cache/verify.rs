@@ -343,6 +343,7 @@ fn inspect(
     info: &CopyInfo,
     remote: Option<&Item>,
     hashes: Option<&FileHashes>,
+    detail: Option<&mut String>,
 ) -> Status {
     let Ok(mut file) = blob(root, info) else {
         return Status::Unavailable;
@@ -363,25 +364,55 @@ fn inspect(
     let Some(item) = remote else {
         return Status::Missing;
     };
-    if item.folder
-        || item
-            .version
-            .as_ref()
-            .is_none_or(|v| v.id.is_empty() || matches!(v.etag.trim(), "" | "*"))
-        || info.version != item.version
-    {
+    let Some(remote) = item
+        .version
+        .as_ref()
+        .filter(|v| !item.folder && !v.id.is_empty() && !matches!(v.etag.trim(), "" | "*"))
+    else {
         return Status::Changed;
+    };
+    if info.version.as_ref() == Some(remote) {
+        return compare_contents(root, info, item, hashes, &mut file, &before);
     }
+    // A checksum match helps diagnose a stale badge but cannot authorize
+    // a new version for subsequent writes. Keep the attention status.
+    if let (Some(local), Some(detail)) = (&info.version, detail) {
+        if local.id != remote.id {
+            detail.push_str(" (different item ID)");
+        } else {
+            detail.push_str(
+                match compare_contents(root, info, item, hashes, &mut file, &before) {
+                    Status::Content => " (same item, eTag changed, checksums match)",
+                    Status::Metadata => {
+                        " (same item, eTag changed, size matches, no supported checksum)"
+                    }
+                    Status::Mismatch => " (same item, eTag changed, size or checksum mismatch)",
+                    _ => " (same item, eTag changed, comparison unavailable)",
+                },
+            );
+        }
+    }
+    Status::Changed
+}
+
+fn compare_contents(
+    root: &Path,
+    info: &CopyInfo,
+    item: &Item,
+    hashes: Option<&FileHashes>,
+    file: &mut File,
+    before: &fs::Metadata,
+) -> Status {
     if before.len() != item.size || u64::try_from(info.size).ok() != Some(item.size) {
         return Status::Mismatch;
     }
     let Some(hashes) = hashes else {
         return Status::Metadata;
     };
-    let result = hashes.verify(&mut file, item.size);
+    let result = hashes.verify(file, item.size);
     let stamp = |m: &fs::Metadata| (m.dev(), m.ino(), m.ctime(), m.ctime_nsec(), m.len());
     if !fs::symlink_metadata(root.join("files").join(&info.blob))
-        .is_ok_and(|after| stamp(&after) == stamp(&before))
+        .is_ok_and(|after| stamp(&after) == stamp(before))
     {
         return Status::Unavailable;
     }
@@ -431,7 +462,7 @@ impl Report {
         }
         if self.counts.contains_key(&Status::Conflict) {
             text.push_str(
-                "Review conflicts in OneDrive Activity. Keep both if you need both versions.\n",
+                "Review conflicts in Sync status. Keep both if you need both versions.\n",
             );
         }
         if self.counts.contains_key(&Status::Pending) {
@@ -607,8 +638,15 @@ impl Snapshot {
                 if info.is_some() || snapshot.ranges.contains_key(&key) {
                     seen.insert(key.clone());
                 }
+                let mut detail = String::new();
                 let status = match info {
-                    Some(copy) => inspect(root, copy, Some(&item), listing.hashes.get(&name)),
+                    Some(copy) => inspect(
+                        root,
+                        copy,
+                        Some(&item),
+                        listing.hashes.get(&name),
+                        details.then_some(&mut detail),
+                    ),
                     None if item.folder => Status::Changed,
                     None if snapshot.pinned(&absolute) => Status::Incomplete,
                     None => match snapshot.ranges.get(&key) {
@@ -621,17 +659,16 @@ impl Snapshot {
                         None => Status::Online,
                     },
                 };
-                let detail = match info {
-                    Some(copy) if copy.state != "clean" => {
-                        let version = if copy.version == item.version {
-                            "base matches"
-                        } else {
-                            "destination changed or occupied"
-                        };
-                        format!(" ({}, {version})", copy.state)
-                    }
-                    _ => String::new(),
-                };
+                if let Some(copy) = info
+                    && copy.state != "clean"
+                {
+                    let version = if copy.version == item.version {
+                        "base matches"
+                    } else {
+                        "destination changed or occupied"
+                    };
+                    write!(detail, " ({}, {version})", copy.state)?;
+                }
                 report.record(&key, status, &detail)?;
                 if info.is_some()
                     && snapshot.ranges.get(&key).is_some_and(|versions| {
@@ -657,7 +694,7 @@ impl Snapshot {
             if seen.insert(key.clone()) {
                 let (status, detail) = match snapshot.files.get(key) {
                     Some(info) => (
-                        inspect(root, info, None, None),
+                        inspect(root, info, None, None, None),
                         format!(" ({}, not listed online)", info.state),
                     ),
                     None => (Status::Missing, String::new()),

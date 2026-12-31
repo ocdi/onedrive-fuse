@@ -1,5 +1,5 @@
 //! A single, passive window for the oldest full download across live profiles.
-use super::{Action, Event, Sender, Snapshot, Transfer, bytes, label, padded, transfers};
+use super::{Event, Sender, Snapshot, Transfer, bytes, label, padded, transfers};
 use crate::{preferences::Preferences, profiles::Status};
 use gtk::{Orientation, gio, glib, prelude::*};
 use std::{
@@ -144,10 +144,6 @@ impl Popup {
         let sizes = label("", "dim-label");
         sizes.set_hexpand(true);
         footer.append(&sizes);
-        let status = gtk::Button::with_label("Sync status");
-        status.add_css_class("flat");
-        status.set_focusable(false);
-        footer.append(&status);
         let cancel = gtk::Button::with_label("Cancel");
         cancel.set_focusable(false);
         cancel.set_tooltip_text(Some(
@@ -168,11 +164,6 @@ impl Popup {
             cancelling: RefCell::default(),
             enabled: Cell::new(false),
             sources: RefCell::default(),
-        });
-        let tx = events.clone();
-        popup.on_click(&status, move |_, key| {
-            let (Key::Download(profile, _) | Key::Legacy(profile, ..)) = key;
-            let _ = tx.try_send(Event::Action(Action::ProfileStatus(profile)));
         });
         popup.on_click(&close, |popup, _| popup.window.close());
         let weak = Rc::downgrade(&popup);
@@ -491,7 +482,7 @@ mod tests {
 
     #[gtk::test]
     #[ignore = "needs a GTK display"]
-    async fn follows_download_and_opens_its_profile() {
+    async fn follows_download_while_another_profile_stalls() {
         let tmp = tempfile::tempdir().unwrap();
         let slow = tempfile::tempdir().unwrap();
         let _stalled = UnixListener::bind(slow.path().join("transfers.sock")).unwrap();
@@ -503,7 +494,7 @@ mod tests {
             }
             listener.accept().unwrap().0.write_all(b"[]").unwrap();
         });
-        let (tx, rx) = async_channel::unbounded();
+        let (tx, _rx) = async_channel::unbounded();
         let popup = Popup::new(&tx);
         popup.sources.replace(vec![
             (None, slow.path().into()),
@@ -522,13 +513,12 @@ mod tests {
                 assert_eq!(popup.filename.text(), "clip.mp4");
             }
             assert_eq!(popup.sizes.text(), "50% · 512 B of 1.0 KiB");
-            let button = popup.sizes.next_sibling().unwrap().downcast::<gtk::Button>().unwrap();
-            button.emit_clicked();
-            assert!(matches!(rx.try_recv(), Ok(Event::Action(Action::ProfileStatus(Some(name)))) if name == "work"));
             while popup.window.is_visible() {
                 glib::timeout_future(Duration::from_millis(10)).await;
             }
-        }).await.unwrap();
+        })
+        .await
+        .unwrap();
         server.join().unwrap();
         popup.show(Some((None, &row())));
         popup.enable(false);

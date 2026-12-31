@@ -71,7 +71,7 @@ none was established in this sample.
 | [rclone 9900](https://github.com/rclone/rclone/issues/9900) · 1.75.1 | S3 VFS parallel cold read hangs during parent rename; similar WebDAV delete report. | Open; cross-backend lead. | **Handled by design but unverified**: [change_name](../src/fs.rs) checks open descendants. The [mount test](../tests/mount.rs) rejects a busy parent rename, without a stalled read. [Check liveness](#read-pressure). |
 | [onedriver 49](https://github.com/jstaf/onedriver/issues/49) · ? | Media browsing and repeated opens reportedly lead to high memory use and OOM kills. | Open; no single established cause. | **Potential gap**: [read workers](../src/fs/reads.rs) and [range eviction tests](../tests/cache.rs) do not establish a process memory bound. [Measure repeated bursts](#read-pressure). |
 | [abraunegg 3953](https://github.com/abraunegg/onedrive/issues/3953) · 2.5.12-11-g444b8fa1 | Monitor queues unsolicited acknowledgements until memory is exhausted. | [3954](https://github.com/abraunegg/onedrive/pull/3954) limits acknowledgements. | **Inapplicable**: [FUSE reads](../src/fs/reads.rs) have no inotify acknowledgement mailbox. |
-| [rclone 4139](https://github.com/rclone/rclone/issues/4139) · 1.51.0 | Expired token without refresh credentials looks like a hang. | [5252](https://github.com/rclone/rclone/pull/5252) stops with reconnect guidance. | **Handled by design but unverified** for absent credentials: [refresh_token](../src/graph.rs). [Renewal tests](../src/graph/renewal_tests.rs) cover rejected refresh (`invalid_grant`), a different case. [Check missing credentials](#sign-in-recovery). |
+| [rclone 4139](https://github.com/rclone/rclone/issues/4139) · 1.51.0 | Expired token without refresh credentials looks like a hang. | [5252](https://github.com/rclone/rclone/pull/5252) stops with reconnect guidance. | **Tested** for [missing refresh credentials](#sign-in-recovery) and [rejected refresh](../src/graph/renewal_tests.rs) (`invalid_grant`). |
 | [onedriver 348](https://github.com/jstaf/onedriver/issues/348) · ? | Organization permits another client but blocks sign-in for this app. | Closed: approval can be per application. | **Handled by design but unverified**: [setup](setup.md) documents administrator approval and custom registration; [authority](../src/graph.rs) selects the tenant. No managed tenant exercised. |
 | [abraunegg 4036](https://github.com/abraunegg/onedrive/issues/4036) · master | Interrupted refresh-token file overwrite could require sign-in again. | Open code-review finding. | **Inapplicable** to file truncation: [credentials](../src/credentials.rs) uses Secret Service or memory. `credential_rotation_and_tenant_isolation` uses a mock keyring. |
 
@@ -128,6 +128,9 @@ compare peak and post-idle resident memory, queued reads and open descriptors.
 
 ### Sign-in recovery
 
-Recovery [#8](https://github.com/ocdi/onedrive-fuse/issues/8): expire a mock
-session with an empty keyring. Assert a bounded sign-in error, no repeated
-network retries and preservation of queued edits through reauthentication.
+Recovery [#8](https://github.com/ocdi/onedrive-fuse/issues/8):
+the [upload recovery test](../src/graph/renewal_tests/upload_recovery.rs)
+expires a mock session without a refresh token. It checks that the upload
+returns sign-in guidance within two seconds without contacting the server.
+After reopening the cache with a fresh mock login, the edit remains pending
+until a manual retry uploads the original saved bytes.

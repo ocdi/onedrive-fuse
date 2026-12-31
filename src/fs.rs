@@ -291,6 +291,8 @@ struct Live {
     writer: bool,
     dirty: bool,
     failed: bool,
+    // Only a failed background upload can be resumed by conflict review.
+    upload_failed: bool,
     upload_deferred: bool,
     // Keep the acknowledged descriptor until the replacement commits so
     // rollback needs no allocation or reopen under disk pressure.
@@ -544,12 +546,14 @@ impl Mount {
                 link.watch_manager();
             }
         }
+        let pin_queue =
+            actions::PinQueue::new(DEFAULT_CACHE_REFRESH_MIB, cache.recent_reads.clone());
         Ok(Self {
             thumbnails: None,
             local: Overlay::load(&cache, Rules::new(Vec::new(), None)?)?,
             delta: None,
             refresh: None,
-            pin_queue: Arc::new(actions::PinQueue::new(DEFAULT_CACHE_REFRESH_MIB)),
+            pin_queue: Arc::new(pin_queue),
             next_directory: AtomicU64::new(1),
             directories: Mutex::default(),
             notifier: Arc::default(),
@@ -710,6 +714,17 @@ impl Mount {
         Ok(self)
     }
 
+    fn schedule_saved_files(&self, uploads: &WriteBack) -> Result<()> {
+        for entry in self.cache.pending()? {
+            if entry.state == "queued" {
+                uploads.save(&entry.path, None, false);
+            } else if entry.queued() || self.cache.can_resume(&*self.drive, &entry) {
+                uploads.schedule(&entry.path);
+            }
+        }
+        Ok(())
+    }
+
     pub fn with_write_back(mut self) -> Result<Self> {
         self.writable()?;
         if self.drive.offline() {
@@ -729,7 +744,11 @@ impl Mount {
             Some(link) => link.probe(None, || check.probe_connection()),
             None => check.probe_connection(),
         };
+        #[cfg(test)]
+        let loopback = crate::graph::LOOPBACK.get();
         self.uploads = Some(Arc::new(WriteBack::start(probe, move |job| {
+            #[cfg(test)]
+            crate::graph::LOOPBACK.set(loopback);
             let path = job.path.as_str();
             let names = namespace.read();
             if job.yield_if_paused() {
@@ -910,7 +929,7 @@ impl Mount {
                 l.upload_deferred = l.failed || !job.defer_writing_temp();
                 return Ok(());
             }
-            if cache.queued(path)?.is_none() || job.yield_if_paused() {
+            if !cache.background_upload(&*drive, path)? || job.yield_if_paused() {
                 return Ok(());
             }
             // Keep this inode stable during the upload. Do not block unrelated
@@ -942,7 +961,7 @@ impl Mount {
             if let Err(err) = publish() {
                 if let Some(deferred) = err.downcast_ref::<crate::drive::UploadDeferred>() {
                     job.reconnect(deferred.0);
-                    if cache.queued(path)?.is_none() {
+                    if !cache.background_upload(&*drive, path)? {
                         return Err(err);
                     }
                     return Ok(());
@@ -952,6 +971,7 @@ impl Mount {
                     return Ok(());
                 }
                 if let Some(live) = live.as_mut() {
+                    live.upload_failed = !live.failed;
                     live.failed = true;
                 }
                 job.clear_lock();
@@ -1127,6 +1147,9 @@ impl Mount {
                     shared.publish(&self.cache, &dir.path, &snapshot.items, &links)?;
                 }
                 event!("directory disk hit entries={}", snapshot.items.len());
+                if age.is_some_and(|a| a < ttl) {
+                    self.pin_queue.check_listing(&dir.path, &snapshot.items);
+                }
                 let stamp = age.and_then(|age| Instant::now().checked_sub(age));
                 *cached = Some((stamp, snapshot.items));
             }
@@ -1148,6 +1171,9 @@ impl Mount {
                 && let Some((age, items)) = self.cache.directory(&dir.path, ttl)?
             {
                 event!("directory disk hit entries={}", items.len());
+                if self.refresh.is_some() {
+                    self.pin_queue.check_listing(&dir.path, &items);
+                }
                 *cached = Some((
                     Some(Instant::now().checked_sub(age).unwrap_or_else(Instant::now)),
                     items,
@@ -1258,6 +1284,9 @@ impl Mount {
                         other => other?,
                     };
                     Index::forget(&self.index, &self.cache, self.shared.as_deref(), &detached);
+                    if self.refresh.is_some() {
+                        self.pin_queue.check_listing(&dir.path, &items);
+                    }
                 } else if self.write {
                     let detached = self.cache.observe_folders(&dir.path, &items);
                     Index::forget(&self.index, &self.cache, self.shared.as_deref(), &detached);
@@ -1287,6 +1316,7 @@ impl Mount {
         }
         if n.path == self.cache.root() {
             return Ok(Some(Item {
+                content: None,
                 has_thumbnail: None,
                 shared: false,
                 version: None,
@@ -1363,6 +1393,7 @@ impl Mount {
         let mut attr = self.item_attr(
             ino,
             Item {
+                content: None,
                 has_thumbnail: None,
                 shared: false,
                 size: 0,
@@ -1680,6 +1711,7 @@ impl Mount {
                 writer: false,
                 dirty: create,
                 failed: false,
+                upload_failed: false,
                 upload_deferred: false,
                 working: None,
             });
@@ -1892,6 +1924,7 @@ impl Mount {
                 // a fresh writer from retrying once space is available.
                 if !live.dirty {
                     live.failed = false;
+                    live.upload_failed = false;
                 }
                 live.upload_deferred = false;
             }
@@ -2762,13 +2795,8 @@ impl Filesystem for Mount {
                     uploads.schedule(&job.path);
                 }
             }
-            for entry in self.cache.pending().map_err(io::Error::other)? {
-                if entry.state == "queued" {
-                    uploads.save(&entry.path, None, false);
-                } else if entry.queued() {
-                    uploads.schedule(&entry.path);
-                }
-            }
+            self.schedule_saved_files(uploads)
+                .map_err(io::Error::other)?;
         }
         if let Some(refresh) = &self.refresh {
             refresh.queue.warm(self);

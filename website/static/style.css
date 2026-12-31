@@ -39,6 +39,13 @@ aside strong {display:flex;gap:9px;background:#dbeaff;color:#154e96;margin-top:1
 .features img {width:30px;margin-bottom:16px}
 .features h2 {font-size:24px}
 .features p {margin-bottom:0}
+.release {width:min(90%,1040px);margin:auto;padding:52px 0 64px;border-top:1px solid #dae5f0;text-align:center}
+.release h2 {font-size:clamp(30px,4vw,42px)}
+.highlights {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8%;text-align:left;margin-bottom:36px}
+.highlights h3 {font-size:23px;line-height:1.25;letter-spacing:-.03em;margin:36px 0 12px}
+.highlights p {margin:0 0 22px}
+.highlights img {display:block;width:100%;max-width:405px;height:auto;margin:auto;border-radius:10px;filter:drop-shadow(0 8px 14px #1026441c)}
+.release > p {max-width:68ch;margin:0 auto 16px}
 .start {background:#eff7ff;padding:60px 5%;text-align:center}
 .start h2 {font-size:36px}
 .start p {font-size:18px}
@@ -80,8 +87,32 @@ footer p {font-size:13px;margin:0}
   .row {height:42px;padding:0 14px;grid-template-columns:1fr 24%}
   .row span:last-child {display:none}
   .features {display:block;padding:14px 4% 48px}
+  .highlights {display:block}
   .features div {margin-top:36px}
   .features img {float:left;width:24px;margin:2px 12px 0 0}
   .features h2 {font-size:22px}
   article {margin-top:34px}
+}
+
+.highlights .dark {display:none}
+@media (prefers-color-scheme:dark) {
+  body {background:#0d1726;color:#edf4ff}
+  p,.row {color:#bdcde0}
+  a,em {color:#83bdff}
+  .github,.actions a,figure {background:#192a40;color:#edf4ff}
+  .github,.actions a,article img,.matrix,.matrix td,.release,footer {border-color:#364b64}
+  .actions .primary {background:#1260d6;border-color:#3986f2}
+  .actions a:hover,.github:hover {filter:brightness(1.15)}
+  .hero {
+    background-image:url(landscape.svg),linear-gradient(#0d1726,#254879 65%,#5577a2);
+    background-blend-mode:multiply;
+  }
+  aside,.toolbar,.start,code,.matrix tr:nth-child(even) {background:#132236}
+  aside,.toolbar,.labels {border-color:#364b64}
+  aside strong {background:#234674;color:#d0e7ff}
+  .row span:first-child {color:#edf4ff}
+  .row:nth-child(odd),.matrix th {background:#20344e}
+  .highlights .light {display:none}
+  .highlights .dark {display:block}
+  .highlights img {filter:drop-shadow(0 8px 14px #0004)}
 }

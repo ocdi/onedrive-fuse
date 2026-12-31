@@ -583,3 +583,65 @@ fn service_upgrade_detects_copies_and_running_replaced_executables() -> anyhow::
     assert!(!super::needs_update(&link, &package, unit, None));
     Ok(())
 }
+
+#[test]
+fn removal_requires_a_stopped_profile_with_a_clean_journal() {
+    let mut p = Profile {
+        configured: true,
+        ..Default::default()
+    };
+    assert!(p.removal_blocker().is_some());
+    p.state = Some("state".into());
+    assert!(p.removal_blocker().is_none());
+    p.unsynced = 1;
+    assert!(p.removal_blocker().unwrap().contains("previously selected"));
+    p.shared_recovery = 1;
+    assert!(p.removal_blocker().unwrap().contains("recovery copies"));
+    p.shared_recovery = 0;
+    p.unsynced = 0;
+    for blocked in [
+        Profile {
+            managed: true,
+            ..p.clone()
+        },
+        Profile {
+            live: Some(Default::default()),
+            ..p.clone()
+        },
+        Profile {
+            unsynced: 1,
+            ..p.clone()
+        },
+        Profile {
+            problem: Some("journal".into()),
+            ..p.clone()
+        },
+        Profile {
+            incomplete_pins: 1,
+            ..p.clone()
+        },
+        Profile {
+            cancelled: 1,
+            ..p.clone()
+        },
+        Profile {
+            shared_recovery: 1,
+            ..p.clone()
+        },
+    ] {
+        assert!(blocked.removal_blocker().is_some());
+    }
+}
+
+#[test]
+fn removal_distinguishes_the_unnamed_profile_from_one_named_default() {
+    let mut profile = Profile {
+        mount: Some("fixture-folder".into()),
+        ..Default::default()
+    };
+    let unnamed = profile.removal_title();
+    profile.name = Some("Default".into());
+    let named = profile.removal_title();
+    assert_ne!(unnamed, named);
+    assert!(unnamed.contains("fixture-folder") && named.contains("fixture-folder"));
+}

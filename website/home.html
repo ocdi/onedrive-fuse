@@ -1,6 +1,6 @@
 <section class="hero">
   <h1>OneDrive for <em>Linux.</em></h1>
-  <p>Browse your cloud files in your file manager, download only what you read, and keep your favorite folders offline.</p>
+  <p>Browse OneDrive in your file manager, open files on demand, and keep your favorite folders offline.</p>
   <div class="actions">
     <a class="primary" href="/download"><svg width="19" height="19" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 2v11m-5-5 5 5 5-5M2 13v4h16v-4"/></svg>Download for Linux</a>
     <a href="/files-on-demand">Try files on demand <span aria-hidden="true">→</span></a>
@@ -22,9 +22,30 @@
   </figure>
 </section>
 <section class="features" aria-label="File status in GNOME Files">
-  <div><img src="/cloud.svg" alt=""><h2>Online only</h2><p>Browse a whole drive without making a local copy. Preview a large file by fetching just the parts your app reads.</p></div>
+  <div><img src="/cloud.svg" alt=""><h2>Online only</h2><p>Browse a whole drive without downloading every file. A blue cloud marks files that still need a connection.</p></div>
   <div><img src="/downloaded.svg" alt=""><h2>Available locally</h2><p>Reopen cached files across sessions. Set a disk space target and let older, unpinned copies make room.</p></div>
   <div><img src="/pinned.svg" alt=""><h2>Always on this device</h2><p>Pin a folder in GNOME Files before you travel. With offline write-back enabled, you can save edits for your next sync.</p></div>
+</section>
+<section class="release" aria-labelledby="whats-new">
+  <h2 id="whats-new">What’s new in v0.7.0</h2>
+  <div class="highlights">
+    <div>
+      <h3>See what’s downloading</h3>
+      <p>After two seconds, the optional progress window shows the oldest eligible full download. Close the window to keep downloading or choose <strong>Cancel</strong> to stop that transfer.</p>
+      <a class="light" href="/download.png"><img src="/download.png" width="776" height="232" loading="lazy" alt="Video download at 65% with a Cancel button"></a>
+      <a class="dark" href="/download-dark.png"><img src="/download-dark.png" width="776" height="232" loading="lazy" alt="Video download at 65% with a Cancel button"></a>
+      <h3>Choose how videos load</h3>
+      <p>Use Balanced to download a video for playback and reuse the cached copy next time. Prefer to fetch parts as you watch? Choose Conservative in <a href="/files-on-demand#videos">Video downloads</a>.</p>
+    </div>
+    <div>
+      <h3>Edit a saved profile</h3>
+      <p>Choose <strong>Configure profile…</strong> to change folders or storage settings. Review your changes before restarting a running mount.</p>
+      <a class="light" href="/profiles.png"><img src="/profiles.png" width="980" height="1060" loading="lazy" alt="Manage profiles showing separate OneDrive and SharePoint mounts with controls for each"></a>
+      <a class="dark" href="/profiles-dark.png"><img src="/profiles-dark.png" width="980" height="1060" loading="lazy" alt="Manage profiles showing separate OneDrive and SharePoint mounts with controls for each"></a>
+    </div>
+  </div>
+  <p>Completed OnlyOffice DOCX saves can upload while you edit. Sync status explains how online write-back retries locked uploads.</p>
+  <a href="/release-notes">Release notes</a> · <a href="/download#upgrade">Upgrade instructions</a>
 </section>
 <section class="start">
   <h2>Personal, work or SharePoint</h2>

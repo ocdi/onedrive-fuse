@@ -228,6 +228,7 @@ fn preserve_entries_replaced_by_the_desktop() -> Result<()> {
         item: Item {
             shared: false,
             folder: false,
+            content: None,
             has_thumbnail: Some(true),
             size: 1,
             version: Some(Version {

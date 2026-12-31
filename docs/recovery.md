@@ -6,8 +6,8 @@ upload can block further writes. Some applications ignore errors on close.
 
 1. Check `onedrive-fuse status` while the mount is running. If uploads are
    active, follow them with `onedrive-fuse status --watch`.
-2. For a [file conflict](#review-file-conflicts), close the affected files
-   and review the versions while mounted. For `sync`, `rescue` or
+2. For a [file conflict](#review-file-conflicts), review the versions
+   while mounted. For `sync`, `rescue` or
    `cancel-move`, leave mounted directories and stop the mount. Use
    `onedrive-fuse service stop` for a service or Ctrl+C for a foreground
    mount. Wait for the client to exit, then check `status` again.
@@ -20,6 +20,14 @@ If **Sync status** shows **Reconnecting**, keep the online write-back mount runn
 It [resumes queued saves](cache.md#connection-lost-during-write-back) when
 the connection returns. Check `status` again for conflicts or uncertain
 operations requiring review.
+
+After waking from sleep, leave the client running while it reconnects and
+renews an expired sign-in. If someone else edited the file, [review the
+conflict](#review-file-conflicts). If OneDrive denies access to the file or
+refuses the upload, the save can remain `pending` even when the drive is
+online. Stop the mount and [rescue the local copy](#rescue-a-file) if you
+need it immediately. Otherwise, restore access and compare the online copy
+before running `sync` with the mount stopped.
 
 **Before downgrading**, use the current version to sync outstanding changes
 or [rescue unsynced files](#rescue-a-file). Stop the mount and check
@@ -65,6 +73,12 @@ leave that private copy behind.
 | Pending edits / Conflicts / Journal | Check `status` and the [journal guide](#read-the-journal). Unsynced edits are never treated as clean copies. |
 | Version changed / Not listed online | Check OneDrive for a rename, replacement, deletion or change in access. Absence from a listing does not prove deletion. |
 | Copy unavailable / Size/checksum mismatch | Keep the cache and protect any edits. Check local storage and compare a separate copy from OneDrive before replacing anything. |
+
+For a complete, clean cached file, `--details` distinguishes a different item
+ID from an eTag change on the same item. In the latter case it compares
+the local size and any supported checksums from the online listing without
+downloading the file. Even a checksum match leaves the cached version
+unchanged and reports **Version changed**.
 
 The command exits nonzero for attention items or an incomplete scan. An
 exit status of zero can include metadata-only, online-only and range entries.
@@ -129,12 +143,12 @@ previous notice. Already recycled children must be restored separately.
 
 ## Review file conflicts
 
-Use an **online write-back mount** with the current client. Close the files
-first. Click the notification or open **Sync status** for the affected
-profile in **OneDrive Activity**. Choose **Resolve…** beside a file at the
+Use an **online write-back mount** with the current client.
+Click the notification or open **Sync status** for the affected
+profile in **Manage profiles**. Choose **Resolve…** beside a file at the
 top of **All activity**, or **Review all…** for multiple conflicts.
-Review compares your incoming copy
-with the current OneDrive listing.
+Review shows the size and last-modified time of your incoming copy and
+the current OneDrive version in your local time zone.
 
 If a new file's original folder disappeared or was replaced before upload,
 **Sync status** shows the saved file's path even if the folder is gone
@@ -158,7 +172,9 @@ reopen the review if your choices are reported as skipped.
   at the same path. It is unavailable for moves and missing targets.
   If the file is open, either version changes, or the download fails,
   the client keeps the conflict. Choose **Keep both** if you need the edit.
-- **Overwrite online** replaces the displayed OneDrive version. Check the paths
+- **Overwrite online** replaces the displayed OneDrive version. A completed
+  local save can stay open in your editor for this choice. Close the file
+  for moves, incomplete saves or other resolution choices. Check the paths
   in the confirmation. If someone changes the target before the version
   check, the client retains the conflict. For a move, Graph may need to
   upload the cached copy and recycle the source in separate steps.
@@ -170,7 +186,7 @@ reopen the review if your choices are reported as skipped.
 - **Skip this file** leaves it unresolved and shows the next conflict.
 - **Close review** leaves unresolved edits saved locally and unsynced.
   It keeps earlier decisions and schedules no reminder. Reopen the review
-  from Files or OneDrive Activity when you’re ready.
+  from Files or **Sync status** when you’re ready.
 
 The terminal equivalent handles one file at a time **without a confirmation
 prompt**. Use the **destination** path for a move. Choose one command, then
@@ -216,8 +232,21 @@ the original tenant, drive ID and folder as applicable, for example
 use `onedrive-fuse --state "$demo/state" sync --local "$demo/remote"`.
 
 After a crash, an online `--write --write-back` remount also resumes
-queued saves, locked files and queued moves and reconciles interrupted folder creations. Review any
-file upload that was already in progress when the mount stopped.
+queued saves, locked files and queued moves and reconciles interrupted
+folder creations. With remembered sign-in, it checks interrupted multipart
+uploads in the background. If the saved session still matches the local
+file and destination, it continues at the offset OneDrive confirms.
+The server must report one continuous missing range through the end of the
+file. If it reports gaps, the client keeps the local copy pending.
+
+For a new file, an empty entry at the destination may appear during the
+upload. The client can continue the original exclusive session but never
+replaces the empty file on the strength of its size alone. A name collision
+or changed destination leaves the local copy available for conflict review.
+
+If the session is missing or expired, the mount won't start a new upload
+for an uncertain save. If the file stays `pending`, check the online copy,
+stop the mount and run `sync` as above.
 
 After upgrading, a queued new file in a subfolder may lack a recorded
 folder ID. The mount leaves it `pending` to avoid uploading into a replaced
@@ -234,8 +263,9 @@ honor `Retry-After`; waits over 30 seconds are left for a later attempt.
 After a lost chunk response the client checks the upload session before
 resending. With remembered sign-in, Secret Service also stores session
 URLs for uploads larger than one chunk. `sync --remember` can resume a
-valid session if the local bytes and remote version are unchanged. Expired
-sessions restart. `logout` removes the saved session URLs.
+valid session if the local bytes and remote version are unchanged. Explicit
+`sync` can restart an expired session after checking the destination.
+`logout` removes the saved session URLs.
 
 ## Rescue a file
 

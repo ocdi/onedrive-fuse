@@ -97,7 +97,7 @@ sign-in. To use it with a custom registration, configure its redirect URI:
    use **Sign-in options**),
    check **Sign in with browser instead of a device code**, then select
    **Sign in with Microsoft** (**Continue** for an existing profile). Choose the account
-   on this computer and return to Activity to finish. For an existing
+   on this computer and return to the profile wizard to finish. For an existing
    profile, choose its original account.
 
 This requests a fresh sign-in for this wizard session. **Remember sign-in**

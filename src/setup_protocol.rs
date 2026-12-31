@@ -3,6 +3,21 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+/// Bind destructive confirmation to the displayed settings and journal.
+/// Journal contents may change during a scan, so only identify its file.
+pub fn removal_identity(config: &std::fs::Metadata, journal: &std::fs::Metadata) -> String {
+    use std::os::unix::fs::MetadataExt;
+    format!(
+        "{}-{}-{}-{}-{}-{}",
+        config.dev(),
+        config.ino(),
+        config.ctime(),
+        config.ctime_nsec(),
+        journal.dev(),
+        journal.ino()
+    )
+}
+
 /// Public Microsoft application registration shared by the CLI and desktop.
 pub const DEFAULT_CLIENT_ID: &str = "9643f2f6-6b3c-42c3-a52e-5e00d5bd2f96";
 pub const DEFAULT_THUMBNAIL_LIMIT: std::num::NonZeroU16 =

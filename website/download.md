@@ -2,6 +2,7 @@
 
 Choose a Linux package from the [latest GitHub release](https://github.com/ocdi/onedrive-fuse/releases/latest).
 Each includes the command-line client, OneDrive Activity and the optional GNOME Files extension.
+Already installed? [Check the upgrade steps](#upgrade) before replacing the package.
 
 ## Choose your package
 
@@ -26,14 +27,18 @@ Run the command for your distribution:
 For status icons and right-click actions, [enable the GNOME Files extension](docs/nautilus.md#enable-the-extension).
 The optional [KDE Dolphin plugins](docs/dolphin.md) require a separate build from source.
 
+<h2 id="upgrade">Upgrade an existing installation</h2>
+
+1. Let transfers finish, save your work and close files and tabs on the mount.
+2. Install the new package and restart **OneDrive Activity**. Choose **Update service…** if offered for a profile, or [restart its mount service](docs/profiles.md#upgrade-an-installed-service). Both the tray and the mount need the update to show download controls.
+3. **Using GNOME Files?** Run `nautilus -q` and reopen Files. This closes all Files windows and loads the updated extension. Until you restart Files, a fully downloaded shared file may still show **Online only**.
+
 ## First mount
 
-**OneDrive Fuse 0.6.0 includes a Microsoft application ID.** Most users can sign in directly without registering an app or copying an ID.
+OneDrive Fuse includes a Microsoft application ID. Most users can sign in directly without registering an app or copying an ID.
 
 Open **OneDrive Activity → Add profile** or run `onedrive-fuse setup`. Follow the [setup guide](/docs) or [connect a SharePoint library](/sharepoint-linux).
 
 OneDrive Fuse is in beta. New profiles default to write-back: saves upload in the background and deletions affect OneDrive. Try disposable files first or choose **Read only** to browse without making changes. Review the [privacy policy](/privacy) before signing in.
 
 If an older release asks for a client ID, use the [public ID in the Microsoft setup guide](docs/setup.md) or the ID supplied by your organization.
-
-Upgrading? [Update your login service](docs/profiles.md#upgrade-an-installed-service) and restart OneDrive Activity.

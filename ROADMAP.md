@@ -14,7 +14,7 @@ maintenance.
 3. [x] [Review conflicts](docs/recovery.md#review-file-conflicts) in either
    direction and retry write-back uploads refused by an online lock.
 4. [x] [Adapt Graph polling to filesystem activity](docs/cache.md#directory-refresh),
-   show the check interval in Activity and refresh completed offline pins in batches.
+   show the check interval in **Manage profiles** and refresh completed offline pins in batches.
 
 ## v0.3.0
 
@@ -40,7 +40,7 @@ maintenance.
    [Nautilus menu](docs/nautilus.md#right-click-menu) and a Skip Trash
    default for new profiles.
 3. [x] [Renew tokens after suspend](docs/adr/0016-auth-recovery.md),
-   report sign-in failures and show service startup progress in Activity.
+   report sign-in failures and show service startup progress in **Manage profiles**.
 4. [x] Update the tray and Nautilus extension with `./update.sh` and
    restart a running tray without closing Files.
 

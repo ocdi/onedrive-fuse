@@ -381,10 +381,15 @@ fn session(profile: Option<&str>, create: bool, override_state: Option<PathBuf>)
     let write = settings.mode != Mode::ReadOnly;
     let rules = settings.rules()?;
     onedrive_fuse::logging::init(settings.verbose, settings.log_file.as_deref())?;
-    let cache = Cache::open(&state, u64::from(settings.cache_mib) * 1024 * 1024)?
-        .with_video_downloads(settings.video_downloads)
-        .with_free_percent(settings.cache_free_percent)?
-        .with_profile_path(&path);
+    let cache = Cache::open_checked(
+        &state,
+        u64::from(settings.cache_mib) * 1024 * 1024,
+        true,
+        unchanged,
+    )?
+    .with_video_downloads(settings.video_downloads)
+    .with_free_percent(settings.cache_free_percent)?
+    .with_profile_path(&path);
     let state = state.canonicalize()?;
     separate(&mount, &state)?;
     let publishing = save && (!exists || settings != original);
@@ -407,7 +412,7 @@ fn session(profile: Option<&str>, create: bool, override_state: Option<PathBuf>)
                 if settings.remember {
                     return graph.remember_after_bind(&state, write, save_profile).with_context(|| {
                         if !exists {
-                            "Could not save the profile or sign-in. Keep the cache. In Activity choose Set up profile for this account, unlock the keyring or clear Remember sign-in, and use the same drive and folder."
+                            "Could not save the profile or sign-in. Keep the cache. In Manage profiles choose Set up profile for this account, unlock the keyring or clear Remember sign-in, and use the same drive and folder."
                         } else {
                             "Could not save the profile or sign-in. Check the configuration and keyring, then retry."
                         }
@@ -448,7 +453,7 @@ fn session(profile: Option<&str>, create: bool, override_state: Option<PathBuf>)
     if options.login {
         drop(cache);
         service
-            .enable_verified(profile, options.mount)
+            .enable_verified(profile, options.mount, &settings)
             .context("Profile saved, but login service setup failed")?;
     } else if options.mount {
         // Stay in this process: even memory-only sign-ins need just one

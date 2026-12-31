@@ -792,6 +792,7 @@ impl Shared {
     fn placeholder(started: SystemTime, folder: bool) -> Item {
         Item {
             version: None,
+            content: None,
             has_thumbnail: None,
             shared: true,
             modified: started,

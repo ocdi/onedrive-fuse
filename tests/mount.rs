@@ -588,6 +588,40 @@ fn onlyoffice_truncate_publishes_complete_saves_before_close() -> Result<()> {
     assert_eq!(document_state()?.as_deref(), Some("queued"));
     assert_eq!(onedrive_fuse::sync_now(&state)?, 1);
     wait_for_upload(&second)?;
+    // Keep the original editor handle across conflict resolution and a
+    // subsequent save. No close or explicit flush should be necessary.
+    use onedrive_fuse::conflict_protocol::{Choice, Reply, Request, send};
+    fs::write(&remote, b"changed online")?;
+    writer.write_all_at(&first, 0)?;
+    writer.set_len(first.len() as u64)?;
+    onedrive_fuse::sync_now(&state)?;
+    let start = Instant::now();
+    while document_state()?.as_deref() != Some("conflict") {
+        ensure!(start.elapsed() < Duration::from_secs(8), "No conflict");
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    let Reply::Review { files, .. } = send(&state, &Request::Review)? else {
+        anyhow::bail!("No conflict review");
+    };
+    assert_eq!(files.len(), 1);
+    assert!(files[0].local_modified.is_some());
+    assert!(files[0].online_modified.is_some());
+    let request = Request::Apply {
+        tickets: files.into_iter().map(|f| f.ticket).collect(),
+        choice: Choice::Overwrite,
+    };
+    assert!(matches!(
+        send(&state, &request)?,
+        Reply::Applied {
+            queued: 1,
+            skipped: 0
+        }
+    ));
+    wait_for_upload(&first)?;
+    writer.write_all_at(&second, 0)?;
+    writer.set_len(second.len() as u64)?;
+    onedrive_fuse::sync_now(&state)?;
+    wait_for_upload(&second)?;
     drop(writer);
     Ok(())
 }
@@ -2069,6 +2103,86 @@ fn write_back_combines_editor_saves_and_drains_on_exit() -> Result<()> {
     assert!(events.contains("OneDrive stopped: 0 unsynced files"));
     assert!(events.contains("write-back creation cancelled"));
     assert_eq!(events.matches("write-back retargeted").count(), 2);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires /dev/fuse and fusermount3"]
+fn editor_replacement_survives_crash_before_upload() -> Result<()> {
+    for competing_edit in [false, true] {
+        let tmp = write_back_fixture()?;
+        let root = tmp.path();
+        let mount = root.join("mnt");
+        let notes = mount.join("notes");
+        let temp = mount.join(".goutputstream-ABC123");
+        let remote = root.join("remote/notes");
+        // Prime the listing and contents, then prevent any upload race.
+        assert!(
+            client(root)
+                .arg("--state")
+                .arg(root.join("state"))
+                .args(["cache", "pin", "/notes", "--local"])
+                .arg(root.join("remote"))
+                .status()?
+                .success()
+        );
+        let mut cmd = client(root);
+        cmd.arg("--state")
+            .arg(root.join("state"))
+            .args(["mount", "--offline", "--write", "--write-back"])
+            .arg(&mount);
+        let mut offline = start_command(cmd, mount.clone())?;
+        let reader = File::open(&notes)?;
+        let mut writer = File::create(&temp)?;
+        writer.write_all(b"local revision")?;
+        writer.sync_all()?;
+        fs::rename(&temp, &notes)?;
+        let mut original = [0; 6];
+        reader.read_exact_at(&mut original, 0)?;
+        assert_eq!(&original, b"before");
+        // Skip close and graceful queue draining after the acknowledged rename.
+        offline.child.kill()?;
+        offline.child.wait()?;
+        drop(writer);
+        drop(reader);
+        assert_eq!(fs::read(&remote)?, b"before");
+        if competing_edit {
+            fs::write(&remote, b"other device revision")?;
+        }
+        {
+            let _session = start_cached(root).inspect_err(|_| {
+                let _ = Command::new("fusermount3").arg("-uz").arg(&mount).status();
+            })?;
+            assert_eq!(fs::read(&notes)?, b"local revision");
+            assert!(!temp.try_exists()?);
+            // Require recovery during the session, before shutdown drains the queue.
+            let expected = if competing_edit {
+                "conflict"
+            } else {
+                "0 unsynced file(s)"
+            };
+            wait_status(root, expected, 1)?;
+        }
+        assert_eq!(fs::read_dir(root.join("remote"))?.count(), 1);
+        if competing_edit {
+            assert!(status(root)?.contains("conflict"));
+            let rescued = root.join("rescued");
+            assert!(
+                client(root)
+                    .arg("--state")
+                    .arg(root.join("state"))
+                    .args(["rescue", "/notes"])
+                    .arg(&rescued)
+                    .status()?
+                    .success()
+            );
+            assert_eq!(fs::read(rescued)?, b"local revision");
+            assert_eq!(fs::read(&remote)?, b"other device revision");
+        } else {
+            assert_eq!(fs::read(&remote)?, b"local revision");
+        }
+        assert_eq!(status(root)?, "0 unsynced file(s)\n");
+    }
     Ok(())
 }
 

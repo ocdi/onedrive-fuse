@@ -26,6 +26,34 @@ the upload journal. Named profiles append `profiles/<name>/` to that base.
 Keep the state private and outside other sync trees. It includes
 [unencrypted data](cache.md#disk-space-and-eviction).
 
+## Remove a profile
+
+In **Manage profiles**, check **Sync status** and finish any pending work.
+Unmount the profile, or choose **Stop service** followed by **Disable startup…**.
+Choose **Remove profile…** and confirm. For a stopped named profile, the
+equivalent terminal command is `onedrive-fuse --profile work remove-profile --confirm`.
+
+Removal locks the saved profile and checks its entire local journal, including
+changes outside the selected folder. It does not contact OneDrive. A missing
+or unreadable journal, unfinished setup, pending changes, conflicts, incomplete
+offline downloads, shared recovery copies or local-only directories block
+removal. Two saved profiles sharing a state directory also block removal.
+Cancelled delete notices expire after 24 hours. Move local-only data
+elsewhere and remove the empty local-only directories through the mount first.
+If an interrupted deletion left entries invisible in the mount, unmount and
+move the remaining entries from the profile’s `local-only` directory to a
+safe location. For shared edits, verify the recovered copy and move its
+entire `edit-…` folder, including `info.json`, out of `shared-edits`.
+
+Removal clears saved sign-in, settings, the journal and indexed cached copies,
+including offline downloads. Cloud files, the mount folder and unrelated files
+stay in place. The desktop keyring must be accessible for cloud profiles.
+Removal also checks for untracked files in the cache. If it finds any it
+cannot identify, review them and move them elsewhere before retrying.
+If cleanup is interrupted, retry the terminal command. Once removal starts
+clearing the account identity, the profile stays unavailable until you
+finish removing it.
+
 ## Profile settings
 
 Choose **Configure profile…** in Settings or the tray menu, then **Review changes**.
@@ -113,7 +141,7 @@ TOML. The systemd unit clears those three environment overrides and runs
 ## Background search indexing
 
 Search indexers can read documents to extract text even when you haven't
-opened them. This can cause **Partial read** entries in Activity. To reduce
+opened them. This can cause **Partial read** entries in **Sync status → All activity**. To reduce
 these reads, choose **Configure profile…**, then go to **Storage and startup** and set
 **Background search indexing**. Apply now or save for the next mount. Upgrade older
 service executables before adding `indexing` to a profile.

@@ -116,17 +116,34 @@ fn path(name: &str) -> String {
     name.chars().flat_map(char::escape_debug).collect()
 }
 
+fn saved(at: Option<i64>) -> String {
+    at.and_then(|s| glib::DateTime::from_unix_local(s).ok())
+        .and_then(|date| date.format("%Y-%m-%d %H:%M:%S").ok())
+        .map_or_else(
+            || "Save time unknown".into(),
+            |date| format!("Saved {date}"),
+        )
+}
+
 fn descriptions(file: &Conflict) -> (String, String) {
     let local = match &file.source {
         Some(from) => format!("Moving from {}", path(from)),
         None => "Your local edit".to_owned(),
     };
     let remote = match file.overwrite_size {
-        Some(size) => format!("OneDrive version · {}", glib::format_size(size)),
+        Some(size) => format!(
+            "OneDrive version · {} · {}",
+            glib::format_size(size),
+            saved(file.online_modified)
+        ),
         None => "Overwrite unavailable. Keep both to use a new name.".to_owned(),
     };
     (
-        format!("{local} · {}", glib::format_size(file.size)),
+        format!(
+            "{local} · {} · {}",
+            glib::format_size(file.size),
+            saved(file.local_modified)
+        ),
         remote,
     )
 }
@@ -490,6 +507,22 @@ mod tests {
         time::{Duration, Instant},
     };
 
+    #[test]
+    fn review_shows_each_save_time_and_handles_older_mounts() {
+        let mut file: Conflict = serde_json::from_str(
+            r#"{"ticket":"t","path":"/a","size":1,"alternative":"/b","overwrite_size":2}"#,
+        )
+        .unwrap();
+        let (local, online) = descriptions(&file);
+        assert!(local.ends_with("Save time unknown"));
+        assert!(online.ends_with("Save time unknown"));
+        file.local_modified = Some(1_700_000_000);
+        file.online_modified = Some(1_800_000_000);
+        let (local, online) = descriptions(&file);
+        assert!(local.contains("Saved 2023-11-"));
+        assert!(online.contains("Saved 2027-01-"));
+    }
+
     async fn until(mut ready: impl FnMut() -> bool) {
         let start = Instant::now();
         while !ready() {
@@ -575,6 +608,8 @@ mod tests {
                             source: None,
                             alternative: format!("/{id} (2)"),
                             overwrite_size: (n != 0 || id != "b").then_some(51),
+                            local_modified: Some(1_700_000_000),
+                            online_modified: None,
                             can_overwrite_local: n != 6 && (n != 0 || id != "b"),
                         })
                         .collect();
