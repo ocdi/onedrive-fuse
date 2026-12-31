@@ -41,7 +41,7 @@ disk space first. Pins can exceed the normal cache limit.
 
 ![Dolphin showing the option to keep a file on this device](images/dolphin-online.png)
 
-Check OneDrive Activity for unfinished downloads. A file you
+Open **Manage profiles → Sync status…** to check for unfinished downloads. A file you
 opened earlier may only be partly cached. Wait for pinning to finish and check
 for [pending updates](cache.md#pin-files-for-offline-use) before disconnecting.
 

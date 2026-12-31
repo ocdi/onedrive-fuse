@@ -131,7 +131,7 @@ previous notice. Already recycled children must be restored separately.
 
 Use an **online write-back mount** with the current client.
 Click the notification or open **Sync status** for the affected
-profile in **OneDrive Activity**. Choose **Resolve…** beside a file at the
+profile in **Manage profiles**. Choose **Resolve…** beside a file at the
 top of **All activity**, or **Review all…** for multiple conflicts.
 Review shows the size and last-modified time of your incoming copy and
 the current OneDrive version in your local time zone.
@@ -172,7 +172,7 @@ reopen the review if your choices are reported as skipped.
 - **Skip this file** leaves it unresolved and shows the next conflict.
 - **Close review** leaves unresolved edits saved locally and unsynced.
   It keeps earlier decisions and schedules no reminder. Reopen the review
-  from Files or OneDrive Activity when you’re ready.
+  from Files or **Sync status** when you’re ready.
 
 The terminal equivalent handles one file at a time **without a confirmation
 prompt**. Use the **destination** path for a move. Choose one command, then

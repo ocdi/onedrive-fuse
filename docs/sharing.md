@@ -156,7 +156,7 @@ save can leave an empty file or temporary file there.
 
 If access changes, another person edits the file, or the upload fails,
 the application can receive a save error. Some applications ignore close
-errors. Check **OneDrive Activity** or run `onedrive-fuse status` with the
+errors. Check **Manage profiles** or run `onedrive-fuse status` with the
 appropriate profile. A `shared-edit` line identifies a private `data` file
 under `shared-edits/edit-…` in the profile state directory. `info.json` beside
 it records the original path within the destination and its opaque key.

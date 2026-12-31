@@ -28,9 +28,9 @@ An unattended login can fail before the activity socket exists. Atomically
 replace a private `auth-startup` file with just the fixed warning. Ignore
 it after 90 seconds, allowing for the service's 30-second retry interval.
 Live activity takes precedence. The tray uses one notification ID per
-profile and opens Activity for user-directed recovery.
+profile and opens **Manage profiles** for user-directed recovery.
 
-Show temporary refresh failures in Activity immediately. To allow Wi-Fi
+Show temporary refresh failures in **Manage profiles** immediately. To allow Wi-Fi
 to reconnect after resume, notify only when the same resource fails again
 at least 30 seconds of awake time after the first failure without recovery.
 For unattended startup, notify on a second temporary failure while the

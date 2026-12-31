@@ -321,7 +321,7 @@ install -Dm644 gui/io.github.ocdi.OneDriveFuse.desktop \
   "${XDG_DATA_HOME:-$HOME/.local/share}/applications/io.github.ocdi.OneDriveFuse.desktop"
 ```
 
-The launcher opens **OneDrive Activity**. Installing it does not enable
+The **OneDrive Activity** launcher opens **Manage profiles**. Installing it does not enable
 autostart or install any mount services.
 
 ## Tests

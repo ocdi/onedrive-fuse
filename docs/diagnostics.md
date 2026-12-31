@@ -32,7 +32,7 @@ transfer counters. They reset at each mount.
 | `Shared reads` | On [shared mounts](sharing.md#browsing-during-previews), active counts workers doing checks or transfers, queued counts reads waiting for a worker. Buffered hits and cancellations are totals since mount. A cancelled read can still occupy a worker until its current HTTP request returns. |
 | `No live activity report` | Expected when stopped. If mounted, verify the profile and state path, then check the service. |
 | Old directory contents | Refresh the file manager. Check the [polling interval and listing lifetime](cache.md#directory-refresh). |
-| `Delta: last success` | `status --details` shows the last successful check in UTC, plus the current interval, a check in progress, or the delay after a failure. Activity displays the time in your local time zone. |
+| `Delta: last success` | `status --details` shows the last successful check in UTC, plus the current interval, a check in progress, or the delay after a failure. **Manage profiles** displays the time in your local time zone. |
 | `Notifications` | `status --details` shows whether the drive's WebSocket is connected, connecting, disconnected or unavailable. Polling continues during outages. `polling only` means discovery is disabled. |
 | Missing data offline | Check `cache stats` for incomplete pins. [Refresh the pin online](cache.md#pin-files-for-offline-use) before mounting offline again. |
 
@@ -181,7 +181,7 @@ Close files and file manager tabs and run `cd ~` in shells inside the mount.
 Use `onedrive-fuse service stop` for a service, or Ctrl+C in a foreground
 mount. SIGTERM and SIGHUP also request graceful shutdown.
 
-In OneDrive Activity or the tray, **Stop service** and **Restart service**
+In **Manage profiles** or the tray, **Stop service** and **Restart service**
 show a progress window if the command is still running after a short delay.
 It checks every two seconds for processes with an open file, directory or
 working directory on that mount. Each entry shows the process name, PID
@@ -230,7 +230,7 @@ first. `authorization_pending` is expected while you complete device sign-in.
 | Browser says `invalid_request` and asks for `redirect_uri` after entering a device code | Select **Back**, then **Sign in** or **Continue** to get a fresh code. Open the exact page shown beside it, in a private browser window if needed. For a personal account on `common`, the wizard also offers `www.microsoft.com/link` when Microsoft returns the general device page. Device-code sign-in needs no redirect URI. |
 | `State belongs to another account or drive` or a different OneDrive ID | Keep the cache. Check the profile, then use **Configure profile → Sign-in options → Sign in again** with the original account. The same email address can open a personal or work account. The wizard uses the personal picker for recognized personal drives on `common`. For a different drive, use **Add profile**. |
 | `AADSTS50011` with optional browser sign-in | Register [the desktop callback](setup.md#optional-browser-sign-in) as `http://localhost` for the same application ID. Select **Back** and retry. |
-| The browser cannot connect to `localhost` | Keep Activity open, use a browser on the same computer, and complete sign-in within five minutes. Select **Back** and start again if the listener closed. To use a device code, clear the browser option first. |
+| The browser cannot connect to `localhost` | Keep the sign-in window open, use a browser on the same computer, and complete sign-in within five minutes. Select **Back** and start again if the listener closed. To use a device code, clear the browser option first. |
 | Tenant does not have a SPO license | Graph looked for a work OneDrive without SharePoint Online. For a personal account, use a registration that accepts personal accounts and try tenant `consumers`. |
 | `AADSTS50059` or `AADSTS50194` | A single-tenant app needs its Directory (tenant) ID. |
 | `AADSTS700016` | Check the Application (client) ID and supported account types. |

@@ -6,6 +6,10 @@
 - [Try files on demand and test offline access](/files-on-demand)
 - [Mount a SharePoint Online document library](/sharepoint-linux)
 
+## Check transfers and conflicts
+
+Open **OneDrive Activity** to see **Manage profiles**. Choose **Sync status…** for a profile or click the tray cloud. **All activity** shows pending work and partial reads. Choose **Completed** for finished transfers.
+
 ## Connect a drive
 
 1. [Install OneDrive Fuse](/download) and open **OneDrive Activity → Add profile**.

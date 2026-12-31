@@ -113,7 +113,7 @@ TOML. The systemd unit clears those three environment overrides and runs
 ## Background search indexing
 
 Search indexers can read documents to extract text even when you haven't
-opened them. This can cause **Partial read** entries in Activity. To reduce
+opened them. This can cause **Partial read** entries in **Sync status → All activity**. To reduce
 these reads, choose **Configure profile…**, then go to **Storage and startup** and set
 **Background search indexing**. Apply now or save for the next mount. Upgrade older
 service executables before adding `indexing` to a profile.
