@@ -1,6 +1,6 @@
 # Profiles and login services
 
-`onedrive-fuse setup` saves the client ID, tenant, remote folder, local
+`pilvora setup` saves the client ID, tenant, remote folder, local
 mountpoint and access mode. The CLI, [desktop app](../gui/README.md) and
 systemd user service use the same profile. If no application ID is supplied,
 the client uses the [built-in Pilvora registration](setup.md).
@@ -9,14 +9,14 @@ the client uses the [built-in Pilvora registration](setup.md).
 
 | | Default | Named example: `work` |
 | --- | --- | --- |
-| Command | `onedrive-fuse status` | `onedrive-fuse --profile work status` |
-| Configuration under `~/.config/onedrive-fuse/` | `config.toml` | `profiles/work.toml` |
-| State under `~/.local/state/onedrive-fuse/` | The base directory | `profiles/work/` |
-| User service | `onedrive-fuse.service` | `onedrive-fuse@work.service` |
+| Command | `pilvora status` | `pilvora --profile work status` |
+| Configuration under `~/.config/pilvora/` | `config.toml` | `profiles/work.toml` |
+| State under `~/.local/state/pilvora/` | The base directory | `profiles/work/` |
+| User service | `pilvora.service` | `pilvora@work.service` |
 
 **Omit `--profile` for the default profile.** `--profile personal` selects
 a separate profile, even if the default account is personal. To adapt any
-example here, put `--profile work` immediately after `onedrive-fuse`.
+example here, put `--profile work` immediately after `pilvora`.
 Use a different profile and empty mount directory per account or library.
 Names accept 1–64 ASCII letters, digits, hyphens or underscores.
 
@@ -31,7 +31,7 @@ Keep the state private and outside other sync trees. It includes
 In **Manage profiles**, check **Sync status** and finish any pending work.
 Unmount the profile, or choose **Stop service** followed by **Disable startup…**.
 Choose **Remove profile…** and confirm. For a stopped named profile, the
-equivalent terminal command is `onedrive-fuse --profile work remove-profile --confirm`.
+equivalent terminal command is `pilvora --profile work remove-profile --confirm`.
 
 Removal locks the saved profile and checks its entire local journal, including
 changes outside the selected folder. It does not contact OneDrive. A missing
@@ -78,12 +78,12 @@ indexing = "exclude-all"
 ttl = 15
 delta_interval = 30
 verbose = false
-# log_file = "~/onedrive-fuse.log"
+# log_file = "~/pilvora.log"
 ```
 
 Use absolute local paths or `~/...`. Keep passwords, client secrets and
 tokens out of this file. Changes apply on the next mount or
-`onedrive-fuse service restart`. Stop the mount before running `setup`
+`pilvora service restart`. Stop the mount before running `setup`
 again; it rewrites the file after confirmation.
 
 - `folder` selects the remote root. [Change it online](cache.md#changing-the-mounted-folder)
@@ -133,7 +133,7 @@ again; it rewrites the file after confirmation.
   for mounts and `sync`.
 
 For foreground commands, explicit flags take precedence over
-`ONEDRIVE_CLIENT_ID`, `ONEDRIVE_TENANT` and `ONEDRIVE_FUSE_STATE`, which
+`PILVORA_CLIENT_ID`, `PILVORA_TENANT` and `PILVORA_STATE`, which
 override saved settings. An explicit `--local` test mount ignores profile
 TOML. The systemd unit clears those three environment overrides and runs
 `mount --non-interactive` using the saved profile.
@@ -170,7 +170,7 @@ folder created at the old path inherits that path's rule.
   `localsearch index` and remove any explicit inclusion of the mount or
   its subfolders in GNOME Search Locations if necessary.
 - **KDE:** Install the [Dolphin integration](dolphin.md#install-from-source)
-  and ensure `onedrive-fuse-baloo` is on the mount process's `PATH`. The
+  and ensure `pilvora-baloo` is on the mount process's `PATH`. The
   helper uses KDE's configuration library to add paths to Baloo's excluded
   folders without removing existing rules. Explicit inclusions take precedence.
   The helper sets `baloofilerc` to owner-only access when writing folder paths.
@@ -217,7 +217,7 @@ to switch either value.
 A locked or unavailable keyring can cause an error. There is no plaintext
 fallback. Applications with access to your unlocked keyring may access
 saved credentials. To remove both sign-ins and saved upload session URLs,
-unmount first, then run `onedrive-fuse logout`. The cache, pending edits,
+unmount first, then run `pilvora logout`. The cache, pending edits,
 configuration and Microsoft consent remain. Log out before moving a state
 directory because its absolute path identifies the keyring entries.
 
@@ -227,9 +227,9 @@ Choose remembered sign-in and login startup during setup, or stop the
 foreground mount and run the following as your regular desktop user:
 
 ```sh
-onedrive-fuse service install
-onedrive-fuse service status
-onedrive-fuse status --details
+pilvora service install
+pilvora service status
+pilvora status --details
 ```
 
 The installer checks the sign-in in your terminal, enables startup and
@@ -238,28 +238,29 @@ unlocked Secret Service keyring. It does not require `sudo`.
 
 | Command | Effect |
 | --- | --- |
-| `onedrive-fuse service stop` | Unmount until you start it or log in again. |
-| `onedrive-fuse service start` | Start the installed service. |
-| `onedrive-fuse service restart` | Remount with updated settings. |
-| `onedrive-fuse service update` | Replace the installed client and restart the service if running. Keep the login startup setting. |
-| `onedrive-fuse service uninstall` | Stop and disable startup. Remove only the generated unit and executable, keeping settings, credentials, cache and pending edits. |
+| `pilvora service stop` | Unmount until you start it or log in again. |
+| `pilvora service start` | Start the installed service. |
+| `pilvora service restart` | Remount with updated settings. |
+| `pilvora service update` | Replace the installed client and restart the service if running. Keep the login startup setting. |
+| `pilvora service uninstall` | Stop and disable startup. Remove only the generated unit and executable, keeping settings, credentials, cache and pending edits. |
 
 ## Upgrade an installed service
 
-Services installed with `/usr/bin/onedrive-fuse` link to that executable
-under `~/.local/lib/onedrive-fuse/`. Each package upgrade takes effect on
+Services installed with `/usr/bin/pilvora` link to that executable
+under `~/.local/lib/pilvora/`. Each package upgrade takes effect on
 the next service start. Running mounts stay on the previous version until
 restarted. Removing the package prevents linked services from starting.
 
-Starting with 0.6.1, the system package’s tray offers **Update service…**
+For pre-0.8 services, follow the [migration guide](release-notes.md) instead.
+The Pilvora package’s tray offers **Update service…**
 for a managed profile with a private copy or an older running executable.
 Reopen the tray after upgrading. Confirm the update to switch that profile
 to the system package, including if you previously installed a custom build.
 
 To migrate a service from the terminal, run
-`/usr/bin/onedrive-fuse service update` once with a package that supports
+`/usr/bin/pilvora service update` once with a package that supports
 linking. Repeat for each named profile with
-`/usr/bin/onedrive-fuse --profile NAME service update`. You can also use
+`/usr/bin/pilvora --profile NAME service update`. You can also use
 these commands to apply an upgrade immediately after closing open files.
 
 Source builds and unpacked archives install a private copy per profile.
@@ -308,9 +309,9 @@ With older packages that lack `service update`, use `service stop` then
 
 The service retries startup failures every 30 seconds and never prompts
 for interactive sign-in. If the saved sign-in expires or you change access
-mode, stop the service and run `onedrive-fuse service install` in a
+mode, stop the service and run `pilvora service install` in a
 terminal to complete any sign-in prompt. If you need to forget the old
-credentials, run `onedrive-fuse logout` while stopped before reinstalling.
+credentials, run `pilvora logout` while stopped before reinstalling.
 See [startup diagnostics](diagnostics.md#check-login-startup) for the journal.
 
 [Back to the README](../README.md)

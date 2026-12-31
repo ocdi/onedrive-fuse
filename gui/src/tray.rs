@@ -178,7 +178,7 @@ impl Tray for Indicator {
     }
 
     fn id(&self) -> String {
-        "onedrive-fuse-tray".into()
+        "pilvora-tray".into()
     }
 
     fn title(&self) -> String {

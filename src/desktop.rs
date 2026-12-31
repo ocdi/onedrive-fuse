@@ -53,7 +53,7 @@ pub(crate) fn listener(purpose: &str, device: &str) -> Result<UnixListener> {
 pub(crate) fn address(purpose: &str, device: &str) -> Result<SocketAddr> {
     let uid = rustix::process::getuid().as_raw();
     Ok(SocketAddr::from_abstract_name(format!(
-        "onedrive-fuse.{purpose}.v1.{uid}.{device}"
+        "pilvora.{purpose}.v1.{uid}.{device}"
     ))?)
 }
 

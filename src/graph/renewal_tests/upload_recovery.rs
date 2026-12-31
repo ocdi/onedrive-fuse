@@ -1903,7 +1903,7 @@ fn editor_upload_crash_between_fragments_or_before_final_reply() -> Result<()> {
         }
     }
 
-    const CHILD: &str = "ONEDRIVE_FUSE_TEST_UPLOAD_PORT";
+    const CHILD: &str = "PILVORA_TEST_UPLOAD_PORT";
     let (server, graph, mut row) = upload_fixture()?;
     row["name"] = json!("file");
     let mut bytes = vec![42; CHUNK];
@@ -1911,7 +1911,7 @@ fn editor_upload_crash_between_fragments_or_before_final_reply() -> Result<()> {
     if let Ok(port) = std::env::var(CHILD) {
         LOOPBACK.set(Some(([127, 0, 0, 1], port.parse::<u16>()?).into()));
         let cache = editor_cache(Path::new("state"), &graph, &row)?;
-        let mount = if std::env::var_os("ONEDRIVE_FUSE_TEST_REPLACE").is_some() {
+        let mount = if std::env::var_os("PILVORA_TEST_REPLACE").is_some() {
             Mount::new(cache.offline()?, cache, true, Duration::MAX)?.with_write_back()?
         } else {
             let (_, online, _) = upload_fixture()?;
@@ -1931,9 +1931,9 @@ fn editor_upload_crash_between_fragments_or_before_final_reply() -> Result<()> {
                     "--nocapture",
                 ])
                 .env(CHILD, server.local_addr()?.port().to_string())
-                .env_remove("ONEDRIVE_FUSE_TEST_REPLACE");
+                .env_remove("PILVORA_TEST_REPLACE");
             if replace {
-                cmd.env("ONEDRIVE_FUSE_TEST_REPLACE", "1");
+                cmd.env("PILVORA_TEST_REPLACE", "1");
             }
             let mut child = UploadChild(cmd.spawn()?);
             let mut remote = b"old".to_vec();

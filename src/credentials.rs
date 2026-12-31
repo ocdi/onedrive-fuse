@@ -28,7 +28,7 @@ impl Account {
         dbus_secret_service_keyring_store::Store::new_with_configuration(
             &std::collections::HashMap::from([("connect-timeout", "5")]),
         )
-        .and_then(|store| store.build("onedrive-fuse", account, Some(&modifiers)))
+        .and_then(|store| store.build("pilvora", account, Some(&modifiers)))
         .map(Arc::new)
         .map_err(|_| anyhow::anyhow!(UNAVAILABLE))
     }
@@ -307,7 +307,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir()?;
         std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o700))?;
-        if std::env::var_os("ONEDRIVE_FUSE_TEST_KEYRING").is_none() {
+        if std::env::var_os("PILVORA_TEST_KEYRING").is_none() {
             // Exercise the actual D-Bus implementation without using the
             // developer's desktop session or existing login keyring.
             let result = std::process::Command::new("dbus-run-session")
@@ -318,7 +318,7 @@ mod tests {
                 .env("XDG_DATA_HOME", tmp.path())
                 .env("XDG_CONFIG_HOME", tmp.path())
                 .env("TMPDIR", tmp.path())
-                .env("ONEDRIVE_FUSE_TEST_KEYRING", "yes")
+                .env("PILVORA_TEST_KEYRING", "yes")
                 .args([
                     "--",
                     "bash",
@@ -343,7 +343,7 @@ mod tests {
             .args([
                 "-ec",
                 r#"printf '%s' '{"app":"app","authority":"consumers","refresh":"old"}' |
-                    secret-tool store --label=fixture service onedrive-fuse username "$1" target default"#,
+                    secret-tool store --label=fixture service pilvora username "$1" target default"#,
                 "seed",
                 &format!("read:{}", personal.display()),
             ])

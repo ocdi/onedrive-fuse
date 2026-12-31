@@ -37,9 +37,9 @@ fn list(model: &gio::ListStore, resolve: Option<Resolve>) -> gtk::ListView {
         body.set_margin_bottom(6);
         let icon = if matches!(row.icon, PARTIAL | COMPLETE) {
             let svg = glib::Bytes::from_static(if row.icon == PARTIAL {
-                include_bytes!("../../../nautilus/icons/onedrive-fuse-partial.svg")
+                include_bytes!("../../../nautilus/icons/pilvora-partial.svg")
             } else {
-                include_bytes!("../../../nautilus/icons/onedrive-fuse-downloaded.svg")
+                include_bytes!("../../../nautilus/icons/pilvora-downloaded.svg")
             });
             gtk::Image::from_gicon(&gio::BytesIcon::new(&svg))
         } else {
@@ -165,7 +165,7 @@ fn rows(mut report: Report, completed_only: bool) -> Vec<Row> {
             icon: "dialog-information-symbolic",
             title: "Showing the first 500 pending items".into(),
             at: None,
-            detail: "Run onedrive-fuse status for the full list.".into(),
+            detail: "Run pilvora status for the full list.".into(),
         });
     }
     result

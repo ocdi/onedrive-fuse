@@ -1,12 +1,12 @@
 use anyhow::Result;
-use onedrive_fuse::{
+use pilvora::{
     cache::{Cache, Window},
     drive::{Drive, Local},
 };
 use std::{fs, io::Write, path::Path, process::Command};
 
 fn verify(root: &Path, target: &str, success: bool) -> Result<String> {
-    let output = Command::new(env!("CARGO_BIN_EXE_onedrive-fuse"))
+    let output = Command::new(env!("CARGO_BIN_EXE_pilvora"))
         .env("HOME", root)
         .env("TMPDIR", root.join("remote/nonexistent"))
         .env("XDG_CONFIG_HOME", root.join("config"))
@@ -188,7 +188,7 @@ fn stopped_snapshot_reads_uncheckpointed_writes_without_creating_sidecars() -> R
 fn verification_rejects_log_file_before_opening_it() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let log = tmp.path().join("log");
-    let output = Command::new(env!("CARGO_BIN_EXE_onedrive-fuse"))
+    let output = Command::new(env!("CARGO_BIN_EXE_pilvora"))
         .env("HOME", tmp.path())
         .env("XDG_CONFIG_HOME", tmp.path())
         .args(["verify", "/", "--log-file"])
@@ -198,13 +198,13 @@ fn verification_rejects_log_file_before_opening_it() -> Result<()> {
     assert!(String::from_utf8(output.stderr)?.contains("does not accept --log-file"));
     fs::write(&log, b"keep me")?;
     for slot in ["read", "write"] {
-        let missing = Command::new(env!("CARGO_BIN_EXE_onedrive-fuse"))
+        let missing = Command::new(env!("CARGO_BIN_EXE_pilvora"))
             .env("HOME", tmp.path())
             .env("XDG_CONFIG_HOME", tmp.path())
             .args(["verify", "/", "--credential-slot", slot])
             .output()?;
         assert!(String::from_utf8(missing.stderr)?.contains("requires --remember"));
-        let output = Command::new(env!("CARGO_BIN_EXE_onedrive-fuse"))
+        let output = Command::new(env!("CARGO_BIN_EXE_pilvora"))
             .env("HOME", tmp.path())
             .env("XDG_CONFIG_HOME", tmp.path())
             .args(["verify", "/", "--credential-slot", slot, "--log-file"])

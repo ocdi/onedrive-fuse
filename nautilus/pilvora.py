@@ -14,27 +14,27 @@ except ValueError:
 from gi.repository import Gio, GLib, GObject, Nautilus
 
 
-ATTRIBUTE = "onedrive_fuse_status"
-PEOPLE = "onedrive-fuse-shared"
-INCOMING = "onedrive-fuse-incoming"
+ATTRIBUTE = "pilvora_status"
+PEOPLE = "pilvora-shared"
+INCOMING = "pilvora-incoming"
 BATCH_MS = 16
 REFRESH_MS = 750
 STATES = {
-    "online": ("onedrive-fuse-cloud", "Needs download"),
-    "unavailable": ("onedrive-fuse-cloud-offline", "Unavailable offline"),
-    "cached": ("onedrive-fuse-downloaded", "Fully downloaded"),
-    "empty": ("onedrive-fuse-downloaded", "Empty file"),
-    "pinned": ("onedrive-fuse-pinned", "Pinned offline"),
-    "partial": ("onedrive-fuse-partial", "Partially downloaded"),
-    "downloading": ("onedrive-fuse-downloading", "Downloading for offline use"),
-    "some": ("onedrive-fuse-partial", "Some downloaded · rest unknown"),
-    "unknown": ("onedrive-fuse-unknown", "Availability unknown"),
-    "snapshot": ("onedrive-fuse-unknown", "Pinned snapshot · contents unknown"),
-    "pending": ("onedrive-fuse-pending", "Pending sync"),
-    "locked": ("onedrive-fuse-locked", "Locked online"),
+    "online": ("pilvora-cloud", "Needs download"),
+    "unavailable": ("pilvora-cloud-offline", "Unavailable offline"),
+    "cached": ("pilvora-downloaded", "Fully downloaded"),
+    "empty": ("pilvora-downloaded", "Empty file"),
+    "pinned": ("pilvora-pinned", "Pinned offline"),
+    "partial": ("pilvora-partial", "Partially downloaded"),
+    "downloading": ("pilvora-downloading", "Downloading for offline use"),
+    "some": ("pilvora-partial", "Some downloaded · rest unknown"),
+    "unknown": ("pilvora-unknown", "Availability unknown"),
+    "snapshot": ("pilvora-unknown", "Pinned snapshot · contents unknown"),
+    "pending": ("pilvora-pending", "Pending sync"),
+    "locked": ("pilvora-locked", "Locked online"),
     "editing": ("document-edit-symbolic", "Editing"),
-    "conflict": ("onedrive-fuse-warning", "Conflict"),
-    "interrupted": ("onedrive-fuse-warning", "Interrupted edit"),
+    "conflict": ("pilvora-warning", "Conflict"),
+    "interrupted": ("pilvora-warning", "Interrupted edit"),
     "local": ("drive-harddisk-symbolic", "Local only"),
 }
 
@@ -51,7 +51,7 @@ def mount_table(lines):
             continue
         root = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), parts[4])
         ours = (root not in mounts and parts[3] == "/" and
-                fs[:2] == ["fuse", "onedrive-fuse"] and owner in fs[2].split(","))
+                fs[:2] == ["fuse", "pilvora"] and owner in fs[2].split(","))
         mounts[root] = (parts[0], parts[2]) if ours else None
     return mounts
 
@@ -102,7 +102,7 @@ def exchange(purpose, mount, request, done, timeout):
     try:
         # Linux AF_UNIX connects immediately or returns EAGAIN if busy.
         client.setblocking(False)
-        client.connect(f"\0onedrive-fuse.{purpose}.v1.{uid}.{mount[1]}")
+        client.connect(f"\0pilvora.{purpose}.v1.{uid}.{mount[1]}")
         creds = client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
         if struct.unpack("iII", creds)[1] != uid:
             raise PermissionError("Unexpected mount owner")
@@ -228,7 +228,7 @@ def reload_reviewed(directories):
 
 def review_selection(device, paths, key, directories, sharing=False):
     title = "sharing" if sharing else "conflict review"
-    error = f"Could not open {title}. Install the matching onedrive-fuse-tray."
+    error = f"Could not open {title}. Install the matching pilvora-tray."
 
     def finished(proc, result):
         try:
@@ -241,9 +241,9 @@ def review_selection(device, paths, key, directories, sharing=False):
             notify(key, error)
 
     try:
-        helper = os.path.join(os.path.dirname(os.path.dirname(__file__)), "onedrive-fuse-tray")
+        helper = os.path.join(os.path.dirname(os.path.dirname(__file__)), "pilvora-tray")
         if not os.access(helper, os.X_OK):
-            helper = "onedrive-fuse-tray"
+            helper = "pilvora-tray"
         proc = Gio.Subprocess.new([helper, "--share-selection" if sharing else "--review-selection"],
                                   Gio.SubprocessFlags.STDIN_PIPE | Gio.SubprocessFlags.STDOUT_PIPE)
         proc.communicate_utf8_async(json.dumps([device, paths], ensure_ascii=False),
@@ -356,7 +356,7 @@ def recycle_folder(mount, entry, key):
 
 
 def activate(_item, action, mount, selection, snapshots=None):
-    key = f"onedrive-fuse-{GLib.get_monotonic_time()}"
+    key = f"pilvora-{GLib.get_monotonic_time()}"
     command = "pin" if action in ("refresh", "separate") else action
 
     def checked(mounts):
@@ -480,7 +480,7 @@ def add_recycle_bin(menu, current, directory):
         return
 
     def clicked(_item):
-        key = f"onedrive-fuse-{GLib.get_monotonic_time()}"
+        key = f"pilvora-{GLib.get_monotonic_time()}"
 
         def checked(mounts):
             if locate(mounts, directory) == (mount, relative):
@@ -490,7 +490,7 @@ def add_recycle_bin(menu, current, directory):
 
         read_mounts(checked)
 
-    item = Nautilus.MenuItem.new("OneDriveFuse::bin", "View Recycle Bin",
+    item = Nautilus.MenuItem.new("Pilvora::bin", "View Recycle Bin",
                                  "View and restore deleted items in your browser", None)
     item.connect("activate", clicked)
     menu.append_item(item)
@@ -499,7 +499,7 @@ def add_recycle_bin(menu, current, directory):
 def divider(menu, section):
     # Nautilus.Menu only accepts MenuItems. Disabled rows have no action.
     if menu.get_items():
-        line = Nautilus.MenuItem.new("OneDriveFuse::before-" + section,
+        line = Nautilus.MenuItem.new("Pilvora::before-" + section,
                                      "─" * 20, None, None)
         line.props.sensitive = False
         menu.append_item(line)
@@ -508,7 +508,7 @@ def divider(menu, section):
 def onedrive_menu(menu):
     if not menu.get_items():
         return []
-    root = Nautilus.MenuItem.new("OneDriveFuse::menu", "OneDrive", None, None)
+    root = Nautilus.MenuItem.new("Pilvora::menu", "OneDrive", None, None)
     root.set_submenu(menu)
     return [root]
 
@@ -560,7 +560,7 @@ class OneDriveStatus(GObject.GObject, Nautilus.InfoProvider, Nautilus.ColumnProv
 
     def get_columns(self):
         return [Nautilus.Column(
-            name="OneDriveFuse::status", attribute=ATTRIBUTE, label="OneDrive",
+            name="Pilvora::status", attribute=ATTRIBUTE, label="OneDrive",
             description="Local availability and pending OneDrive changes",
         )]
 
@@ -666,7 +666,7 @@ class OneDriveStatus(GObject.GObject, Nautilus.InfoProvider, Nautilus.ColumnProv
         menu = Nautilus.Menu.new()
 
         def add(action, label, tip, entries):
-            item = Nautilus.MenuItem.new("OneDriveFuse::" + action, label, tip, None)
+            item = Nautilus.MenuItem.new("Pilvora::" + action, label, tip, None)
             if action in ("refresh", "separate"):
                 item.connect("activate", activate, action, mount, entries, snapshots)
             else:
@@ -690,7 +690,7 @@ class OneDriveStatus(GObject.GObject, Nautilus.InfoProvider, Nautilus.ColumnProv
                 and isinstance(hints.get("search_exclusions"), list)):
             divider(menu, "search")
             if hints.get("search_inherited"):
-                item = Nautilus.MenuItem.new("OneDriveFuse::inherited",
+                item = Nautilus.MenuItem.new("Pilvora::inherited",
                                              "Excluded from search by parent folder", None, None)
                 item.props.sensitive = False
                 menu.append_item(item)

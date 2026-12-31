@@ -63,12 +63,11 @@ still works, and the desktop chooses its position.
 Debian, RPM and Arch packages install the extension system-wide. For a
 source checkout, run `./update.sh --gnome-only` to install it for your
 user without rebuilding or restarting anything. A user copy takes
-precedence over the system package. Version 1 only recognises the old
-download window title. If you installed it for your user, rerun
-`./update.sh --gnome-only` from the updated checkout before signing out.
+precedence over the system package. Disable the old
+`onedrive-download@ocdi.github.io` extension when switching from OneDrive Fuse.
 
-Sign out and back in, then run `gnome-extensions enable onedrive-download@ocdi.github.io`.
-Disable it with `gnome-extensions disable onedrive-download@ocdi.github.io`.
+Sign out and back in, then run `gnome-extensions enable pilvora-download@ocdi.github.io`.
+Disable it with `gnome-extensions disable pilvora-download@ocdi.github.io`.
 
 ### Sync status history
 
@@ -98,7 +97,7 @@ closed. Older entries may lack timestamps or sizes. Cache hits alone do
 not create entries. Remote changes from other devices are excluded.
 Cancelled deletions appear in **All activity** with recovery advice for up to a day.
 File names stay out of tray menus and
-desktop notifications. Use `onedrive-fuse status --watch` for the full queue.
+desktop notifications. Use `pilvora status --watch` for the full queue.
 
 Plasma and Ubuntu's AppIndicators support StatusNotifierItem. On stock
 GNOME, enable [AppIndicator and KStatusNotifierItem Support](https://extensions.gnome.org/extension/615/appindicator-support/)
@@ -135,15 +134,15 @@ limit, remembered sign-in and **Skip Trash in GNOME Files** (`no_trash`) for
 future profiles. **Add profile** opens the setup wizard.
 
 Leave the application ID blank for automatic detection. The wizard checks
-`ONEDRIVE_CLIENT_ID`, then `client_id` in the default profile (`config.toml`).
+`PILVORA_CLIENT_ID`, then `client_id` in the default profile (`config.toml`).
 If neither is available, it reuses an ID only when the named profiles
 with valid IDs agree. Otherwise it uses the built-in Pilvora
 registration. No sign-in, tenant or file permissions are copied
 from other profiles. Override the ID for a new profile under **Advanced
 settings**, for example when a work account requires a different registration.
 
-The desktop saves explicit preferences to `~/.config/onedrive-fuse/gui.toml`
-(or `$XDG_CONFIG_HOME/onedrive-fuse/gui.toml`). The detected ID stays in
+The desktop saves explicit preferences to `~/.config/pilvora/gui.toml`
+(or `$XDG_CONFIG_HOME/pilvora/gui.toml`). The detected ID stays in
 the original configuration until you finish creating a profile.
 
 ## Set up a profile
@@ -219,7 +218,7 @@ or new files awaiting their first upload is permanent when Trash is skipped.
 in** requires a remembered sign-in in the Secret Service keyring and installs
 a systemd user service. Clear **Mount now** to save the profile for later.
 Clearing **Remember sign-in** skips the keyring. To delete existing saved
-credentials, unmount and run `onedrive-fuse --profile NAME logout`.
+credentials, unmount and run `pilvora --profile NAME logout`.
 Cancelling before Finish leaves the profile unchanged. To edit a profile,
 choose **Configure profile**. Browsing remote folders or applying account
 and folder changes checks the saved sign-in for the selected access mode.
@@ -293,7 +292,7 @@ delta check or keep the mount on its faster schedule.
 
 An ad hoc mount with a custom `--state` directory is still listed under
 **Open folder**. For its activity counters, launch the tray with the same
-`ONEDRIVE_FUSE_STATE` base directory or save `state` in the profile.
+`PILVORA_STATE` base directory or save `state` in the profile.
 User services use their saved settings regardless of that environment variable.
 
 ## Update from the checkout
@@ -317,10 +316,8 @@ reopen it. Files stays open until you [reload the extension](../docs/nautilus.md
 ## Optional desktop launcher
 
 If you installed the launcher manually, `update.sh` leaves it unchanged.
-To replace **OneDrive Activity** with **Pilvora**, rerun the two `install`
-commands below from the updated checkout. If you customised the launcher,
-install only the SVG and edit your existing desktop entry to use
-`Name=Pilvora` and `Icon=io.github.ocdi.OneDriveFuse`.
+Retire the old `io.github.ocdi.OneDriveFuse.desktop` entry and install the
+new launcher and icon below. Reapply any customisations to the new entry.
 
 Put both binaries in the same directory on your desktop session's `PATH`:
 
@@ -328,9 +325,9 @@ Put both binaries in the same directory on your desktop session's `PATH`:
 cargo install --locked --path .
 cargo install --locked --path gui
 install -Dm644 gui/pilvora.svg \
-  "${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/scalable/apps/io.github.ocdi.OneDriveFuse.svg"
-install -Dm644 gui/io.github.ocdi.OneDriveFuse.desktop \
-  "${XDG_DATA_HOME:-$HOME/.local/share}/applications/io.github.ocdi.OneDriveFuse.desktop"
+  "${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/scalable/apps/io.github.ocdi.Pilvora.svg"
+install -Dm644 gui/io.github.ocdi.Pilvora.desktop \
+  "${XDG_DATA_HOME:-$HOME/.local/share}/applications/io.github.ocdi.Pilvora.desktop"
 ```
 
 The **Pilvora** launcher opens **Manage profiles**. Installing it does not enable

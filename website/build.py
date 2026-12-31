@@ -10,14 +10,14 @@ import markdown
 site = Path(__file__).resolve().parent
 root = site.parent
 out = site / "public"
-repo = "https://github.com/ocdi/onedrive-fuse"
-origin = "https://onedrive-fuse.ocdi.au"
+repo = "https://github.com/ocdi/pilvora"
+origin = "https://pilvora.ocdi.au"
 if out.exists():
     rmtree(out)
 copytree(site / "static", out)
 copy(root / "gui/pilvora.svg", out / "logo.svg")
 for state in ("cloud", "pinned", "downloaded"):
-    copy(root / f"nautilus/icons/onedrive-fuse-{state}.svg", out / f"{state}.svg")
+    copy(root / f"nautilus/icons/pilvora-{state}.svg", out / f"{state}.svg")
 
 layout = Template((site / "layout.html").read_text())
 
@@ -30,7 +30,7 @@ descriptions = {
     "privacy": "Learn what Pilvora stores locally and sends to Microsoft.",
     "terms": "Read the terms for using Pilvora.",
     "404": "Find Pilvora downloads and documentation.",
-    "release-notes": "What changed in OneDrive Fuse v0.7.0 and how to upgrade your Linux desktop.",
+    "release-notes": "Move from OneDrive Fuse to Pilvora v0.8.0 and keep your cached files.",
     "files-on-demand": "Pin a folder, check download progress and test offline access before you travel.",
     "sharepoint-linux": "Find your SharePoint site URL and mount a document library with a work or school account.",
     "compare": "Compare Pilvora, onedriver, rclone, abraunegg/onedrive and Insync for offline access, file caching and local sync on Linux.",

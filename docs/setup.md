@@ -6,7 +6,7 @@ Run setup and mounts as your regular Linux user. You need `fusermount3`,
 access to `/dev/fuse` and an empty mount directory outside any existing
 sync tree.
 
-Before signing in, see the [privacy policy](https://onedrive-fuse.ocdi.au/privacy) for what the
+Before signing in, see the [privacy policy](https://pilvora.ocdi.au/privacy) for what the
 client sends to Microsoft, stores locally and keeps after sign-out.
 
 Microsoft sign-in may still show **OneDrive Fuse**, the previous name of Pilvora.
@@ -36,16 +36,16 @@ switch the `work` profile to an organization’s public app, replace the
 placeholders below with its application and directory IDs.
 
 ```sh
-onedrive-fuse --profile work logout
-onedrive-fuse --profile work setup --client-id APP_ID --tenant DIRECTORY_ID
+pilvora --profile work logout
+pilvora --profile work setup --client-id APP_ID --tenant DIRECTORY_ID
 ```
 
 Omit `--profile work` for the default profile. [Logout](profiles.md#remembered-sign-in)
 removes both access modes’ saved sign-ins and upload session URLs. It keeps
 the profile, cache and pending edits.
 
-Before the next interactive mount, unset `ONEDRIVE_CLIENT_ID` and
-`ONEDRIVE_TENANT` or update them to match the new registration. These
+Before the next interactive mount, unset `PILVORA_CLIENT_ID` and
+`PILVORA_TENANT` or update them to match the new registration. These
 environment variables override the values saved by setup. Sign in when
 prompted during service installation or the next interactive mount.
 
@@ -120,11 +120,11 @@ one account in **Advanced settings**. Each account signs in separately.
 For terminal setup, run:
 
 ```sh
-onedrive-fuse setup
+pilvora setup
 ```
 
 Fresh OneDrive setup mounts the whole drive on demand. Press Enter to
-accept a default. Use `onedrive-fuse setup --advanced` to choose a remote
+accept a default. Use `pilvora setup --advanced` to choose a remote
 folder, registration, cache policy or log file. Existing profiles and
 SharePoint always use the detailed prompts. If only the cache remains,
 select the original remote folder during recovery.
@@ -152,7 +152,7 @@ select the original remote folder during recovery.
 If you skipped the service, start the mount in the foreground:
 
 ```sh
-onedrive-fuse mount
+pilvora mount
 ```
 
 When prompted, open the Microsoft sign-in page, enter the device code and
@@ -163,8 +163,8 @@ if Microsoft rejects the request.
 To unmount, close open files and tabs and leave the mounted directory in
 all shells. Press Ctrl+C in the foreground terminal or run
 `fusermount3 -u "$HOME/OneDriveMount"` using your actual path. For a service,
-run `onedrive-fuse service stop`. Wait for the client to finish and check
-`onedrive-fuse status` for unsynced changes.
+run `pilvora service stop`. Wait for the client to finish and check
+`pilvora status` for unsynced changes.
 
 ## Personal and work accounts
 
@@ -172,11 +172,11 @@ Give each account its own profile and mount directory. For example, keep
 the default profile for personal files and add a work profile:
 
 ```sh
-onedrive-fuse --profile work setup
+pilvora --profile work setup
 ```
 
 Choose a different mountpoint, such as `~/OneDriveWork`. If you skipped
-login startup, run `onedrive-fuse --profile work mount` in another terminal.
+login startup, run `pilvora --profile work mount` in another terminal.
 The name `work` selects a [separate configuration and cache](profiles.md);
 it does not select a tenant. Use the same name for every command.
 
@@ -186,7 +186,7 @@ Use a new profile per document library. Verify the [delegated permissions](#regi
 and use a work or school account. To discover libraries on a site:
 
 ```sh
-onedrive-fuse --profile engineering setup \
+pilvora --profile engineering setup \
     --sharepoint https://contoso.sharepoint.com/sites/Engineering
 ```
 
@@ -198,7 +198,7 @@ onedrive-fuse --profile engineering setup \
 3. Sign in and choose a document library by number. Setup saves its Graph
    `drive_id` and suggests `~/SharePoint/engineering`. Later mounts skip
    site discovery even if the library was renamed.
-4. Enable the login service or run `onedrive-fuse --profile engineering mount`.
+4. Enable the login service or run `pilvora --profile engineering mount`.
 
 If you know the **drive ID**, use `setup --drive-id 'b!…'` in place of
 `setup --sharepoint URL`. This skips the `Sites.Read.All` request and
@@ -229,12 +229,12 @@ name, an empty local directory and a foreground read-only mount:
 
 ```sh
 mkdir -p "$HOME/OneDriveTest"
-onedrive-fuse --profile personal-test mount "$HOME/OneDriveTest" \
+pilvora --profile personal-test mount "$HOME/OneDriveTest" \
     --tenant common --folder /FuseTest
 ```
 
 Choose your personal account in the browser. To override the built-in ID,
-pass `--client-id ID` or set `ONEDRIVE_CLIENT_ID`. The cache persists after unmounting.
+pass `--client-id ID` or set `PILVORA_CLIENT_ID`. The cache persists after unmounting.
 Repeat one-off options on subsequent runs or use `setup` to save them.
 Omit `--folder` on a fresh profile to mount the entire drive.
 

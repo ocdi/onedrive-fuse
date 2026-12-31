@@ -3,7 +3,7 @@
 
 class OneDriveOverlay final : public OneDrive::Overlay {
     Q_OBJECT
-    Q_PLUGIN_METADATA(IID "org.kde.overlayicon.onedrivefuse")
+    Q_PLUGIN_METADATA(IID "org.kde.overlayicon.pilvora")
 };
 
 #include "overlay.moc"

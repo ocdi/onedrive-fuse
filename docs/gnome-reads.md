@@ -1,6 +1,6 @@
 # GNOME preview and indexing reads
 
-For [#39](https://github.com/ocdi/onedrive-fuse/issues/39), we tested
+For [#39](https://github.com/ocdi/pilvora/issues/39), we tested
 Nautilus 51.0.1 and LocalSearch 3.11.2 on Linux at `40e6107`. This is a
 short local experiment. It measures file data, excluding Graph metadata,
 HTTP overhead, retries and network latency.

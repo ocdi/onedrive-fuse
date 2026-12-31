@@ -2,7 +2,7 @@
 
 Last updated: 28 December 2026
 
-This policy covers the `onedrive-fuse` Linux client, Pilvora and
+This policy covers the `pilvora` Linux client, Pilvora and
 the project's file manager integration.
 
 **Your computer connects directly to Microsoft.** The project runs no
@@ -90,17 +90,17 @@ Work and school accounts may also be subject to your organization's policies.
 
 ## Sign out and remove data
 
-1. Check `onedrive-fuse status` and [recover any unsynced changes](docs/recovery.md)
+1. Check `pilvora status` and [recover any unsynced changes](docs/recovery.md)
    before removing local data. Even if the queue is empty, run
-   `onedrive-fuse cache stats` and back up any local-only directories.
+   `pilvora cache stats` and back up any local-only directories.
    These files have no cloud copy.
 2. Stop the mount and disable any unwanted login service. Run
-   `onedrive-fuse logout` to remove saved sign-ins and upload session URLs.
-   For a named profile, use `onedrive-fuse --profile NAME logout`.
+   `pilvora logout` to remove saved sign-ins and upload session URLs.
+   For a named profile, use `pilvora --profile NAME logout`.
 3. To withdraw consent, remove the app's permissions in your Microsoft
    account or contact your organization's administrator. Signing out locally
    leaves Microsoft consent in place.
-4. `onedrive-fuse cache clear` removes clean, unpinned content from an
+4. `pilvora cache clear` removes clean, unpinned content from an
    unmounted profile. Metadata, pins and pending work remain. For complete
    local removal, delete only the affected profile's configuration and state
    after checking for other profiles and saving anything you need. Remove
@@ -122,7 +122,7 @@ or Microsoft takes you to a service with its own privacy practices.
 
 ## Questions and changes
 
-For general questions, use the [project issue tracker](https://github.com/ocdi/onedrive-fuse/issues).
+For general questions, use the [project issue tracker](https://github.com/ocdi/pilvora/issues).
 Issues are public. Keep account details, tokens, sharing links, private paths
 and unredacted logs out of reports. We will update this document and its
 date when the client's data handling changes.

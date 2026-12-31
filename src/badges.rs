@@ -976,7 +976,7 @@ mod tests {
         let id = format!("test:{}", std::process::id());
         let server = Source::new(&cache, false, true).listen(&id)?;
         let addr = SocketAddr::from_abstract_name(format!(
-            "onedrive-fuse.status.v1.{}.{id}",
+            "pilvora.status.v1.{}.{id}",
             rustix::process::getuid().as_raw()
         ))?;
         let ask = |request: Value| -> Result<Value> {

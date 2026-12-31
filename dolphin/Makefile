@@ -10,9 +10,9 @@ QT_LIBS := $(shell pkg-config --libs Qt6Widgets)
 KDE_HEADERS := $(KF6) $(addprefix $(KF6)/,KIO KIOCore KIOWidgets KIOGui KCoreAddons KConfig KConfigCore KService KJobWidgets KWidgetsAddons KWindowSystem)
 FLAGS := -std=c++20 -fPIC -Wall -Wextra $(QT_CFLAGS) $(addprefix -isystem,$(KDE_HEADERS)) -I$(BUILD)
 LIBS := -lKF6KIOWidgets -lKF6KIOCore -lKF6CoreAddons $(QT_LIBS)
-OVERLAY := onedrivefuseoverlay.so
-ACTIONS := onedrivefuseactions.so
-BALOO := onedrive-fuse-baloo
+OVERLAY := pilvoraoverlay.so
+ACTIONS := pilvoraactions.so
+BALOO := pilvora-baloo
 BINDIR ?= /usr/bin
 
 .PHONY: all check check-mount install uninstall clean
@@ -50,14 +50,14 @@ install: all
 	install -Dm755 $(BUILD)/$(BALOO) "$(DESTDIR)$(BINDIR)/$(BALOO)"
 	install -Dm755 $(BUILD)/$(OVERLAY) "$(DESTDIR)$(PLUGINS)/overlayicon/$(OVERLAY)"
 	install -Dm755 $(BUILD)/$(ACTIONS) "$(DESTDIR)$(PLUGINS)/kfileitemaction/$(ACTIONS)"
-	for f in ../nautilus/icons/onedrive-fuse-*.svg; do \
-		install -Dm644 "$$f" "$(DESTDIR)$(ICONS)/onedrive-dolphin-$${f##*onedrive-fuse-}" || exit 1; \
+	for f in ../nautilus/icons/pilvora-*.svg; do \
+		install -Dm644 "$$f" "$(DESTDIR)$(ICONS)/pilvora-dolphin-$${f##*pilvora-}" || exit 1; \
 	done
 
 uninstall:
 	rm -f "$(DESTDIR)$(BINDIR)/$(BALOO)"
 	rm -f "$(DESTDIR)$(PLUGINS)/overlayicon/$(OVERLAY)" "$(DESTDIR)$(PLUGINS)/kfileitemaction/$(ACTIONS)"
-	rm -f "$(DESTDIR)$(ICONS)"/onedrive-dolphin-*.svg
+	rm -f "$(DESTDIR)$(ICONS)"/pilvora-dolphin-*.svg
 
 clean:
 	rm -f $(addprefix $(BUILD)/,client.o overlay.moc actions.moc $(OVERLAY) $(ACTIONS) $(BALOO) test)

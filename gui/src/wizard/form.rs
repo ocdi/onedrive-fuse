@@ -131,7 +131,7 @@ impl Form {
         ));
         app.append(&link);
         let tenant = entry("common, consumers, organizations or a directory ID");
-        tenant.set_text(&std::env::var("ONEDRIVE_TENANT").unwrap_or_else(|_| "common".into()));
+        tenant.set_text(&std::env::var("PILVORA_TENANT").unwrap_or_else(|_| "common".into()));
         let mode = DropDown::from_strings(&ACCESS);
         account.append(&field("File access", &mode));
         let shared_folders =
@@ -391,7 +391,7 @@ impl Form {
         }
         account.append(&advanced);
         let privacy = gtk::LinkButton::with_label(
-            "https://onedrive-fuse.ocdi.au/privacy",
+            "https://pilvora.ocdi.au/privacy",
             "How Pilvora handles your data",
         );
         privacy.set_halign(Align::Start);
@@ -705,7 +705,7 @@ impl Form {
             yes(o.login)
         );
         if o.login {
-            text.push_str("\n\nFinish replaces any existing login service executable. The system client (/usr/bin/onedrive-fuse) links the service to future package upgrades. Other clients install a private copy.");
+            text.push_str("\n\nFinish replaces any existing login service executable. The system client (/usr/bin/pilvora) links the service to future package upgrades. Other clients install a private copy.");
         }
         let heading = match library {
             Some(library) => format!(

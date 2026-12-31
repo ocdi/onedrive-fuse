@@ -238,7 +238,7 @@ fn application_id(input: &str) -> Result<String> {
                 8 | 13 | 18 | 23 => b == b'-',
                 _ => b.is_ascii_hexdigit(),
             }),
-        "Set ONEDRIVE_CLIENT_ID or --client-id to the Application (client) ID from \
+        "Set PILVORA_CLIENT_ID or --client-id to the Application (client) ID from \
          Entra > App registrations > your app > Overview (a GUID, e.g. xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx). \
          Do not use a client secret."
     );
@@ -303,7 +303,7 @@ fn auth_error(stage: &str, status: StatusCode, body: &Value) -> anyhow::Error {
             "Verify the Application (client) ID in Entra > App registrations > Overview and check --tenant."
         }
         Some(50059 | 50194 | 90002 | 900023) => {
-            "Set ONEDRIVE_TENANT or --tenant to the Directory (tenant) ID from Entra > App registrations > your app > Overview."
+            "Set PILVORA_TENANT or --tenant to the Directory (tenant) ID from Entra > App registrations > your app > Overview."
         }
         Some(7000218) => {
             "Enable Allow public client flows under the app's Authentication settings in Entra."

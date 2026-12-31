@@ -105,7 +105,7 @@ pub fn check_service(binary: &Path, saved: &Options, options: &Options) -> Resul
 
 impl ProfileFile {
     pub fn open(name: Option<&str>) -> Result<Self> {
-        let root = config_home()?.join("onedrive-fuse");
+        let root = config_home()?.join("pilvora");
         let path = match name {
             Some(name) => {
                 ensure!(valid_name(name), "Invalid profile name");

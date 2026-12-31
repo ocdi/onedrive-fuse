@@ -1,5 +1,5 @@
 use anyhow::Result;
-use onedrive_fuse::{
+use pilvora::{
     cache::{Cache, Window},
     drive::{Drive, Local},
 };
@@ -24,7 +24,7 @@ fn inventory_reads_live_and_stopped_cache_without_recovery_or_downloads() -> Res
     let root = tmp.path();
     let state = root.join("state");
     let list = |path: &str| -> Result<String> {
-        let out = std::process::Command::new(env!("CARGO_BIN_EXE_onedrive-fuse"))
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_pilvora"))
             .env("HOME", root)
             .env("XDG_CONFIG_HOME", root.join("config"))
             .arg("--state")
@@ -410,5 +410,45 @@ fn retry_completed_writes_only() -> Result<()> {
     assert_eq!(fs::read(drive.0.join("a"))?, b"save");
     assert!(!drive.0.join("b").exists());
     assert_eq!(cache.pending()?.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn manual_state_rename_keeps_named_profile_journal_and_cached_content() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let home = tmp.path();
+    let old = home.join(".local/state/onedrive-fuse");
+    let drive = Local(home.join("remote"));
+    fs::create_dir(&drive.0)?;
+    fs::write(drive.0.join("example"), b"cached")?;
+    let listing = drive.list("/")?;
+    {
+        let cache = Cache::open(&old.join("profiles/demo"), 1024 * 1024)?;
+        cache.bind(&drive)?;
+        cache.acquire(&drive, "/example", Some(&listing["example"]), false, false)?;
+    }
+    fs::rename(&old, home.join(".local/state/pilvora"))?;
+    let result = std::process::Command::new(env!("CARGO_BIN_EXE_pilvora"))
+        .env_clear()
+        .env("HOME", home)
+        .args(["--profile", "demo", "cache", "list", "/"])
+        .output()?;
+    assert!(result.status.success());
+    let text = String::from_utf8(result.stdout)?;
+    assert!(
+        text.contains("6 B") && text.contains("\"/example\""),
+        "{text}"
+    );
+    fs::remove_file(drive.0.join("example"))?;
+    let cache = Cache::open(
+        &home.join(".local/state/pilvora/profiles/demo"),
+        1024 * 1024,
+    )?;
+    cache.bind(&drive)?;
+    let file = cache.acquire(&drive, "/example", Some(&listing["example"]), false, false)?;
+    let mut bytes = [0; 6];
+    file.read_exact_at(&mut bytes, 0)?;
+    assert_eq!(&bytes, b"cached");
+    assert!(!old.exists());
     Ok(())
 }

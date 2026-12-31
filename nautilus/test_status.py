@@ -7,7 +7,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from unittest.mock import patch
 
-import onedrive_fuse as status
+import pilvora as status
 from gi.repository import Gio, GLib, GObject
 
 
@@ -75,7 +75,7 @@ class StatusTests(unittest.TestCase):
                     self.assertEqual(file.invalidations, revision - 1)
                     file.emblems.clear()
                     provider.update_file_info(file)
-                    cloud = "onedrive-fuse-cloud-offline" if offline else "onedrive-fuse-cloud"
+                    cloud = "pilvora-cloud-offline" if offline else "pilvora-cloud"
                     self.assertEqual(file.emblems, [cloud, status.INCOMING] if name == "link" else [cloud])
                     self.assertIn("Unavailable offline" if offline else "Needs download",
                                   file.attributes[status.ATTRIBUTE])
@@ -173,7 +173,7 @@ class StatusTests(unittest.TestCase):
             provider.cache[directory] = (("1", "0:1"), 1, {}, hints)
             with patch.object(GLib, "timeout_add", return_value=1):
                 provider.update_file_info(file)
-            self.assertEqual(file.emblems, ["onedrive-fuse-cloud", status.INCOMING])
+            self.assertEqual(file.emblems, ["pilvora-cloud", status.INCOMING])
             self.assertIn("Shared with me · Read-only", file.attributes[status.ATTRIBUTE])
             self.assertFalse(provider.get_file_items([file]))
             rows = provider.get_models([file])[0].props.model
@@ -197,7 +197,7 @@ class StatusTests(unittest.TestCase):
             self.assertEqual(file.invalidations, 1)
             file.emblems.clear()
             provider.update_file_info(file)
-            self.assertEqual(file.emblems, ["onedrive-fuse-downloaded", status.INCOMING])
+            self.assertEqual(file.emblems, ["pilvora-downloaded", status.INCOMING])
             self.assertEqual(file.attributes[status.ATTRIBUTE], "Fully downloaded · Shared with me")
             rows = provider.get_models([file])[0].props.model
             self.assertEqual(list(rows)[-1].props.value, "Fully downloaded · Online access required")
@@ -212,13 +212,13 @@ class StatusTests(unittest.TestCase):
         provider.cache["/Work"] = current
         with patch.object(GLib, "timeout_add", return_value=1):
             provider.update_file_info(doc)
-            self.assertEqual(doc.emblems, ["onedrive-fuse-downloaded", status.PEOPLE])
+            self.assertEqual(doc.emblems, ["pilvora-downloaded", status.PEOPLE])
             self.assertEqual(doc.attributes[status.ATTRIBUTE], "Fully downloaded · Shared")
             self.assertEqual(provider.get_models([doc])[0].props.model.get_item(0).props.value, "Shared")
             current[2]["report"] = "conflict"
             doc.emblems.clear()
             provider.update_file_info(doc)
-            self.assertEqual(doc.emblems, ["onedrive-fuse-warning", status.PEOPLE])
+            self.assertEqual(doc.emblems, ["pilvora-warning", status.PEOPLE])
             provider.inflight.add("/Work")
             provider._finish("/Work", (*current[:3], {}))
             self.assertEqual(doc.invalidations, 1)
@@ -231,7 +231,7 @@ class StatusTests(unittest.TestCase):
         provider.cache["/Work"] = (("1", "0:1"), 1, {}, hints)
         with patch.object(GLib, "timeout_add", return_value=1):
             provider.update_file_info(file)
-        self.assertEqual(file.emblems, ["onedrive-fuse-cloud", status.INCOMING])
+        self.assertEqual(file.emblems, ["pilvora-cloud", status.INCOMING])
         self.assertIn("Shared with me · Online only", file.attributes[status.ATTRIBUTE])
         rows = provider.get_models([file])[0].props.model
         self.assertIn("Subject to owner permissions", [r.props.value for r in rows])
@@ -239,7 +239,7 @@ class StatusTests(unittest.TestCase):
 
     def test_mount_boundaries_and_owner(self):
         uid = os.getuid()
-        driver = f" - fuse onedrive-fuse rw,user_id={uid},default_permissions"
+        driver = f" - fuse pilvora rw,user_id={uid},default_permissions"
         table = status.mount_table([
             r"10 1 0:3 / /My\040Drive rw" + driver,
             r"11 1 0:4 / /My\040Drive/Other rw - ext4 /dev/test rw",
@@ -257,7 +257,7 @@ class StatusTests(unittest.TestCase):
         mount = ("1", device)
         server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.addCleanup(server.close)
-        server.bind(f"\0onedrive-fuse.status.v1.{os.getuid()}.{device}")
+        server.bind(f"\0pilvora.status.v1.{os.getuid()}.{device}")
         server.listen()
         server.settimeout(1)
 
@@ -508,7 +508,7 @@ class StatusTests(unittest.TestCase):
                 self.assertEqual(refresh.call_args.args[0], {"/Work": None})
                 self.assertEqual(sum(f.invalidations for f in items), 2)
                 provider.update_file_info(items[1])
-                self.assertEqual(items[1].emblems, ["onedrive-fuse-warning"])
+                self.assertEqual(items[1].emblems, ["pilvora-warning"])
                 self.assertEqual(items[1].attributes[status.ATTRIBUTE], "Conflict")
                 timer.assert_called_with(status.REFRESH_MS, provider._poll)
                 provider._poll()
@@ -544,7 +544,7 @@ class StatusTests(unittest.TestCase):
             provider._finish("/A", (mount, 2, {"one": "cached", "two": "online"}))
             self.assertEqual((first.invalidations, late.invalidations), (1, 1))
             provider.update_file_info(first)
-            self.assertEqual(first.emblems, ["onedrive-fuse-downloaded"])
+            self.assertEqual(first.emblems, ["pilvora-downloaded"])
             self.assertFalse(provider.waiting)
             del first, late, other
             self.assertFalse(provider._poll())
@@ -570,7 +570,7 @@ class StatusTests(unittest.TestCase):
         icons = Path(__file__).parent / "icons"
         for name, _ in [*status.STATES.values(), (status.PEOPLE, "Shared"),
                         (status.INCOMING, "Shared with me")]:
-            if name.startswith("onedrive-fuse-"):
+            if name.startswith("pilvora-"):
                 svg = ET.parse(icons / f"{name}.svg").getroot()
                 self.assertEqual(svg.get("viewBox"), "0 0 16 16")
 

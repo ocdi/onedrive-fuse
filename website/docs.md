@@ -18,9 +18,9 @@ Open **Pilvora** to see **Manage profiles**. Choose **Sync status…** for a pro
 
 Pilvora includes a public application ID. If your organization requires its own ID, enter it under **Advanced settings** before signing in. See [Microsoft permissions and registration](docs/setup.md) for approval requirements and older versions.
 
-For terminal setup, run `onedrive-fuse setup`.
+For terminal setup, run `pilvora setup`.
 
-See the [desktop walkthrough](https://github.com/ocdi/onedrive-fuse/blob/main/gui/README.md) or [profiles and startup guide](docs/profiles.md) for multiple accounts and mounting at login.
+See the [desktop walkthrough](https://github.com/ocdi/pilvora/blob/main/gui/README.md) or [profiles and startup guide](docs/profiles.md) for multiple accounts and mounting at login.
 
 ## Work with files
 
@@ -38,4 +38,4 @@ See the [desktop walkthrough](https://github.com/ocdi/onedrive-fuse/blob/main/gu
 
 ## Contribute
 
-[Build and test locally](docs/development.md), explore the [design decisions](docs/adr/README.md) or view the [source code](https://github.com/ocdi/onedrive-fuse).
+[Build and test locally](docs/development.md), explore the [design decisions](docs/adr/README.md) or view the [source code](https://github.com/ocdi/pilvora).

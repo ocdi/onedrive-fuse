@@ -5,7 +5,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-pub const NAME: &str = "onedrive-fuse";
+pub const NAME: &str = "pilvora";
 
 #[derive(Debug, PartialEq)]
 enum Mounted {
@@ -128,7 +128,7 @@ mod tests {
 
     #[test]
     fn only_match_an_exact_owned_mount() {
-        let row = b"42 12 0:8 / /home/Name\\040Here ro shared:1 - fuse onedrive-fuse ro,user_id=123,group_id=456\n";
+        let row = b"42 12 0:8 / /home/Name\\040Here ro shared:1 - fuse pilvora ro,user_id=123,group_id=456\n";
         let path = Path::new("/home/Name Here");
         assert_eq!(identify(row, path, 123), Mounted::Ours);
         assert_eq!(identify(row, path, 12), Mounted::Other);

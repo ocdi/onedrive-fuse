@@ -80,10 +80,10 @@ jobs:
       - name: Install and check the Ubuntu package
         run: |
           sudo apt-get install -y --no-install-recommends ./dist/release/*.deb
-          dpkg-query -W onedrive-fuse
-          /usr/bin/onedrive-fuse --version
-          /usr/bin/onedrive-fuse-tray --help
-          desktop-file-validate /usr/share/applications/io.github.ocdi.OneDriveFuse.desktop
+          dpkg-query -W pilvora
+          /usr/bin/pilvora --version
+          /usr/bin/pilvora-tray --help
+          desktop-file-validate /usr/share/applications/io.github.ocdi.Pilvora.desktop
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -122,7 +122,7 @@ jobs:
         run: |
           cat SHA256SUMS-x86_64 SHA256SUMS-aarch64 > SHA256SUMS
           sha256sum --strict --check SHA256SUMS
-          files=("onedrive-fuse-${GITHUB_REF_NAME#v}-linux-"{x86_64,aarch64}.{deb,rpm,pkg.tar.zst,tar.gz})
+          files=("pilvora-${GITHUB_REF_NAME#v}-linux-"{x86_64,aarch64}.{deb,rpm,pkg.tar.zst,tar.gz})
           sha256sum "${files[@]}" | sort > expected
           sort SHA256SUMS | diff -u expected -
           flags=()

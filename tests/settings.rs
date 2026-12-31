@@ -6,12 +6,12 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 fn client(root: &Path) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_onedrive-fuse"));
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_pilvora"));
     cmd.env("HOME", root)
         .env("XDG_CONFIG_HOME", root.join("config"))
-        .env_remove("ONEDRIVE_FUSE_STATE")
-        .env_remove("ONEDRIVE_TENANT")
-        .env_remove("ONEDRIVE_CLIENT_ID")
+        .env_remove("PILVORA_STATE")
+        .env_remove("PILVORA_TENANT")
+        .env_remove("PILVORA_CLIENT_ID")
         .args(["--profile", "personal"]);
     cmd
 }
@@ -29,7 +29,7 @@ fn setup_creates_private_named_profile_and_keeps_existing_settings_on_cancel() -
         b"00001111-aaaa-2222-bbbb-3333cccc4444\n\n\n~/Drive With Spaces\nwrite-back\n\n256\n~/drive.log\nn\n"
     )?;
     assert!(setup.wait()?.success());
-    let path = home.join("config/onedrive-fuse/profiles/personal.toml");
+    let path = home.join("config/pilvora/profiles/personal.toml");
     assert_eq!(path.metadata()?.mode() & 0o777, 0o600);
     let original = fs::read_to_string(&path)?;
     let config: toml::Value = toml::from_str(&original)?;
@@ -46,14 +46,14 @@ fn setup_creates_private_named_profile_and_keeps_existing_settings_on_cancel() -
     assert!(home.join("Drive With Spaces").is_dir());
     assert!(client(home).arg("status").output()?.status.success());
     assert!(
-        home.join(".local/state/onedrive-fuse/profiles/personal/index.sqlite")
+        home.join(".local/state/pilvora/profiles/personal/index.sqlite")
             .exists()
     );
     assert!(!client(home).arg("setup").output()?.status.success());
     assert_eq!(fs::read_to_string(&path)?, original);
     let mut edit = client(home)
         .arg("setup")
-        .env("ONEDRIVE_CLIENT_ID", "11111111-aaaa-2222-bbbb-3333cccc4444")
+        .env("PILVORA_CLIENT_ID", "11111111-aaaa-2222-bbbb-3333cccc4444")
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .spawn()?;
@@ -78,8 +78,7 @@ fn fresh_setup_saves_the_builtin_registration_without_overrides() -> Result<()> 
     setup.stdin.take().unwrap().write_all(b"\n\nn\n")?;
     assert!(setup.wait()?.success());
     let config: toml::Value = toml::from_str(&fs::read_to_string(
-        tmp.path()
-            .join("config/onedrive-fuse/profiles/personal.toml"),
+        tmp.path().join("config/pilvora/profiles/personal.toml"),
     )?)?;
     assert_eq!(
         config["client_id"].as_str(),
@@ -93,12 +92,12 @@ fn fresh_setup_saves_the_builtin_registration_without_overrides() -> Result<()> 
 fn simple_setup_skips_registration_prompts_and_rejects_occupied_folders() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let home = tmp.path();
-    let config = home.join("config/onedrive-fuse/profiles/personal.toml");
+    let config = home.join("config/pilvora/profiles/personal.toml");
     let setup = |input: &[u8]| -> Result<std::process::Output> {
         let mut child = client(home)
             .args(["setup", "--tenant", "consumers"])
-            .env("ONEDRIVE_TENANT", "organizations")
-            .env("ONEDRIVE_CLIENT_ID", "00001111-aaaa-2222-bbbb-3333cccc4444")
+            .env("PILVORA_TENANT", "organizations")
+            .env("PILVORA_CLIENT_ID", "00001111-aaaa-2222-bbbb-3333cccc4444")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -118,7 +117,7 @@ fn simple_setup_skips_registration_prompts_and_rejects_occupied_folders() -> Res
     let result = setup(b"\n\nn\n")?;
     assert!(result.status.success());
     let output = String::from_utf8(result.stdout)?;
-    assert!(output.contains("https://onedrive-fuse.ocdi.au/privacy"));
+    assert!(output.contains("https://pilvora.ocdi.au/privacy"));
     assert!(!output.contains("Application (client) ID"));
     assert!(!output.contains("Local space to keep free"));
     let saved: toml::Value = toml::from_str(&fs::read_to_string(config)?)?;
@@ -142,7 +141,7 @@ fn cache_without_configuration_still_prompts_for_remote_folder() -> Result<()> {
     fs::write(profile.join("index.sqlite"), b"fixture")?;
     let mut child = client(home)
         .arg("setup")
-        .env("ONEDRIVE_FUSE_STATE", &state)
+        .env("PILVORA_STATE", &state)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()?;
@@ -154,7 +153,7 @@ fn cache_without_configuration_still_prompts_for_remote_folder() -> Result<()> {
     let result = child.wait_with_output()?;
     assert!(result.status.success());
     assert!(String::from_utf8(result.stdout)?.contains("OneDrive folder"));
-    let path = home.join("config/onedrive-fuse/profiles/personal.toml");
+    let path = home.join("config/pilvora/profiles/personal.toml");
     let config: toml::Value = toml::from_str(&fs::read_to_string(path)?)?;
     assert_eq!(config["folder"].as_str(), Some("/Documents"));
     assert_eq!(config["mode"].as_str(), Some("read-only"));
@@ -166,12 +165,12 @@ fn cache_without_configuration_still_prompts_for_remote_folder() -> Result<()> {
 fn percentage_cache_defaults_and_legacy_profile_overrides() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let home = tmp.path();
-    let path = home.join("config/onedrive-fuse/profiles/personal.toml");
+    let path = home.join("config/pilvora/profiles/personal.toml");
     let setup = |input: &[u8]| -> Result<toml::Value> {
         let mut p = client(home)
             .arg("setup")
             .env(
-                "ONEDRIVE_TENANT",
+                "PILVORA_TENANT",
                 if path.exists() {
                     "organizations"
                 } else {
@@ -238,7 +237,7 @@ fn known_library_setup_defaults_to_write_back_and_preserves_the_selected_id() ->
         .unwrap()
         .write_all(b"00001111-aaaa-2222-bbbb-3333cccc4444\n\n/Design Team\n\n\nn\n\n\n")?;
     assert!(setup.wait()?.success());
-    let path = home.join("config/onedrive-fuse/profiles/personal.toml");
+    let path = home.join("config/pilvora/profiles/personal.toml");
     let original = fs::read_to_string(&path)?;
     let config: toml::Value = toml::from_str(&original)?;
     assert_eq!(config["drive_id"].as_str(), Some("b!team_1"));
@@ -259,7 +258,7 @@ fn known_library_setup_defaults_to_write_back_and_preserves_the_selected_id() ->
     ] {
         let out = client(home)
             .args(args)
-            .env("ONEDRIVE_TENANT", "consumers")
+            .env("PILVORA_TENANT", "consumers")
             .output()?;
         assert!(!out.status.success());
         assert!(String::from_utf8_lossy(&out.stderr).contains("work or school"));
@@ -292,7 +291,7 @@ fn sharepoint_selection_cannot_be_ignored_on_a_local_or_offline_mount() -> Resul
 fn unsafe_or_misspelled_settings_fail_closed() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let home = tmp.path();
-    let path = home.join("config/onedrive-fuse/profiles/personal.toml");
+    let path = home.join("config/pilvora/profiles/personal.toml");
     fs::create_dir_all(path.parent().unwrap())?;
     for contents in [
         "mod = 'write'",
@@ -316,7 +315,7 @@ fn unsafe_or_misspelled_settings_fail_closed() -> Result<()> {
 fn missing_named_service_explains_the_default_without_acting_on_it() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let home = tmp.path();
-    let unit = home.join("config/systemd/user/onedrive-fuse.service");
+    let unit = home.join("config/systemd/user/pilvora.service");
     fs::create_dir_all(unit.parent().unwrap())?;
     let run = |action| -> Result<String> {
         let out = client(home)
@@ -329,16 +328,16 @@ fn missing_named_service_explains_the_default_without_acting_on_it() -> Result<(
     assert!(run("stop")?.contains("Run service install first"));
     fs::write(&unit, "# unrelated unit\n")?;
     assert!(run("install")?.contains("Run setup first"));
-    let contents = "# Managed by onedrive-fuse service install\n";
+    let contents = "# Managed by pilvora service install\n";
     fs::write(&unit, contents)?;
     for action in ["stop", "install", "update", "uninstall"] {
         let message = run(action)?;
-        assert!(message.contains("onedrive-fuse@personal.service"));
-        assert!(message.contains("onedrive-fuse.service"));
+        assert!(message.contains("pilvora@personal.service"));
+        assert!(message.contains("pilvora.service"));
         assert!(message.contains("omit `--profile personal`"));
         assert_eq!(fs::read_to_string(&unit)?, contents);
     }
-    assert!(!home.join("config/onedrive-fuse").exists());
+    assert!(!home.join("config/pilvora").exists());
     Ok(())
 }
 
@@ -346,7 +345,7 @@ fn missing_named_service_explains_the_default_without_acting_on_it() -> Result<(
 fn service_refuses_unattended_device_login_or_an_unmanaged_unit() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let home = tmp.path();
-    let path = home.join("config/onedrive-fuse/profiles/personal.toml");
+    let path = home.join("config/pilvora/profiles/personal.toml");
     fs::create_dir_all(path.parent().unwrap())?;
     fs::create_dir(home.join("mnt"))?;
     fs::write(
@@ -360,7 +359,7 @@ fn service_refuses_unattended_device_login_or_an_unmanaged_unit() -> Result<()> 
     let run = client(home).args(["mount", "--non-interactive"]).output()?;
     assert!(!run.status.success());
     assert!(String::from_utf8_lossy(&run.stderr).contains("No remembered sign-in"));
-    let marker = home.join(".local/state/onedrive-fuse/profiles/personal/auth-startup");
+    let marker = home.join(".local/state/pilvora/profiles/personal/auth-startup");
     assert_eq!(fs::metadata(&marker)?.mode() & 0o777, 0o600);
     assert_eq!(
         fs::read_to_string(&marker)?,
@@ -372,7 +371,7 @@ fn service_refuses_unattended_device_login_or_an_unmanaged_unit() -> Result<()> 
         String::from_utf8_lossy(&report.stdout)
             .contains("Last mount attempt | Authentication: sign-in required")
     );
-    let unit = home.join("config/systemd/user/onedrive-fuse@personal.service");
+    let unit = home.join("config/systemd/user/pilvora@personal.service");
     fs::create_dir_all(unit.parent().unwrap())?;
     fs::write(&unit, "# existing unit")?;
     for command in ["install", "update", "uninstall"] {
@@ -388,14 +387,14 @@ fn service_refuses_unattended_device_login_or_an_unmanaged_unit() -> Result<()> 
 fn update_preserves_stopped_service_and_refuses_uncertain_states() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let home = tmp.path();
-    let unit = home.join("config/systemd/user/onedrive-fuse@personal.service");
-    let binary = home.join(".local/lib/onedrive-fuse/onedrive-fuse@personal");
-    let config = home.join("config/onedrive-fuse/profiles/personal.toml");
+    let unit = home.join("config/systemd/user/pilvora@personal.service");
+    let binary = home.join(".local/lib/pilvora/pilvora@personal");
+    let config = home.join("config/pilvora/profiles/personal.toml");
     for path in [&unit, &binary, &config] {
         fs::create_dir_all(path.parent().unwrap())?;
     }
     fs::create_dir(home.join("mount"))?;
-    fs::write(&unit, "# Managed by onedrive-fuse service install\n")?;
+    fs::write(&unit, "# Managed by pilvora service install\n")?;
     fs::write(&binary, "old")?;
     let settings = "mountpoint = '~/mount'\nlocal = '~/remote'\n";
     fs::write(&config, settings)?;
@@ -433,7 +432,7 @@ esac
     assert!(String::from_utf8(result.stdout)?.contains("left stopped"));
     assert_eq!(
         binary.metadata()?.len(),
-        fs::metadata(env!("CARGO_BIN_EXE_onedrive-fuse"))?.len()
+        fs::metadata(env!("CARGO_BIN_EXE_pilvora"))?.len()
     );
     assert!(fs::read_to_string(unit)?.contains("--profile=personal mount --non-interactive"));
     assert_eq!(fs::read_to_string(config)?, settings);
@@ -453,7 +452,7 @@ esac
 fn user_service_installs_and_removes_only_its_own_files() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let home = tmp.path();
-    let config = home.join("config/onedrive-fuse/profiles/personal.toml");
+    let config = home.join("config/pilvora/profiles/personal.toml");
     fs::create_dir_all(config.parent().unwrap())?;
     fs::create_dir(home.join("mnt with spaces"))?;
     fs::create_dir(home.join("remote"))?;
@@ -477,7 +476,7 @@ fn user_service_installs_and_removes_only_its_own_files() -> Result<()> {
         );
         Ok(())
     };
-    let unit = home.join("config/systemd/user/onedrive-fuse@personal.service");
+    let unit = home.join("config/systemd/user/pilvora@personal.service");
     let directory = fs::File::open(config.parent().unwrap())?;
     directory.try_lock()?;
     assert!(
@@ -489,7 +488,7 @@ fn user_service_installs_and_removes_only_its_own_files() -> Result<()> {
     assert!(!unit.exists());
     drop(directory);
     action("install")?;
-    let binary = home.join(".local/lib/onedrive-fuse/onedrive-fuse@personal");
+    let binary = home.join(".local/lib/pilvora/pilvora@personal");
     let contents = fs::read_to_string(&unit)?;
     assert!(contents.contains("--profile=personal mount --non-interactive"));
     assert!(contents.contains("WantedBy=default.target"));
@@ -506,12 +505,12 @@ fn user_service_installs_and_removes_only_its_own_files() -> Result<()> {
     action("restart")?;
     action("uninstall")?;
     let calls = fs::read_to_string(home.join("calls"))?;
-    assert!(calls.contains("--user --no-pager enable --now onedrive-fuse@personal.service"));
-    assert!(calls.contains("--user --no-pager disable --now onedrive-fuse@personal.service"));
+    assert!(calls.contains("--user --no-pager enable --now pilvora@personal.service"));
+    assert!(calls.contains("--user --no-pager disable --now pilvora@personal.service"));
     assert!(!unit.exists() && !binary.exists());
     assert!(config.exists());
     assert!(
-        home.join(".local/state/onedrive-fuse/profiles/personal/index.sqlite")
+        home.join(".local/state/pilvora/profiles/personal/index.sqlite")
             .exists()
     );
     Ok(())
@@ -521,7 +520,7 @@ fn user_service_installs_and_removes_only_its_own_files() -> Result<()> {
 fn remove_profile_requires_confirmation_and_a_verified_saved_journal() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let home = tmp.path();
-    let config = home.join("config/onedrive-fuse/profiles/personal.toml");
+    let config = home.join("config/pilvora/profiles/personal.toml");
     fs::create_dir_all(config.parent().unwrap())?;
     fs::write(&config, "local = '~/source'\nstate = '~/custom'\n")?;
     fs::set_permissions(&config, fs::Permissions::from_mode(0o600))?;
@@ -529,7 +528,7 @@ fn remove_profile_requires_confirmation_and_a_verified_saved_journal() -> Result
     let remove = || client(home).args(["remove-profile", "--confirm"]).output();
     assert!(!remove()?.status.success());
     assert!(!root.exists());
-    drop(onedrive_fuse::cache::Cache::open(&root, 0)?);
+    drop(pilvora::cache::Cache::open(&root, 0)?);
     assert!(
         !client(home)
             .arg("remove-profile")
@@ -545,7 +544,7 @@ fn remove_profile_requires_confirmation_and_a_verified_saved_journal() -> Result
             .success()
     );
     assert!(config.is_file() && root.join("index.sqlite").is_file());
-    let default = home.join("config/onedrive-fuse/config.toml");
+    let default = home.join("config/pilvora/config.toml");
     std::os::unix::fs::symlink(&root, home.join("alias"))?;
     fs::write(&default, "state = '~/alias'\n")?;
     fs::set_permissions(&default, fs::Permissions::from_mode(0o600))?;
@@ -560,7 +559,7 @@ fn remove_profile_requires_confirmation_and_a_verified_saved_journal() -> Result
     assert!(message.contains("unnamed default profile") && !message.contains("PRIVATE_SENTINEL"));
     fs::remove_file(default)?;
     let identity = || -> Result<String> {
-        Ok(onedrive_fuse::setup_protocol::removal_identity(
+        Ok(pilvora::setup_protocol::removal_identity(
             &config.metadata()?,
             &root.join("index.sqlite").metadata()?,
         ))
@@ -597,7 +596,7 @@ fn remove_profile_requires_confirmation_and_a_verified_saved_journal() -> Result
 fn removal_preserves_queued_data_in_another_profiles_linked_cache() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let home = tmp.path();
-    let config = home.join("config/onedrive-fuse");
+    let config = home.join("config/pilvora");
     fs::create_dir_all(config.join("profiles"))?;
     for path in [
         config.join("config.toml"),
@@ -606,10 +605,10 @@ fn removal_preserves_queued_data_in_another_profiles_linked_cache() -> Result<()
         fs::write(&path, "local = '~/source'\n")?;
         fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
     }
-    let default = home.join(".local/state/onedrive-fuse");
+    let default = home.join(".local/state/pilvora");
     let named = default.join("profiles/personal");
     for root in [&default, &named] {
-        drop(onedrive_fuse::cache::Cache::open(root, 0)?);
+        drop(pilvora::cache::Cache::open(root, 0)?);
     }
     let journal = default.join("index.sqlite");
     fs::remove_file(&journal)?;
@@ -620,11 +619,11 @@ fn removal_preserves_queued_data_in_another_profiles_linked_cache() -> Result<()
     assert!(!blocked.status.success());
     assert!(String::from_utf8_lossy(&blocked.stderr).contains("uses this sync journal"));
     for root in [&default, &named] {
-        drop(onedrive_fuse::cache::Cache::open(root, 0)?);
+        drop(pilvora::cache::Cache::open(root, 0)?);
         assert!(root.join("index.sqlite").is_file());
     }
     fs::remove_file(&journal)?;
-    drop(onedrive_fuse::cache::Cache::open(&default, 0)?);
+    drop(pilvora::cache::Cache::open(&default, 0)?);
     fs::remove_dir(default.join("files"))?;
     std::os::unix::fs::symlink(named.join("files"), default.join("files"))?;
     let blob = default.join("files/.revision-queued");
@@ -655,14 +654,14 @@ fn removal_preserves_queued_data_in_another_profiles_linked_cache() -> Result<()
 fn local_sync_cannot_rebind_a_profile_pending_removal() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let home = tmp.path();
-    let config = home.join("config/onedrive-fuse/profiles/personal.toml");
+    let config = home.join("config/pilvora/profiles/personal.toml");
     fs::create_dir_all(config.parent().unwrap())?;
     fs::write(&config, "removal_pending = true\n")?;
     fs::set_permissions(&config, fs::Permissions::from_mode(0o600))?;
     let source = home.join("source");
     fs::create_dir(&source)?;
-    let state = home.join(".local/state/onedrive-fuse/profiles/personal");
-    drop(onedrive_fuse::cache::Cache::open(&state, 0)?);
+    let state = home.join(".local/state/pilvora/profiles/personal");
+    drop(pilvora::cache::Cache::open(&state, 0)?);
     let output = client(home)
         .args(["sync", "--local"])
         .arg(source)

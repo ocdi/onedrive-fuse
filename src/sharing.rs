@@ -250,10 +250,8 @@ pub fn send(device: &str, pid: Option<i32>, request: &Request) -> Result<Reply> 
         "Invalid mount"
     );
     let uid = getuid();
-    let addr = SocketAddr::from_abstract_name(format!(
-        "onedrive-fuse.share.v1.{}.{device}",
-        uid.as_raw()
-    ))?;
+    let addr =
+        SocketAddr::from_abstract_name(format!("pilvora.share.v1.{}.{device}", uid.as_raw()))?;
     let mut stream = UnixStream::connect_addr(&addr)
         .context("Sharing unavailable. Check the mounted profile and client version.")?;
     let peer = socket_peercred(&stream)?;

@@ -285,7 +285,7 @@ impl Profile {
             return problem.clone();
         }
         if self.shared_recovery > 0 {
-            return "Shared file recovery · run onedrive-fuse status".into();
+            return "Shared file recovery · run pilvora status".into();
         }
         if let Some(issue) = self.auth_issue()
             && (!issue.is_temporary() || self.conflicts == 0)
@@ -546,7 +546,7 @@ pub(crate) fn process_offline(pid: i32) -> Result<bool> {
     Ok(args.split(|b| *b == 0).any(|arg| arg == b"--offline"))
 }
 
-pub const PACKAGE: &str = "/usr/bin/onedrive-fuse";
+pub const PACKAGE: &str = "/usr/bin/pilvora";
 
 fn identity(path: &Path) -> Option<(u64, u64)> {
     fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
@@ -676,8 +676,8 @@ impl Paths {
     pub fn new() -> Result<Self> {
         let home = std::env::home_dir().context("Missing home directory")?;
         let config = config_home()?;
-        let state = home.join(".local/state/onedrive-fuse");
-        let override_state = std::env::var_os("ONEDRIVE_FUSE_STATE").map(PathBuf::from);
+        let state = home.join(".local/state/pilvora");
+        let override_state = std::env::var_os("PILVORA_STATE").map(PathBuf::from);
         Ok(Self {
             home,
             config,
@@ -791,16 +791,16 @@ impl Paths {
     }
 
     fn read_profile(&mut self, p: &mut Profile, package: Option<&Path>) -> Result<()> {
-        let root = self.config.join("onedrive-fuse");
+        let root = self.config.join("pilvora");
         let (path, unit) = match &p.name {
             Some(name) => (
                 root.join(format!("profiles/{name}.toml")),
-                format!("onedrive-fuse@{name}.service"),
+                format!("pilvora@{name}.service"),
             ),
-            None => (root.join("config.toml"), "onedrive-fuse.service".into()),
+            None => (root.join("config.toml"), "pilvora.service".into()),
         };
         p.managed = private_file(&self.config.join("systemd/user").join(&unit))
-            .is_ok_and(|s| s.starts_with("# Managed by onedrive-fuse service install\n"));
+            .is_ok_and(|s| s.starts_with("# Managed by pilvora service install\n"));
         p.kind = "Profile";
         p.configured = path.try_exists().context("Check configuration")?;
         let (cfg, config_meta): (Config, _) = if p.configured {
@@ -836,7 +836,7 @@ impl Paths {
         let package = package.filter(|_| p.managed && p.can_install);
         let link = self
             .home
-            .join(".local/lib/onedrive-fuse")
+            .join(".local/lib/pilvora")
             .join(unit.trim_end_matches(".service"));
         p.update_service = package.is_some_and(|pkg| needs_update(&link, pkg, &unit, None));
         p.mount = cfg
@@ -844,7 +844,7 @@ impl Paths {
             .map(|path| self.expand(path))
             .transpose()
             .context("Check mount path")?;
-        // systemd units explicitly unset ONEDRIVE_FUSE_STATE.
+        // systemd units explicitly unset PILVORA_STATE.
         let configured = cfg
             .state
             .map(|path| self.expand(path))
@@ -903,7 +903,7 @@ impl Paths {
     }
 
     pub fn scan(&mut self) -> Snapshot {
-        let config = self.config.join("onedrive-fuse");
+        let config = self.config.join("pilvora");
         let state = self.override_state.as_ref().unwrap_or(&self.state);
         let mut names = BTreeSet::new();
         if config.join("config.toml").exists() || state.join("index.sqlite").exists() {
@@ -935,7 +935,7 @@ impl Paths {
         }
         let package = std::env::current_exe()
             .ok()
-            .filter(|exe| exe == Path::new("/usr/bin/onedrive-fuse-tray"))
+            .filter(|exe| exe == Path::new("/usr/bin/pilvora-tray"))
             .map(|_| Path::new(PACKAGE));
         let profiles = names
             .into_iter()
@@ -989,7 +989,7 @@ pub(crate) fn verified_mount(path: &Path, state: &Path) -> Result<Option<(u64, i
             .nth(2)
             .context("Missing FUSE device")?;
         let addr = SocketAddr::from_abstract_name(format!(
-            "onedrive-fuse.actions.v1.{}.{device}",
+            "pilvora.actions.v1.{}.{device}",
             uid.as_raw()
         ))?;
         let dir = File::open(state)?;
@@ -1025,7 +1025,7 @@ pub fn mounts() -> Vec<(u64, PathBuf)> {
 }
 
 fn mount_entry(line: &str, owner: &str) -> Option<(u64, PathBuf)> {
-    let (fields, options) = line.split_once(" - fuse onedrive-fuse ")?;
+    let (fields, options) = line.split_once(" - fuse pilvora ")?;
     if !options.split(',').any(|opt| opt == owner) {
         return None;
     }

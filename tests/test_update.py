@@ -9,8 +9,8 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parents[1]
-TRAY = "onedrive-fuse-tray"
-UUID = "onedrive-download@ocdi.github.io"
+TRAY = "pilvora-tray"
+UUID = "pilvora-download@ocdi.github.io"
 
 
 class Update(unittest.TestCase):
@@ -21,7 +21,7 @@ class Update(unittest.TestCase):
         self.bin = self.home / ".local/bin"
         self.bin.mkdir(parents=True)
         self.data = self.home / "user data"
-        self.extension = self.data / "nautilus-python/extensions/onedrive_fuse.py"
+        self.extension = self.data / "nautilus-python/extensions/pilvora.py"
         self.placement = self.data / "gnome-shell/extensions" / UUID
         self.calls = self.home / "calls"
         self.checkout = self.home / "checkout"
@@ -39,11 +39,11 @@ class Update(unittest.TestCase):
 set -eu
 echo "$*" >> "$HOME/calls"
 mode=debug
-name=onedrive-fuse
+name=pilvora
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --release) mode=release ;;
-        --manifest-path) name=onedrive-fuse-tray; shift ;;
+        --manifest-path) name=pilvora-tray; shift ;;
         --target-dir) target=$2; shift ;;
     esac
     shift
@@ -70,18 +70,18 @@ chmod +x "$out"
     def test_existing_desktop_and_named_service(self):
         self.extension.parent.mkdir(parents=True)
         self.extension.write_text("old")
-        for name in [TRAY, "onedrive-fuse"]:
+        for name in [TRAY, "pilvora"]:
             shutil.copy("/bin/true", self.bin / name)
         log = self.update("--profile", "work", "--release")
         self.assertEqual(log.count("build --locked"), 2)
         self.assertIn("client --profile=work service update", log)
         self.assertIn("restart ", log)
         self.assertIn(str(self.bin / TRAY), log)
-        self.assertIn("onedrive-fuse release", (self.bin / "onedrive-fuse").read_text())
+        self.assertIn("pilvora release", (self.bin / "pilvora").read_text())
         helper = self.data / "nautilus-python" / TRAY
-        self.assertIn("onedrive-fuse-tray release", helper.read_text())
+        self.assertIn("pilvora-tray release", helper.read_text())
         self.assertEqual(helper.read_bytes(), (self.bin / TRAY).read_bytes())
-        self.assertEqual(self.extension.read_bytes(), (ROOT / "nautilus/onedrive_fuse.py").read_bytes())
+        self.assertEqual(self.extension.read_bytes(), (ROOT / "nautilus/pilvora.py").read_bytes())
 
     def test_keep_package_only_installation_and_wrappers(self):
         (self.bin / TRAY).symlink_to("/bin/true")
@@ -131,7 +131,7 @@ chmod +x "$out"
         self.extension.write_text("old")
         self.assertFalse(self.update("--tray-only", "--profile", "work", code=2))
         self.assertFalse(self.update("--desktop-only", "--service-only", code=2))
-        for name in [TRAY, "onedrive-fuse"]:
+        for name in [TRAY, "pilvora"]:
             log = self.update(FAIL=name, code=42)
             self.assertNotIn("service update", log)
             self.assertNotIn("restart ", log)

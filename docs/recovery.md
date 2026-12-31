@@ -4,16 +4,16 @@
 the cloud version in the mount and are protected from eviction. A failed
 upload can block further writes. Some applications ignore errors on close.
 
-1. Check `onedrive-fuse status` while the mount is running. If uploads are
-   active, follow them with `onedrive-fuse status --watch`.
+1. Check `pilvora status` while the mount is running. If uploads are
+   active, follow them with `pilvora status --watch`.
 2. For a [file conflict](#review-file-conflicts), review the versions
    while mounted. For `sync`, `rescue` or
    `cancel-move`, leave mounted directories and stop the mount. Use
-   `onedrive-fuse service stop` for a service or Ctrl+C for a foreground
+   `pilvora service stop` for a service or Ctrl+C for a foreground
    mount. Wait for the client to exit, then check `status` again.
 3. Use the **same profile, state directory and mounted folder** throughout
    recovery. The examples use a default profile with saved settings. For a
-   named profile, use e.g. `onedrive-fuse --profile work status` and include
+   named profile, use e.g. `pilvora --profile work status` and include
    `--profile work` on every command. Repeat any custom `--state` option.
 
 If **Sync status** shows **Reconnecting**, keep the online write-back mount running.
@@ -31,7 +31,7 @@ before running `sync` with the mount stopped.
 
 **Before downgrading**, use the current version to sync outstanding changes
 or [rescue unsynced files](#rescue-a-file). Stop the mount and check
-`onedrive-fuse status` to confirm the queue is empty before letting an older
+`pilvora status` to confirm the queue is empty before letting an older
 version use the same state directory. If a folder was replaced at the same
 path, an older version may upload queued files into the replacement folder
 without detecting the change.
@@ -39,8 +39,8 @@ without detecting the change.
 ## Verify a file or folder
 
 ```sh
-onedrive-fuse verify /Documents
-onedrive-fuse --profile work verify /Documents/report.pdf --details
+pilvora verify /Documents
+pilvora --profile work verify /Documents/report.pdf --details
 ```
 
 Use the same profile, drive and folder as the last mount. The path is
@@ -155,7 +155,7 @@ If a new file's original folder disappeared or was replaced before upload,
 from the mount. The client keeps the local edit and won't upload it to a
 different folder with the same name. Stop the mount and [rescue the file](#rescue-a-file)
 to a new location outside the mount. Older conflicts may lack the folder
-diagnosis; check `onedrive-fuse status` for the saved path.
+diagnosis; check `pilvora status` for the saved path.
 
 In [Nautilus](nautilus.md#right-click-menu), right-click a file or folder
 marked **Conflict** and choose **OneDrive → Resolve conflicts…**. This
@@ -193,11 +193,11 @@ prompt**. Use the **destination** path for a move. Choose one command, then
 check `status`:
 
 ```sh
-onedrive-fuse resolve '/Projects/notes.txt' --keep-both
+pilvora resolve '/Projects/notes.txt' --keep-both
 # Or, to discard the local edit and use the OneDrive version:
-onedrive-fuse resolve '/Projects/notes.txt' --overwrite-local
+pilvora resolve '/Projects/notes.txt' --overwrite-local
 # Or, to replace the OneDrive version (also accepts --overwrite):
-onedrive-fuse resolve '/Projects/notes.txt' --overwrite-online
+pilvora resolve '/Projects/notes.txt' --overwrite-online
 ```
 
 **Overwrite local** waits for a [verified download](adr/0008-overwrite-local.md).
@@ -211,7 +211,7 @@ edit or folder collision requires manual recovery.
 For manual recovery, check both remote paths in OneDrive. With the mount
 stopped, [rescue](#rescue-a-file) a fully cached `move-conflict` using its
 destination path. If the copies you need are already safe elsewhere, use
-`onedrive-fuse cancel-move '/Projects/notes.txt'` to discard the local
+`pilvora cancel-move '/Projects/notes.txt'` to discard the local
 move request. This releases its cached data for eviction and refreshes both
 directories on the next online mount. It never undoes a completed server move.
 
@@ -220,16 +220,16 @@ directories on the next online mount. It never undoes a completed server move.
 With the mount stopped and connectivity restored:
 
 ```sh
-onedrive-fuse sync
-onedrive-fuse status
+pilvora sync
+pilvora status
 ```
 
 `sync` requests write access. It checks pending folders parent first, then
 reconciles moves and retries `queued`, `locked` and `pending` files. A clean result shows `0 unsynced file(s)`
 and no outstanding folders. If you mounted with one-off options, repeat
 the original tenant, drive ID and folder as applicable, for example
-`onedrive-fuse sync --folder /FuseTest`. For the [local demo](development.md#try-a-local-mount),
-use `onedrive-fuse --state "$demo/state" sync --local "$demo/remote"`.
+`pilvora sync --folder /FuseTest`. For the [local demo](development.md#try-a-local-mount),
+use `pilvora --state "$demo/state" sync --local "$demo/remote"`.
 
 After a crash, an online `--write --write-back` remount also resumes
 queued saves, locked files and queued moves and reconciles interrupted
@@ -275,8 +275,8 @@ if the mount shows `~/OneDriveMount/notes.txt`, the first argument is
 `/notes.txt`. Choose a new destination outside the mount and state directory.
 
 ```sh
-onedrive-fuse rescue /notes.txt "$HOME/notes-recovered.txt"
-onedrive-fuse status
+pilvora rescue /notes.txt "$HOME/notes-recovered.txt"
+pilvora status
 ```
 
 `rescue` copies the local bytes to the destination and removes the journal

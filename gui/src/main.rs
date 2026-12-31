@@ -76,7 +76,7 @@ enum Event {
 type Sender = async_channel::Sender<Event>;
 
 fn main() -> gtk::glib::ExitCode {
-    const USAGE: &str = "Pilvora desktop app\nUsage: onedrive-fuse-tray [--show | --autostart]\n  --show       Open Manage profiles on launch\n  --autostart  Start quietly at desktop login";
+    const USAGE: &str = "Pilvora desktop app\nUsage: pilvora-tray [--show | --autostart]\n  --show       Open Manage profiles on launch\n  --autostart  Start quietly at desktop login";
     let mut args = std::env::args().skip(1);
     let (show, login) = match (args.next().as_deref(), args.next()) {
         (None, _) => (false, false),
@@ -106,7 +106,7 @@ fn main() -> gtk::glib::ExitCode {
     };
     gtk::glib::set_application_name("Pilvora");
     let app = gtk::Application::builder()
-        .application_id("io.github.ocdi.OneDriveFuse")
+        .application_id("io.github.ocdi.Pilvora")
         .flags(gtk::gio::ApplicationFlags::HANDLES_COMMAND_LINE)
         .build();
     app.connect_command_line(|app, command| {
@@ -123,7 +123,7 @@ fn main() -> gtk::glib::ExitCode {
         }
         window::run(app, show, login);
     });
-    let mut launch = vec!["onedrive-fuse-tray"];
+    let mut launch = vec!["pilvora-tray"];
     if login {
         launch.push("autostart");
     }

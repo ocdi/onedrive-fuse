@@ -873,7 +873,7 @@ mod tests {
     async fn sharing_requires_review_and_confirmation_then_reloads() {
         let device = format!("888:{}", std::process::id());
         let addr = SocketAddr::from_abstract_name(format!(
-            "onedrive-fuse.share.v1.{}.{device}",
+            "pilvora.share.v1.{}.{device}",
             rustix::process::getuid().as_raw()
         ))
         .unwrap();

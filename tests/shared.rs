@@ -1,6 +1,6 @@
 //! Two independent drives; only the shared APIs can touch the owner.
 use anyhow::{Result, bail};
-use onedrive_fuse::{
+use pilvora::{
     activity,
     cache::Cache,
     drive::{
@@ -330,7 +330,7 @@ impl Drive for Drives {
     }
     fn prepared_shared_range(
         &self,
-        read: onedrive_fuse::drive::SharedRead,
+        read: pilvora::drive::SharedRead,
         path: &str,
         item: &Item,
         offset: u64,
@@ -348,7 +348,7 @@ impl Drive for Drives {
     }
     fn download_shared(
         &self,
-        _: onedrive_fuse::drive::SharedRead,
+        _: pilvora::drive::SharedRead,
         path: &str,
         item: &Item,
         dest: &mut File,

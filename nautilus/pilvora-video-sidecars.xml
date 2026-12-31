@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!-- Optional per-user rules. Never claim generic .idx files or video files. -->
 <mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
-  <mime-type type="application/x-onedrive-fuse-video-sidecar">
+  <mime-type type="application/x-pilvora-video-sidecar">
     <comment>Video sidecar data</comment>
     <sub-class-of type="application/octet-stream"/>
     <glob pattern="[0-9][0-9][0-9][0-9][0-9].mts.idx"/>

@@ -3,7 +3,7 @@
 //! and keep the shutdown lock alive after the parent drops the cache.
 
 use anyhow::Result;
-use onedrive_fuse::{
+use pilvora::{
     cache::Cache,
     drive::{Drive, Local},
 };

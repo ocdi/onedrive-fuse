@@ -6,7 +6,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use clap::Subcommand;
-use onedrive_fuse::cache::Cache;
+use pilvora::cache::Cache;
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
@@ -15,7 +15,7 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 use tempfile::NamedTempFile;
 
-const MARKER: &str = "# Managed by onedrive-fuse service install\n";
+const MARKER: &str = "# Managed by pilvora service install\n";
 
 #[derive(Subcommand)]
 pub enum Action {
@@ -110,15 +110,13 @@ fn entry_exists(path: &Path) -> io::Result<bool> {
 impl Service {
     pub(crate) fn new(profile: Option<&str>) -> Result<Self> {
         let name = match profile {
-            Some(name) => format!("onedrive-fuse@{name}"),
-            None => "onedrive-fuse".to_owned(),
+            Some(name) => format!("pilvora@{name}"),
+            None => "pilvora".to_owned(),
         };
         let unit = format!("{name}.service");
         Ok(Self {
             file: settings::config_home()?.join("systemd/user").join(&unit),
-            binary: settings::home()?
-                .join(".local/lib/onedrive-fuse")
-                .join(name),
+            binary: settings::home()?.join(".local/lib/pilvora").join(name),
             unit,
         })
     }
@@ -137,8 +135,8 @@ After=dbus.socket
 
 [Service]
 Type=exec
-ExecStart=\"%h/.local/lib/onedrive-fuse/{binary}\"{arg} mount --non-interactive
-UnsetEnvironment=ONEDRIVE_CLIENT_ID ONEDRIVE_TENANT ONEDRIVE_FUSE_STATE
+ExecStart=\"%h/.local/lib/pilvora/{binary}\"{arg} mount --non-interactive
+UnsetEnvironment=PILVORA_CLIENT_ID PILVORA_TENANT PILVORA_STATE
 Restart=on-failure
 RestartSec=30s
 KillMode=mixed
@@ -173,7 +171,7 @@ WantedBy=default.target
             && Self::new(None).and_then(|s| s.managed()).unwrap_or(false)
         {
             return format!(
-                "To manage the installed default service (onedrive-fuse.service), omit `--profile {name}`."
+                "To manage the installed default service (pilvora.service), omit `--profile {name}`."
             );
         }
         fallback.to_owned()
@@ -206,7 +204,7 @@ WantedBy=default.target
         );
         let mount = mountpoint::prepare(path)
             .context("Stop any existing mount before installing or updating the service")?;
-        onedrive_fuse::logging::init(false, settings.log_file.as_deref())?;
+        pilvora::logging::init(false, settings.log_file.as_deref())?;
         let state = state_path(settings.state.clone(), profile)?;
         // Complete any device-code flow here in the terminal and verify that
         // the drive matches the cache before systemd runs unattended.
@@ -244,7 +242,7 @@ WantedBy=default.target
         install_client(
             &self.binary,
             &std::env::current_exe()?,
-            Path::new("/usr/bin/onedrive-fuse"),
+            Path::new("/usr/bin/pilvora"),
         )?;
         systemctl(&["daemon-reload"])
     }
@@ -316,7 +314,7 @@ WantedBy=default.target
             "No OneDrive mount at the configured path. Check service status before updating."
         );
         let pid = self.main_pid()?;
-        onedrive_fuse::shutdown::check_service_idle(&mount, pid)
+        pilvora::shutdown::check_service_idle(&mount, pid)
             .context("Cannot safely update this mount. Check open files and the configured mountpoint, or stop the service before updating.")?;
         // Linux keeps the old executable open. Finish installing the new
         // files before asking systemd to stop the current process.

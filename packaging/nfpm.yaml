@@ -1,4 +1,4 @@
-name: onedrive-fuse
+name: pilvora
 arch: ${PACKAGE_ARCH}
 platform: linux
 version: ${PACKAGE_VERSION}
@@ -7,7 +7,7 @@ release: "1"
 section: net
 priority: optional
 maintainer: ocdi <ocdi@users.noreply.github.com>
-homepage: https://github.com/ocdi/onedrive-fuse
+homepage: https://github.com/ocdi/pilvora
 license: MIT
 archlinux:
   packager: ocdi <ocdi@users.noreply.github.com>
@@ -52,20 +52,20 @@ overrides:
 # Only install program files. Setup, the user service, the activity socket
 # and all credentials belong to the desktop user.
 contents:
-  - src: bin/onedrive-fuse
-    dst: /usr/bin/onedrive-fuse
+  - src: bin/pilvora
+    dst: /usr/bin/pilvora
     file_info: { mode: 0755 }
-  - src: bin/onedrive-fuse-tray
-    dst: /usr/bin/onedrive-fuse-tray
+  - src: bin/pilvora-tray
+    dst: /usr/bin/pilvora-tray
     file_info: { mode: 0755 }
-  - src: share/applications/io.github.ocdi.OneDriveFuse.desktop
-    dst: /usr/share/applications/io.github.ocdi.OneDriveFuse.desktop
+  - src: share/applications/io.github.ocdi.Pilvora.desktop
+    dst: /usr/share/applications/io.github.ocdi.Pilvora.desktop
     file_info: { mode: 0644 }
-  - src: share/nautilus-python/extensions/onedrive_fuse.py
-    dst: /usr/share/nautilus-python/extensions/onedrive_fuse.py
+  - src: share/nautilus-python/extensions/pilvora.py
+    dst: /usr/share/nautilus-python/extensions/pilvora.py
     file_info: { mode: 0644 }
-  - src: share/gnome-shell/extensions/onedrive-download@ocdi.github.io/
-    dst: /usr/share/gnome-shell/extensions/onedrive-download@ocdi.github.io/
+  - src: share/gnome-shell/extensions/pilvora-download@ocdi.github.io/
+    dst: /usr/share/gnome-shell/extensions/pilvora-download@ocdi.github.io/
     type: tree
   - src: share/icons/hicolor/scalable/apps/
     dst: /usr/share/icons/hicolor/scalable/apps/
@@ -73,6 +73,6 @@ contents:
   - src: share/icons/hicolor/scalable/emblems/
     dst: /usr/share/icons/hicolor/scalable/emblems/
     type: tree
-  - src: share/doc/onedrive-fuse/
-    dst: /usr/share/doc/onedrive-fuse/
+  - src: share/doc/pilvora/
+    dst: /usr/share/doc/pilvora/
     type: tree

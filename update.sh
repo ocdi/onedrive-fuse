@@ -38,7 +38,7 @@ fi
 
 cd "$(dirname "$0")"
 data=${XDG_DATA_HOME:-"$HOME/.local/share"}
-extension="$data/nautilus-python/extensions/onedrive_fuse.py"
+extension="$data/nautilus-python/extensions/pilvora.py"
 target=${CARGO_TARGET_DIR:-gui/target}
 client_target=${CARGO_TARGET_DIR:-target}
 build=debug
@@ -55,10 +55,10 @@ set --
 if [ "$mode" = auto ] || [ "$mode" = --tray-only ] || [ "$mode" = --desktop-only ]; then
     home=$(realpath "$HOME")
     for bin in "$HOME/.local/bin" "${CARGO_INSTALL_ROOT:-${CARGO_HOME:-$HOME/.cargo}}/bin"; do
-        if ! user_binary "$bin/onedrive-fuse-tray"; then continue; fi
+        if ! user_binary "$bin/pilvora-tray"; then continue; fi
         bin=$(realpath "$bin")
-        if [ "$bin/onedrive-fuse-tray" != "${1:-}" ]; then
-            case "$bin" in "$home"/*) set -- "$@" "$bin/onedrive-fuse-tray" ;; esac
+        if [ "$bin/pilvora-tray" != "${1:-}" ]; then
+            case "$bin" in "$home"/*) set -- "$@" "$bin/pilvora-tray" ;; esac
         fi
     done
 fi
@@ -67,14 +67,14 @@ service=no
 tray=no
 nautilus=no
 gnome=no
-uuid=onedrive-download@ocdi.github.io
+uuid=pilvora-download@ocdi.github.io
 case "$mode" in
     auto)
         service=yes
         if [ -f "$extension" ]; then nautilus=yes; fi
         if [ -f "$data/gnome-shell/extensions/$uuid/metadata.json" ]; then gnome=yes; fi
         if [ "$nautilus" = yes ] || [ "$#" -gt 0 ] ||
-            [ -x "$target/debug/onedrive-fuse-tray" ] || [ -x "$target/release/onedrive-fuse-tray" ]; then
+            [ -x "$target/debug/pilvora-tray" ] || [ -x "$target/release/pilvora-tray" ]; then
             tray=yes
         fi ;;
     --service-only) service=yes ;;
@@ -90,12 +90,12 @@ fi
 if [ "$tray" = yes ] || [ "$nautilus" = yes ]; then
     cargo build --locked ${release:+"$release"} --manifest-path gui/Cargo.toml --target-dir "$target"
     target=$(realpath "$target")
-    helper="$target/$build/onedrive-fuse-tray"
+    helper="$target/$build/pilvora-tray"
     if [ ! -x "$helper" ]; then echo "Missing GTK helper: $helper" >&2; exit 1; fi
 fi
 if [ "$service" = yes ] || [ "$tray" = yes ]; then
     cargo build --locked ${release:+"$release"} --target-dir "$client_target"
-    client="$(realpath "$client_target")/$build/onedrive-fuse"
+    client="$(realpath "$client_target")/$build/pilvora"
     if [ ! -x "$client" ]; then echo "Missing client: $client" >&2; exit 1; fi
 fi
 

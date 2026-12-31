@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, bail, ensure};
-use onedrive_fuse::sharing::{Access, Direct, Grant, Removal, Reply, Request, Section, send};
+use pilvora::sharing::{Access, Direct, Grant, Removal, Reply, Request, Section, send};
 use std::{
     io::{self, BufRead, Write},
     os::{
@@ -434,7 +434,7 @@ impl Command {
 mod tests {
     use super::*;
     use clap::Parser;
-    use onedrive_fuse::sharing::Permission;
+    use pilvora::sharing::Permission;
 
     fn access() -> Access {
         let person = |description: &str, can_edit| Permission {
@@ -671,7 +671,7 @@ mod tests {
     fn sharing_arguments_require_an_explicit_role_and_email_for_messages() {
         let parse = |args: &str| {
             crate::Cli::try_parse_from(
-                ["onedrive-fuse", "share"]
+                ["pilvora", "share"]
                     .into_iter()
                     .chain(args.split_whitespace()),
             )

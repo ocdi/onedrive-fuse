@@ -25,7 +25,7 @@ fn unmount(path: PathBuf) -> Result<()> {
 
 fn client() -> Result<PathBuf> {
     let mut binary = env::current_exe()?;
-    binary.set_file_name("onedrive-fuse");
+    binary.set_file_name("pilvora");
     if binary.is_file() {
         return Ok(binary);
     }
@@ -37,16 +37,16 @@ fn client() -> Result<PathBuf> {
         "release"
     };
     if binary.starts_with(gui.join("target").join(build)) {
-        let client = gui.join("../target").join(build).join("onedrive-fuse");
+        let client = gui.join("../target").join(build).join("pilvora");
         if client.is_file() {
             return Ok(client);
         }
     }
     env::split_paths(&env::var_os("PATH").unwrap_or_default())
         .filter(|dir| dir.is_absolute())
-        .map(|dir| dir.join("onedrive-fuse"))
+        .map(|dir| dir.join("pilvora"))
         .find(|path| path.is_file())
-        .context("Install onedrive-fuse next to the tray application or in PATH.")
+        .context("Install pilvora next to the tray application or in PATH.")
 }
 
 fn cli(profile: Option<&str>, binary: PathBuf) -> Result<Command> {
@@ -250,9 +250,7 @@ fn update_status_message(error: &str, profile: &str) -> String {
     } else {
         "Could not confirm the service update. Check the profile settings."
     };
-    format!(
-        "{reason} For details, run /usr/bin/onedrive-fuse{profile} service status in a terminal."
-    )
+    format!("{reason} For details, run /usr/bin/pilvora{profile} service status in a terminal.")
 }
 
 #[cfg(test)]
@@ -271,7 +269,7 @@ mod tests {
 
     #[test]
     fn cli_keeps_arguments_separate() {
-        let cmd = cli(Some("-my_team"), "onedrive-fuse".into()).unwrap();
+        let cmd = cli(Some("-my_team"), "pilvora".into()).unwrap();
         assert!(cmd.get_args().eq(["--profile=-my_team"]));
         assert_eq!(cli(None, "bin".into()).unwrap().get_args().count(), 0);
         assert!(cli(Some("../foo"), "bin".into()).is_err());

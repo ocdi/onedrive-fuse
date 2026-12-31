@@ -49,7 +49,7 @@ pub fn notify(app: &gtk::Application, old: &Snapshot, new: &Snapshot) {
         let before = old.profiles.iter().find(|o| o.name == p.name);
         if p.shared_recovery > before.map_or(0, |o| o.shared_recovery) {
             let notification = gio::Notification::new("Check a shared OneDrive edit");
-            notification.set_body(Some(&format!("{} · Run onedrive-fuse status to locate the recovery copy. Check the online file before retrying.",p.label())));
+            notification.set_body(Some(&format!("{} · Run pilvora status to locate the recovery copy. Check the online file before retrying.",p.label())));
             app.send_notification(Some(&format!("shared:{}", p.label())), &notification);
         }
         if p.conflicts == 0 || before.is_some_and(|o| o.conflicts >= p.conflicts) {
@@ -89,7 +89,7 @@ async fn request(target: Target, req: Request) -> Result<Reply> {
             };
             let uid = rustix::process::getuid().as_raw();
             let address =
-                SocketAddr::from_abstract_name(format!("onedrive-fuse.review.v1.{uid}.{device}"))?;
+                SocketAddr::from_abstract_name(format!("pilvora.review.v1.{uid}.{device}"))?;
             let stream = UnixStream::connect_addr(&address).context(
                 "Start the updated mount in online write-back mode to review conflicts.",
             )?;
@@ -259,7 +259,7 @@ async fn review(
         text(
             &body,
             &format!(
-                "{manual} other item(s) need manual recovery. Check onedrive-fuse status before making changes."
+                "{manual} other item(s) need manual recovery. Check pilvora status before making changes."
             ),
             "warning",
         );

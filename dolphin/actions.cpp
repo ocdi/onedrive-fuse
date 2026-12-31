@@ -60,14 +60,14 @@ void review(const QString &device, const QJsonArray &paths)
     if (fd < 0)
         return inform("Could not prepare conflict review.");
     QProcess process;
-    process.setProgram("onedrive-fuse-tray");
+    process.setProgram("pilvora-tray");
     process.setArguments({"--review-selection"});
     process.setStandardInputFile(QString("/proc/self/fd/%1").arg(fd));
     const bool started = write(fd, input.constData(), input.size()) == input.size() &&
         process.startDetached();
     close(fd);
     if (!started)
-        inform("Could not start conflict review. Install onedrive-fuse-tray.");
+        inform("Could not start conflict review. Install pilvora-tray.");
 }
 
 void report(const QString &action, const QByteArray &data)

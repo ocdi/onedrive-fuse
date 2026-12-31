@@ -8,12 +8,12 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 fn client(home: &Path) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_onedrive-fuse"));
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_pilvora"));
     cmd.env("HOME", home)
         .env("XDG_CONFIG_HOME", home.join("config"))
-        .env_remove("ONEDRIVE_FUSE_STATE")
-        .env_remove("ONEDRIVE_TENANT")
-        .env_remove("ONEDRIVE_CLIENT_ID")
+        .env_remove("PILVORA_STATE")
+        .env_remove("PILVORA_TENANT")
+        .env_remove("PILVORA_CLIENT_ID")
         .args(["--profile=team", "desktop-setup"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped());
@@ -36,7 +36,7 @@ fn run(cmd: &mut Command, requests: &[Value]) -> Result<Vec<Value>> {
 }
 
 fn local(home: &Path) -> Result<std::path::PathBuf> {
-    let config = home.join("config/onedrive-fuse/profiles/team.toml");
+    let config = home.join("config/pilvora/profiles/team.toml");
     fs::create_dir_all(config.parent().unwrap())?;
     fs::create_dir(home.join("remote"))?;
     fs::write(home.join("remote/example"), "test content")?;
@@ -121,9 +121,7 @@ fn leave_unmanaged_login_units_and_profile_untouched() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let config = local(tmp.path())?;
     let before = fs::read(&config)?;
-    let unit = tmp
-        .path()
-        .join("config/systemd/user/onedrive-fuse@team.service");
+    let unit = tmp.path().join("config/systemd/user/pilvora@team.service");
     fs::create_dir_all(unit.parent().unwrap())?;
     fs::write(&unit, "# custom service\n")?;
     let events = run(&mut client(tmp.path()), &[])?;
@@ -137,12 +135,12 @@ fn leave_unmanaged_login_units_and_profile_untouched() -> Result<()> {
 #[test]
 fn shared_sign_in_narrows_common_only_for_a_cached_personal_drive() -> Result<()> {
     let tmp = tempfile::tempdir()?;
-    let config = tmp.path().join("config/onedrive-fuse/profiles/team.toml");
+    let config = tmp.path().join("config/pilvora/profiles/team.toml");
     fs::create_dir_all(config.parent().unwrap())?;
     let original = "client_id = '00001111-aaaa-2222-bbbb-3333cccc4444'\ntenant = 'common'\nmode = 'write-back'\n";
     fs::write(&config, original)?;
     fs::set_permissions(&config, fs::Permissions::from_mode(0o600))?;
-    let state = tmp.path().join(".local/state/onedrive-fuse/profiles/team");
+    let state = tmp.path().join(".local/state/pilvora/profiles/team");
     fs::create_dir_all(&state)?;
     let db = rusqlite::Connection::open(state.join("index.sqlite"))?;
     db.execute_batch("CREATE TABLE drive(identity TEXT PRIMARY KEY)")?;
@@ -295,7 +293,7 @@ fn retry_invalid_mount_and_pin_without_losing_other_settings() -> Result<()> {
     assert_eq!(config.metadata()?.permissions().mode() & 0o777, 0o600);
     let db = rusqlite::Connection::open(
         tmp.path()
-            .join(".local/state/onedrive-fuse/profiles/team/index.sqlite"),
+            .join(".local/state/pilvora/profiles/team/index.sqlite"),
     )?;
     assert_eq!(
         db.query_row("SELECT complete FROM pins WHERE path='/'", [], |r| r
@@ -324,7 +322,7 @@ fn login_service_can_be_enabled_without_mounting_now() -> Result<()> {
     assert_eq!(events.last().unwrap()["event"], "done", "{events:?}");
     assert!(events.last().unwrap()["state"].is_null());
     let calls = fs::read_to_string(tmp.path().join("calls"))?;
-    assert!(calls.contains("enable onedrive-fuse@team.service"));
+    assert!(calls.contains("enable pilvora@team.service"));
     assert!(!calls.contains("--now"));
     login["mount"] = json!(true);
     let events = run(
@@ -336,7 +334,7 @@ fn login_service_can_be_enabled_without_mounting_now() -> Result<()> {
     assert_eq!(done["mountpoint"], json!(tmp.path().join("My Drive")));
     assert_eq!(
         done["state"],
-        json!(tmp.path().join(".local/state/onedrive-fuse/profiles/team"))
+        json!(tmp.path().join(".local/state/pilvora/profiles/team"))
     );
     Ok(())
 }
@@ -352,7 +350,7 @@ fn immediate_mount_survives_closing_the_wizard() -> Result<()> {
 #[test]
 #[ignore = "requires FUSE"]
 fn failed_worker_startup_returns_without_announcing_readiness() -> Result<()> {
-    use onedrive_fuse::{cache::Cache, drive::Local, fs::Mount, shutdown};
+    use pilvora::{cache::Cache, drive::Local, fs::Mount, shutdown};
     use std::time::Duration;
 
     let tmp = tempfile::tempdir()?;
@@ -409,7 +407,7 @@ fn check_mount(request: Value, saving: bool) -> Result<()> {
     let before = fs::read(&path)?;
     let mount = tmp.path().join("My Drive");
     let mut child = client(tmp.path())
-        .env("ONEDRIVE_FUSE_STATE", tmp.path().join("other"))
+        .env("PILVORA_STATE", tmp.path().join("other"))
         .spawn()?;
     writeln!(child.stdin.as_mut().unwrap(), "{}\n{request}", connect())?;
     let mut output = BufReader::new(child.stdout.take().unwrap());

@@ -34,7 +34,7 @@ Mounts parseMounts(const QByteArray &data)
         const bool unique = root.toUtf8() == raw && !tree.contains(root);
         tree.insert(root, unique ? Node{fields[0], fields[1]} : Node{});
         const bool ours = unique && fields[3] == "/" &&
-            fields[sep + 1] == "fuse" && fields[sep + 2] == "onedrive-fuse" &&
+            fields[sep + 1] == "fuse" && fields[sep + 2] == "pilvora" &&
             fields[sep + 3].split(',').contains(owner);
         result.insert(root, ours ? Mount{fields[0], fields[2], root} : Mount{});
     }
@@ -121,7 +121,7 @@ QString label(const QString &state)
 QStringList icons(const QString &state)
 {
     const auto icon = badges.value(state).icon;
-    return icon.isEmpty() ? QStringList{} : QStringList{"onedrive-dolphin-" + icon};
+    return icon.isEmpty() ? QStringList{} : QStringList{"pilvora-dolphin-" + icon};
 }
 
 bool browserUrl(const QString &link)
@@ -199,7 +199,7 @@ public:
 
     void start(const Mount &mount, bool action, const QByteArray &payload)
     {
-        const auto name = QString("onedrive-fuse.%1.v1.%2.%3")
+        const auto name = QString("pilvora.%1.v1.%2.%3")
             .arg(action ? "actions" : "status").arg(getuid()).arg(mount.device).toUtf8();
         sockaddr_un addr{};
         addr.sun_family = AF_UNIX;

@@ -1,7 +1,7 @@
 # Linux OneDrive client regression audit
 
 Initial search: 2026-12-28 at `4bfe92f`. Rename follow-up: 2026-12-30 UTC
-at `9d8779b` plus the tests below. Scope: [#33](https://github.com/ocdi/onedrive-fuse/issues/33).
+at `9d8779b` plus the tests below. Scope: [#33](https://github.com/ocdi/pilvora/issues/33).
 
 Local tests cover writing through a rename, [rename and unlink during a first
 upload](#upload-races), rejected moves, lost replies, queued children and
@@ -101,11 +101,11 @@ same file. They call mount operations directly against a disposable drive.
   absent returns `ENOENT` and preserves a later edit there. This exercises
   synchronous moves to a free name, outside the write-back queue. Graph
   transport retries and replacement of an existing destination are separate
-  [recovery cases](https://github.com/ocdi/onedrive-fuse/issues/8).
+  [recovery cases](https://github.com/ocdi/pilvora/issues/8).
 
 ### Folder recovery
 
-Recovery [#8](https://github.com/ocdi/onedrive-fuse/issues/8): queue a child
+Recovery [#8](https://github.com/ocdi/pilvora/issues/8): queue a child
 under `/Forms`, return Graph `invalidRequest` on root folder creation, then
 restart. Verify the child remains recoverable and no alternate name is
 created. Use a successful nested creation as a control.
@@ -116,11 +116,11 @@ The two `remote_deletion_` [tests](../src/fs/reconnect_tests.rs) check that
 refresh removes a stale entry from memory and disk after a cold read returns
 `ENOENT`, and that a queued edit survives as a recoverable conflict across
 restart. Neither recreates the deleted file. Graph HTTP 404 handling remains
-a separate [recovery check](https://github.com/ocdi/onedrive-fuse/issues/8).
+a separate [recovery check](https://github.com/ocdi/pilvora/issues/8).
 
 ### Read pressure
 
-Performance [#32](https://github.com/ocdi/onedrive-fuse/issues/32): stall a
+Performance [#32](https://github.com/ocdi/pilvora/issues/32): stall a
 range request, close a duplicate descriptor and stat the surviving one.
 Attempt a parent rename and an unrelated listing under a deadline. Resume the
 read and verify bytes and shutdown. Repeat preview bursts with cancellation;
@@ -128,7 +128,7 @@ compare peak and post-idle resident memory, queued reads and open descriptors.
 
 ### Sign-in recovery
 
-Recovery [#8](https://github.com/ocdi/onedrive-fuse/issues/8):
+Recovery [#8](https://github.com/ocdi/pilvora/issues/8):
 the [upload recovery test](../src/graph/renewal_tests/upload_recovery.rs)
 expires a mock session without a refresh token. It checks that the upload
 returns sign-in guidance within two seconds without contacting the server.

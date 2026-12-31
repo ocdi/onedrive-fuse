@@ -136,7 +136,7 @@ impl Editor {
                     || options.cloud_thumbnails == before.1.cloud_thumbnails)
                 && (original.thumbnail_limit.is_some()
                     || options.thumbnail_limit == before.1.thumbnail_limit),
-            "Update onedrive-fuse to match the tray before saving these preferences."
+            "Update pilvora to match the tray before saving these preferences."
         );
         // A failed Finish can leave a previously mounted profile stopped.
         // Even reverting all fields still needs Finish to restore that mount.
@@ -226,10 +226,9 @@ impl Wizard {
                 options,
                 restart,
                 service: self.managed.then(|| {
-                    self.name.as_ref().map_or_else(
-                        || "onedrive-fuse".to_owned(),
-                        |name| format!("onedrive-fuse@{name}"),
-                    )
+                    self.name
+                        .as_ref()
+                        .map_or_else(|| "pilvora".to_owned(), |name| format!("pilvora@{name}"))
                 }),
             })
         } else {
@@ -341,7 +340,7 @@ fn apply(
     {
         let binary = std::env::home_dir()
             .context("Missing home directory")?
-            .join(".local/lib/onedrive-fuse")
+            .join(".local/lib/pilvora")
             .join(service);
         storage::check_service(&binary, saved, options)?;
     }
@@ -372,8 +371,8 @@ fn apply(
     let owner = if p.managed {
         // A login unit can exist while a manually launched process owns the folder.
         let unit = match &p.name {
-            Some(name) => format!("onedrive-fuse@{name}.service"),
-            None => "onedrive-fuse.service".into(),
+            Some(name) => format!("pilvora@{name}.service"),
+            None => "pilvora.service".into(),
         };
         let owner = std::process::Command::new("systemctl")
             .args(["--user", "show", "--property=MainPID", "--value", &unit])
@@ -502,7 +501,7 @@ mod tests {
                     ..saved.clone()
                 },
                 restart: true,
-                service: Some("onedrive-fuse@work".into()),
+                service: Some("pilvora@work".into()),
             };
             assert!(
                 apply_verified(&file, &p, (1, pid), Some(pid + 1), update(), |_| panic!()).is_err()
@@ -524,21 +523,21 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "set ONEDRIVE_FUSE_TEST_CLIENT to test a disposable FUSE mount"]
+    #[ignore = "set PILVORA_TEST_CLIENT to test a disposable FUSE mount"]
     fn verified_manual_remount() -> Result<()> {
         use std::io::{BufRead, BufReader, Write};
         use std::process::{Child, Command, Stdio};
-        let Some(client) = std::env::var_os("ONEDRIVE_FUSE_TEST_CLIENT") else {
+        let Some(client) = std::env::var_os("PILVORA_TEST_CLIENT") else {
             return Ok(());
         };
         let dir = tempfile::tempdir()?;
         let home = dir.path();
-        let config = home.join("onedrive-fuse/config.toml");
+        let config = home.join("pilvora/config.toml");
         let mount = home.join("mount");
         let state = home.join("state");
         fs::create_dir(home.join("remote"))?;
         fs::write(home.join("remote/example"), "fixture")?;
-        fs::create_dir(home.join("onedrive-fuse"))?;
+        fs::create_dir(home.join("pilvora"))?;
         fs::write(&config, "local = '~/remote'\nmountpoint = '~/mount'\n")?;
         fs::set_permissions(&config, fs::Permissions::from_mode(0o600))?;
         struct Helper<'a>(Child, &'a std::path::Path);
@@ -710,7 +709,7 @@ mod tests {
                 .handle(Input::Next)
                 .unwrap_err()
                 .to_string()
-                .contains("Update onedrive-fuse")
+                .contains("Update pilvora")
         );
         assert!(editor.commit_edit(true).is_err());
         editor.form.indexing.set_selected(2);

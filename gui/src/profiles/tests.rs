@@ -218,14 +218,12 @@ fn reads_activity_from_a_private_profile_socket() {
     fs::create_dir_all(&state).unwrap();
     fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
     write(
-        &paths.config.join("onedrive-fuse/profiles/work_docs.toml"),
+        &paths.config.join("pilvora/profiles/work_docs.toml"),
         "mountpoint = '~/Work Docs'\ndrive_id = 'b!test'\nstate = '~/cache'\nremember = true\n",
     );
     write(
-        &paths
-            .config
-            .join("systemd/user/onedrive-fuse@work_docs.service"),
-        "# Managed by onedrive-fuse service install\n[Unit]\n",
+        &paths.config.join("systemd/user/pilvora@work_docs.service"),
+        "# Managed by pilvora service install\n[Unit]\n",
     );
     let dir = File::open(&state).unwrap();
     let marker = state.join(auth_status::STARTUP);
@@ -298,7 +296,7 @@ fn empty_state_directory_does_not_offer_sync_status() {
     let home = tempdir().unwrap();
     let mut paths = paths(home.path());
     write(
-        &paths.config.join("onedrive-fuse/config.toml"),
+        &paths.config.join("pilvora/config.toml"),
         "mountpoint = '~/Drive'",
     );
     fs::create_dir_all(&paths.state).unwrap();
@@ -381,7 +379,7 @@ fn existing_journal_reports_conflicts_without_running_recovery() {
 fn browser_links_follow_the_cache_scope_and_reject_untrusted_links() -> Result<()> {
     let home = tempdir()?;
     let mut paths = paths(home.path());
-    let config = paths.config.join("onedrive-fuse/config.toml");
+    let config = paths.config.join("pilvora/config.toml");
     write(&config, "tenant = 'organizations'");
     fs::create_dir_all(&paths.state)?;
     fs::set_permissions(&paths.state, fs::Permissions::from_mode(0o700))?;
@@ -435,15 +433,13 @@ fn browser_links_follow_the_cache_scope_and_reject_untrusted_links() -> Result<(
 fn unsafe_profile_does_not_hide_other_profiles_or_leak_its_contents() {
     let home = tempdir().unwrap();
     let mut paths = paths(home.path());
-    let config = paths.config.join("onedrive-fuse");
+    let config = paths.config.join("pilvora");
     write(&config.join("config.toml"), "mountpoint = '~/Drive'");
     write(&config.join("profiles/bad.toml"), "client_id = broken");
     write(&config.join("profiles/bad.name.toml"), "");
     write(&config.join("profiles/other.toml"), "local = '~/sandbox'");
     write(
-        &paths
-            .config
-            .join("systemd/user/onedrive-fuse@other.service"),
+        &paths.config.join("systemd/user/pilvora@other.service"),
         "[Unit]\n",
     );
     let snapshot = paths.scan();
@@ -513,7 +509,7 @@ fn setup_rejects_a_different_profile_or_replaced_mount_at_the_same_path() {
 
 #[test]
 fn only_offer_our_own_fuse_roots() {
-    let line = r"42 33 0:99 / /home/user/My\040Drive\134040 rw,nosuid - fuse onedrive-fuse rw,user_id=1000,group_id=1000";
+    let line = r"42 33 0:99 / /home/user/My\040Drive\134040 rw,nosuid - fuse pilvora rw,user_id=1000,group_id=1000";
     let uid = "user_id=1000";
     assert_eq!(
         mount_entry(line, uid),
@@ -521,10 +517,7 @@ fn only_offer_our_own_fuse_roots() {
     );
     assert_eq!(mount_entry(line, "user_id=100"), None);
     assert_eq!(mount_entry(&line.replace(" / ", " /subdir "), uid), None);
-    assert_eq!(
-        mount_entry(&line.replace("onedrive-fuse", "other"), uid),
-        None
-    );
+    assert_eq!(mount_entry(&line.replace("pilvora", "other"), uid), None);
 }
 #[test]
 fn private_copy_migration_survives_a_broken_journal() -> Result<()> {
@@ -533,17 +526,14 @@ fn private_copy_migration_survives_a_broken_journal() -> Result<()> {
     let package = dir.path().join("package");
     write(&package, "release");
     write(
-        &paths.config.join("onedrive-fuse/config.toml"),
+        &paths.config.join("pilvora/config.toml"),
         "mountpoint = '~/mount'\nremember = true\n",
     );
     write(
-        &paths.config.join("systemd/user/onedrive-fuse.service"),
-        "# Managed by onedrive-fuse service install\n",
+        &paths.config.join("systemd/user/pilvora.service"),
+        "# Managed by pilvora service install\n",
     );
-    write(
-        &paths.home.join(".local/lib/onedrive-fuse/onedrive-fuse"),
-        "copy",
-    );
+    write(&paths.home.join(".local/lib/pilvora/pilvora"), "copy");
     write(&paths.state.join("index.sqlite"), "invalid");
     fs::set_permissions(&paths.state, fs::Permissions::from_mode(0o700))?;
     for pkg in [None, Some(package.as_path())] {
@@ -564,7 +554,7 @@ fn service_upgrade_detects_copies_and_running_replaced_executables() -> anyhow::
     let link = dir.path().join("service");
     std::fs::write(&package, "release")?;
     std::fs::copy(&package, &link)?;
-    let unit = "onedrive-fuse@work.service";
+    let unit = "pilvora@work.service";
     assert!(super::needs_update(&link, &package, unit, None));
     std::fs::remove_file(&link)?;
     std::os::unix::fs::symlink(&package, &link)?;

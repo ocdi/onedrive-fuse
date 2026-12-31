@@ -18,7 +18,7 @@ pub struct Session {
 impl Session {
     fn start() -> io::Result<Self> {
         let (socket, peer) = UnixStream::pair()?;
-        let child = Command::new("onedrive-fuse-baloo")
+        let child = Command::new("pilvora-baloo")
             .stdin(OwnedFd::from(peer.try_clone()?))
             .stdout(OwnedFd::from(peer))
             .stderr(Stdio::null())

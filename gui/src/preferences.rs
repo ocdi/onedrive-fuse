@@ -106,7 +106,7 @@ fn usable_id(value: Option<String>) -> Option<String> {
 
 fn detect(dir: &Path, env_id: Option<String>) -> Option<(String, &'static str)> {
     if let Some(id) = usable_id(env_id) {
-        return Some((id, "ONEDRIVE_CLIENT_ID"));
+        return Some((id, "PILVORA_CLIENT_ID"));
     }
     if let Some(id) = usable_id(profile_client_id(&dir.join("config.toml"))) {
         return Some((id, "your default profile"));
@@ -180,8 +180,8 @@ impl Preferences {
     pub async fn current() -> Result<Self> {
         gio::spawn_blocking(|| {
             Self::load(
-                &config_home()?.join("onedrive-fuse"),
-                std::env::var("ONEDRIVE_CLIENT_ID").ok(),
+                &config_home()?.join("pilvora"),
+                std::env::var("PILVORA_CLIENT_ID").ok(),
             )
         })
         .await
