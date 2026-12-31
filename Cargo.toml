@@ -8,6 +8,7 @@ description = "Pilvora — on-demand OneDrive and SharePoint access for Linux"
 
 [features]
 live-tests = []
+local-bench = []
 
 [dependencies]
 anyhow = "1"

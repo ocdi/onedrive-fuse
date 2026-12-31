@@ -3,6 +3,7 @@
 ## Getting started
 
 - [Compare OneDrive clients for Linux](/compare)
+- [Filesystem benchmarks](/benchmarks)
 - [Try files on demand and test offline access](/files-on-demand)
 - [Mount a SharePoint Online document library](/sharepoint-linux)
 

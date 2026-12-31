@@ -21,6 +21,7 @@ Adwaita and Adwaita:dark themes. The site follows the system color scheme.
 Edit the comparison and walkthroughs in `docs/compare.md`,
 `docs/files-on-demand.md` and `docs/sharepoint-linux.md`. The build publishes
 these at their filenames without `.md` and links other guides to GitHub main.
+The benchmarks page shares `benchmarks/README.md` with the repository.
 It also generates canonical URLs, social previews, `robots.txt` and a sitemap.
 
 ## Cloudflare Workers Builds

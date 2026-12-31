@@ -34,6 +34,7 @@ descriptions = {
     "files-on-demand": "Pin a folder, check download progress and test offline access before you travel.",
     "sharepoint-linux": "Find your SharePoint site URL and mount a document library with a work or school account.",
     "compare": "Compare Pilvora, onedriver, rclone, abraunegg/onedrive and Insync for offline access, file caching and local sync on Linux.",
+    "benchmarks": "Reproduce local Pilvora filesystem benchmarks and see which reads fetch file contents.",
 }
 urls = []
 
@@ -67,7 +68,7 @@ for slug, title in {
     page(slug, f"{title} · Pilvora", f"<article>{body}</article>")
 
 # Share walkthroughs with the repository and keep other guides on GitHub.
-guides = ("release-notes", "files-on-demand", "sharepoint-linux", "compare")
+guides = ("release-notes", "files-on-demand", "sharepoint-linux", "compare", "benchmarks")
 (out / "images").mkdir()
 for state in ("online", "pinned"):
     copy(root / f"docs/images/dolphin-{state}.png", out / "images")
@@ -80,7 +81,8 @@ def guide_link(match):
 
 
 for slug in guides:
-    source = (root / f"docs/{slug}.md").read_text()
+    guide = "benchmarks/README.md" if slug == "benchmarks" else f"docs/{slug}.md"
+    source = (root / guide).read_text()
     title = source.splitlines()[0].removeprefix("# ")
     body = markdown.markdown(source, extensions=["tables"]).replace('src="images/', 'src="/images/')
     body = re.sub(

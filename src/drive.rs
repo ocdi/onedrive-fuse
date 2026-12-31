@@ -781,7 +781,9 @@ impl Drive for Local {
 
     fn download(&self, path: &str, version: &Version, dest: &mut File) -> Result<()> {
         let p = self.path(path)?;
-        io::copy(&mut File::open(&p)?, dest)?;
+        let _bytes = io::copy(&mut File::open(&p)?, dest)?;
+        #[cfg(feature = "local-bench")]
+        event!("local-content bytes={_bytes}");
         check(Some(&Self::item(&p)?), Some(version))
     }
 
@@ -789,6 +791,8 @@ impl Drive for Local {
         let p = self.path(path)?;
         check(Some(&Self::item(&p)?), item.version.as_ref())?;
         File::open(&p)?.read_exact_at(dest, offset)?;
+        #[cfg(feature = "local-bench")]
+        event!("local-content bytes={}", dest.len());
         check(Some(&Self::item(&p)?), item.version.as_ref())
     }
 
