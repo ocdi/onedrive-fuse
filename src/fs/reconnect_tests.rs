@@ -622,3 +622,69 @@ fn reconnect_uploads_latest_save_and_preserves_competing_edit() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn remote_folder_rename_preserves_pending_edit_across_reconnect() -> Result<()> {
+    for reuse_name in [false, true] {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().join("remote");
+        let state = tmp.path().join("state");
+        let drive = Local(root.clone());
+        fs::create_dir_all(root.join("before"))?;
+        fs::write(root.join("before/note"), b"original")?;
+        fs::write(root.join("before/sibling"), b"untouched")?;
+        let path = "/before/note";
+        {
+            let cache = Cache::open(&state, 0)?;
+            cache.bind(&drive)?;
+            cache.store_directory("/", &drive.list("/")?)?;
+            let listing = drive.list("/before")?;
+            cache.store_directory("/before", &listing)?;
+            let file = cache.acquire(&drive, path, listing.get("note"), false, true)?;
+            cache.start_edit(path)?;
+            file.write_all_at(b"-local", 8)?;
+            cache.enqueue(path, &file, None)?;
+            cache.release(path)?;
+        }
+        fs::rename(root.join("before"), root.join("after"))?;
+        if reuse_name {
+            fs::create_dir(root.join("before"))?;
+            fs::write(root.join("before/note"), b"unrelated")?;
+        }
+        {
+            let mount = Mount::new(
+                Box::new(Local(root.clone())),
+                Cache::open(&state, 0)?,
+                true,
+                Duration::ZERO,
+            )?
+            .with_write_back()?;
+            let parent = mount.node(INodeNo(1))?;
+            assert!(mount.with_listing(&parent, false, |items| items.contains_key("after"))?);
+            mount.recover_saved_files(path)?;
+        }
+        let cache = Cache::open(&state, 0)?;
+        cache.bind(&drive)?;
+        assert!(cache.pending_deletes()?.is_empty());
+        let pending = cache.pending()?;
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].path, path);
+        assert_eq!(
+            pending[0].state,
+            if reuse_name { "conflict" } else { "pending" }
+        );
+        let recovered = tmp.path().join("recovered");
+        cache.rescue(path, &recovered)?;
+        assert_eq!(fs::read(recovered)?, b"original-local");
+        assert!(cache.pending()?.is_empty());
+        assert_eq!(fs::read(root.join("after/note"))?, b"original");
+        assert_eq!(fs::read(root.join("after/sibling"))?, b"untouched");
+        assert_eq!(fs::read_dir(root.join("after"))?.count(), 2);
+        assert_eq!(root.join("before").try_exists()?, reuse_name);
+        if reuse_name {
+            assert_eq!(fs::read(root.join("before/note"))?, b"unrelated");
+            assert_eq!(fs::read_dir(root.join("before"))?.count(), 1);
+        }
+    }
+    Ok(())
+}

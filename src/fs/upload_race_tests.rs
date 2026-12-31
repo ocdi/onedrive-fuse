@@ -183,6 +183,12 @@ struct FaultDrive {
 }
 
 enum Fault {
+    DelayedListing {
+        uploading: mpsc::Sender<()>,
+        commit: Mutex<Option<mpsc::Receiver<()>>>,
+        captured: mpsc::Sender<()>,
+        resume: Mutex<mpsc::Receiver<()>>,
+    },
     PauseUpload {
         after_commit: bool,
         paused: mpsc::Sender<()>,
@@ -199,7 +205,33 @@ impl Drive for FaultDrive {
     fn list(&self, path: &str) -> Result<Listing> {
         self.local.list(path)
     }
+    fn prefetch_listing(
+        &self,
+        path: &str,
+        folder: Option<&str>,
+        allow: &dyn Fn() -> bool,
+    ) -> Result<(Listing, crate::drive::Shortcuts)> {
+        let page = self.local.prefetch_listing(path, folder, allow)?;
+        if let Fault::DelayedListing {
+            captured, resume, ..
+        } = &self.fault
+        {
+            captured.send(())?;
+            resume.lock().recv_timeout(TIMEOUT)?;
+        }
+        Ok(page)
+    }
     fn upload(&self, path: &str, version: Option<&Version>, source: &Path) -> Result<Item> {
+        if let Fault::DelayedListing {
+            uploading, commit, ..
+        } = &self.fault
+        {
+            if let Some(go) = commit.lock().take() {
+                uploading.send(())?;
+                go.recv_timeout(TIMEOUT)?;
+            }
+            return self.local.upload(path, version, source);
+        }
         let Fault::PauseUpload {
             after_commit,
             paused,
@@ -531,4 +563,143 @@ impl Mount {
         uploads.wait_for_folder(path);
         Ok(())
     }
+}
+
+#[test]
+fn delayed_listing_cannot_roll_back_append_offset() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let remote = tmp.path().join("remote");
+    fs::create_dir(&remote)?;
+    fs::write(remote.join("note"), b"old")?;
+    let (uploading, started) = mpsc::channel();
+    let (commit, proceed) = mpsc::channel();
+    let (captured, ready) = mpsc::channel();
+    let (resume, go) = mpsc::channel();
+    let mount = Mount::new(
+        Box::new(FaultDrive {
+            local: Local(remote.clone()),
+            fault: Fault::DelayedListing {
+                uploading,
+                commit: Mutex::new(Some(proceed)),
+                captured,
+                resume: Mutex::new(go),
+            },
+        }),
+        Cache::open(&tmp.path().join("state"), 0)?,
+        true,
+        Duration::from_secs(60),
+    )?
+    .with_write_back()?;
+    let root = mount.node(INodeNo(1))?;
+    let node = mount.child(root.ino, OsStr::new("note"))?;
+    assert_eq!(mount.attr(&node)?.size, 3);
+    let uploads = mount.uploads.as_ref().unwrap();
+    let append = |bytes: &[u8]| -> Result<()> {
+        let writer = mount.begin(&node, OpenFlags(libc::O_WRONLY | libc::O_APPEND), false)?;
+        // FUSE receives an offset from the kernel for append writes.
+        let end = mount.attr(&node)?.size;
+        mount.write_at(&node, end, bytes)?;
+        mount.finish(&node, writer, true)?;
+        uploads.rescheduler()(&node.path);
+        Ok(())
+    };
+    append(b"-first")?;
+    started.recv_timeout(TIMEOUT)?;
+    let actions = actions::Actions::new(&mount);
+    let generation = root.invalidations.load(Ordering::Relaxed);
+    thread::scope(|scope| -> Result<()> {
+        let refresh = scope.spawn(|| {
+            actions.fetch(
+                "/",
+                Instant::now(),
+                &Default::default(),
+                actions::Fetch::Background(&root, generation),
+            )
+        });
+        ready.recv_timeout(TIMEOUT)?;
+        commit.send(())?;
+        uploads.wait_for_folder(&node.path);
+        assert!(mount.cache.pending()?.is_empty());
+        assert_eq!(fs::read(remote.join("note"))?, b"old-first");
+        resume.send(())?;
+        assert!(refresh.join().unwrap().is_err());
+        Ok(())
+    })?;
+    let current = Local::item(&remote.join("note"))?;
+    for item in [
+        mount.lookup_item(&node)?.unwrap(),
+        mount.cache.browse_snapshot("/")?.unwrap().items["note"].clone(),
+    ] {
+        assert_eq!(item.version, current.version);
+        assert_eq!(item.size, 9);
+    }
+    append(b"-second")?;
+    uploads.wait_for_folder(&node.path);
+    assert!(mount.cache.pending()?.is_empty());
+    assert_eq!(fs::read(remote.join("note"))?, b"old-first-second");
+    Ok(())
+}
+
+#[test]
+fn open_handles_follow_rename_across_listing_expiry() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let remote = tmp.path().join("remote");
+    fs::create_dir_all(remote.join("folder"))?;
+    fs::write(remote.join("folder/note"), b"original")?;
+    let mount = Mount::new(
+        Box::new(Local(remote.clone())),
+        Cache::open(&tmp.path().join("state"), 0)?,
+        true,
+        Duration::from_secs(60),
+    )?;
+    let root = mount.node(INodeNo(1))?;
+    let folder = mount.child(root.ino, OsStr::new("folder"))?;
+    assert!(mount.lookup_item(&folder)?.unwrap().folder);
+    let node = mount.child(folder.ino, OsStr::new("note"))?;
+    let reader = mount.begin(&node, OpenFlags(libc::O_RDONLY), false)?;
+    let writer = mount.begin(&node, OpenFlags(libc::O_RDWR), false)?;
+    let rename_folder = || {
+        mount.change_name(
+            Some((root.ino, OsStr::new("folder"), RenameFlags::empty())),
+            root.ino,
+            OsStr::new("moved"),
+        )
+    };
+    for (dir, path) in [(&root, "marker"), (&folder, "folder/marker")] {
+        fs::write(remote.join(path), b"new")?;
+        dir.listing.lock().as_mut().unwrap().0 = Some(Instant::now() - mount.ttl);
+        assert!(mount.with_listing(dir, false, |items| items.contains_key("marker"))?);
+    }
+    assert_eq!(errno(rename_folder().unwrap_err()), Errno::EBUSY);
+    mount.change_name(
+        Some((folder.ino, OsStr::new("note"), RenameFlags::empty())),
+        folder.ino,
+        OsStr::new("new"),
+    )?;
+    let moved = mount.node(node.ino)?;
+    assert_eq!(moved.path, "/folder/new");
+    assert_eq!(mount.child(folder.ino, OsStr::new("new"))?.ino, node.ino);
+    mount.write_at(&moved, 8, b"-edit")?;
+    assert_eq!(mount.attr(&moved)?.size, 13);
+    let mut buf = [0; 13];
+    assert_eq!(reads::read_prefix(&mount, node.ino, &mut buf)?, buf.len());
+    assert_eq!(&buf, b"original-edit");
+    mount.finish(&moved, writer, true)?;
+    mount.finish(&moved, reader, true)?;
+    // Child mutations can change the local backend's directory ctime.
+    // A conditional move must reject a stale version and retire its listing.
+    if mount.lookup_item(&folder)?.unwrap().version != Local::item(&remote.join("folder"))?.version
+    {
+        assert_eq!(errno(rename_folder().unwrap_err()), Errno::ESTALE);
+        assert_eq!(mount.node(node.ino)?.path, "/folder/new");
+        assert_eq!(fs::read(remote.join("folder/new"))?, b"original-edit");
+        assert!(!remote.join("moved").exists());
+    }
+    rename_folder()?;
+    assert_eq!(mount.node(folder.ino)?.path, "/moved");
+    assert_eq!(mount.node(node.ino)?.path, "/moved/new");
+    assert_eq!(fs::read(remote.join("moved/new"))?, b"original-edit");
+    assert!(!remote.join("moved/note").exists());
+    assert!(!remote.join("folder").exists());
+    Ok(())
 }
