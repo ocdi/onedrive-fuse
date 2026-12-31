@@ -1,35 +1,35 @@
 # Linux packages
 
-Each package contains `onedrive-fuse`, `onedrive-fuse-tray`, the **Pilvora** desktop
+Each package contains `pilvora`, `pilvora-tray`, the **Pilvora** desktop
 launcher, its icon and documentation. The GUI locates the CLI next
 to its own executable and monitors the user's `activity.sock`. Packages
 never contain account settings, credentials or sockets. Installation
 doesn't start a mount or enable a service. For a new installation, see the
 [quick setup guide](../README.md#quick-setup). Services linked to
-`/usr/bin/onedrive-fuse` pick up upgrades on their next start.
-[Migrate older services once](../docs/profiles.md#upgrade-an-installed-service).
-Packaged guides are under `/usr/share/doc/onedrive-fuse/docs/`.
+`/usr/bin/pilvora` pick up upgrades on their next start.
+For pre-0.8 installations, [follow the manual migration guide](../docs/release-notes.md) first.
+Packaged guides are under `/usr/share/doc/pilvora/docs/`.
 All four formats include the [MIT License](../LICENSE) alongside the packaged
-README at `share/doc/onedrive-fuse/LICENSE` under the installation prefix.
+README at `share/doc/pilvora/LICENSE` under the installation prefix.
 The [Nautilus extension](../docs/nautilus.md) is included under
 `share/nautilus-python/extensions/`, with colored emblems under
 `share/icons/hicolor/scalable/emblems/`. The Python loader is optional.
 
 All formats include the optional [Pilvora Download Placement](../gui/README.md#position-the-download-window-on-gnome)
-extension in `share/gnome-shell/extensions/onedrive-download@ocdi.github.io/`.
+extension in `share/gnome-shell/extensions/pilvora-download@ocdi.github.io/`.
 The extension supports GNOME Shell 45–51. Package installation leaves each
 user's GNOME Shell settings unchanged. For an unpacked tar archive, first
 copy the extension directory into
 `${XDG_DATA_HOME:-$HOME/.local/share}/gnome-shell/extensions/`.
-After signing out and back in, run `gnome-extensions enable onedrive-download@ocdi.github.io`
+After signing out and back in, run `gnome-extensions enable pilvora-download@ocdi.github.io`
 to place the popup below the top-right panel. Other desktops can use the
 popup without GNOME Shell.
 
 The optional [KDE Dolphin plugins](../docs/dolphin.md) are built separately.
 For a distribution package, run `make -C dolphin` and then
 `make -C dolphin install DESTDIR="$pkgdir"` on the target distribution.
-Keep both native plugins, `onedrive-fuse-baloo` and the `onedrive-dolphin-*.svg` emblems together
-in an architecture-specific `onedrive-fuse-dolphin` package. Depend on the
+Keep both native plugins, `pilvora-baloo` and the `pilvora-dolphin-*.svg` emblems together
+in an architecture-specific `pilvora-dolphin` package. Depend on the
 matching client, Qt 6 Widgets and DBus and KDE Frameworks 6 KIO, Config and CoreAddons runtime
 libraries. Recommend Dolphin and the tray executable for conflict review.
 The default packages and client build do not require KDE.
@@ -51,7 +51,7 @@ unpack and compare all four formats and install the `.deb` on the runner.
 The normal tests use temporary profiles and sockets. Tests requiring a
 kernel mount, keyring daemon or live Microsoft account are excluded.
 
-Only **pushing a version tag** publishes a [GitHub release](https://github.com/ocdi/onedrive-fuse/releases).
+Only **pushing a version tag** publishes a [GitHub release](https://github.com/ocdi/pilvora/releases).
 Set the same base version in both Cargo manifests and update both lockfiles
 before tagging. For example, with version `0.3.0`, use `v0.3.0` for a
 release, `v0.3.0-rc.1` for a prerelease or `v0.3.0+ocdi.1` for a rebuild.

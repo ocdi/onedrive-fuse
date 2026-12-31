@@ -2,7 +2,7 @@
 
 ## Check your mount
 
-Run `onedrive-fuse status --details` to check connectivity, transfers and authentication. For a named profile, use `onedrive-fuse --profile NAME status --details`.
+Run `pilvora status --details` to check connectivity, transfers and authentication. For a named profile, use `pilvora --profile NAME status --details`.
 
 **Missing an edit?** Keep the state directory. It may contain the only copy of your work. [Follow the recovery guide](docs/recovery.md) before removing a profile or clearing files.
 
@@ -14,6 +14,6 @@ Run `onedrive-fuse status --details` to check connectivity, transfers and authen
 
 ## Report a problem
 
-[Search existing issues](https://github.com/ocdi/onedrive-fuse/issues) or [open a GitHub issue](https://github.com/ocdi/onedrive-fuse/issues/new). Include the client version, Linux distribution and steps to reproduce using disposable files.
+[Search existing issues](https://github.com/ocdi/pilvora/issues) or [open a GitHub issue](https://github.com/ocdi/pilvora/issues/new). Include the client version, Linux distribution and steps to reproduce using disposable files.
 
 Reports are public. Remove account details, file paths, sharing links, sign-in codes and tokens. Avoid posting raw logs.

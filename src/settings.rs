@@ -1,8 +1,8 @@
 //! Profile defaults for the CLI and the user service. Never store OAuth tokens here.
 use anyhow::{Context, Result, bail, ensure};
-use onedrive_fuse::cache::Cache;
-use onedrive_fuse::fs::DEFAULT_CACHE_REFRESH_MIB;
-use onedrive_fuse::graph::{Graph, Library, Target, validate_settings};
+use pilvora::cache::Cache;
+use pilvora::fs::DEFAULT_CACHE_REFRESH_MIB;
+use pilvora::graph::{Graph, Library, Target, validate_settings};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
 use std::io::{self, Write};
@@ -130,7 +130,7 @@ pub fn config_home() -> Result<PathBuf> {
 }
 
 pub fn path(profile: Option<&str>) -> Result<PathBuf> {
-    let root = config_home()?.join("onedrive-fuse");
+    let root = config_home()?.join("pilvora");
     Ok(match profile {
         Some(name) => root.join("profiles").join(format!("{name}.toml")),
         None => root.join("config.toml"),
@@ -292,8 +292,8 @@ impl Settings {
         Ok(config)
     }
 
-    pub fn rules(&self) -> Result<onedrive_fuse::local_only::Rules> {
-        onedrive_fuse::local_only::Rules::new(self.local_only.clone(), self.ignore_file.as_deref())
+    pub fn rules(&self) -> Result<pilvora::local_only::Rules> {
+        pilvora::local_only::Rules::new(self.local_only.clone(), self.ignore_file.as_deref())
     }
 
     pub(crate) fn save(&self, path: &Path, original: Option<&Self>) -> Result<()> {
@@ -345,7 +345,7 @@ impl Settings {
     pub fn setup_client_id(&self) -> String {
         self.client_id
             .clone()
-            .or_else(|| std::env::var("ONEDRIVE_CLIENT_ID").ok())
+            .or_else(|| std::env::var("PILVORA_CLIENT_ID").ok())
             .unwrap_or_else(|| crate::setup_protocol::DEFAULT_CLIENT_ID.into())
     }
 
@@ -379,7 +379,7 @@ impl Settings {
                 "Setup cancelled"
             );
         }
-        println!("Privacy: https://onedrive-fuse.ocdi.au/privacy");
+        println!("Privacy: https://pilvora.ocdi.au/privacy");
         let id = self.setup_client_id();
         // A missing profile can still have a cache bound to a subfolder.
         let recovering = !existing

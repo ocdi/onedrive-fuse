@@ -64,15 +64,15 @@ The CLI uses your running profile and paths relative to the mount. Browse
 the parent directory first so the client can verify the selected version.
 
 ```sh
-onedrive-fuse share list /Documents/report.pdf
-onedrive-fuse share invite /Documents/report.pdf
-onedrive-fuse share invite /Documents/report.pdf --message
-onedrive-fuse share direct /Documents/report.pdf view
-onedrive-fuse share direct /Documents/report.pdf edit
-onedrive-fuse share direct /Documents/report.pdf remove
-onedrive-fuse share revoke /Documents/report.pdf
-onedrive-fuse --profile work share link /Documents --organization
-onedrive-fuse share link /Documents/report.pdf --anyone
+pilvora share list /Documents/report.pdf
+pilvora share invite /Documents/report.pdf
+pilvora share invite /Documents/report.pdf --message
+pilvora share direct /Documents/report.pdf view
+pilvora share direct /Documents/report.pdf edit
+pilvora share direct /Documents/report.pdf remove
+pilvora share revoke /Documents/report.pdf
+pilvora --profile work share link /Documents --organization
+pilvora share link /Documents/report.pdf --anyone
 ```
 
 `direct` lists only people eligible for the requested change. Choose a
@@ -121,9 +121,9 @@ work as ordinary folders.
 For a foreground session with an existing, unmounted profile:
 
 ```sh
-onedrive-fuse mount --read-only --shared-folders
+pilvora mount --read-only --shared-folders
 # Or enable editing, with background uploads on your own drive:
-onedrive-fuse mount --write --write-back --shared-folders
+pilvora mount --write --write-back --shared-folders
 ```
 
 Add `--no-remember` to sign in for this session without using the keyring.
@@ -156,7 +156,7 @@ save can leave an empty file or temporary file there.
 
 If access changes, another person edits the file, or the upload fails,
 the application can receive a save error. Some applications ignore close
-errors. Check **Manage profiles** or run `onedrive-fuse status` with the
+errors. Check **Manage profiles** or run `pilvora status` with the
 appropriate profile. A `shared-edit` line identifies a private `data` file
 under `shared-edits/edit-…` in the profile state directory. `info.json` beside
 it records the original path within the destination and its opaque key.
@@ -224,7 +224,7 @@ conflict review leave these copies alone. See [ADR 0013](adr/0013-shared-writes.
 
 Thumbnailers may keep reading files after you leave the folder. Ordinary
 and shared range downloads have separate workers. Use
-`onedrive-fuse status --watch` to see active and queued reads. A
+`pilvora status --watch` to see active and queued reads. A
 request interrupted while queued skips the download. Linux can delay the
 final close until a read finishes, and a network request already in progress
 can still complete.
@@ -259,7 +259,7 @@ in-memory listing reuse.
 
 ## Compatibility
 
-**[Personal Vault is unsupported (issue #2)](https://github.com/ocdi/onedrive-fuse/issues/2).**
+**[Personal Vault is unsupported (issue #2)](https://github.com/ocdi/pilvora/issues/2).**
 Use [OneDrive on the web](https://onedrive.live.com/) for the additional
 identity check. Unlocking it there does not unlock it in the mount.
 Microsoft Graph can present the vault as an incoming shortcut. The client

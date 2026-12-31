@@ -3,8 +3,8 @@ use anyhow::{Context, Result, ensure};
 use gtk::{gio, glib, prelude::*};
 use std::{fs, io::Write, path::Path, process::Command};
 
-const PACKAGE: &str = "packages/onedrive-fuse-video-sidecars.xml";
-const RULES: &[u8] = include_bytes!("../../nautilus/onedrive-fuse-video-sidecars.xml");
+const PACKAGE: &str = "packages/pilvora-video-sidecars.xml";
+const RULES: &[u8] = include_bytes!("../../nautilus/pilvora-video-sidecars.xml");
 
 pub fn append_setting(body: &gtk::Box) {
     append(body, gtk::glib::user_data_dir().join("mime"));
@@ -387,8 +387,7 @@ mod tests {
                 .arg(path)
                 .output()?;
             ensure!(output.status.success());
-            Ok(String::from_utf8(output.stdout)?
-                .contains("application/x-onedrive-fuse-video-sidecar"))
+            Ok(String::from_utf8(output.stdout)?.contains("application/x-pilvora-video-sidecar"))
         };
         apply(&dir, true, refresh)?;
         for name in [

@@ -30,26 +30,26 @@ fi
 for tool in nfpm bsdtar desktop-file-validate objdump strip; do
     command -v "$tool" >/dev/null || { echo "Missing packaging tool: $tool" >&2; exit 1; }
 done
-stem="onedrive-fuse-$version-linux-$arch"
+stem="pilvora-$version-linux-$arch"
 out="$PWD/dist/release"
 mkdir -p "$out"
 work=$(mktemp -d "$PWD/dist/.package.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 stage="$work/$stem"
-desktop=io.github.ocdi.OneDriveFuse.desktop
+desktop=io.github.ocdi.Pilvora.desktop
 
 desktop-file-validate "gui/$desktop"
 cargo build --locked --release --target-dir "${CARGO_TARGET_DIR:-target}"
 cargo build --locked --release --manifest-path gui/Cargo.toml --target-dir "${CARGO_TARGET_DIR:-gui/target}"
-install -Dm755 "${CARGO_TARGET_DIR:-target}/release/onedrive-fuse" "$stage/bin/onedrive-fuse"
-install -Dm755 "${CARGO_TARGET_DIR:-gui/target}/release/onedrive-fuse-tray" "$stage/bin/onedrive-fuse-tray"
+install -Dm755 "${CARGO_TARGET_DIR:-target}/release/pilvora" "$stage/bin/pilvora"
+install -Dm755 "${CARGO_TARGET_DIR:-gui/target}/release/pilvora-tray" "$stage/bin/pilvora-tray"
 strip --strip-unneeded "$stage"/bin/*
 install -Dm644 "gui/$desktop" "$stage/share/applications/$desktop"
 install -Dm644 gui/pilvora.svg "$stage/share/icons/hicolor/scalable/apps/${desktop%.desktop}.svg"
 sh nautilus/install.sh "$stage/share"
 sh gui/gnome/install.sh "$stage/share"
 for doc in LICENSE README.md PRIVACY.md ROADMAP.md docs/*.md docs/adr/*.md docs/images/dolphin-*.png gui/pilvora.svg gui/README.md packaging/README.md; do
-    install -Dm644 "$doc" "$stage/share/doc/onedrive-fuse/$doc"
+    install -Dm644 "$doc" "$stage/share/doc/pilvora/$doc"
 done
 
 # Use the highest glibc symbol version needed by either executable. A
@@ -80,12 +80,12 @@ done
 for tree in "$work"/{deb,rpm,pkg.tar.zst}/usr "$work/tar.gz/$stem"; do
     diff -qr "$stage" "$tree"
     cmp gui/pilvora.svg "$tree/share/icons/hicolor/scalable/apps/${desktop%.desktop}.svg"
-    cmp LICENSE "$tree/share/doc/onedrive-fuse/LICENSE"
-    for file in onedrive-download@ocdi.github.io/{extension.js,metadata.json}; do
+    cmp LICENSE "$tree/share/doc/pilvora/LICENSE"
+    for file in pilvora-download@ocdi.github.io/{extension.js,metadata.json}; do
         cmp "gui/gnome/$file" "$tree/share/gnome-shell/extensions/$file"
     done
-    "$tree/bin/onedrive-fuse" --version
-    "$tree/bin/onedrive-fuse-tray" --help >/dev/null
+    "$tree/bin/pilvora" --version
+    "$tree/bin/pilvora-tray" --help >/dev/null
     desktop-file-validate "$tree/share/applications/$desktop"
 done
 (

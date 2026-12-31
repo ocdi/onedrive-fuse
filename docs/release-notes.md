@@ -1,52 +1,52 @@
-# OneDrive Fuse v0.7.0 (beta)
+# Pilvora v0.8.0 (beta)
 
-You can now see what’s downloading, cancel a single transfer and choose how
-much of a video to download before playback. This release also improves
-how OneDrive Fuse handles saves when someone has a file locked online.
+The package, command and Linux desktop app now share the name Pilvora.
+This is a breaking change for OneDrive Fuse installations. New installations
+can start with [setup](setup.md). Existing users should finish the steps
+below **before starting Pilvora**. There is no automatic migration.
 
-## Downloads and playback
+## Moving from OneDrive Fuse
 
-- The optional progress window shows the oldest eligible full download
-  after two seconds. Close the window to keep downloading or choose **Cancel** to stop
-  that transfer. The app opening the file may report a read error.
-- **Balanced**, the default for supported videos, normally downloads the
-  whole video before playback. Choose **Conservative** to fetch parts as
-  you watch or **Aggressive** to download even for thumbnails. Videos too
-  large for the cache still load in parts. See the [video and cache guide](files-on-demand.md#videos).
-- Ordinary pinned files can reopen from cache even on an offline mount.
-- Small shared files need fewer requests. GNOME Files now marks fully
-  cached shared files with a green check. After a remount, OneDrive Fuse
-  verifies access and the file version online before reusing a shared
-  file’s cached data. Subsequent reads during the same mount can reuse
-  verified data without another permission check.
-- Optional file type rules reduce unnecessary downloads of [camera sidecar
-  files](nautilus.md#video-optimisation-rules).
+1. With the old client, close open files and wait for transfers to finish.
+   Run `onedrive-fuse status --details` for every profile. Add
+   `--profile work` immediately after the command for a named profile.
+   Resolve conflicts and [recover unsynced work](recovery.md) before continuing.
+   If you cannot finish an upload, keep the old installation and state intact.
+2. Disable tray startup and quit the old tray. For each installed login service,
+   run `onedrive-fuse service uninstall` with the appropriate profile.
+   Unmount any manual mounts. Verify that all mounts are stopped. If you
+   remembered a login, run `onedrive-fuse logout` for that profile to clear
+   its old keyring entries. **Do not run remove-profile**. It deletes state.
+3. Back up your configuration and the entire private state directory,
+   including the SQLite journal, pending files and offline content.
+   For the default state location, run the following as your normal user.
+   If both directories exist, stop and inspect them. Never merge them.
 
-## Saving and syncing
+```sh
+mv -T --no-clobber -- "$HOME/.local/state/onedrive-fuse" "$HOME/.local/state/pilvora"
+```
 
-- In online write-back mode, a locked upload stays queued. OneDrive Fuse
-  can retry after a metadata change if it verifies that the remote file
-  and its contents still match. **Sync status** explains how unfinished
-  edits can pause retries. Failed saves through shared folder shortcuts
-  may require [manual recovery](sharing.md#recover-a-failed-save).
-- Completed OnlyOffice DOCX saves can upload while the document stays open.
-- If a folder deletion is blocked, the error explains where recycled files go.
+Check that the old path is gone and the new directory contains your data.
+If you used a custom state base, keep it in place and pass `--state BASE`
+to `pilvora setup`. Named profiles still append `profiles/<name>`.
 
-## Desktop and sign-in
+## Set up Pilvora
 
-- The tray starts at login by default. Edit saved profiles in **Settings**
-  and review changes before restarting a running mount.
-- Switching Microsoft app registrations starts a fresh sign-in.
-- This release also updates dependencies to address security advisories.
+Remove the old package and install the matching Pilvora package. Remove
+old manually installed launchers, autostart entries and file manager plugins
+before installing their replacements. The new desktop ID is
+`io.github.ocdi.Pilvora`. The optional GNOME Shell extension is
+`pilvora-download@ocdi.github.io`. Sign out and back in to reload extensions.
 
-## Upgrading from v0.6.1
+Run `pilvora setup` or `pilvora --profile work setup` using the same profile
+name, Microsoft account, drive, remote folder and mount location. Sign in
+again. The old settings and keyring entries are not imported. Use the old
+configuration as a reference for access mode, indexing and offline settings.
+Check `pilvora status --details` before enabling login startup again with
+`pilvora service install`. Repeat for each profile.
 
-Save your work, let transfers finish and close open files on the mount.
-Install the new package, restart **OneDrive Activity** and restart each
-mount service. Choose **Update service…** if prompted. Both the mount and
-tray need the update for download cancellation.
-
-If you use GNOME Files, run `nautilus -q` and reopen Files to load the new
-badges. This closes all Files windows.
-
-[Download packages](https://github.com/ocdi/onedrive-fuse/releases)
+Update scripts to use `pilvora` and `pilvora-tray`. The new settings directory
+is `~/.config/pilvora` or `$XDG_CONFIG_HOME/pilvora`. Replace
+`ONEDRIVE_FUSE_STATE`, `ONEDRIVE_CLIENT_ID` and `ONEDRIVE_TENANT` with
+`PILVORA_STATE`, `PILVORA_CLIENT_ID` and `PILVORA_TENANT` respectively.
+See [profiles and services](profiles.md) for unit names and path overrides.

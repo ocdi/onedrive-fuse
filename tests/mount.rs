@@ -10,12 +10,12 @@ use std::time::{Duration, Instant};
 // --state isolates the cache, but offline mounts still load the profile,
 // including its log path and local-only rules. Keep those in the fixture too.
 fn client(root: &Path) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_onedrive-fuse"));
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_pilvora"));
     cmd.env("HOME", root)
         .env("XDG_CONFIG_HOME", root.join("config"))
-        .env_remove("ONEDRIVE_FUSE_STATE")
-        .env_remove("ONEDRIVE_TENANT")
-        .env_remove("ONEDRIVE_CLIENT_ID");
+        .env_remove("PILVORA_STATE")
+        .env_remove("PILVORA_TENANT")
+        .env_remove("PILVORA_CLIENT_ID");
     cmd
 }
 
@@ -258,7 +258,7 @@ fn start_command(mut cmd: Command, mount: PathBuf) -> Result<Session> {
 fn saved_profile_mount_and_read_only_override() -> Result<()> {
     let tmp = write_back_fixture()?;
     let home = tmp.path();
-    let profile = home.join("config/onedrive-fuse/profiles/demo.toml");
+    let profile = home.join("config/pilvora/profiles/demo.toml");
     fs::create_dir_all(profile.parent().unwrap())?;
     fs::write(
         &profile,
@@ -288,7 +288,7 @@ fn saved_profile_mount_and_read_only_override() -> Result<()> {
 }
 
 fn fake_search_helper(root: &Path) -> Result<()> {
-    let tool = root.join("onedrive-fuse-baloo");
+    let tool = root.join("pilvora-baloo");
     fs::write(
         &tool,
         r#"#!/usr/bin/python3
@@ -339,7 +339,7 @@ fn search_exclusions_are_scoped_to_the_mount() -> Result<()> {
     let remote = root.join("remote");
     fs::create_dir(remote.join("nested"))?;
     let marker = m.join(".trackerignore");
-    let config = root.join("config/onedrive-fuse/config.toml");
+    let config = root.join("config/pilvora/config.toml");
     fs::create_dir_all(config.parent().unwrap())?;
     fs::write(&config, "local = '~/remote'\nprevent_indexing = true\n")?;
     fs::set_permissions(&config, fs::Permissions::from_mode(0o600))?;
@@ -397,7 +397,7 @@ fn no_trash_is_opt_in_and_never_uploads_a_marker() -> Result<()> {
     let remote = root.join("remote");
     let name = format!(".Trash-{}", rustix::process::geteuid().as_raw());
     let marker = m.join(&name);
-    let config = root.join("config/onedrive-fuse/config.toml");
+    let config = root.join("config/pilvora/config.toml");
     fs::create_dir_all(config.parent().unwrap())?;
     fs::write(&config, "local = '~/remote'\n")?;
     fs::set_permissions(&config, fs::Permissions::from_mode(0o600))?;
@@ -529,7 +529,7 @@ mod fixture;
 fn onlyoffice_truncate_publishes_complete_saves_before_close() -> Result<()> {
     // Other tests fork clients. Their inherited descriptor closes would
     // inject unrelated FUSE FLUSH requests into this writer's sequence.
-    const CHILD: &str = "ONEDRIVE_FUSE_ONLYOFFICE_TEST_CHILD";
+    const CHILD: &str = "PILVORA_ONLYOFFICE_TEST_CHILD";
     if std::env::var_os(CHILD).is_none() {
         let status = Command::new(std::env::current_exe()?)
             .args([
@@ -559,7 +559,7 @@ fn onlyoffice_truncate_publishes_complete_saves_before_close() -> Result<()> {
     // could otherwise flush its inherited descriptor and mask a missed save.
     let state = root.join("state");
     let document_state = || -> Result<Option<String>> {
-        Ok(onedrive_fuse::cache::Cache::live_report(&state)?
+        Ok(pilvora::cache::Cache::live_report(&state)?
             .files
             .into_iter()
             .find(|e| e.path == "/test.docx")
@@ -586,15 +586,15 @@ fn onlyoffice_truncate_publishes_complete_saves_before_close() -> Result<()> {
     writer.write_all_at(&second, 0)?;
     writer.set_len(second.len() as u64)?;
     assert_eq!(document_state()?.as_deref(), Some("queued"));
-    assert_eq!(onedrive_fuse::sync_now(&state)?, 1);
+    assert_eq!(pilvora::sync_now(&state)?, 1);
     wait_for_upload(&second)?;
     // Keep the original editor handle across conflict resolution and a
     // subsequent save. No close or explicit flush should be necessary.
-    use onedrive_fuse::conflict_protocol::{Choice, Reply, Request, send};
+    use pilvora::conflict_protocol::{Choice, Reply, Request, send};
     fs::write(&remote, b"changed online")?;
     writer.write_all_at(&first, 0)?;
     writer.set_len(first.len() as u64)?;
-    onedrive_fuse::sync_now(&state)?;
+    pilvora::sync_now(&state)?;
     let start = Instant::now();
     while document_state()?.as_deref() != Some("conflict") {
         ensure!(start.elapsed() < Duration::from_secs(8), "No conflict");
@@ -620,7 +620,7 @@ fn onlyoffice_truncate_publishes_complete_saves_before_close() -> Result<()> {
     wait_for_upload(&first)?;
     writer.write_all_at(&second, 0)?;
     writer.set_len(second.len() as u64)?;
-    onedrive_fuse::sync_now(&state)?;
+    pilvora::sync_now(&state)?;
     wait_for_upload(&second)?;
     drop(writer);
     Ok(())
@@ -1133,7 +1133,7 @@ fn desktop(mount: &Path, purpose: &str, request: serde_json::Value) -> Result<se
     };
     let dev = mount.metadata()?.dev();
     let addr = SocketAddr::from_abstract_name(format!(
-        "onedrive-fuse.{purpose}.v1.{}.{}:{}",
+        "pilvora.{purpose}.v1.{}.{}:{}",
         rustix::process::getuid().as_raw(),
         libc::major(dev),
         libc::minor(dev)
@@ -1259,7 +1259,7 @@ fn search_shutdown_does_not_wait_per_folder_for_a_stuck_helper() -> Result<()> {
     let root = tmp.path();
     let m = root.join("mnt");
     let remote = root.join("remote");
-    let tool = root.join("onedrive-fuse-baloo");
+    let tool = root.join("pilvora-baloo");
     fs::write(
         &tool,
         "#!/usr/bin/python3\nimport sys,time\nsys.stdin.readline()\ntime.sleep(30)\n",
@@ -1433,7 +1433,7 @@ fn move_into_new_folder_queues_and_preserves_unseen_files() -> Result<()> {
 #[test]
 #[ignore = "requires /dev/fuse and fusermount3"]
 fn review_is_scoped_to_current_conflicts_and_overwrite_checks_the_reviewed_version() -> Result<()> {
-    use onedrive_fuse::conflict_protocol::{Choice, Reply, Request, send};
+    use pilvora::conflict_protocol::{Choice, Reply, Request, send};
     let tmp = write_back_fixture()?;
     let root = tmp.path();
     let remote = root.join("remote");
@@ -1554,7 +1554,7 @@ fn review_is_scoped_to_current_conflicts_and_overwrite_checks_the_reviewed_versi
 #[test]
 #[ignore = "requires /dev/fuse and fusermount3"]
 fn missing_source_folder_and_busy_file_do_not_block_other_conflicts() -> Result<()> {
-    use onedrive_fuse::conflict_protocol::{Choice, Reply, Request, send};
+    use pilvora::conflict_protocol::{Choice, Reply, Request, send};
     let tmp = write_back_fixture()?;
     let root = tmp.path();
     let remote = root.join("remote");
@@ -1602,7 +1602,7 @@ fn missing_source_folder_and_busy_file_do_not_block_other_conflicts() -> Result<
 #[test]
 #[ignore = "requires /dev/fuse and fusermount3"]
 fn overwrite_local_rechecks_both_copies_and_never_uploads() -> Result<()> {
-    use onedrive_fuse::conflict_protocol::{Choice, Reply, Request, send};
+    use pilvora::conflict_protocol::{Choice, Reply, Request, send};
     use serde_json::json;
     let tmp = write_back_fixture()?;
     let root = tmp.path();
@@ -1727,7 +1727,7 @@ fn resolving_edit_conflicts_keeps_both_or_overwrites_only_the_selected_file() ->
 fn local_only_trees_survive_policy_changes_and_cache_clear() -> Result<()> {
     let tmp = write_back_fixture()?;
     let root = tmp.path();
-    let profile = root.join("config/onedrive-fuse/config.toml");
+    let profile = root.join("config/pilvora/config.toml");
     fs::create_dir_all(profile.parent().unwrap())?;
     let base = "local='~/remote'\nmountpoint='~/mnt'\nmode='write-back'\nstate='~/state'\n";
     fs::write(
@@ -2346,21 +2346,16 @@ fn interrupt_unmounts_before_exiting() -> Result<()> {
 fn update_checks_open_handles_before_replacing_the_service() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let root = tmp.path();
-    for dir in [
-        "remote",
-        "mnt",
-        "config/systemd/user",
-        "config/onedrive-fuse",
-    ] {
+    for dir in ["remote", "mnt", "config/systemd/user", "config/pilvora"] {
         fs::create_dir_all(root.join(dir))?;
     }
     fs::write(root.join("remote/notes"), "test")?;
     let session = start(root, false)?;
-    let config = root.join("config/onedrive-fuse/config.toml");
+    let config = root.join("config/pilvora/config.toml");
     fs::write(&config, "mountpoint = '~/mnt'\nlocal = '~/remote'\n")?;
     fs::set_permissions(&config, fs::Permissions::from_mode(0o600))?;
-    let unit = root.join("config/systemd/user/onedrive-fuse.service");
-    let marker = "# Managed by onedrive-fuse service install\n";
+    let unit = root.join("config/systemd/user/pilvora.service");
+    let marker = "# Managed by pilvora service install\n";
     fs::write(&unit, marker)?;
     let ctl = root.join("systemctl");
     fs::write(
@@ -2406,7 +2401,7 @@ esac
     );
     assert!(
         fs::read_to_string(root.join("calls"))?
-            .contains("--user --no-pager try-restart onedrive-fuse.service")
+            .contains("--user --no-pager try-restart pilvora.service")
     );
     Ok(())
 }

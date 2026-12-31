@@ -1,17 +1,17 @@
 # Diagnostics and troubleshooting
 
 Start with the profile that owns the mount. These examples use the default
-profile. For a named profile, use `onedrive-fuse --profile work status`
-and `onedrive-fuse@work.service`, replacing `work` with its name. If you
+profile. For a named profile, use `pilvora --profile work status`
+and `pilvora@work.service`, replacing `work` with its name. If you
 used a custom `--state` directory, supply the same base directory here.
 
 ## Check a running mount
 
 ```sh
-onedrive-fuse status             # unsynced files and folders
-onedrive-fuse status --details   # add transfers, connectivity and cache statistics
-onedrive-fuse status --watch     # refresh every two seconds; Ctrl+C stops the watch
-onedrive-fuse cache stats        # disk usage, pins, selected folder and last delta
+pilvora status             # unsynced files and folders
+pilvora status --details   # add transfers, connectivity and cache statistics
+pilvora status --watch     # refresh every two seconds; Ctrl+C stops the watch
+pilvora cache stats        # disk usage, pins, selected folder and last delta
 ```
 
 These commands work without signing in. The journal and cache statistics
@@ -22,7 +22,7 @@ transfer counters. They reset at each mount.
 | What you see | What to check |
 | --- | --- |
 | `0 unsynced file(s)` with no folder count | The local upload queue is empty. Check `Last delta (UTC)` if changes from another device are missing. |
-| `0 active` uploads with unsynced items | A save may be waiting for the [upload delay](filesystem.md#background-uploads), a parent folder, or [manual recovery](recovery.md). Use `onedrive-fuse sync-now` to skip save delays. |
+| `0 active` uploads with unsynced items | A save may be waiting for the [upload delay](filesystem.md#background-uploads), a parent folder, or [manual recovery](recovery.md). Use `pilvora sync-now` to skip save delays. |
 | `Graph: reachable` or `connection failed` | Check the connection to Microsoft. A server can be reachable and still reject a sign-in. |
 | `Network: reconnecting` | The mount is waiting for an authenticated Graph check after a network interruption. See [automatic connection detection](cache.md#automatic-connection-detection). |
 | `Write-back: reconnecting` | Background writes are waiting for an authenticated connection check. [Queued saves resume automatically](cache.md#connection-lost-during-write-back). Check for a sign-in warning if this persists. |
@@ -63,8 +63,8 @@ successful online mount clears it. See [how recovery works](adr/0016-auth-recove
 ## Check login startup
 
 ```sh
-onedrive-fuse service status
-journalctl --user -u onedrive-fuse.service -b -n 80 --no-pager
+pilvora service status
+journalctl --user -u pilvora.service -b -n 80 --no-pager
 ```
 
 `service status` reports the systemd unit. `status` reports the upload
@@ -72,7 +72,7 @@ journal. A foreground mount can be healthy without an installed service.
 
 - **No saved mountpoint or service not installed:** check the
   [profile name and configuration path](profiles.md#find-your-profile).
-  Omit `--profile` for `onedrive-fuse.service`, even for a personal account.
+  Omit `--profile` for `pilvora.service`, even for a personal account.
 - **Repeated startup failures:** check connectivity and unlock the desktop
   keyring. The service retries after 30 seconds and cannot prompt for sign-in.
   If consent expired or access changed, [refresh the sign-in](profiles.md#refresh-a-sign-in).
@@ -87,17 +87,17 @@ journal. A foreground mount can be healthy without an installed service.
 For a foreground mount, stop any existing mount of the profile first:
 
 ```sh
-onedrive-fuse --verbose --log-file "$HOME/onedrive-fuse.log" mount
+pilvora --verbose --log-file "$HOME/pilvora.log" mount
 ```
 
 `-v` or `--verbose` prints timestamped events to stderr. `--log-file` alone
 appends events to a private file you own (mode `0600`). For a service, set
-`log_file = "~/onedrive-fuse.log"` in its [profile](profiles.md#profile-settings)
-and run `onedrive-fuse service restart`. Remove that setting and restart
+`log_file = "~/pilvora.log"` in its [profile](profiles.md#profile-settings)
+and run `pilvora service restart`. Remove that setting and restart
 again to stop logging. Log files do not rotate automatically.
 
 Log timestamps ending in `Z` are UTC. To match them with service messages,
-use `journalctl --user -u onedrive-fuse.service --utc -o short-iso`.
+use `journalctl --user -u pilvora.service --utc -o short-iso`.
 
 The file records operations, HTTP status, elapsed time, Graph error codes,
 cache activity and upload outcomes. It excludes file paths, HTTP bodies,
@@ -156,7 +156,7 @@ busy”) between `write-back folder queued` and `write-back folder committed`.
 The same error can indicate an open handle, a pending move or unresolved edits.
 
 If a move fails or Nautilus shows an unexpected file icon, press **F5**.
-Check the original and destination folders, then run `onedrive-fuse status`.
+Check the original and destination folders, then run `pilvora status`.
 An empty upload queue alone cannot confirm that a move succeeded. If the
 original is still in place and the destination is empty, retry the move
 after the folder commits. If both copies exist, compare them before deleting
@@ -178,7 +178,7 @@ the range events above to see what was fetched.
 ## Slow or disconnected unmounts
 
 Close files and file manager tabs and run `cd ~` in shells inside the mount.
-Use `onedrive-fuse service stop` for a service, or Ctrl+C in a foreground
+Use `pilvora service stop` for a service, or Ctrl+C in a foreground
 mount. SIGTERM and SIGHUP also request graceful shutdown.
 
 In **Manage profiles** or the tray, **Stop service** and **Restart service**
@@ -211,11 +211,11 @@ This pauses search indexing across your desktop. For future mounts, see
   The log shows `directory listing continuing request=…` for additional
   requests in a listing and reports when an active background refresh stops.
   Wait for the final counts on stderr or in the log, then check
-  `onedrive-fuse status`. Follow the
+  `pilvora status`. Follow the
   [recovery guide](recovery.md) if any files or folders remain.
 - **Transport endpoint is not connected (107):** after a crash or `SIGKILL`,
   start the same mount at the same directory. The client checks
-  `/proc/self/mountinfo` and detaches only a disconnected `onedrive-fuse`
+  `/proc/self/mountinfo` and detaches only a disconnected `pilvora`
   mount owned by your user at that exact path. It refuses to mount over
   active or unrelated filesystems. Reopen tabs or shells pointing at the
   disconnected mount.

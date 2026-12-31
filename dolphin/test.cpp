@@ -41,9 +41,9 @@ static void until(std::function<bool()> ready)
 static void plugins()
 {
     const auto dir = QCoreApplication::applicationDirPath();
-    QPluginLoader overlay(dir + "/onedrivefuseoverlay.so");
+    QPluginLoader overlay(dir + "/pilvoraoverlay.so");
     CHECK(qobject_cast<KOverlayIconPlugin *>(overlay.instance()));
-    const KPluginMetaData metadata(dir + "/onedrivefuseactions.so");
+    const KPluginMetaData metadata(dir + "/pilvoraactions.so");
     CHECK(metadata.mimeTypes().contains("inode/directory"));
     CHECK(metadata.mimeTypes().contains("application/octet-stream"));
     auto actions = KPluginFactory::instantiatePlugin<KAbstractFileItemActionPlugin>(metadata);
@@ -56,12 +56,12 @@ static void selection()
     const auto uid = QByteArray::number(getuid());
     const auto table = parseMounts(
         "1 0 0:1 / / rw - ext4 x rw\n"
-        "2 1 0:2 / /My\\040Drive rw - fuse onedrive-fuse rw,user_id=" + uid + "\n"
-        "3 1 0:3 / /Other rw - fuse onedrive-fuse rw,user_id=" + uid + "\n"
+        "2 1 0:2 / /My\\040Drive rw - fuse pilvora rw,user_id=" + uid + "\n"
+        "3 1 0:3 / /Other rw - fuse pilvora rw,user_id=" + uid + "\n"
         "4 2 0:4 / /My\\040Drive/bind rw - tmpfs x rw\n"
-        "5 1 0:5 / /Foreign rw - fuse onedrive-fuse rw,user_id=999" + uid + "\n"
-        "6 1 0:6 / /Stacked rw - fuse onedrive-fuse rw,user_id=" + uid + "\n"
-        "7 1 0:7 / /Stacked rw - fuse onedrive-fuse rw,user_id=" + uid + "\n");
+        "5 1 0:5 / /Foreign rw - fuse pilvora rw,user_id=999" + uid + "\n"
+        "6 1 0:6 / /Stacked rw - fuse pilvora rw,user_id=" + uid + "\n"
+        "7 1 0:7 / /Stacked rw - fuse pilvora rw,user_id=" + uid + "\n");
     const auto mount = locate(table, "/My Drive/sub");
     CHECK(mount.device == "0:2");
     CHECK(locate(table, "/Other/file").device == "0:3");
@@ -71,10 +71,10 @@ static void selection()
     CHECK(!locate(table, "/My Drive2"));
     const auto hidden = parseMounts(
         "1 0 0:1 / / rw - ext4 x rw\n"
-        "2 1 0:2 / /covered/deep rw - fuse onedrive-fuse rw,user_id=" + uid + "\n"
+        "2 1 0:2 / /covered/deep rw - fuse pilvora rw,user_id=" + uid + "\n"
         "3 1 0:3 / /covered rw - tmpfs x rw\n"
-        "4 3 0:4 / /covered/visible rw - fuse onedrive-fuse rw,user_id=" + uid + "\n"
-        "5 1 0:5 / /bad\xff rw - fuse onedrive-fuse rw,user_id=" + uid + "\n");
+        "4 3 0:4 / /covered/visible rw - fuse pilvora rw,user_id=" + uid + "\n"
+        "5 1 0:5 / /bad\xff rw - fuse pilvora rw,user_id=" + uid + "\n");
     CHECK(!locate(hidden, "/covered/deep/file"));
     CHECK(locate(hidden, "/covered/visible/file").device == "0:4");
     CHECK(!locate(hidden, "/bad\uFFFD/file"));
@@ -126,7 +126,7 @@ static void selection()
     CHECK(commands(pick, current).keys() == QStringList{"unpin"});
     auto cloud = current;
     cloud.badges["file"] = "online";
-    CHECK(icons(cloud.displayState("file")) == QStringList{"onedrive-dolphin-cloud-offline"});
+    CHECK(icons(cloud.displayState("file")) == QStringList{"pilvora-dolphin-cloud-offline"});
     CHECK(label(cloud.displayState("file")) == "Unavailable offline");
     for (const auto &name : {"a", "b", "c"})
         CHECK(cloud.displayState(name) == cloud.badges.value(name).toString());
@@ -192,7 +192,7 @@ static void listings()
 {
     // A nonnumeric device cannot coincide with a real FUSE device.
     const Mount mount{"1", "fixture-" + QString::number(getpid()), "/test"};
-    const auto name = QString("onedrive-fuse.status.v1.%1.%2").arg(getuid()).arg(mount.device).toUtf8();
+    const auto name = QString("pilvora.status.v1.%1.%2").arg(getuid()).arg(mount.device).toUtf8();
     const int server = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     sockaddr_un addr{};
     addr.sun_family = AF_UNIX;
@@ -281,10 +281,10 @@ static void mounted()
 {
     const auto dir = QCoreApplication::applicationDirPath();
     const auto url = QUrl::fromLocalFile(QDir::current().absoluteFilePath("mnt/notes"));
-    QPluginLoader loader(dir + "/onedrivefuseoverlay.so");
+    QPluginLoader loader(dir + "/pilvoraoverlay.so");
     auto overlay = qobject_cast<KOverlayIconPlugin *>(loader.instance());
     CHECK(overlay);
-    const KPluginMetaData metadata(dir + "/onedrivefuseactions.so");
+    const KPluginMetaData metadata(dir + "/pilvoraactions.so");
     auto plugin = KPluginFactory::instantiatePlugin<KAbstractFileItemActionPlugin>(metadata);
     CHECK(plugin);
     QWidget parent;
@@ -292,7 +292,7 @@ static void mounted()
     // Exercise KIO's MIME filtering as well as direct plugin instantiation.
     const auto root = QDir::currentPath();
     CHECK(QDir().mkpath("plugins/kf6/kfileitemaction"));
-    CHECK(QFile::link(dir + "/onedrivefuseactions.so", "plugins/kf6/kfileitemaction/onedrivefuseactions.so"));
+    CHECK(QFile::link(dir + "/pilvoraactions.so", "plugins/kf6/kfileitemaction/pilvoraactions.so"));
     QCoreApplication::addLibraryPath(root + "/plugins");
     KFileItemActions discovery;
     discovery.setParentWidget(&parent);

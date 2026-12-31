@@ -8,7 +8,7 @@ on a flight. Here's how to prepare it without downloading the whole drive.
 Pilvora includes a Microsoft application ID. If an older release
 asks for one, see the [setup guide](setup.md).
 
-1. [Install Pilvora](https://onedrive-fuse.ocdi.au/download). Open **Pilvora → Add profile**. Choose an empty folder outside any existing sync folder and select **Read only**. Leave the full offline download option off.
+1. [Install Pilvora](https://pilvora.ocdi.au/download). Open **Pilvora → Add profile**. Choose an empty folder outside any existing sync folder and select **Read only**. Leave the full offline download option off.
 2. Choose **Sign in with Microsoft** and finish in your browser. Return to the wizard, select **Finish → Open folder** and browse to a small test document.
 3. Open it in your usual app. The client fetches the bytes the app reads. Some apps and previewers read the entire file.
 
@@ -58,9 +58,9 @@ for [pending updates](cache.md#pin-files-for-offline-use) before disconnecting.
 ## Test an offline start
 
 Close your files and stop the online mount. Run
-`onedrive-fuse --profile personal mount --offline`, replacing `personal`
+`pilvora --profile personal mount --offline`, replacing `personal`
 with the name shown in **Manage profiles**. If you used the default terminal
-profile, run `onedrive-fuse mount --offline` instead. Open the document again.
+profile, run `pilvora mount --offline` instead. Open the document again.
 An explicit offline mount stays offline until you unmount it.
 
 Close the document and press Ctrl+C in the terminal, then restart your

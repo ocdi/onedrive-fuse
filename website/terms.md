@@ -4,7 +4,7 @@ Pilvora is an independent open-source Linux client. Microsoft does not develop, 
 
 ## Software license
 
-The [MIT License](https://github.com/ocdi/onedrive-fuse/blob/main/LICENSE) sets out your rights to use, modify and redistribute the software and includes the warranty disclaimer and limitation of liability.
+The [MIT License](https://github.com/ocdi/pilvora/blob/main/LICENSE) sets out your rights to use, modify and redistribute the software and includes the warranty disclaimer and limitation of liability.
 
 ## Using the client
 

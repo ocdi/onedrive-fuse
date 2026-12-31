@@ -455,7 +455,7 @@ impl Wizard {
             Request::Finish(options) if self.edit.mounted() => {
                 ensure!(
                     self.supports_indexing && self.supports_video_downloads,
-                    "Update onedrive-fuse to match the tray before restarting."
+                    "Update pilvora to match the tray before restarting."
                 );
                 self.start_update(edit::Update::Stop(options))
             }
@@ -477,11 +477,11 @@ impl Wizard {
     fn save(&mut self, options: Options) -> Result<()> {
         ensure!(
             self.supports_indexing,
-            "Update onedrive-fuse to match the tray before saving search indexing settings."
+            "Update pilvora to match the tray before saving search indexing settings."
         );
         ensure!(
             self.supports_video_downloads,
-            "Update onedrive-fuse to match the tray before saving video download settings."
+            "Update pilvora to match the tray before saving video download settings."
         );
         self.send(Request::Finish(options))?;
         self.show(Step::Saving);
@@ -512,7 +512,7 @@ impl Wizard {
     }
 
     fn show_code(&self, code: &str, uri: Option<&str>) -> Result<&'static str> {
-        let uri = uri.context("Update onedrive-fuse to match the tray and sign in again. The older client did not send the sign-in page.")?;
+        let uri = uri.context("Update pilvora to match the tray and sign in again. The older client did not send the sign-in page.")?;
         let url = device_login_url(uri).context("Unsupported Microsoft device sign-in page.")?;
         self.login.set_uri(url);
         self.login
@@ -617,7 +617,7 @@ impl Wizard {
             } => {
                 ensure!(
                     !self.form.browser.is_active(),
-                    "Update onedrive-fuse to use browser sign-in, or clear the option to use a device code."
+                    "Update pilvora to use browser sign-in, or clear the option to use a device code."
                 );
                 let url = self.show_code(&code, verification_uri.as_deref())?;
                 gtk::show_uri(Some(&self.window), url, 0);
@@ -1049,7 +1049,7 @@ mod tests {
                 .save(wizard.form.options().unwrap())
                 .unwrap_err()
                 .to_string()
-                .contains("Update onedrive-fuse")
+                .contains("Update pilvora")
         );
         wizard.back();
         assert!(wizard.step == Step::Account);

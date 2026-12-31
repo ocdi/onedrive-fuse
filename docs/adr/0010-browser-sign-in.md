@@ -11,7 +11,7 @@ existing app registrations may lack.
 
 ## Decision
 
-**Update for [#24](https://github.com/ocdi/onedrive-fuse/issues/24):**
+**Update for [#24](https://github.com/ocdi/pilvora/issues/24):**
 Use browser sign-in by default for new desktop profiles using the project
 registration. Keep device codes available in Advanced settings and as the
 default for custom registrations and terminal sign-in. Verify personal and

@@ -66,7 +66,7 @@ maintenance.
 2. [x] [Resume queued saves](docs/cache.md#connection-lost-during-write-back)
    after temporary connection failures.
 3. [x] [Batch repeated saves](docs/filesystem.md#background-uploads) during
-   editing and let users skip the delay with `onedrive-fuse sync-now`.
+   editing and let users skip the delay with `pilvora sync-now`.
 4. [x] Show availability and manage offline files in [KDE Dolphin](docs/dolphin.md)
    with optional plugins built from source.
 
@@ -100,7 +100,7 @@ maintenance.
 - [x] Change or remove identifiable individual direct permissions in Files
   and the CLI.
 - [ ] Verify sharing with disposable Personal and work items, including
-  named permissions with link data ([#4](https://github.com/ocdi/onedrive-fuse/issues/4)).
+  named permissions with link data ([#4](https://github.com/ocdi/pilvora/issues/4)).
 - [ ] Verify transfers, delta changes, view-only shares, concurrent edits,
   revoked access and recycling with two Microsoft accounts and a disposable
   shared folder. Check that failed saves remain available for

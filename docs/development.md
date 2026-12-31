@@ -8,10 +8,10 @@ packages are `build-essential` and `fuse3`. From the repository root:
 
 ```sh
 cargo build --locked
-target/debug/onedrive-fuse --help
+target/debug/pilvora --help
 ```
 
-Use `target/debug/onedrive-fuse` wherever the guides say `onedrive-fuse`,
+Use `target/debug/pilvora` wherever the guides say `pilvora`,
 or install the CLI on your `PATH` with `cargo install --locked --path .`.
 See the [GTK app](../gui/README.md#run-from-the-checkout) for its separate
 build and tests, and [Linux packages](../packaging/README.md) for distribution.
@@ -33,7 +33,7 @@ Use your regular user account.
 demo=$(mktemp -d)
 mkdir "$demo/remote" "$demo/mnt"
 echo "Hello from the drive" > "$demo/remote/notes.txt"
-target/debug/onedrive-fuse --state "$demo/state" mount "$demo/mnt" \
+target/debug/pilvora --state "$demo/state" mount "$demo/mnt" \
     --local "$demo/remote" --write &
 client=$!
 ```
@@ -50,7 +50,7 @@ mv "$demo/mnt/notes.txt" "$demo/mnt/ideas.txt"
 cat "$demo/remote/ideas.txt"
 fusermount3 -u "$demo/mnt"
 wait "$client"
-target/debug/onedrive-fuse --state "$demo/state" status
+target/debug/pilvora --state "$demo/state" status
 ```
 
 ## Run tests
@@ -85,7 +85,7 @@ cargo test --locked --lib secret_service_profiles -- --ignored  # also needs sec
 
 ### Interrupted editor saves
 
-For [#37](https://github.com/ocdi/onedrive-fuse/issues/37), run the two
+For [#37](https://github.com/ocdi/pilvora/issues/37), run the two
 process crash tests against disposable local drives with FUSE:
 
 ```sh
@@ -152,7 +152,7 @@ requests a fresh cursor, then follows it. The test can refresh the keyring
 login. It leaves the cached cursor and OneDrive files unchanged.
 
 ```sh
-ONEDRIVE_TEST_PROFILE_STATE="$HOME/.local/state/onedrive-fuse/profiles/personal" \
+ONEDRIVE_TEST_PROFILE_STATE="$HOME/.local/state/pilvora/profiles/personal" \
 ONEDRIVE_TEST_CREDENTIAL=write \
 cargo test --locked --features live-tests --lib live_delta_round_trip -- --ignored
 ```

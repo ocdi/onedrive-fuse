@@ -8,7 +8,7 @@ use crate::{
     state_path,
 };
 use anyhow::{Context, Result, bail, ensure};
-use onedrive_fuse::{
+use pilvora::{
     cache::Cache,
     drive::{Drive, Local},
     fs::Mount,
@@ -380,7 +380,7 @@ fn session(profile: Option<&str>, create: bool, override_state: Option<PathBuf>)
     }
     let write = settings.mode != Mode::ReadOnly;
     let rules = settings.rules()?;
-    onedrive_fuse::logging::init(settings.verbose, settings.log_file.as_deref())?;
+    pilvora::logging::init(settings.verbose, settings.log_file.as_deref())?;
     let cache = Cache::open_checked(
         &state,
         u64::from(settings.cache_mib) * 1024 * 1024,

@@ -13,7 +13,7 @@ except ImportError:
     sys.exit("Automatic tray restart requires Python GObject bindings (python3-gi).")
 
 
-APP = "io.github.ocdi.OneDriveFuse"
+APP = "io.github.ocdi.Pilvora"
 BUS = "org.freedesktop.DBus"
 
 
@@ -60,7 +60,7 @@ def restart(target, helper, installed):
         raise RuntimeError("A working desktop session and updated tray are required.")
 
     def actions(method, args=None):
-        return call(previous, "/io/github/ocdi/OneDriveFuse", "org.gtk.Actions", method, args)
+        return call(previous, "/io/github/ocdi/Pilvora", "org.gtk.Actions", method, args)
 
     if "quit-for-update" in actions("List")[0]:
         actions("Activate", GLib.Variant("(sava{sv})", ("quit-for-update", [], {})))

@@ -1,7 +1,7 @@
 //! Exercise a folder-scoped backend with the same relative-path contract
 //! as Graph, including the one-time conversion from old profile databases.
 use anyhow::{Result, ensure};
-use onedrive_fuse::{
+use pilvora::{
     cache::{Cache, Window},
     drive::{DeltaPage, Drive, Folder, Item, Listing, Local, Replacement, Version},
     fs::Mount,
@@ -122,7 +122,7 @@ impl Drive for View {
             let version = item.version.as_ref().unwrap();
             let cursor = format!("{}:{}", version.id, version.etag);
             let changes = if link.is_some_and(|previous| previous != cursor) {
-                vec![onedrive_fuse::drive::Change {
+                vec![pilvora::drive::Change {
                     id: version.id.clone(),
                     parent: Some("root".into()),
                     name: Some(name.into()),
@@ -217,12 +217,12 @@ impl Drive for View {
     }
     fn upload(&self, path: &str, v: Option<&Version>, file: &Path) -> Result<Item> {
         if let Some(locked) = &self.locked {
-            let busy = onedrive_fuse::drive::error(libc::EBUSY);
+            let busy = pilvora::drive::error(libc::EBUSY);
             if path == "/busy" {
                 return Err(busy);
             }
             if path.ends_with(".xlsx") && locked.load(Ordering::Acquire) {
-                return Err(busy.context(onedrive_fuse::drive::UploadLocked(Duration::ZERO)));
+                return Err(busy.context(pilvora::drive::UploadLocked(Duration::ZERO)));
             }
         }
         self.local.upload(path, v, file)

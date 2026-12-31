@@ -2,7 +2,7 @@
 
 The optional Linux integration targets **Dolphin 26.08 (KDE Frameworks
 6.29, Qt 6.11)**. It consists of a KIO overlay plugin, a file action
-plugin and the `onedrive-fuse-baloo` search helper. Install them alongside a matching `onedrive-fuse` mount. No
+plugin and the `pilvora-baloo` search helper. Install them alongside a matching `pilvora` mount. No
 additional sign-in or permissions are needed.
 
 ## Install from source
@@ -19,7 +19,7 @@ sudo make -C dolphin install
 
 Restart Dolphin completely, including any background process. Check
 **Configure Dolphin → Context Menu → Pilvora** if the menu is
-disabled. The optional `onedrive-fuse-tray` executable must be on Dolphin's
+disabled. The optional `pilvora-tray` executable must be on Dolphin's
 `PATH` for conflict review. The tray need not be running.
 
 For an isolated preview without installing into the system, close Dolphin,
@@ -85,7 +85,7 @@ We tested Dolphin 26.08.1 with KIO 6.29 and KIO Extras 26.08.1 in a
 private Xvfb and D-Bus session. The table compares the earlier GNOME-only
 provider with experiments that offered one cache size at a time.
 
-For [#39](https://github.com/ocdi/onedrive-fuse/issues/39), we opened a
+For [#39](https://github.com/ocdi/pilvora/issues/39), we opened a
 fresh FUSE mount of three JPEGs and three PNGs (640 × 480, 968,616 bytes
 total) per run. Each had a synthetic magenta preview distinct from the
 striped original. We used a 64 MiB content cache, empty desktop cache,

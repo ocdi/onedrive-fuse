@@ -43,9 +43,9 @@ For a tar archive, run these commands from the extracted directory instead:
 data=${XDG_DATA_HOME:-"$HOME/.local/share"}
 icons=icons/hicolor/scalable/emblems
 ext=nautilus-python/extensions
-install -Dm644 -t "$data/$icons" share/$icons/onedrive-fuse-*.svg
-install -Dm644 -t "$data/$ext" share/$ext/onedrive_fuse.py
-install -Dm755 bin/onedrive-fuse-tray "$data/nautilus-python/onedrive-fuse-tray"
+install -Dm644 -t "$data/$icons" share/$icons/pilvora-*.svg
+install -Dm644 -t "$data/$ext" share/$ext/pilvora.py
+install -Dm755 bin/pilvora-tray "$data/nautilus-python/pilvora-tray"
 ```
 
 Use a matching mount binary. If you run a login service, [update its
@@ -164,7 +164,7 @@ its download status. Offline, the badges describe the saved snapshot.
 If the mount cannot supply a directory listing, its entries may have a
 blank column. With `--ttl 0`, the mount skips persistent listings, so
 cache badges are unavailable.
-Use `onedrive-fuse status` to check outstanding work across the mount.
+Use `pilvora status` to check outstanding work across the mount.
 
 The extension batches new entries for 16 ms and checks for changes every
 750 ms. Nautilus can request entries in separate batches and controls when
@@ -235,7 +235,7 @@ disable it and wait for the update to finish before uninstalling.
 Open **Configure profile… → Storage and startup**, enable **OneDrive thumbnails
 in Files and Dolphin**, then apply now or save for the next mount. The same switch supports GNOME
 Files and [KDE Dolphin](dolphin.md#preview-reads-in-dolphin). For one online session,
-use `onedrive-fuse mount --cloud-thumbnails`. The option is off by default.
+use `pilvora mount --cloud-thumbnails`. The option is off by default.
 It requires a private `XDG_RUNTIME_DIR` and permission to mount a second
 read-only FUSE filesystem there. No Nautilus extension is required.
 

@@ -25,14 +25,14 @@ a local sync folder.
 | Play a video | By default, playback requests a full download when the video fits in the cache. Cancel a full download from its progress window. | Choose [Conservative](cache.md#how-reads-use-the-cache) for range reads. Seeking can require more requests. |
 | Adjust a saved profile | [Configure profile…](profiles.md#profile-settings) lets you review changes before restarting a mount. | For some storage changes, choose **Save for next mount** to keep working. |
 | Take a folder offline | Right-click to pin the folder and its contents. | Enable the [GNOME Files extension](nautilus.md) or build the [Dolphin plugins](dolphin.md) separately. |
-| Lose your connection while editing | An online [write-back mount](cache.md#connection-lost-during-write-back) can resume queued uploads when the connection returns. | Check `onedrive-fuse status` for conflicts. Shared shortcuts require a connection for edits. |
-| Save repeatedly in LibreOffice | [Write-back](filesystem.md) can batch quick saves into one upload. | Run `onedrive-fuse sync-now` to request an earlier upload. Check completion before switching devices. |
-| Review version history | Earlier versions remained available after saving in a [manual test](https://github.com/ocdi/onedrive-fuse/issues/35). | Check OneDrive on the web after upload. The test covered one workflow; the editor and mount mode weren't recorded. |
+| Lose your connection while editing | An online [write-back mount](cache.md#connection-lost-during-write-back) can resume queued uploads when the connection returns. | Check `pilvora status` for conflicts. Shared shortcuts require a connection for edits. |
+| Save repeatedly in LibreOffice | [Write-back](filesystem.md) can batch quick saves into one upload. | Run `pilvora sync-now` to request an earlier upload. Check completion before switching devices. |
+| Review version history | Earlier versions remained available after saving in a [manual test](https://github.com/ocdi/pilvora/issues/35). | Check OneDrive on the web after upload. The test covered one workflow; the editor and mount mode weren't recorded. |
 | Check local files | [Verify a file or folder](recovery.md#verify-a-file-or-folder) against OneDrive and [review conflicts](recovery.md#review-file-conflicts) in **Sync status**. | Choose **Keep both** to preserve competing edits. |
 | Share from GNOME Files | [Inspect access](sharing.md), invite people or create a sharing link. | Invites and new links require a writable mount. |
 
 Using v0.5.0? If setup asks for a client ID, copy the [public ID](setup.md).
-See the [release notes](https://github.com/ocdi/onedrive-fuse/releases) for changes since your build.
+See the [release notes](https://github.com/ocdi/pilvora/releases) for changes since your build.
 
 ## Browse a large drive and keep selected files offline
 

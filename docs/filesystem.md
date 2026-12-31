@@ -13,9 +13,9 @@ for one foreground mount:
 
 | Mode | Command | When a save succeeds |
 | --- | --- | --- |
-| `read-only` | `onedrive-fuse mount --read-only` | Changes are disabled. |
-| `write` | `onedrive-fuse mount --write` | `fsync` and close wait for synchronous uploads. |
-| `write-back` | `onedrive-fuse mount --write --write-back` | `fsync` and close confirm a local save. Uploads run in the background. |
+| `read-only` | `pilvora mount --read-only` | Changes are disabled. |
+| `write` | `pilvora mount --write` | `fsync` and close wait for synchronous uploads. |
+| `write-back` | `pilvora mount --write --write-back` | `fsync` and close confirm a local save. Uploads run in the background. |
 
 Both writable modes allow one writer per file. Opening an existing file
 for editing generally needs a [full download](cache.md#how-reads-use-the-cache).
@@ -72,7 +72,7 @@ progress. Sync Now cannot force an unfinished write to upload.
   delay. When Calc replaces a synced lock during a save, repeated updates
   to that lock wait for 15 seconds of quiet, up to one minute. The existing
   lock stays visible online while the replacement waits.
-- Run `onedrive-fuse sync-now` to skip save delays on a running online
+- Run `pilvora sync-now` to skip save delays on a running online
   write-back mount. It returns immediately after scheduling. Check `status`
   for completion. LibreOffice lock files keep their separate timers.
   Network failures, server retry deadlines, missing parent
@@ -97,11 +97,11 @@ progress. Sync Now cannot force an unfinished write to upload.
   Metadata refreshes, downloads and operations such as moving a directory
   can still wait on the network.
 
-Run `onedrive-fuse status --watch` in another terminal. Look for
+Run `pilvora status --watch` in another terminal. Look for
 `0 unsynced file(s)` with no outstanding folders. A normal online shutdown
 skips the delay and waits for queued uploads and deletes. Files waiting on online
 locks resume on the next online write-back mount. Wait for the client to exit,
-then check `onedrive-fuse status`. See [recovery after a failed upload or crash](recovery.md)
+then check `pilvora status`. See [recovery after a failed upload or crash](recovery.md)
 and [offline edits](cache.md#work-offline-and-reconnect).
 
 ## Rename and replace files
@@ -174,7 +174,7 @@ Directory replacement and rename exchange are unsupported.
 - If a file changed or someone added a child, the client cancels that delete
   and any queued parent deletes. Refresh Files to see the current contents.
   **Already recycled children stay in the OneDrive Recycle Bin.** Check
-  `onedrive-fuse status` for [cancelled deletes](recovery.md#read-the-journal).
+  `pilvora status` for [cancelled deletes](recovery.md#read-the-journal).
 - For `rmdir`, the client checks folder identity, child count and raw
   children and explicitly requests a content tag (`cTag`). A folder eTag
   alone can stay unchanged when a file arrives. Without a usable cTag,
@@ -193,7 +193,7 @@ Directory replacement and rename exchange are unsupported.
 
 On a writable mount, select **Skip Trash in GNOME Files** in **Configure profile…**,
 set `no_trash = true` in the [profile](profiles.md#profile-settings), or
-use `onedrive-fuse mount --no-trash` for one session. Use `mount --trash`
+use `pilvora mount --no-trash` for one session. Use `mount --trash`
 to override a saved preference. Read-only mounts are unaffected.
 
 Nautilus offers **Delete Permanently…** and asks for confirmation. Its

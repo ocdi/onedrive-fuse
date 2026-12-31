@@ -44,7 +44,7 @@ with tempfile.TemporaryDirectory() as tmp:
         # Fail after upgrading the old lease but before acquiring the new one.
         blocked = str(home / "blocked")
         digest = hashlib.sha256((tmp + "\n" + blocked + "/./").encode()).hexdigest()
-        (home / ("onedrive-fuse-baloo-" + digest)).mkdir()
+        (home / ("pilvora-baloo-" + digest)).mkdir()
         helper.stdin.write((json.dumps([blocked]) + "\n").encode())
         helper.stdin.flush()
         assert helper.stdout.read(1) == b"-"

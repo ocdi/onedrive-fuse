@@ -26,7 +26,7 @@ def cleanup(proc, mount):
 
 
 def main():
-    client = Path(__file__).resolve().parents[1] / "target/debug/onedrive-fuse"
+    client = Path(__file__).resolve().parents[1] / "target/debug/pilvora"
     test = Path(sys.argv[1]).resolve()
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)

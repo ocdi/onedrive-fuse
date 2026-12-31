@@ -32,9 +32,10 @@ name `onedrive-fuse` and these commands:
 - Build: `python3 -m pip install --target .site-deps -r website/requirements.txt && PYTHONPATH=.site-deps python3 website/build.py`
 - Deploy: `npx wrangler@4 deploy --config website/wrangler.jsonc`
 
-Only `website/public/` is published. The deployment account must manage
+Keep the existing Worker name to retain its deployment history and domain bindings.
+`worker.js` redirects the old hostname to Pilvora and serves `website/public/` on the new one. The deployment account must manage
 the active `ocdi.au` zone. Check for conflicting DNS records before deploying.
-Wrangler attaches `onedrive-fuse.ocdi.au` as a custom domain on deployment;
+Wrangler attaches `pilvora.ocdi.au` as a custom domain on deployment;
 Cloudflare provisions DNS and TLS. The workers.dev and preview URLs are disabled.
 
 After building, validate locally without changing DNS or publishing:
@@ -43,7 +44,8 @@ After building, validate locally without changing DNS or publishing:
 npx wrangler@4 deploy --dry-run --config website/wrangler.jsonc
 ```
 
-After deployment, verify `https://onedrive-fuse.ocdi.au/`, `/privacy`,
+After deployment, check that `https://onedrive-fuse.ocdi.au/download` redirects
+to `https://pilvora.ocdi.au/download`. Also verify `https://pilvora.ocdi.au/`, `/privacy`,
 `/terms` and an unknown path over HTTPS. Keep analytics and third-party
 script injection disabled. The site needs no Microsoft credentials and
 does not handle OAuth callbacks.

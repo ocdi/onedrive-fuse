@@ -1,12 +1,12 @@
 # <img src="gui/pilvora.svg" width="56" alt=""> Pilvora — OneDrive and SharePoint for Linux
 
-Pilvora was previously called OneDrive Fuse. The package and command are still `onedrive-fuse`. Existing profiles and mounts need no migration.
+**Upgrading from OneDrive Fuse?** Read the [v0.8 migration guide](docs/release-notes.md) before starting Pilvora. The package and commands have new names, and existing state must be moved manually.
 
-[![Latest release](https://img.shields.io/github/v/release/ocdi/onedrive-fuse)](https://github.com/ocdi/onedrive-fuse/releases/latest)
-[![Release downloads](https://img.shields.io/github/downloads/ocdi/onedrive-fuse/total)](https://github.com/ocdi/onedrive-fuse/releases)
+[![Latest release](https://img.shields.io/github/v/release/ocdi/pilvora)](https://github.com/ocdi/pilvora/releases/latest)
+[![Release downloads](https://img.shields.io/github/downloads/ocdi/pilvora/total)](https://github.com/ocdi/pilvora/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
-[Project website](https://onedrive-fuse.ocdi.au/) · [Download](https://onedrive-fuse.ocdi.au/download) · [Support](https://onedrive-fuse.ocdi.au/support)
+[Project website](https://pilvora.ocdi.au/) · [Download](https://pilvora.ocdi.au/download) · [Support](https://pilvora.ocdi.au/support)
 
 **Browse your drive without downloading it all.** Pilvora mounts OneDrive Personal,
 OneDrive for Business or a SharePoint Online library as a Linux folder.
@@ -24,20 +24,20 @@ The [GNOME Files extension](docs/nautilus.md) ships with the Linux packages.
 Edits and deletions affect OneDrive. Keep independent backups and try
 disposable files first. Saves on your own drive can finish locally before
 upload. Edits through shared shortcuts require
-a connection and affect the owner's files. Check `onedrive-fuse status`
+a connection and affect the owner's files. Check `pilvora status`
 for pending uploads and recovery copies.
 
-[Personal Vault is unsupported](https://github.com/ocdi/onedrive-fuse/issues/2).
+[Personal Vault is unsupported](https://github.com/ocdi/pilvora/issues/2).
 Use [OneDrive on the web](https://onedrive.live.com/) to unlock it.
 
 ## Install
 
-Choose the [latest release](https://github.com/ocdi/onedrive-fuse/releases/latest)
+Choose the [latest release](https://github.com/ocdi/pilvora/releases/latest)
 for your architecture (`uname -m`). The `.deb`, `.rpm`, `.pkg.tar.zst` and
 `.tar.gz` packages include the CLI, the **Pilvora** desktop app and the optional
 [GNOME Files extension](docs/nautilus.md#enable-the-extension) for live
 status emblems and right-click actions. Follow the
-[package verification and installation instructions](https://onedrive-fuse.ocdi.au/download)
+[package verification and installation instructions](https://pilvora.ocdi.au/download)
 for Ubuntu, Debian, Fedora or Arch Linux. For development builds, use the
 [Actions bundle](packaging/README.md#github-actions) and its
 `SHA256SUMS-<architecture>` file instead of `SHA256SUMS`.
@@ -45,13 +45,13 @@ for Ubuntu, Debian, Fedora or Arch Linux. For development builds, use the
 On Ubuntu, from a directory containing just the desired build:
 
 ```sh
-sudo apt install ./onedrive-fuse-*-linux-"$(uname -m)".deb
+sudo apt install ./pilvora-*-linux-"$(uname -m)".deb
 ```
 
 You can also [build from source](docs/development.md) or
 [try a local mount without a Microsoft account](docs/development.md#try-a-local-mount).
 Package upgrades take effect on the next service start.
-[Migrate older login services once](docs/profiles.md#upgrade-an-installed-service)
+[Update existing Pilvora services](docs/profiles.md#upgrade-an-installed-service)
 and choose **Quit tray** before reopening Pilvora.
 
 ## Quick setup
@@ -67,17 +67,17 @@ approval or an older release asks for a client ID, see [Microsoft setup](docs/se
 2. For a subfolder, offline downloads, shared shortcuts or custom registration,
    expand **Advanced settings**. Otherwise keep the defaults for on-demand
    access to the whole drive.
-3. Review the [privacy policy](https://onedrive-fuse.ocdi.au/privacy), choose
+3. Review the [privacy policy](https://pilvora.ocdi.au/privacy), choose
    **Sign in with Microsoft** and finish in your browser. Review your choices,
    select **Finish**, then **Open folder**.
 
-For the terminal, run `onedrive-fuse setup` or `onedrive-fuse setup --advanced`.
-If you skip login startup, run `onedrive-fuse mount` and follow the device-code
+For the terminal, run `pilvora setup` or `pilvora setup --advanced`.
+If you skip login startup, run `pilvora mount` and follow the device-code
 instructions. Close files and tabs before pressing Ctrl+C to unmount or
-running `onedrive-fuse service stop` for a service.
+running `pilvora service stop` for a service.
 
 Terminal setup uses the default profile. For a named profile, include its
-name on every command, for example `onedrive-fuse --profile work status`.
+name on every command, for example `pilvora --profile work status`.
 
 ## Guides
 

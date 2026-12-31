@@ -7,10 +7,10 @@ use std::path::{Path, PathBuf};
 use tempfile::NamedTempFile;
 
 const GROUP: &str = "Desktop Entry";
-const OWNER: &str = "X-OneDriveFuse-Managed";
+const OWNER: &str = "X-Pilvora-Managed";
 
 fn path() -> Result<PathBuf> {
-    Ok(crate::profiles::config_home()?.join("autostart/io.github.ocdi.OneDriveFuse.desktop"))
+    Ok(crate::profiles::config_home()?.join("autostart/io.github.ocdi.Pilvora.desktop"))
 }
 
 fn load(path: &Path) -> Result<Option<glib::KeyFile>> {
@@ -248,14 +248,14 @@ mod tests {
         for ch in ['%', '"', '\'', '`', '$', '\\'] {
             assert!(command(Path::new(&format!("/opt/My{ch}Tray/tray"))).is_err());
         }
-        let exe = Path::new("/opt/My Tray/bin/onedrive-fuse-tray");
+        let exe = Path::new("/opt/My Tray/bin/pilvora-tray");
         assert_eq!(read(&path)?, None);
         apply_for(&path, exe, None)?;
         assert_eq!(read(&path)?, Some(true));
         let entry = glib::KeyFile::new();
         entry.load_from_file(&path, glib::KeyFileFlags::NONE)?;
         let exec = entry.string(GROUP, "Exec")?;
-        assert_eq!(exec, r#""/opt/My Tray/bin/onedrive-fuse-tray" --autostart"#);
+        assert_eq!(exec, r#""/opt/My Tray/bin/pilvora-tray" --autostart"#);
         let moved = Path::new("/opt/new/tray");
         apply_for(&path, moved, None)?;
         assert_eq!(

@@ -9,13 +9,13 @@ The examples use the default profile. For a named profile, include
 
 ## Disk space and eviction
 
-Run `onedrive-fuse cache stats` at any time to see cached full files and
+Run `pilvora cache stats` at any time to see cached full files and
 byte ranges, visited directories, available staging space, pins and
 local-only paths. While mounted, use [OneDrive → Free up space](nautilus.md#right-click-menu)
 to check selected versions online before releasing local copies.
 
 To inspect downloads with or without a running mount, use
-`onedrive-fuse cache list` or narrow it to `onedrive-fuse cache list /Documents`.
+`pilvora cache list` or narrow it to `pilvora cache list /Documents`.
 Paths are relative to the last mounted folder. For example:
 
 ```text
@@ -32,12 +32,12 @@ states](recovery.md). This is a local inventory, not a freshness check.
 It skips online-only entries and does not download files or change eviction
 priority. Use `cache stats` for pins and separate local-only directories.
 To compare cached copies with OneDrive, run
-[`onedrive-fuse verify /Documents`](recovery.md#verify-a-file-or-folder).
+[`pilvora verify /Documents`](recovery.md#verify-a-file-or-folder).
 
 For a whole-cache cleanup, **unmount first**, then run:
 
 ```sh
-onedrive-fuse cache clear
+pilvora cache clear
 ```
 
 This command and automatic eviction rely on the local journal without a
@@ -60,8 +60,8 @@ Existing profiles without a percentage retain their fixed limit (default
 1024 MiB). To override the policy for one mount, use one of:
 
 ```sh
-onedrive-fuse mount --cache-free-percent 15
-onedrive-fuse mount --cache-mib 1024
+pilvora mount --cache-free-percent 15
+pilvora mount --cache-mib 1024
 ```
 
 The client removes least recently used preview ranges and closed clean
@@ -71,7 +71,7 @@ When there is no room for more cache data, previews can use memory (up to
 32 MiB of retained windows per mount) and offline downloads pause. If an
 update to a pinned file no longer fits, **Sync status** warns that offline copies
 may be out of date until refresh succeeds. Check **Sync status** or
-`onedrive-fuse status --details`. See [pin retries](#pin-files-for-offline-use).
+`pilvora status --details`. See [pin retries](#pin-files-for-offline-use).
 
 Saves can use space below the target. The client aims to leave **64 MiB**
 for journal and recovery work, plus 16 MiB for saves before admitting more
@@ -85,7 +85,7 @@ These are space checks, not a dedicated disk allocation. Active transfers
 in one mount share a budget. Other profiles, applications, quotas, filesystem
 overhead and in-flight operations can still exhaust space. Keep backups.
 
-The state directory defaults to `~/.local/state/onedrive-fuse`. Each mount
+The state directory defaults to `~/.local/state/pilvora`. Each mount
 needs exclusive access to its own state. SQLite records paths, OneDrive
 IDs, eTags and write states. The directory must be private (`0700`).
 **Cached contents and the journal are unencrypted.** Keep them on reliable
@@ -99,8 +99,8 @@ For the CLI, stop the mount and resolve outstanding edits in the target
 tree. Paths start at the mounted folder. To prepare `/Documents` while online:
 
 ```sh
-onedrive-fuse cache pin /Documents
-onedrive-fuse cache stats
+pilvora cache pin /Documents
+pilvora cache stats
 ```
 
 Pinning a folder recursively downloads complete files and protects them from
@@ -122,7 +122,7 @@ after remounting. Existing matching files are reused. Without polling:
 
 An interrupted Dolphin download stays associated with the original item.
 If another item takes its place, restore the original at that path to resume.
-To cancel the saved request instead, unmount and run `onedrive-fuse cache
+To cancel the saved request instead, unmount and run `pilvora cache
 unpin /Documents` with the request's path relative to the selected folder.
 You can then pin the replacement separately.
 
@@ -143,7 +143,7 @@ alone is insufficient. These local checks can restore **Fully downloaded**
 even for large videos. They leave unsynced edits and partial downloads alone.
 
 The default limit is **5 MiB per updated file**. Set `cache_refresh_mib = 10`
-in the profile or use `onedrive-fuse mount --cache-refresh-mib 10` to raise
+in the profile or use `pilvora mount --cache-refresh-mib 10` to raise
 it to 10 MiB. Set it to `0` to disable automatic refresh of unpinned files.
 The fixed cache limit also applies. Refresh is best effort: when space is
 tight, the mount can skip an update to avoid evicting chunks needed by an
@@ -176,7 +176,7 @@ edits to allow refresh. `downloaded` in `cache stats` records completion of
 the original pin. Before going offline, check the solid green emblem in
 Nautilus or repeat `cache pin` while online to verify the latest contents.
 
-After unmounting, `onedrive-fuse cache unpin /Documents` makes those files
+After unmounting, `pilvora cache unpin /Documents` makes those files
 eligible for eviction again.
 
 ## Work offline and reconnect
@@ -229,7 +229,7 @@ recovery.
 An uncertain final response, denied access, or an operation already in
 flight can still require [manual recovery](recovery.md#read-the-journal).
 The client does not automatically repeat an uncertain final upload, move
-or delete. Check `onedrive-fuse status --details` before assuming a save
+or delete. Check `pilvora status --details` before assuming a save
 has reached OneDrive.
 
 ### Start explicitly offline
@@ -238,7 +238,7 @@ Browse or pin the root online at least once. Stop the online mount before
 using one of the following commands:
 
 ```sh
-onedrive-fuse mount --offline
+pilvora mount --offline
 ```
 
 Offline mounts reopen the last selected folder, make no Graph requests and
@@ -246,7 +246,7 @@ default to read-only even for writable profiles. Missing directories and
 uncached byte ranges return a network error. To allow local saves instead:
 
 ```sh
-onedrive-fuse mount --offline --write --write-back
+pilvora mount --offline --write --write-back
 ```
 
 You can edit cached files, create files and directory trees under known
@@ -255,8 +255,8 @@ directories, and save via temporary files. Offline write-back can queue
 files and empty folders with cached listings. Moving existing remote items
 and deleting files with pending edits require connectivity.
 
-When back online, unmount and run `onedrive-fuse sync` followed by
-`onedrive-fuse status`, or start an online write-back mount. The client
+When back online, unmount and run `pilvora sync` followed by
+`pilvora status`, or start an online write-back mount. The client
 checks the remote versions before upload. [Resolve any conflicts](recovery.md)
 before changing the mounted folder. A mount started with `--offline`
 remains offline until unmounted.
@@ -269,11 +269,11 @@ One profile can switch between folders and the whole drive. For example,
 `/Projects/notes.txt` with its cached bytes, ranges and pins. The client
 still checks the item ID and eTag. Newly visible directories load on demand.
 
-1. Unmount and run `onedrive-fuse status`. [Sync or rescue](recovery.md)
+1. Unmount and run `pilvora status`. [Sync or rescue](recovery.md)
    outstanding changes using the previous selection. The client refuses
    to switch with unsynced files or folders, including empty folders.
-2. While online, run `onedrive-fuse mount --folder /` for the whole drive,
-   or `onedrive-fuse mount --folder /Projects` for a subfolder. To make
+2. While online, run `pilvora mount --folder /` for the whole drive,
+   or `pilvora mount --folder /Projects` for a subfolder. To make
    the choice permanent, change `folder` in the profile. If the previous
    selection came only from a CLI option, omit it to restore the default.
 3. `cache stats` shows the last selected folder and drive-relative pins.
@@ -304,7 +304,7 @@ individual files. The whole tree under a matched directory stays local.
 Preview new paths without signing in. End directory paths with `/`:
 
 ```sh
-onedrive-fuse preview /app/target/ /app/target/test /app/src/main.rs
+pilvora preview /app/target/ /app/target/test /app/src/main.rs
 ```
 
 Existing OneDrive directories keep syncing. Existing local-only directories

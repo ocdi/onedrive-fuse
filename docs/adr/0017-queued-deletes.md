@@ -4,7 +4,7 @@
 
 ## Context
 
-[Issue #1](https://github.com/ocdi/onedrive-fuse/issues/1) exposed a gap
+[Issue #1](https://github.com/ocdi/pilvora/issues/1) exposed a gap
 between Linux `rmdir` and [Graph DELETE](https://learn.microsoft.com/graph/api/driveitem-delete).
 Graph can move an entire directory to the Recycle Bin. A file may arrive
 after an empty listing without changing the folder eTag. A folder content

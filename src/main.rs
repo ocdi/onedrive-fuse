@@ -9,7 +9,7 @@ mod share;
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Parser, Subcommand};
 use fuser::{Config, MountOption};
-use onedrive_fuse::{
+use pilvora::{
     auth_status::{self, Issue},
     cache::Cache,
     drive::{Drive, Local},
@@ -34,7 +34,7 @@ struct Cli {
     #[arg(long, global = true)]
     log_file: Option<PathBuf>,
     /// Private directory for this drive's journal and cached files.
-    #[arg(long, global = true, env = "ONEDRIVE_FUSE_STATE")]
+    #[arg(long, global = true, env = "PILVORA_STATE")]
     state: Option<PathBuf>,
     /// Soft limit on clean cached content, in MiB.
     #[arg(long, global = true)]
@@ -62,7 +62,7 @@ enum Command {
         /// Also choose registration, remote folder, cache and logging settings.
         #[arg(long)]
         advanced: bool,
-        /// Use a public application ID. Defaults to the existing profile, ONEDRIVE_CLIENT_ID or the built-in registration. Run logout before switching a remembered registration.
+        /// Use a public application ID. Defaults to the existing profile, PILVORA_CLIENT_ID or the built-in registration. Run logout before switching a remembered registration.
         #[arg(long)]
         client_id: Option<String>,
         /// Use a specific Microsoft tenant or directory ID.
@@ -246,10 +246,10 @@ struct Source {
     #[arg(long, conflicts_with = "remember")]
     no_remember: bool,
     /// Override the saved or built-in Microsoft public client application ID.
-    #[arg(long, env = "ONEDRIVE_CLIENT_ID", hide_env_values = true)]
+    #[arg(long, env = "PILVORA_CLIENT_ID", hide_env_values = true)]
     client_id: Option<String>,
     /// Microsoft sign-in tenant: common, consumers, organizations, or your directory ID/domain.
-    #[arg(long, env = "ONEDRIVE_TENANT")]
+    #[arg(long, env = "PILVORA_TENANT")]
     tenant: Option<String>,
     /// Use a SharePoint document library by its Graph drive ID.
     #[arg(long, conflicts_with = "local")]
@@ -360,7 +360,7 @@ impl Source {
 fn state_path(base: Option<PathBuf>, profile: Option<&str>) -> Result<PathBuf> {
     let mut state = match base {
         Some(path) => path,
-        None => settings::home()?.join(".local/state/onedrive-fuse"),
+        None => settings::home()?.join(".local/state/pilvora"),
     };
     if let Some(profile) = profile {
         state = state.join("profiles").join(profile);
@@ -530,7 +530,7 @@ fn main() -> Result<()> {
         if let Some(tenant) = tenant {
             settings.tenant = tenant;
         } else if !path.try_exists()?
-            && let Ok(tenant) = std::env::var("ONEDRIVE_TENANT")
+            && let Ok(tenant) = std::env::var("PILVORA_TENANT")
         {
             settings.tenant = tenant;
         }
@@ -549,7 +549,7 @@ fn main() -> Result<()> {
         let arg = profile
             .map(|p| format!(" --profile {p}"))
             .unwrap_or_default();
-        println!("To mount: onedrive-fuse{arg} mount");
+        println!("To mount: pilvora{arg} mount");
         return Ok(());
     }
     let use_log = matches!(cli.command, Command::Mount { .. } | Command::Sync(_));
@@ -557,7 +557,7 @@ fn main() -> Result<()> {
         !matches!(cli.command, Command::Verify { .. }) || cli.log_file.is_none(),
         "Verification does not accept --log-file. Use --verbose for diagnostics on stderr."
     );
-    onedrive_fuse::logging::init(
+    pilvora::logging::init(
         cli.verbose || (use_log && settings.verbose),
         cli.log_file
             .as_deref()
@@ -597,7 +597,7 @@ fn main() -> Result<()> {
         return command.run(&state, settings.mountpoint.as_deref());
     }
     if let Command::SyncNow = cli.command {
-        let saves = onedrive_fuse::sync_now(&state)?;
+        let saves = pilvora::sync_now(&state)?;
         println!(
             "Skipped the delay for {saves} save(s). Uploads run in the background; check status for completion."
         );
@@ -613,7 +613,7 @@ fn main() -> Result<()> {
         ..
     } = cli.command
     {
-        use onedrive_fuse::conflict_protocol::{Choice, Reply, Request, send};
+        use pilvora::conflict_protocol::{Choice, Reply, Request, send};
         let Reply::Review { files, .. } = send(&state, &Request::Review)? else {
             anyhow::bail!("Could not check the current OneDrive versions");
         };
@@ -703,7 +703,7 @@ fn main() -> Result<()> {
             if details || watch {
                 println!(
                     "{}",
-                    onedrive_fuse::activity::read(&state).unwrap_or_else(|_| {
+                    pilvora::activity::read(&state).unwrap_or_else(|_| {
                         match auth_status::startup(&state) {
                             Some(issue) => format!("Last mount attempt | {issue}"),
                             None => "No live activity report".into(),
@@ -779,7 +779,7 @@ fn main() -> Result<()> {
     let state = state.canonicalize()?;
     match cli.command {
         Command::Logout => {
-            onedrive_fuse::credentials::forget(&state)?;
+            pilvora::credentials::forget(&state)?;
             startup_issue(&state, None);
             println!(
                 "Removed saved sign-in for this profile. Cached files and unsynced edits are unchanged."
@@ -995,9 +995,9 @@ fn serve(
         mount.display(),
         if write { "read/write" } else { "read-only" }
     );
-    let _activity = onedrive_fuse::activity::Server::start(state, &fs)?;
+    let _activity = pilvora::activity::Server::start(state, &fs)?;
     std::thread::scope(|scope| {
-        onedrive_fuse::shutdown::run_with_ready(fs, mount, &config, || {
+        pilvora::shutdown::run_with_ready(fs, mount, &config, || {
             if let Some(worker) = updates {
                 scope.spawn(worker);
             }

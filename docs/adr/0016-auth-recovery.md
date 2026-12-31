@@ -4,7 +4,7 @@
 
 ## Context
 
-In [issue #3](https://github.com/ocdi/onedrive-fuse/issues/3), a mount
+In [issue #3](https://github.com/ocdi/pilvora/issues/3), a mount
 kept serving cached data after a long sleep. Linux monotonic time excluded
 the sleep interval, so the client kept sending an expired token. Graph
 answered HTTP 401 and the tray reported a reachable service.

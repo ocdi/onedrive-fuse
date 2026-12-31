@@ -1,5 +1,5 @@
 use anyhow::Result;
-use onedrive_fuse::drive::{Drive, Local, Replacement};
+use pilvora::drive::{Drive, Local, Replacement};
 use std::fs;
 
 #[test]

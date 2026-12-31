@@ -10,7 +10,7 @@ reference lists drive roots. In a read-only test, eight personal shortcuts
 accepted `GET /drives/{drive}/items/{folder}/delta?token=latest` and
 returned usable folder-scoped delta links. The entry returning
 `400 invalidResourceId` for metadata, children and delta was the
-[Personal Vault placeholder](https://github.com/ocdi/onedrive-fuse/issues/2).
+[Personal Vault placeholder](https://github.com/ocdi/pilvora/issues/2).
 It lacked a `specialFolder` marker. Requesting
 `Prefer: Include-Feature=AddToOneDrive` on the personal root listing
 excluded only the vault in a comparison with the default response.

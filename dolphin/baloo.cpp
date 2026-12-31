@@ -80,7 +80,7 @@ static bool update(const QSet<QString> &wanted, Leases &owned, bool &reload,
                                                            QCryptographicHash::Sha256).toHex());
     };
     const auto leaseName = [&runtime, &id](const QString &path) {
-        return runtime + "/onedrive-fuse-baloo-" + id(path);
+        return runtime + "/pilvora-baloo-" + id(path);
     };
     // A replacement helper has no descriptors for removals submitted while
     // its predecessor died. Never retire another live session's exclusion.

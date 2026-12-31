@@ -1,10 +1,10 @@
 [package]
-name = "onedrive-fuse-tray"
-version = "0.7.0"
+name = "pilvora-tray"
+version = "0.8.0"
 edition = "2024"
 rust-version = "1.89"
 license = "MIT"
-description = "Pilvora desktop app and tray for onedrive-fuse"
+description = "Pilvora desktop app and tray for pilvora"
 
 [dependencies]
 anyhow = "1"

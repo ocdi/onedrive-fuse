@@ -1,19 +1,19 @@
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 
-const APP_ID = 'io.github.ocdi.OneDriveFuse';
+const APP_ID = 'io.github.ocdi.Pilvora';
 const GAP = 12;
 
 export default class DownloadPlacement extends Extension {
     enable() {
         this._map = global.window_manager.connect('map', (_manager, actor) => {
             const win = actor.get_meta_window();
-            if (!['Pilvora download', 'OneDrive download'].includes(win?.get_title()))
+            if (win?.get_title() !== 'Pilvora download')
                 return;
 
             // Standalone GTK windows can use the executable as their app ID.
             const app = win.get_gtk_application_id() ?? win.get_wm_class();
-            if (app !== APP_ID && app !== 'onedrive-fuse-tray')
+            if (app !== APP_ID && app !== 'pilvora-tray')
                 return;
 
             const layout = Main.layoutManager;

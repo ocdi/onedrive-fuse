@@ -389,11 +389,11 @@ fn read_with_pin(
                 && !row.get::<_, bool>(4)?
                 && (table == "files" || (table == "pending_moves" && source.is_some()));
             let detail = match state.as_str() {
-                "conflict" if row.get::<_, bool>(4)? => "The original OneDrive folder was missing or replaced. Your file is saved locally. Stop the mount and use onedrive-fuse rescue to save it elsewhere.".into(),
-                "conflict" if table == "pending_dirs" => "Folder conflict · Check the online folder and run onedrive-fuse status for recovery options.".into(),
+                "conflict" if row.get::<_, bool>(4)? => "The original OneDrive folder was missing or replaced. Your file is saved locally. Stop the mount and use pilvora rescue to save it elsewhere.".into(),
+                "conflict" if table == "pending_dirs" => "Folder conflict · Check the online folder and run pilvora status for recovery options.".into(),
                 "conflict" if resolvable => format!("{action} conflict"),
-                "conflict" => format!("{action} conflict · Run onedrive-fuse status for recovery options."),
-                "interrupted" => "Interrupted edit · The local file may be incomplete. Stop the mount and use onedrive-fuse rescue to inspect it.".into(),
+                "conflict" => format!("{action} conflict · Run pilvora status for recovery options."),
+                "interrupted" => "Interrupted edit · The local file may be incomplete. Stop the mount and use pilvora rescue to inspect it.".into(),
                 "locked" => "Upload pending · Locked online · The last save is stored locally. Online write-back retries automatically. Unfinished edits pause retries until you save or close the file.".into(),
                 _ => format!("{action} · {state}"),
             };
@@ -517,8 +517,8 @@ fn read_with_pin(
     Ok(report)
 }
 
-const PARTIAL: &str = "onedrive-fuse-partial";
-const COMPLETE: &str = "onedrive-fuse-downloaded";
+const PARTIAL: &str = "pilvora-partial";
+const COMPLETE: &str = "pilvora-downloaded";
 mod view;
 pub use view::StatusWindow;
 

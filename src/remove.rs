@@ -21,7 +21,7 @@ pub fn run(
     let root = state_path(settings.state.clone(), profile)?;
     // Setup publishes default and named profiles under different locks.
     // Hold both across the alias check and removal.
-    let base = settings::config_home()?.join("onedrive-fuse");
+    let base = settings::config_home()?.join("pilvora");
     let other = if profile.is_some() {
         base
     } else {
@@ -55,7 +55,7 @@ pub fn run(
         },
         |state| {
             if settings.local.is_none() {
-                onedrive_fuse::credentials::forget(state)?;
+                pilvora::credentials::forget(state)?;
             }
             Ok(())
         },
@@ -249,7 +249,7 @@ fn remove(
         );
         if !blobs.contains(&name) {
             ensure!(
-                onedrive_fuse::cache::temporary_revision(&name),
+                pilvora::cache::temporary_revision(&name),
                 "Untracked files in the cache. Review and move them elsewhere before removing this profile."
             );
             blobs.insert(name);
@@ -349,7 +349,7 @@ fn verify(tx: &Connection) -> Result<std::collections::BTreeSet<String>> {
         .query_map([], |row| row.get::<_, String>(0))?
         .collect::<rusqlite::Result<std::collections::BTreeSet<_>>>()?;
     ensure!(
-        blobs.iter().all(|b| onedrive_fuse::drive::valid_name(b)),
+        blobs.iter().all(|b| pilvora::drive::valid_name(b)),
         "Invalid cache entry."
     );
     Ok(blobs)
@@ -358,7 +358,7 @@ fn verify(tx: &Connection) -> Result<std::collections::BTreeSet<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use onedrive_fuse::cache::Cache;
+    use pilvora::cache::Cache;
 
     #[test]
     fn unrelated_database_is_never_recovered_as_a_profile() -> Result<()> {
