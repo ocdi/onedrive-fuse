@@ -199,7 +199,7 @@ impl Profile {
             Some("Cannot verify the profile. Check its configuration and sync journal.")
         } else if self.shared_recovery != 0 {
             Some(
-                "Recover the shared edits first. Run status for this profile to locate the recovery copies, then move them outside the shared-edits directory.",
+                "Recover the shared edits first. Run status for this profile to locate the recovery copies. Verify each copy, then move its entire edit folder, including info.json, out of shared-edits.",
             )
         } else if self.cancelled != 0 {
             Some(

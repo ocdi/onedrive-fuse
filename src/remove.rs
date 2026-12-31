@@ -154,10 +154,13 @@ fn remove(
         "Resolve the sign-in issue before removal."
     );
     for (dir, message) in [
-        ("shared-edits", "Recover shared edits before removal."),
+        (
+            "shared-edits",
+            "Verify each recovered shared edit, then move its entire edit folder, including info.json, out of shared-edits.",
+        ),
         (
             "local-only",
-            "Move local-only files out of the mount before removal.",
+            "Move local-only files elsewhere and remove the empty folders through the mount. If no folders appear, check the local-only state directory while unmounted and move any leftover entries to a safe location.",
         ),
     ] {
         let folder = root.join(dir);
@@ -319,8 +322,13 @@ mod tests {
         drop(Cache::open(&root, 0)?);
         let index = root.join("index.sqlite");
         let unrelated = root.join("removing.sqlite");
-        fs::rename(&index, &unrelated)?;
+        fs::copy(&index, &unrelated)?;
         let before = fs::read(&unrelated)?;
+        drop(Cache::open(&root, 0)?);
+        assert!(index.exists());
+        assert!(Cache::recover_removal(&root).is_err());
+        assert_eq!(fs::read(&unrelated)?, before);
+        fs::remove_file(&index)?;
         assert!(Cache::open(&root, 0).is_err());
         assert!(!index.exists());
         assert_eq!(fs::read(unrelated)?, before);
@@ -395,6 +403,25 @@ mod tests {
             assert!(attempt().is_err());
             fs::remove_file(folder.join("copy"))?;
         }
+        let edit = state.join("shared-edits/edit-test");
+        fs::create_dir(&edit)?;
+        fs::write(edit.join("info.json"), "{}")?;
+        assert!(
+            attempt()
+                .unwrap_err()
+                .to_string()
+                .contains("entire edit folder")
+        );
+        fs::rename(edit, tmp.path().join("recovered"))?;
+        let orphan = state.join("local-only/tree-test");
+        fs::create_dir(&orphan)?;
+        assert!(
+            attempt()
+                .unwrap_err()
+                .to_string()
+                .contains("while unmounted")
+        );
+        fs::remove_dir(orphan)?;
         let index = state.join("index.sqlite");
         let alias = tmp.path().join("linked.sqlite");
         fs::hard_link(&index, &alias)?;

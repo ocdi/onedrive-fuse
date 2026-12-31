@@ -40,6 +40,10 @@ offline downloads, shared recovery copies or local-only directories block
 removal. Two saved profiles sharing a state directory also block removal.
 Cancelled delete notices expire after 24 hours. Move local-only data
 elsewhere and remove the empty local-only directories through the mount first.
+If an interrupted deletion left entries invisible in the mount, unmount and
+move the remaining entries from the profile’s `local-only` directory to a
+safe location. For shared edits, verify the recovered copy and move its
+entire `edit-…` folder, including `info.json`, out of `shared-edits`.
 
 Removal clears saved sign-in, settings, the journal and indexed cached copies,
 including offline downloads. Cloud files, the mount folder and unrelated files

@@ -476,7 +476,12 @@ impl Cache {
         check()?;
         let blobs = root.join("files");
         fs::create_dir_all(&blobs)?;
-        let path = Self::recover_removal(root)?;
+        // A live index takes precedence. Only removal needs to check for
+        // staging-name collisions while a regular journal exists.
+        let path = root.join("index.sqlite");
+        if !path.try_exists()? {
+            Self::recover_removal(root)?;
+        }
         let db = Connection::open(&path)?;
         // Directory monitors probe unrelated names while an editor fsyncs.
         // Let those lookups read the last committed state during a save.
