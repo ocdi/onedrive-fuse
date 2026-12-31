@@ -721,23 +721,73 @@ mod tests {
         cache.acquire(&drive, "/clip", Some(&listing["clip"]), false, false)?;
         cache.release("/clip")?;
         fs::remove_file(remote)?;
-        let mount = Mount::new(Box::new(drive), cache, false, BATCH)?;
+        use crate::drive::Replacement;
+        use std::fs::File;
+        struct Remote(String, Listing);
+        impl Drive for Remote {
+            fn identity(&self) -> String {
+                self.0.clone()
+            }
+            fn list(&self, _: &str) -> Result<Listing> {
+                Ok(self.1.clone())
+            }
+            fn download(&self, _: &str, _: &Version, _: &mut File) -> Result<()> {
+                unreachable!()
+            }
+            fn read_range(&self, _: &str, _: &Item, _: u64, _: &mut [u8]) -> Result<()> {
+                unreachable!()
+            }
+            fn upload(&self, _: &str, _: Option<&Version>, _: &Path) -> Result<Item> {
+                unreachable!()
+            }
+            fn mkdir(&self, _: &str) -> Result<()> {
+                unreachable!()
+            }
+            fn rename(
+                &self,
+                _: &str,
+                _: &str,
+                _: &Version,
+                _: Option<Replacement<'_>>,
+            ) -> Result<Item> {
+                unreachable!()
+            }
+            fn remove_file(&self, _: &str, _: &Version) -> Result<()> {
+                unreachable!()
+            }
+        }
+        let item = listing.get_mut("clip").unwrap();
+        item.version.as_mut().unwrap().etag = "browse".into();
+        item.content = Some(Box::new(crate::drive::FileContent {
+            tag: None,
+            sha1: Some(format!("{:x}", Sha1::digest(&bytes))),
+            quick_xor: None,
+        }));
+        let remote = Remote(drive.identity(), listing.clone());
+        let mount = Mount::new(Box::new(remote), cache, false, BATCH)?;
         let actions = Actions::new(&mount);
         for revision in ["browse", "delta"] {
-            let item = listing.get_mut("clip").unwrap();
-            item.version.as_mut().unwrap().etag = revision.into();
-            item.content = Some(Box::new(crate::drive::FileContent {
-                tag: None,
-                sha1: Some(format!("{:x}", Sha1::digest(&bytes))),
-                quick_xor: None,
-            }));
-            mount.cache.store_directory("/", &listing)?;
-            assert!(!mount.cache.current_copy("/clip", &listing["clip"])?);
             if revision == "browse" {
-                mount.pin_queue.check_listing("/", &listing);
+                let root = mount.index.lock().nodes[0].clone();
+                actions.fetch(
+                    "/",
+                    Instant::now(),
+                    &false.into(),
+                    super::super::Fetch::Background(&root, 0),
+                )?;
+                assert!(mount.pin_queue.pending.lock().1.checks.contains("/"));
             } else {
+                listing
+                    .get_mut("clip")
+                    .unwrap()
+                    .version
+                    .as_mut()
+                    .unwrap()
+                    .etag = revision.into();
+                mount.cache.store_directory("/", &listing)?;
                 mount.pin_queue.changed_files(&HashSet::from(["/".into()]));
             }
+            assert!(!mount.cache.current_copy("/clip", &listing["clip"])?);
             let work = mount.pin_queue.next(Instant::now()).unwrap();
             actions.refresh(&work, &AtomicBool::new(false))?;
             assert!(mount.cache.current_copy("/clip", &listing["clip"])?);
