@@ -400,11 +400,11 @@ fn now() -> i64 {
 
 impl Cache {
     pub fn open(root: &Path, limit: u64) -> Result<Self> {
-        Self::open_inner(root, limit, true)
+        Self::open_checked(root, limit, true, || Ok(()))
     }
 
     pub fn try_open_for_diagnostics(root: &Path, limit: u64) -> Result<Self> {
-        Self::open_inner(root, limit, false)
+        Self::open_checked(root, limit, false, || Ok(()))
     }
 
     /// Called only while holding the lifecycle and cache locks. Restore
@@ -426,7 +426,14 @@ impl Cache {
         Ok(path)
     }
 
-    fn open_inner(root: &Path, limit: u64, wait: bool) -> Result<Self> {
+    /// Revalidate saved settings after waiting for lifecycle operations and
+    /// before creating a journal that would make a removed profile reappear.
+    pub fn open_checked(
+        root: &Path,
+        limit: u64,
+        wait: bool,
+        check: impl FnOnce() -> Result<()>,
+    ) -> Result<Self> {
         fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
@@ -451,6 +458,7 @@ impl Cache {
             })?;
         }
         lock.try_lock().context("State directory already in use")?;
+        check()?;
         let blobs = root.join("files");
         fs::create_dir_all(&blobs)?;
         let path = Self::recover_removal(root)?;
@@ -1514,7 +1522,9 @@ impl Cache {
             bail!(error(libc::ENETDOWN));
         }
         let version = remote.and_then(|m| m.version.as_ref());
-        let mut tmp = NamedTempFile::new_in(&self.blobs)?;
+        let mut tmp = tempfile::Builder::new()
+            .prefix(REVISION_PREFIX)
+            .tempfile_in(&self.blobs)?;
         event!("cache miss download={}", !editing);
         if !editing {
             let total = remote.context("Missing remote metadata")?.size;
@@ -1838,7 +1848,9 @@ impl Cache {
             });
         };
         let persisted = (|| -> io::Result<_> {
-            let mut tmp = NamedTempFile::new_in(&self.blobs)?;
+            let mut tmp = tempfile::Builder::new()
+                .prefix(REVISION_PREFIX)
+                .tempfile_in(&self.blobs)?;
             tmp.write_all(&bytes)?;
             tmp.as_file().sync_data()?;
             Ok(tmp)

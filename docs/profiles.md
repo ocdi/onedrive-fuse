@@ -44,8 +44,11 @@ elsewhere and remove the empty local-only directories through the mount first.
 Removal clears saved sign-in, settings, the journal and indexed cached copies,
 including offline downloads. Cloud files, the mount folder and unrelated files
 stay in place. The desktop keyring must be accessible for cloud profiles.
-If cleanup is interrupted, retry the terminal command. You may need to sign
-in again and reselect offline downloads if you keep the profile instead.
+Removal also checks for untracked files in the cache. If it finds any it
+cannot identify, review them and move them elsewhere before retrying.
+If cleanup is interrupted, retry the terminal command. Once removal starts
+clearing the account identity, the profile stays unavailable until you
+finish removing it.
 
 ## Profile settings
 

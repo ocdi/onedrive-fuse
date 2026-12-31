@@ -211,9 +211,14 @@ WantedBy=default.target
         // Complete any device-code flow here in the terminal and verify that
         // the drive matches the cache before systemd runs unattended.
         {
-            let cache = Cache::open(&state, u64::from(settings.cache_mib) * 1024 * 1024)?
-                .with_free_percent(settings.cache_free_percent)?
-                .with_profile_path(&profile_path);
+            let cache = Cache::open_checked(
+                &state,
+                u64::from(settings.cache_mib) * 1024 * 1024,
+                true,
+                || settings.check_snapshot(&profile_path),
+            )?
+            .with_free_percent(settings.cache_free_percent)?
+            .with_profile_path(&profile_path);
             settings.check_snapshot(&profile_path)?;
             let state = state.canonicalize()?;
             separate(&mount, &state)?;

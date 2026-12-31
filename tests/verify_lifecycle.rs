@@ -71,3 +71,34 @@ fn mount_can_close_between_verification_snapshots() -> Result<()> {
     assert!(!report.attention);
     Ok(())
 }
+
+#[test]
+fn waiting_startup_rechecks_settings_before_creating_a_journal() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let state = tmp.path().join("state");
+    let settings = tmp.path().join("profile.toml");
+    fs::write(&settings, "")?;
+    drop(Cache::open(&state, 0)?);
+    let lifecycle = fs::File::open(&state)?;
+    lifecycle.lock()?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| -> Result<()> {
+        let waiting = scope.spawn(|| {
+            tx.send(()).unwrap();
+            Cache::open_checked(&state, 0, true, || {
+                anyhow::ensure!(settings.try_exists()?, "Profile removed");
+                Ok(())
+            })
+        });
+        rx.recv()?;
+        fs::remove_file(&settings)?;
+        fs::remove_file(state.join("index.sqlite"))?;
+        lifecycle.unlock()?;
+        assert_eq!(
+            waiting.join().unwrap().err().unwrap().to_string(),
+            "Profile removed"
+        );
+        assert!(!state.join("index.sqlite").exists());
+        Ok(())
+    })
+}

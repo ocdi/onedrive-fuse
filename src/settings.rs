@@ -186,8 +186,35 @@ fn setup_refuses_to_overwrite_new_storage_settings() -> Result<()> {
     Ok(())
 }
 
+const REMOVING: &str = "removal_pending = true\n";
+
 impl Settings {
     pub fn load(path: &Path) -> Result<Self> {
+        Self::read(path, false)
+    }
+
+    pub fn for_removal(path: &Path) -> Result<Self> {
+        Self::read(path, true)
+    }
+
+    // The caller holds the settings directory lock. Publish this before
+    // retiring the account binding, so only removal may reopen the profile.
+    pub fn mark_removing(&self, path: &Path, directory: &File) -> Result<()> {
+        ensure!(
+            path.try_exists()? && Self::for_removal(path)? == *self,
+            "Profile changed during removal."
+        );
+        let mut tmp =
+            NamedTempFile::new_in(path.parent().context("Missing configuration directory")?)?;
+        tmp.write_all(REMOVING.as_bytes())?;
+        tmp.write_all(toml::to_string_pretty(self)?.as_bytes())?;
+        tmp.as_file().sync_all()?;
+        tmp.persist(path)?;
+        directory.sync_all()?;
+        Ok(())
+    }
+
+    fn read(path: &Path, removing: bool) -> Result<Self> {
         let file = match File::options()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -203,7 +230,17 @@ impl Settings {
             "Use a regular config file owned by you, chmod 600 {}",
             path.display()
         );
-        let mut config: Self = toml::from_str(&io::read_to_string(file)?)
+        let text = io::read_to_string(file)?;
+        let text = if let Some(rest) = text.strip_prefix(REMOVING) {
+            ensure!(
+                removing,
+                "Profile removal was interrupted. Retry remove-profile --confirm for this profile."
+            );
+            rest
+        } else {
+            &text
+        };
+        let mut config: Self = toml::from_str(text)
             .with_context(|| format!("Invalid configuration in {}", path.display()))?;
         ensure!(
             config

@@ -470,7 +470,8 @@ fn main() -> Result<()> {
         ensure!(confirm, "Confirm profile removal with --confirm.");
         return remove::run(profile, &path, cli.state, expected_profile.as_deref());
     }
-    let existing_setup = matches!(&cli.command, Command::Setup { .. }) && path.try_exists()?;
+    let configured = path.try_exists()?;
+    let existing_setup = matches!(&cli.command, Command::Setup { .. }) && configured;
     // Explicit local test mounts must never inherit a real profile's write access.
     let snapshot = match &cli.command {
         Command::Mount { source, .. }
@@ -671,12 +672,22 @@ fn main() -> Result<()> {
         return Ok(());
     }
     let limit = u64::from(settings.cache_mib) * 1024 * 1024;
+    let check_profile = || -> Result<()> {
+        if let Some(original) = &snapshot {
+            ensure!(
+                path.try_exists()? == configured,
+                "Profile changed while opening the cache."
+            );
+            original.check_snapshot(&path)?;
+        }
+        Ok(())
+    };
     if matches!(
         cli.command,
         Command::Status { .. } | Command::Cache(CacheCommand::Stats)
     ) {
         // Migrate old databases and recover interrupted edits if unmounted.
-        if let Err(e) = Cache::try_open_for_diagnostics(&state, limit)
+        if let Err(e) = Cache::open_checked(&state, limit, false, check_profile)
             && e.downcast_ref::<std::fs::TryLockError>().is_none()
         {
             return Err(e);
@@ -752,7 +763,8 @@ fn main() -> Result<()> {
         print!("{}", Cache::stats(&state)?);
         return Ok(());
     }
-    let cache = Cache::open(&state, limit)?.with_free_percent(settings.cache_free_percent)?;
+    let cache = Cache::open_checked(&state, limit, true, check_profile)?
+        .with_free_percent(settings.cache_free_percent)?;
     // Setup may have published a new folder before we acquired the cache.
     let cache = if let Some(snapshot) = snapshot {
         snapshot.check_snapshot(&path)?;

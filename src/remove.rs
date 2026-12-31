@@ -13,7 +13,7 @@ pub fn run(
     expected: Option<&str>,
 ) -> Result<()> {
     let service = Service::new(profile)?;
-    let settings = Settings::load(path)?;
+    let settings = Settings::for_removal(path)?;
     ensure!(
         override_state.is_none() || override_state == settings.state,
         "Remove the state override before removing a profile. Use the state saved in its settings."
@@ -71,7 +71,7 @@ fn check_exclusive_state(profile: Option<&str>, root: &Path) -> Result<()> {
         if name == profile || !path.try_exists()? {
             return Ok(());
         }
-        let other = state_path(Settings::load(&path)?.state, name)?;
+        let other = state_path(Settings::for_removal(&path)?.state, name)?;
         let meta = match other.metadata() {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             result => result?,
@@ -107,7 +107,10 @@ fn remove(
         .try_lock()
         .context("Configuration busy. Retry removal later.")?;
     ensure!(path.try_exists()?, "No saved profile to remove.");
-    settings.check_snapshot(path)?;
+    ensure!(
+        Settings::for_removal(path)? == *settings,
+        "Profile changed during removal."
+    );
     if let Some(mount) = &settings.mountpoint {
         ensure!(
             !crate::mountpoint::is_ours(mount)?,
@@ -168,7 +171,7 @@ fn remove(
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )
     .context("Cannot verify the sync journal.")?;
-    let blobs = {
+    let mut blobs = {
         let tx = db.unchecked_transaction()?;
         verify(&tx).context("Profile removal blocked")?
     };
@@ -177,6 +180,24 @@ fn remove(
         files.symlink_metadata()?.is_dir(),
         "Invalid cache directory."
     );
+    for entry in fs::read_dir(&files)? {
+        let entry = entry?;
+        let name = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| anyhow::anyhow!("Unrecognized cache file"))?;
+        ensure!(
+            entry.file_type()?.is_file(),
+            "Unexpected cache entry. Review the cache before removal."
+        );
+        if !blobs.contains(&name) {
+            ensure!(
+                name.starts_with(".revision-") || name.starts_with(".working-"),
+                "Untracked files in the cache. Review and move them elsewhere before removing this profile."
+            );
+            blobs.insert(name);
+        }
+    }
     // Checkpoint the WAL before retiring the index. A concurrent reader
     // that prevents the switch must block removal before sign-out.
     let mode: String = db.query_row("PRAGMA journal_mode=DELETE", [], |r| r.get(0))?;
@@ -199,7 +220,7 @@ fn remove(
         }
     }
     File::open(&files)?.sync_all()?;
-    settings.check_snapshot(path)?;
+    settings.mark_removing(path, &directory)?;
     // Never leave account identity, history or listings in the retry file,
     // even if settings deletion succeeds and final cleanup is interrupted.
     replace_with_empty_index(root, &index)?;
@@ -228,7 +249,7 @@ fn replace_with_empty_index(root: &Path, index: &Path) -> Result<()> {
     Ok(())
 }
 
-fn verify(tx: &Connection) -> Result<Vec<String>> {
+fn verify(tx: &Connection) -> Result<std::collections::BTreeSet<String>> {
     ensure!(
         tx.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))? == "ok",
         "Cannot verify the sync journal."
@@ -266,7 +287,7 @@ fn verify(tx: &Connection) -> Result<Vec<String>> {
     let blobs = tx
         .prepare("SELECT blob FROM files UNION SELECT blob FROM ranges UNION SELECT blob FROM evicted_blobs")?
         .query_map([], |row| row.get::<_, String>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+        .collect::<rusqlite::Result<std::collections::BTreeSet<_>>>()?;
     ensure!(
         blobs.iter().all(|b| onedrive_fuse::drive::valid_name(b)),
         "Invalid cache entry."
@@ -369,6 +390,10 @@ mod tests {
             .is_err()
         );
         assert!(path.exists() && index.exists() && blob.exists());
+        fs::write(state.join("files/unknown"), "keep")?;
+        assert!(attempt().unwrap_err().to_string().contains("Untracked"));
+        fs::remove_file(state.join("files/unknown"))?;
+        fs::write(state.join("files/.revision-abcdef"), "partial")?;
         fs::write(state.join("files/deferred"), "old")?;
         Connection::open(&index)?.execute_batch(
             "INSERT INTO pins VALUES('/a',1);
@@ -391,6 +416,7 @@ mod tests {
         );
         assert!(index.is_file());
         assert!(!state.join("files/deferred").exists());
+        assert!(!state.join("files/.revision-abcdef").exists());
         assert!(!blob.exists());
         assert!(!Connection::open(&index)?.query_row(
             "SELECT EXISTS(SELECT 1 FROM pins) OR EXISTS(SELECT 1 FROM files)",
@@ -399,7 +425,10 @@ mod tests {
         )?);
         fs::rename(moved, &path)?;
         Connection::open(&index)?.execute("INSERT INTO drive VALUES('previous')", [])?;
+        settings.mark_removing(&path, &File::open(tmp.path())?)?;
         replace_with_empty_index(&state, &index)?;
+        assert!(Settings::load(&path).is_err());
+        assert!(Settings::for_removal(&path)? == settings);
         fs::rename(&index, state.join("removing.sqlite"))?;
         drop(Cache::open(&state, 0)?);
         assert!(index.exists() && !state.join("removing.sqlite").exists());
