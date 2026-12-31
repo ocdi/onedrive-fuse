@@ -64,9 +64,11 @@ Wait until you have restored and checked your local-only rules before
 running the suggested mount command or installing the service.
 
 Reuse the same profile name, Microsoft account, drive, remote folder and mount location.
+In every command below, replace `work` with your profile name. For the
+default profile, omit `--profile work` throughout.
 
 - **OneDrive** — run `pilvora setup` for the default profile or `pilvora --profile work setup` for a named profile.
-- **SharePoint** — run `pilvora --profile work setup --drive-id DRIVE_ID` using the old profile’s `drive_id`, or use `setup --sharepoint SITE_URL` and select the same document library.
+- **SharePoint** — run `pilvora --profile work setup --drive-id DRIVE_ID` using the old profile’s `drive_id`, or use `pilvora --profile work setup --sharepoint SITE_URL` and select the same document library.
 
 Sign in again when prompted. The old settings and keyring entries are not imported. Use the old
 configuration as a reference for access mode, indexing and offline settings.
@@ -76,12 +78,12 @@ any `local_only` and `ignore_file` settings from the old configuration in
 the [new profile](profiles.md#find-your-profile). Without these rules, newly
 created directories that used to be excluded can upload to OneDrive.
 Run `pilvora --profile work preview /app/target/ /app/private/` with your
-own directory paths and profile name. Omit `--profile work` for the default
-profile. Check that every excluded directory reports `local-only`.
+own directory paths. Check that every excluded directory reports `local-only`.
 See [local-only directories](cache.md#local-only-directories) for details.
 
-Check `pilvora status --details` before enabling login startup again with
-`pilvora service install`. Repeat for each profile.
+Check the same profile with `pilvora --profile work status --details`.
+If you want it to mount now and at login, run `pilvora --profile work service install`
+after verifying the exclusions. Repeat for each profile.
 
 Update scripts to use `pilvora` and `pilvora-tray`. The new settings directory
 is `~/.config/pilvora` or `$XDG_CONFIG_HOME/pilvora`. Replace
