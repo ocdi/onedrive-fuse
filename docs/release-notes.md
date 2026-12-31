@@ -48,6 +48,16 @@ Reuse the same profile name, Microsoft account, drive, remote folder and mount l
 
 Sign in again when prompted. The old settings and keyring entries are not imported. Use the old
 configuration as a reference for access mode, indexing and offline settings.
+
+**Before starting a writable mount or installing a login service**, restore
+any `local_only` and `ignore_file` settings from the old configuration in
+the [new profile](profiles.md#find-your-profile). Without these rules, newly
+created directories that used to be excluded can upload to OneDrive.
+Run `pilvora --profile work preview /app/target/ /app/private/` with your
+own directory paths and profile name. Omit `--profile work` for the default
+profile. Check that every excluded directory reports `local-only`.
+See [local-only directories](cache.md#local-only-directories) for details.
+
 Check `pilvora status --details` before enabling login startup again with
 `pilvora service install`. Repeat for each profile.
 
