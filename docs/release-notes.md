@@ -13,11 +13,12 @@ how OneDrive Fuse handles saves when someone has a file locked online.
   whole video before playback. Choose **Conservative** to fetch parts as
   you watch or **Aggressive** to download even for thumbnails. Videos too
   large for the cache still load in parts. See the [video and cache guide](files-on-demand.md#videos).
-- Reopening a pinned file can reuse its cached copy. Small shared files
-  need fewer requests. GNOME Files now marks fully cached shared files
-  with a green check. After a remount, OneDrive Fuse verifies access and
-  the file version online before reusing cached data. Reopening the file
-  during the same mount can reuse verified data without another check.
+- Ordinary pinned files can reopen from cache even on an offline mount.
+- Small shared files need fewer requests. GNOME Files now marks fully
+  cached shared files with a green check. After a remount, OneDrive Fuse
+  verifies access and the file version online before reusing a shared
+  file’s cached data. Subsequent reads during the same mount can reuse
+  verified data without another permission check.
 - Optional file type rules reduce unnecessary downloads of [camera sidecar
   files](nautilus.md#video-optimisation-rules).
 
