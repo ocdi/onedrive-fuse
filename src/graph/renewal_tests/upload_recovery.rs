@@ -689,6 +689,18 @@ fn memory_only_mount_resumes_after_interrupted_chunk() -> Result<()> {
                 .unwrap_err()
                 .is::<crate::drive::UploadDeferred>()
         );
+        assert_eq!(cache.pending()?[0].state, "queued");
+        let locked = scope.spawn(upload);
+        destination(&server, &row)?;
+        reply(receive(&server, "GET /v1.0/memory", None)?, 423, "")?;
+        assert!(
+            locked
+                .join()
+                .unwrap()
+                .unwrap_err()
+                .is::<crate::drive::UploadLocked>()
+        );
+        assert_eq!(cache.pending()?[0].state, "locked");
         let second = scope.spawn(upload);
         destination(&server, &row)?;
         reply(
@@ -1248,7 +1260,8 @@ fn multipart_retarget_never_reuses_original_folder_session() -> Result<()> {
 
 #[test]
 fn multipart_creation_rechecks_parent_before_final_chunk() -> Result<()> {
-    let (server, graph, _) = upload_fixture()?;
+    let (server, mut graph, _) = upload_fixture()?;
+    graph.sessions = Some(Sessions::mock());
     let addr = server.local_addr()?;
     let tmp = tempfile::tempdir()?;
     let cache = Cache::open(&tmp.path().join("state"), 0)?;
@@ -1263,10 +1276,11 @@ fn multipart_creation_rechecks_parent_before_final_chunk() -> Result<()> {
     cache.enqueue(path, &file, None)?;
     cache.release(path)?;
     std::thread::scope(|scope| -> Result<()> {
-        let worker = scope.spawn(|| {
+        let upload = || {
             LOOPBACK.set(Some(addr));
             crate::writeback::with_queue_retry(|| cache.upload(&graph, path))
-        });
+        };
+        let worker = scope.spawn(upload);
         reply(
             receive(
                 &server,
@@ -1289,11 +1303,53 @@ fn multipart_creation_rechecks_parent_before_final_chunk() -> Result<()> {
                 Some("old"),
             )?,
             200,
-            &json!({"uploadUrl":format!("{GRAPH}/nested?sig=test")}).to_string(),
+            &json!({"uploadUrl":format!("{GRAPH}/nested?sig=test"),"expirationDateTime":"2099-01-01T00:00:00Z"}).to_string(),
         )?;
         reply(
             chunk(&server, "nested", &mut Vec::new(), CHUNK + 1)?,
             202,
+            // An incomplete reply leaves recovery restricted to this session.
+            "{}",
+        )?;
+        assert!(worker.join().unwrap().is_err());
+        assert_eq!(cache.pending()?[0].state, "pending");
+        let worker = scope.spawn(upload);
+        reply(
+            receive(
+                &server,
+                "GET /v1.0/drives/test/root:/nested/file",
+                Some("old"),
+            )?,
+            404,
+            "{}",
+        )?;
+        reply(parent()?, 423, "")?;
+        assert!(
+            worker
+                .join()
+                .unwrap()
+                .unwrap_err()
+                .is::<crate::drive::UploadLocked>()
+        );
+        assert_eq!(cache.pending()?[0].state, "pending");
+        let worker = scope.spawn(upload);
+        reply(
+            receive(
+                &server,
+                "GET /v1.0/drives/test/root:/nested/file",
+                Some("old"),
+            )?,
+            404,
+            "{}",
+        )?;
+        reply(
+            parent()?,
+            200,
+            r#"{"id":"original","name":"nested","folder":{}}"#,
+        )?;
+        reply(
+            receive(&server, "GET /v1.0/nested", None)?,
+            200,
             &json!({"nextExpectedRanges":[format!("{CHUNK}-")]}).to_string(),
         )?;
         reply(parent()?, 404, "{}")?;

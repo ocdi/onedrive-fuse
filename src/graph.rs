@@ -1248,6 +1248,7 @@ fn send_checked(
                 | "upload_chunk"
                 | "upload_status"
                 | "check_commit"
+                | MOVE_PARENT
         )
     {
         let after = response
@@ -1256,7 +1257,7 @@ fn send_checked(
             .and_then(|s| s.to_str().ok())
             .and_then(retry_after)
             .unwrap_or_default();
-        if matches!(operation, "upload_status" | "check_commit") {
+        if matches!(operation, "upload_status" | "check_commit" | MOVE_PARENT) {
             return Err(err.context(ProbeLocked(Duration::from_secs(after))));
         }
         return Err(err.context(crate::drive::UploadLocked(Duration::from_secs(after))));
@@ -1863,6 +1864,13 @@ fn upload_json(response: Response) -> Result<Value> {
 // Only use at stages before a committing PUT. An interrupted response
 // after the final chunk must not make a second upload eligible.
 fn before_upload_commit(err: anyhow::Error) -> anyhow::Error {
+    // Keep the existing session. A queued save remains retryable, while
+    // the journal keeps an uncertain save pending and resume-only.
+    if crate::writeback::queue_retry()
+        && let Some(delay) = err.downcast_ref::<ProbeLocked>().map(|l| l.0)
+    {
+        return err.context(crate::drive::UploadLocked(delay));
+    }
     if let Some(after) = err.downcast_ref::<crate::drive::RetryAfter>() {
         let delay = after.0;
         return err.context(crate::drive::UploadDeferred(delay));
@@ -2755,14 +2763,6 @@ impl Drive for Graph {
         } else {
             None
         };
-        // A locked probe can only reschedule a resume-only job. It never
-        // proves a refused PUT or authorizes a replacement session.
-        let precommit = |err: anyhow::Error| {
-            if resume_only && let Some(delay) = err.downcast_ref::<ProbeLocked>().map(|l| l.0) {
-                return err.context(crate::drive::UploadLocked(delay));
-            }
-            before_upload_commit(err)
-        };
         let mut resume = None;
         if let Some(url) = saved {
             match self.resume_offset(&url, size, false) {
@@ -2783,7 +2783,7 @@ impl Drive for Graph {
                         self.memory_sessions.lock().remove(&key);
                     }
                 }
-                Err(e) => return Err(precommit(e)),
+                Err(e) => return Err(before_upload_commit(e)),
             }
         }
         let (url, mut offset) = if let Some(saved) = resume {
@@ -2836,7 +2836,7 @@ impl Drive for Graph {
             // sending a committing chunk after a multi-part transfer.
             if end == size && (offset > 0 || failures > 0 || parent_id.is_some()) {
                 self.check_commit(path, version, parent_id, content.as_ref())
-                    .map_err(precommit)?;
+                    .map_err(before_upload_commit)?;
             }
             let result = self.transfer_checked(
                 "upload_chunk",
@@ -2860,7 +2860,7 @@ impl Drive for Graph {
                 Ok(response) => response,
                 // A failed lookup did not send a PUT. Do not probe or retry
                 // the upload session as if its response had been lost.
-                Err(e) if e.is::<CommitCheckFailed>() => return Err(precommit(e)),
+                Err(e) if e.is::<CommitCheckFailed>() => return Err(before_upload_commit(e)),
                 // Only a refused chunk establishes that this session did not
                 // commit. Never cancel on a lost response or a failed probe.
                 Err(e) if e.is::<crate::drive::UploadLocked>() => {
@@ -2901,9 +2901,13 @@ impl Drive for Graph {
                     }
                     std::thread::sleep(wait);
                     failures += 1;
-                    let confirmed = self
-                        .resume_offset(&url, size, end == size)
-                        .map_err(|e| if end < size { precommit(e) } else { e })?;
+                    let confirmed = self.resume_offset(&url, size, end == size).map_err(|e| {
+                        if end < size {
+                            before_upload_commit(e)
+                        } else {
+                            e
+                        }
+                    })?;
                     ensure!(
                         confirmed == offset || confirmed == end,
                         "Unexpected remote upload position"
