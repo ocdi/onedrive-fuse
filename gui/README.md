@@ -1,4 +1,4 @@
-# OneDrive tray for Linux
+# Pilvora desktop app for Linux
 
 This companion uses `ksni` (StatusNotifierItem over D-Bus) for the panel menu
 and GTK 4 for the desktop windows. It runs independently of the FUSE processes.
@@ -55,7 +55,7 @@ Both the mount and tray need to be updated for this feature.
 
 ### Position the download window on GNOME
 
-The optional **OneDrive Download Placement** extension places the window
+The optional **Pilvora Download Placement** extension places the window
 below the top-right panel on the primary monitor. On Wayland, GNOME Shell
 controls the position of desktop windows. Without the extension the popup
 still works, and the desktop chooses its position.
@@ -107,7 +107,7 @@ if you want the panel icon.
 Use the gear in **Manage profiles** or choose **Settings** in the tray.
 
 Under **General**, **Start tray icon at login** is on by default. The first
-time you run OneDrive Activity, it creates a per-user XDG autostart entry
+time you run Pilvora, it creates a per-user XDG autostart entry
 for the current executable. At desktop login the tray starts silently,
 even if the panel is still loading. Changes take effect at the next login
 and apply to all profiles. Each profile's mount service remains independent.
@@ -135,7 +135,7 @@ future profiles. **Add profile** opens the setup wizard.
 Leave the application ID blank for automatic detection. The wizard checks
 `ONEDRIVE_CLIENT_ID`, then `client_id` in the default profile (`config.toml`).
 If neither is available, it reuses an ID only when the named profiles
-with valid IDs agree. Otherwise it uses the built-in OneDrive Fuse
+with valid IDs agree. Otherwise it uses the built-in Pilvora
 registration. No sign-in, tenant or file permissions are copied
 from other profiles. Override the ID for a new profile under **Advanced
 settings**, for example when a work account requires a different registration.
@@ -319,11 +319,13 @@ Put both binaries in the same directory on your desktop session's `PATH`:
 ```sh
 cargo install --locked --path .
 cargo install --locked --path gui
+install -Dm644 gui/pilvora.svg \
+  "${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/scalable/apps/io.github.ocdi.OneDriveFuse.svg"
 install -Dm644 gui/io.github.ocdi.OneDriveFuse.desktop \
   "${XDG_DATA_HOME:-$HOME/.local/share}/applications/io.github.ocdi.OneDriveFuse.desktop"
 ```
 
-The **OneDrive Activity** launcher opens **Manage profiles**. Installing it does not enable
+The **Pilvora** launcher opens **Manage profiles**. Installing it does not enable
 autostart or install any mount services.
 
 ## Tests

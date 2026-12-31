@@ -8,7 +8,7 @@ export default class DownloadPlacement extends Extension {
     enable() {
         this._map = global.window_manager.connect('map', (_manager, actor) => {
             const win = actor.get_meta_window();
-            if (win?.get_title() !== 'OneDrive download')
+            if (!['Pilvora download', 'OneDrive download'].includes(win?.get_title()))
                 return;
 
             // Standalone GTK windows can use the executable as their app ID.

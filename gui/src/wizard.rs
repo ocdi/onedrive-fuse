@@ -133,6 +133,18 @@ impl Wizard {
         body.append(&progress);
         let header = padded(Orientation::Horizontal, 12, 20);
         let icon = gtk::Image::from_icon_name("folder-remote-symbolic");
+        // Unpackaged builds also have the logo, even without an icon theme entry.
+        let logo = gtk::glib::Bytes::from_static(include_bytes!("../pilvora.svg"));
+        let stream = gtk::gio::MemoryInputStream::from_bytes(&logo);
+        if let Ok(image) = gtk::gdk_pixbuf::Pixbuf::from_stream_at_scale(
+            &stream,
+            78,
+            78,
+            true,
+            gtk::gio::Cancellable::NONE,
+        ) {
+            icon.set_from_pixbuf(Some(&image));
+        }
         icon.set_pixel_size(26);
         header.append(&icon);
         let title = label("Opening profile…", "title-2");

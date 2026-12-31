@@ -1,4 +1,6 @@
-# OneDrive Fuse — OneDrive and SharePoint for Linux
+# <img src="gui/pilvora.svg" width="56" alt=""> Pilvora — OneDrive and SharePoint for Linux
+
+Pilvora was previously called OneDrive Fuse. The package and command are still `onedrive-fuse`. Existing profiles and mounts need no migration.
 
 [![Latest release](https://img.shields.io/github/v/release/ocdi/onedrive-fuse)](https://github.com/ocdi/onedrive-fuse/releases/latest)
 [![Release downloads](https://img.shields.io/github/downloads/ocdi/onedrive-fuse/total)](https://github.com/ocdi/onedrive-fuse/releases)
@@ -6,7 +8,7 @@
 
 [Project website](https://onedrive-fuse.ocdi.au/) · [Download](https://onedrive-fuse.ocdi.au/download) · [Support](https://onedrive-fuse.ocdi.au/support)
 
-**Browse your drive without downloading it all.** `onedrive-fuse` mounts OneDrive Personal,
+**Browse your drive without downloading it all.** Pilvora mounts OneDrive Personal,
 OneDrive for Business or a SharePoint Online library as a Linux folder.
 Open files in your usual apps and pin folders for offline use. This Rust
 FUSE client fetches the parts your apps read and caches them across mounts.
@@ -18,7 +20,7 @@ FUSE client fetches the parts your apps read and caches them across mounts.
 Shown in [KDE Dolphin](docs/dolphin.md) with separately built plugins.
 The [GNOME Files extension](docs/nautilus.md) ships with the Linux packages.
 
-**OneDrive Fuse is in beta.** New profiles default to [write-back](docs/filesystem.md).
+**Pilvora is in beta.** New profiles default to [write-back](docs/filesystem.md).
 Edits and deletions affect OneDrive. Keep independent backups and try
 disposable files first. Saves on your own drive can finish locally before
 upload. Edits through shared shortcuts require
@@ -32,7 +34,7 @@ Use [OneDrive on the web](https://onedrive.live.com/) to unlock it.
 
 Choose the [latest release](https://github.com/ocdi/onedrive-fuse/releases/latest)
 for your architecture (`uname -m`). The `.deb`, `.rpm`, `.pkg.tar.zst` and
-`.tar.gz` packages include the CLI, **OneDrive Activity** and the optional
+`.tar.gz` packages include the CLI, the **Pilvora** desktop app and the optional
 [GNOME Files extension](docs/nautilus.md#enable-the-extension) for live
 status emblems and right-click actions. Follow the
 [package verification and installation instructions](https://onedrive-fuse.ocdi.au/download)
@@ -50,15 +52,15 @@ You can also [build from source](docs/development.md) or
 [try a local mount without a Microsoft account](docs/development.md#try-a-local-mount).
 Package upgrades take effect on the next service start.
 [Migrate older login services once](docs/profiles.md#upgrade-an-installed-service)
-and choose **Quit tray** before reopening OneDrive Activity.
+and choose **Quit tray** before reopening Pilvora.
 
 ## Quick setup
 
-Starting with 0.6.0, OneDrive Fuse includes a public Microsoft application ID.
+Starting with 0.6.0, Pilvora includes a public Microsoft application ID.
 Most users can sign in without registering an app. If your organization requires
 approval or an older release asks for a client ID, see [Microsoft setup](docs/setup.md).
 
-1. Open [**OneDrive Activity → Add profile**](gui/README.md#set-up-a-profile).
+1. Open [**Pilvora → Add profile**](gui/README.md#set-up-a-profile).
    Choose an empty folder outside other sync folders. Keep **Read and write ·
    background uploads** or choose **Read only** to browse without making changes.
    Choose whether to remember sign-in and mount at login.
@@ -101,4 +103,4 @@ name on every command, for example `onedrive-fuse --profile work status`.
 
 ## License
 
-onedrive-fuse is available under the [MIT License](LICENSE).
+Pilvora is available under the [MIT License](LICENSE).

@@ -2,35 +2,48 @@
 body {margin:0;color:#102644;background:white;font:17px/1.6 system-ui,sans-serif}
 a {color:#115bcb;text-underline-offset:4px}
 a:hover {text-decoration:underline}
-nav,.features,footer {width:min(90%,1140px);margin:auto}
+nav,.features {width:min(90%,1140px);margin:auto}
 nav,.brand,.actions,.actions a,.toolbar,.row span,aside strong {display:flex;align-items:center}
 nav {gap:32px;padding:21px 0;font-size:15px;font-weight:550}
 nav a,.actions a {text-decoration:none;color:inherit}
 .brand {margin-right:auto;gap:9px;font-size:21px;font-weight:750;letter-spacing:-.8px}
 .github,.actions a {border:1px solid #ccd8e5;border-radius:10px;background:white}
 .github {padding:6px 15px}
-.hero {text-align:center;padding:68px 0 62px;background:url(landscape.svg) center bottom / 100% 570px no-repeat,linear-gradient(white,#eef8ff 46%,#bfe4ff)}
+header,footer {background:#06132b;color:white}
+header nav {padding:14px 0}
+header .github {color:inherit;background:transparent;border-color:#ffffff52}
+.hero {
+  display:grid;grid-template-columns:45% 51%;gap:4%;align-items:center;
+  padding:96px max(5%,(100% - 1140px)/2) 154px;
+  background:linear-gradient(180deg,#06132b,transparent 20%),
+    linear-gradient(90deg,#00112b9c,transparent 75%),
+    #06132b url(aurora.webp) center bottom / cover;
+  color:white;
+}
 h1,h2 {line-height:1.12;letter-spacing:-.045em;margin:0}
-.hero h1 {font-size:clamp(46px,6.7vw,96px);letter-spacing:-.067em;font-weight:760}
-em {color:#1465db;font-style:normal}
+.hero h1 {font-size:clamp(44px,5.4vw,70px);letter-spacing:-.05em;font-weight:760}
+.hero em {display:block;color:#69ffcf;font-style:normal}
 p {color:#465d76}
-.hero p,.start p {max-width:590px;width:90%;margin:19px auto 28px;font-size:20px;line-height:1.5}
-.actions {justify-content:center;gap:14px}
+.start p {max-width:590px;width:90%;margin:19px auto 28px;font-size:20px;line-height:1.5}
+.hero p {font-size:19px;color:#edf6ff;max-width:40ch}
+.actions {flex-wrap:wrap;gap:16px}
 .actions a {gap:10px;padding:13px 23px;font-size:16px;font-weight:650;box-shadow:0 3px 5px #163a6210}
-.actions .primary {background:#1260d6;color:white;border-color:#1057c4}
+.hero .primary {background:#69ffcf;color:#06132b;border-color:transparent}
+.hero .actions a:not(.primary) {padding:8px 0;background:none;border:none;color:white;font-size:15px}
+.hero .actions a:not(.primary):hover {text-decoration:underline}
 .actions a:hover,.github:hover {filter:brightness(.95);text-decoration:none}
-figure {display:flex;text-align:left;width:min(92%,810px);margin:54px auto 0;background:white;border-radius:17px;overflow:hidden;box-shadow:0 22px 52px #031d4866,0 0 0 1px #12345625;color:#222c35;font-size:14px;line-height:1.4}
-aside {width:24%;padding:18px 10px;background:#f4f5f7;border-right:1px solid #dee2e6}
+figure {display:flex;text-align:left;width:100%;margin:0;background:#131d30;border-radius:17px;overflow:hidden;box-shadow:0 22px 52px #031d4866,0 0 0 1px #12345625;color:#edf4ff;font-size:14px;line-height:1.4}
+aside {width:24%;padding:18px 10px;background:#19253a;border-right:1px solid #36445a}
 aside b,aside strong {display:block;font-weight:500;padding:10px 12px}
-aside strong {display:flex;gap:9px;background:#dbeaff;color:#154e96;margin-top:15px;border-radius:8px}
+aside strong {display:flex;gap:9px;background:#2c4a73;color:white;margin-top:15px;border-radius:8px}
 .files {flex:1}
-.toolbar {justify-content:space-between;padding:12px 20px;background:#fafafa;border-bottom:1px solid #ddd}
+.toolbar {justify-content:space-between;padding:12px 20px;background:#19253a;border-bottom:1px solid #36445a}
 .toolbar span {font-size:18px}
-.row {display:grid;grid-template-columns:1fr 21% 19%;padding:0 22px;height:48px;color:#566370}
+.row {display:grid;grid-template-columns:1fr 23% 22%;padding:0 16px;height:48px;color:#bdcde0}
 .row span {gap:10px}
-.row span:first-child {color:#202a35;font-weight:500}
-.row:nth-child(odd) {background:#f7f9fb}
-.labels {height:36px;font-size:12px;border-bottom:1px solid #eee}
+.row span:first-child {color:white;font-weight:500}
+.row:nth-child(odd) {background:#19253a}
+.labels {height:36px;font-size:12px;border-bottom:1px solid #36445a}
 .row i {width:27px;height:19px;border-radius:3px;background:linear-gradient(#6bb5ff,#3686e3);position:relative}
 .row i:not([class])::before {content:"";position:absolute;top:-3px;width:13px;height:4px;background:#64adfb;border-radius:3px 4px 0 0}
 .row .pdf {background:#d74346;color:white;text-align:center;font:700 10px/19px system-ui}
@@ -71,20 +84,33 @@ article img {display:block;max-width:100%;height:auto;margin:24px auto;border:1p
   .matrix th,.matrix td {padding:10px}
 }
 code {background:#edf4fc;padding:2px 5px;border-radius:4px;font-size:.9em}
-footer {padding:24px 0 36px;border-top:1px solid #e7edf4}
+footer {width:100%;padding:16px max(5%,(100% - 1140px)/2) 36px}
+.maker {display:flex;align-items:center;gap:8px;margin-left:auto}
+.maker strong {font-size:21px;letter-spacing:-.04em}
 footer nav {width:100%}
-footer p {font-size:13px;margin:0}
+footer p {font-size:13px;margin:0;color:#bdcde0}
+@media(max-width:1200px) {
+  aside {display:none}
+}
+@media(max-width:960px) {
+  .hero {display:block;text-align:center;padding:52px 5% 90px}
+  .hero p {margin:20px auto}
+  .actions {justify-content:center}
+  figure {max-width:550px;margin:36px auto 0}
+}
 @media(max-width:760px) {
   nav {flex-wrap:wrap;justify-content:center;gap:10px 22px;font-size:14px}
   .brand {width:100%;justify-content:center}
   .github {padding:0;border:none}
-  .hero {padding:38px 0 46px;background-size:145% 420px,cover}
+  .hero {padding:38px 5% 60px}
+  .hero h1 {font-size:clamp(36px,9vw,54px)}
+  .maker {width:100%;justify-content:center}
   .hero p {font-size:17px}
   .actions {gap:8px;flex-wrap:wrap}
   .actions a {font-size:14px;padding:12px;gap:5px}
-  aside {display:none}
   figure {font-size:13px}
-  .row {height:42px;padding:0 14px;grid-template-columns:1fr 24%}
+  .row {height:42px;padding:0 12px;grid-template-columns:1fr 72px}
+  .row span {gap:6px}
   .row span:last-child {display:none}
   .features {display:block;padding:14px 4% 48px}
   .highlights {display:block}
@@ -99,19 +125,9 @@ footer p {font-size:13px;margin:0}
   body {background:#0d1726;color:#edf4ff}
   p,.row {color:#bdcde0}
   a,em {color:#83bdff}
-  .github,.actions a,figure {background:#192a40;color:#edf4ff}
   .github,.actions a,article img,.matrix,.matrix td,.release,footer {border-color:#364b64}
-  .actions .primary {background:#1260d6;border-color:#3986f2}
-  .actions a:hover,.github:hover {filter:brightness(1.15)}
-  .hero {
-    background-image:url(landscape.svg),linear-gradient(#0d1726,#254879 65%,#5577a2);
-    background-blend-mode:multiply;
-  }
-  aside,.toolbar,.start,code,.matrix tr:nth-child(even) {background:#132236}
-  aside,.toolbar,.labels {border-color:#364b64}
-  aside strong {background:#234674;color:#d0e7ff}
-  .row span:first-child {color:#edf4ff}
-  .row:nth-child(odd),.matrix th {background:#20344e}
+  .start,code,.matrix tr:nth-child(even) {background:#132236}
+  .matrix th {background:#20344e}
   .highlights .light {display:none}
   .highlights .dark {display:block}
   .highlights img {filter:drop-shadow(0 8px 14px #0004)}

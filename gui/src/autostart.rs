@@ -26,7 +26,7 @@ fn load(path: &Path) -> Result<Option<glib::KeyFile>> {
     )?;
     ensure!(
         entry.boolean(GROUP, OWNER).unwrap_or(false),
-        "An existing login entry is managed outside OneDrive"
+        "An existing login entry is managed outside Pilvora"
     );
     Ok(Some(entry))
 }
@@ -48,7 +48,7 @@ fn command(exe: &Path) -> Result<String> {
     // systemd's XDG generator cannot reliably translate these Exec escapes.
     ensure!(
         !exe.contains(['%', '"', '\'', '`', '$', '\\']),
-        "Install OneDrive Activity in a path without quotes, backticks, backslashes, % or $ to start at login"
+        "Install Pilvora in a path without quotes, backticks, backslashes, % or $ to start at login"
     );
     Ok(format!("\"{exe}\" --autostart"))
 }
@@ -77,7 +77,7 @@ fn apply(path: &Path, change: Option<bool>) -> Result<bool> {
     if change != Some(false) {
         ensure!(
             exe.is_file() && rustix::fs::access(&exe, rustix::fs::Access::EXEC_OK).is_ok(),
-            "The tray executable changed. Restart OneDrive Activity and try again."
+            "The tray executable changed. Restart Pilvora and try again."
         );
     }
     apply_for(path, &exe, change)
@@ -89,7 +89,7 @@ fn apply_for(path: &Path, exe: &Path, change: Option<bool>) -> Result<bool> {
     let entry = current.unwrap_or_else(|| {
         let entry = glib::KeyFile::new();
         entry.set_string(GROUP, "Type", "Application");
-        entry.set_string(GROUP, "Name", "OneDrive Activity");
+        entry.set_string(GROUP, "Name", "Pilvora");
         entry.set_boolean(GROUP, OWNER, true);
         entry.set_boolean(GROUP, "Hidden", false);
         entry
@@ -102,14 +102,22 @@ fn apply_for(path: &Path, exe: &Path, change: Option<bool>) -> Result<bool> {
     } else {
         Some(command(exe)?)
     };
+    // Refresh the old launcher label without replacing user customisations.
+    let rename = entry
+        .string(GROUP, "Name")
+        .is_ok_and(|name| name == "OneDrive Activity");
+    if rename {
+        entry.set_string(GROUP, "Name", "Pilvora");
+    }
     if let Some(on) = change {
         entry.set_boolean(GROUP, "Hidden", !on);
         if on && entry.has_key(GROUP, "X-GNOME-Autostart-enabled")? {
             entry.set_boolean(GROUP, "X-GNOME-Autostart-enabled", true);
         }
-    } else if entry
-        .string(GROUP, "Exec")
-        .is_ok_and(|old| Some(old.as_str()) == exec.as_deref())
+    } else if !rename
+        && entry
+            .string(GROUP, "Exec")
+            .is_ok_and(|old| Some(old.as_str()) == exec.as_deref())
     {
         return Ok(true);
     }
@@ -262,6 +270,22 @@ mod tests {
         assert_eq!(read(&path)?, Some(false));
         apply_for(&path, exe, Some(true))?;
         assert_eq!(read(&path)?, Some(true));
+        Ok(())
+    }
+
+    #[test]
+    fn refreshes_only_the_old_managed_launcher_name() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("tray.desktop");
+        let exe = Path::new("/opt/tray");
+        apply_for(&path, exe, None)?;
+        for (name, expected) in [("OneDrive Activity", "Pilvora"), ("Custom", "Custom")] {
+            let entry = load(&path)?.unwrap();
+            entry.set_string(GROUP, "Name", name);
+            save(&path, &entry, true)?;
+            assert!(apply_for(&path, exe, None)?);
+            assert_eq!(load(&path)?.unwrap().string(GROUP, "Name")?, expected);
+        }
         Ok(())
     }
 

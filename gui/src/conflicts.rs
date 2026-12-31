@@ -55,7 +55,7 @@ pub fn notify(app: &gtk::Application, old: &Snapshot, new: &Snapshot) {
         if p.conflicts == 0 || before.is_some_and(|o| o.conflicts >= p.conflicts) {
             continue;
         }
-        let notification = gio::Notification::new("OneDrive needs your attention");
+        let notification = gio::Notification::new("Pilvora needs your attention");
         let noun = if p.conflicts == 1 {
             "conflict"
         } else {
@@ -438,7 +438,7 @@ pub fn selection() -> Result<()> {
             && paths.len() <= 256,
         "Invalid selection"
     );
-    glib::set_application_name("OneDrive");
+    glib::set_application_name("Pilvora");
     gtk::init()?;
     let dialog = Dialog::builder()
         .title("Resolve OneDrive conflicts")

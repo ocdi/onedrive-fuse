@@ -1,8 +1,8 @@
 {
     "uuid": "onedrive-download@ocdi.github.io",
-    "name": "OneDrive Download Placement",
+    "name": "Pilvora Download Placement",
     "description": "Place the onedrive-fuse download window just below the right side of the top bar.",
     "shell-version": ["45", "46", "47", "48", "49", "50", "51"],
     "url": "https://github.com/ocdi/onedrive-fuse",
-    "version": 1
+    "version": 2
 }

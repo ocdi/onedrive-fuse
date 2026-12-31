@@ -142,7 +142,7 @@ fn rows(mut report: Report, completed_only: bool) -> Vec<Row> {
                 "No completed transfers in the last 24 hours."
             }.into(),
             detail: if report.history_unavailable {
-                "Start the profile with the updated OneDrive client to record new operations."
+                "Start the profile with the updated Pilvora client to record new operations."
             } else {
                 "New uploads, downloads and other synced changes will appear here. Partial downloads appear in All activity."
             }.into(),
@@ -213,7 +213,7 @@ impl StatusWindow {
     pub fn new(app: &gtk::Application, events: &Sender) -> Self {
         let window = gtk::ApplicationWindow::builder()
             .application(app)
-            .title("OneDrive · Sync status")
+            .title("Pilvora · Sync status")
             .default_width(480)
             .default_height(520)
             .build();

@@ -104,7 +104,7 @@ if [ "$service" = yes ]; then
 fi
 if [ "$gnome" = yes ]; then
     sh gui/gnome/install.sh "$data"
-    echo 'Installed OneDrive Download Placement. Sign out and back in to load it.'
+    echo 'Installed Pilvora Download Placement. Sign out and back in to load it.'
     echo "To enable it, run: gnome-extensions enable $uuid"
 fi
 if [ "$nautilus" = yes ]; then

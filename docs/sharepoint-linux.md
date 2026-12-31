@@ -12,11 +12,11 @@ remove the library path and query string, and avoid sharing links.
 
 ## Choose a library
 
-OneDrive Fuse 0.6.0 uses a built-in Microsoft application ID. If your
+From version 0.6.0, the client uses a built-in Microsoft application ID. If your
 organization requires its own ID, enter it under **Advanced settings**
 before signing in. Older releases may ask for the [public ID](setup.md).
 
-1. [Install OneDrive Fuse](https://onedrive-fuse.ocdi.au/download) and open **OneDrive Activity → Add profile → SharePoint Online**.
+1. [Install Pilvora](https://onedrive-fuse.ocdi.au/download) and open **Pilvora → Add profile → SharePoint Online**.
 2. Enter the site address. Choose an empty local folder outside other sync folders and select **Read only**.
 3. Sign in with your work or school account. Select the document library when prompted.
 4. Choose `/` for the whole library or select a folder within it. Leave the offline download option off for on-demand access.

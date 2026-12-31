@@ -4,7 +4,7 @@ version = "0.7.0"
 edition = "2024"
 rust-version = "1.89"
 license = "MIT"
-description = "On-demand Linux filesystem for Microsoft OneDrive"
+description = "Pilvora — on-demand OneDrive and SharePoint access for Linux"
 
 [features]
 live-tests = []

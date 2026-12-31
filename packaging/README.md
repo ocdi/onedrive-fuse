@@ -1,7 +1,7 @@
 # Linux packages
 
-Each package contains `onedrive-fuse`, `onedrive-fuse-tray`, the **OneDrive
-Activity** desktop launcher and documentation. The GUI locates the CLI next
+Each package contains `onedrive-fuse`, `onedrive-fuse-tray`, the **Pilvora** desktop
+launcher, its icon and documentation. The GUI locates the CLI next
 to its own executable and monitors the user's `activity.sock`. Packages
 never contain account settings, credentials or sockets. Installation
 doesn't start a mount or enable a service. For a new installation, see the
@@ -15,7 +15,7 @@ The [Nautilus extension](../docs/nautilus.md) is included under
 `share/nautilus-python/extensions/`, with colored emblems under
 `share/icons/hicolor/scalable/emblems/`. The Python loader is optional.
 
-All formats include the optional [OneDrive Download Placement](../gui/README.md#position-the-download-window-on-gnome)
+All formats include the optional [Pilvora Download Placement](../gui/README.md#position-the-download-window-on-gnome)
 extension in `share/gnome-shell/extensions/onedrive-download@ocdi.github.io/`.
 The extension supports GNOME Shell 45–51. Package installation leaves each
 user's GNOME Shell settings unchanged. For an unpacked tar archive, first

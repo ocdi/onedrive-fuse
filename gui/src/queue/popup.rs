@@ -101,7 +101,7 @@ impl Popup {
         let body = padded(Orientation::Vertical, 8, 14);
         // Keep this out of Application::windows() and never request activation.
         let window = gtk::Window::builder()
-            .title("OneDrive download")
+            .title("Pilvora download")
             .decorated(false)
             .resizable(false)
             .focusable(false)

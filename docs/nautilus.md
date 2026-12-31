@@ -52,7 +52,7 @@ Use a matching mount binary. If you run a login service, [update its
 executable](profiles.md#upgrade-an-installed-service). Wait for file
 operations to finish, run `nautilus -q` to close Files, then reopen it.
 The tray is optional. For package or tar upgrades, choose **Quit tray** and
-reopen OneDrive Activity to use the updated conflict dialog there too.
+reopen Pilvora to use the updated conflict dialog there too.
 A user-installed extension takes precedence over
 the packaged version; remove the user copy when switching to a package.
 
@@ -209,7 +209,7 @@ See the [preview measurements and cache policy](adr/0004-free-space-previews.md)
 ## Video optimisation rules
 
 If browsing camera folders triggers downloads, try **Settings → General →
-Install video optimisation rules** in OneDrive Activity. This optional
+Install video optimisation rules** in Pilvora. This optional
 setting lets Files recognise video sidecars by name. It matches five digits
 followed by `.MTS.idx`, and names like `20000101_120000.cont`, `.iis` or
 `.tmb` with eight digits, an underscore and six digits. Matching ignores

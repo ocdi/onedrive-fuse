@@ -31,7 +31,7 @@ pub fn notify(app: &gtk::Application, old: &Snapshot, new: &Snapshot) {
         if let Some(space) = now
             && now != before
         {
-            let note = gio::Notification::new("OneDrive · Local disk space");
+            let note = gio::Notification::new("Pilvora · Local disk space");
             note.set_body(Some(&format!("{} · {}", p.label(), space.message())));
             note.set_default_action_and_target_value("app.review-conflicts", Some(&profile));
             app.send_notification(Some(&id), &note);
@@ -39,7 +39,7 @@ pub fn notify(app: &gtk::Application, old: &Snapshot, new: &Snapshot) {
             app.withdraw_notification(&id);
         }
         if previous.is_some_and(|o| p.cancelled > o.cancelled) {
-            let note = gio::Notification::new("OneDrive · Deletion cancelled");
+            let note = gio::Notification::new("Pilvora · Deletion cancelled");
             note.set_body(Some(&format!(
                 "{} · Open Sync status to check what happened.",
                 p.label()

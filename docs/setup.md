@@ -9,7 +9,8 @@ sync tree.
 Before signing in, see the [privacy policy](https://onedrive-fuse.ocdi.au/privacy) for what the
 client sends to Microsoft, stores locally and keeps after sign-out.
 
-New installations use the OneDrive Fuse public application
+Microsoft sign-in may still show **OneDrive Fuse**, the previous name of Pilvora.
+New installations use the public application
 `9643f2f6-6b3c-42c3-a52e-5e00d5bd2f96`. You can [go straight to setup](#set-up-a-onedrive-profile).
 If your organization requires approval, give your administrator this ID
 and the permissions below. Existing profiles keep their registration.
@@ -55,7 +56,7 @@ organization. To create your own:
 
 1. In the [Microsoft Entra admin center](https://entra.microsoft.com/),
    open **App registrations → New registration** and give the app a name
-   you will recognize at sign-in, such as `OneDrive Fuse`. To support personal and
+   you will recognize at sign-in, such as `Pilvora`. To support personal and
    work accounts, choose **Accounts in any organizational directory and
    personal Microsoft accounts**, then select **Register**.
 2. Under **Authentication**, enable **Allow public client flows** for
@@ -110,7 +111,7 @@ to use a device code. Terminal sign-in uses device codes.
 
 ## Set up a OneDrive profile
 
-In **OneDrive Activity → Add profile**, leave **Advanced settings** unchanged
+In **Pilvora → Add profile**, leave **Advanced settings** unchanged
 to accept the suggested ID. The [desktop wizard](../gui/README.md#set-up-a-profile)
 can reuse the ID from your default profile. Set a different default in
 [General settings](../gui/README.md#general-settings) or override it for

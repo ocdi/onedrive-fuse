@@ -132,7 +132,7 @@ impl Service {
         let binary = self.unit.trim_end_matches(".service");
         format!(
             "{MARKER}[Unit]
-Description=OneDrive FUSE mount ({binary})
+Description=Pilvora mount ({binary})
 After=dbus.socket
 
 [Service]
@@ -202,7 +202,7 @@ WantedBy=default.target
         })?;
         ensure!(
             settings.local.is_some() || settings.remember,
-            "The OneDrive service requires remember = true. Run setup to enable keyring sign-in."
+            "The Pilvora service requires remember = true. Run setup to enable keyring sign-in."
         );
         let mount = mountpoint::prepare(path)
             .context("Stop any existing mount before installing or updating the service")?;

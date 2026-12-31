@@ -1,8 +1,8 @@
-# OneDrive Fuse privacy policy
+# Pilvora privacy policy
 
 Last updated: 28 December 2026
 
-This policy covers the `onedrive-fuse` Linux client, OneDrive Activity and
+This policy covers the `onedrive-fuse` Linux client, Pilvora and
 the project's file manager integration.
 
 **Your computer connects directly to Microsoft.** The project runs no

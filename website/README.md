@@ -11,6 +11,8 @@ npx wrangler@4 dev --config website/wrangler.jsonc
 
 The build replaces `website/public/`. Edit `PRIVACY.md` at the repository
 root for the client policy. The other pages and template live here.
+The site shares its ribbon cloud icon with the desktop app (`gui/pilvora.svg`).
+The OCDI footer mark and aurora background live in `website/static/`.
 The illustration uses fictional files and the project's Nautilus emblems.
 The homepage screenshots (`static/profiles.png` and `static/download.png`)
 show the GTK windows with fictional profiles and transfer data. Refresh both the
