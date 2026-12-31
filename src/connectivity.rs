@@ -218,9 +218,15 @@ impl Connectivity {
             ));
         }
         let link = self.clone();
+        #[cfg(test)]
+        let loopback = crate::graph::LOOPBACK.get();
         thread::Builder::new()
             .name("onedrive-link".into())
-            .spawn(move || link.run(drive))?;
+            .spawn(move || {
+                #[cfg(test)]
+                crate::graph::LOOPBACK.set(loopback);
+                link.run(drive)
+            })?;
         Ok(())
     }
 
