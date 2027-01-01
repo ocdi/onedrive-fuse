@@ -327,6 +327,27 @@ mod tests {
     const TOTAL: u64 = 2000 * MIB;
 
     #[test]
+    fn fixed_budget_counts_ranges_and_staging_but_excludes_pinned_copies() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let cache = Cache::open(&tmp.path().join("state"), 12)?;
+        cache.db.lock().execute_batch(
+            "INSERT INTO files(path,parent,blob,size,touched,state,pinned) VALUES
+                ('/a','/','a',4,1,'clean',0),('/b','/','b',3,1,'clean',0);
+             INSERT INTO ranges(path,id,etag,start,size,blob,touched,total)
+                VALUES('/r','id','tag',0,5,'r',1,10);",
+        )?;
+        assert_eq!(cache.excess_bytes(0)?, 0);
+        assert_eq!(cache.excess_bytes(1)?, 1);
+        cache
+            .db
+            .lock()
+            .execute("INSERT INTO pins VALUES('/b',1)", [])?;
+        assert_eq!(cache.excess_bytes(3)?, 0);
+        assert_eq!(cache.excess_bytes(4)?, 1);
+        Ok(())
+    }
+
+    #[test]
     fn unaligned_write_reserves_both_blocks() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let cache = Cache::open(&tmp.path().join("state"), 0)?;

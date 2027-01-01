@@ -689,8 +689,7 @@ impl Actions {
                 .cloned()
                 .collect();
             for child in children {
-                let _ = notify.inval_entry(node.ino, std::ffi::OsStr::new(split(&child.path).1));
-                let _ = notify.inval_inode(child.ino, -1, 0);
+                super::refresh_entry(notify, node.ino, split(&child.path).1, child.ino);
             }
             let _ = notify.inval_inode(node.ino, -1, 0);
         }

@@ -204,6 +204,7 @@ impl Cache {
             .prepare_cached(
                 "SELECT blob FROM files WHERE path=?1 AND id=?2 AND etag=?3 AND size=?4
              AND state='clean' AND pinned=0
+             AND NOT EXISTS (SELECT 1 FROM pending_times WHERE path=?1)
              AND NOT EXISTS (SELECT 1 FROM pending_moves WHERE path=?1 OR source=?1)
              AND NOT EXISTS (SELECT 1 FROM pending_deletes WHERE path=?1)",
             )?

@@ -232,14 +232,24 @@ impl Reservation<'_> {
         true
     }
 
-    pub fn uploaded(&self) {
+    // A publication retry may consume the timer for a newer touch.
+    // Preserve existing deadlines and never spin while draining on exit.
+    pub fn ensure_followup(&self) {
+        let mut state = self.queue.state.lock();
+        if !state.stopping && !state.deadlines.contains_key(&self.path) {
+            state.schedule(self.path.clone(), Instant::now() + DELAY);
+            self.queue.changed.notify_one();
+        }
+    }
+
+    pub fn uploaded(&self, superseded: bool) {
         let mut state = self.queue.state.lock();
         state.saves.uploaded(&self.path);
         state.locks.remove(&self.path);
-        // Publication still owns the inode, so a save scheduled between
-        // reservation and inode acquisition was included in this upload.
-        // A duplicate timer can already be waiting on this reservation.
-        if state.saves.pending.remove(&self.path).is_some()
+        // A private revision saved during the request owns its own timer.
+        // Otherwise a duplicate timer refers to the just-published bytes.
+        if !superseded
+            && state.saves.pending.remove(&self.path).is_some()
             && let Some(when) = state.deadlines.remove(&self.path)
             && !state.timers.remove(&(when, self.path.clone()))
             && let Some(waiters) = state.waiting.get_mut(&self.path)
@@ -493,6 +503,10 @@ impl WriteBack {
         self.queue.changed.notify_one();
     }
 
+    pub fn running(&self, path: &str) -> bool {
+        self.queue.state.lock().running.contains(path)
+    }
+
     pub fn schedule_move(&self, path: &str) {
         let mut state = self.queue.state.lock();
         state.expedite_folder(crate::drive::split(path).0);
@@ -542,6 +556,45 @@ impl WriteBack {
                 break;
             }
         }
+    }
+
+    // The server can acknowledge a timestamp before its version is
+    // published locally. Advance a queued publication retry once, then
+    // wait only while the reader's version still needs publication.
+    pub fn wait_for_timestamp_publication(
+        &self,
+        path: &str,
+        still_pending: impl Fn() -> bool,
+    ) -> bool {
+        let until = Instant::now() + Duration::from_secs(30);
+        let mut state = self.queue.state.lock();
+        let mut advanced = false;
+        while still_pending() {
+            if state.stopping || state.disconnected || state.paused.is_some() {
+                break;
+            }
+            if !state.running.contains(path) {
+                let Some(&when) = state.deadlines.get(path) else {
+                    break;
+                };
+                if !advanced {
+                    if when > Instant::now() {
+                        state.schedule(path.into(), Instant::now());
+                        self.queue.changed.notify_one();
+                    }
+                    advanced = true;
+                }
+            }
+            if self
+                .queue
+                .finished
+                .wait_until(&mut state, until)
+                .timed_out()
+            {
+                break;
+            }
+        }
+        !still_pending()
     }
 
     // Called without namespace or inode locks so a worker can publish the

@@ -714,7 +714,12 @@ impl Paths {
             [],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
-        for table in ["pending_dirs", "pending_moves", "pending_deletes"] {
+        for table in [
+            "pending_dirs",
+            "pending_moves",
+            "pending_deletes",
+            "pending_times",
+        ] {
             if !tx.table_exists(None, table)? {
                 continue;
             }

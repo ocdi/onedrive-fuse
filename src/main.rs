@@ -211,6 +211,8 @@ enum Command {
         /// Absolute destination path inside the mount (unmount first).
         path: String,
     },
+    /// Drop a pending timestamp change without changing remote data (unmount first).
+    CancelTime { path: String },
     /// Resolve one file conflict on a running online write-back mount.
     Resolve {
         /// Mount-relative path shown by status (the destination for a move).
@@ -971,9 +973,12 @@ fn main() -> Result<()> {
             }
             let shared = Cache::shared_edits(&state)?;
             let dirs = report.deletes.iter().filter(|d| d.folder).count();
-            let files =
-                report.files.len() + report.moves.len() + shared.len() + report.deletes.len()
-                    - dirs;
+            let files = report.files.len()
+                + report.times.len()
+                + report.moves.len()
+                + shared.len()
+                + report.deletes.len()
+                - dirs;
             let folders = report.folders.len() + dirs;
             if folders == 0 {
                 println!("{files} unsynced file(s)");
@@ -982,6 +987,14 @@ fn main() -> Result<()> {
             }
             for (path, state) in report.folders {
                 println!("folder-{state}\t{path:?}");
+            }
+            for (path, state) in report.times {
+                println!("timestamp-{state}\t{path:?}");
+                if state != "queued" {
+                    println!(
+                        "Unmount and run pilvora sync to retry, or pilvora cancel-time PATH to discard the timestamp change."
+                    );
+                }
             }
             for job in report.moves {
                 println!("move-{}\t{:?} -> {:?}", job.state, job.source, job.path);
@@ -1068,6 +1081,7 @@ fn main() -> Result<()> {
         Command::SyncNow | Command::Resolve { .. } | Command::Share(_) | Command::Verify { .. } => {
             unreachable!()
         }
+        Command::CancelTime { path } => cache.cancel_time(&path)?,
         Command::CancelMove { path } => cache.cancel_move(&path)?,
         Command::Rescue { path, destination } => {
             cache.rescue(&path, &destination)?;
@@ -1081,6 +1095,11 @@ fn main() -> Result<()> {
             // Absolute paths sort parents before their descendants.
             for (path, _) in cache.pending_folders()? {
                 if let Err(e) = cache.sync_folder(&*drive, &path) {
+                    eprintln!("{:?}: {e:#}", cache.relative(&path)?);
+                }
+            }
+            for (path, _) in cache.pending_times()? {
+                if let Err(e) = cache.sync_time(&*drive, &path) {
                     eprintln!("{:?}: {e:#}", cache.relative(&path)?);
                 }
             }
@@ -1104,6 +1123,7 @@ fn main() -> Result<()> {
                 cache.pending()?.is_empty()
                     && cache.pending_folders()?.is_empty()
                     && cache.pending_moves()?.is_empty()
+                    && cache.pending_times()?.is_empty()
                     && cache.pending_deletes()?.is_empty()
                     && Cache::shared_edits(&state)?.is_empty(),
                 "Unsynced edits remain; see status"

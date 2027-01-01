@@ -521,7 +521,7 @@ fn wait_status(root: &Path, text: &str, count: usize) -> Result<()> {
     Ok(())
 }
 
-#[path = "support/docx.rs"]
+#[path = "support/onlyoffice.rs"]
 mod fixture;
 
 #[test]
@@ -542,16 +542,29 @@ fn onlyoffice_truncate_publishes_complete_saves_before_close() -> Result<()> {
         ensure!(status.success(), "isolated OnlyOffice test failed");
         return Ok(());
     }
+    for (name, part) in [
+        ("test.docx", "word/document.xml"),
+        ("test.xlsx", "xl/workbook.xml"),
+        ("test.pptx", "ppt/presentation.xml"),
+    ] {
+        check_open_save(name, part)?;
+    }
+    Ok(())
+}
+
+fn check_open_save(name: &str, part: &str) -> Result<()> {
+    let path = format!("/{name}");
+    let package = |text| fixture::package(part, text, "ONLYOFFICE/10");
     let tmp = write_back_fixture()?;
     let root = tmp.path();
-    let remote = root.join("remote/test.docx");
-    let original = fixture::docx("original document")?;
+    let remote = root.join("remote").join(name);
+    let original = package("original document")?;
     fs::write(&remote, &original)?;
     let _session = start_cached(root)?;
-    let doc = root.join("mnt/test.docx");
+    let doc = root.join("mnt").join(name);
     let writer = OpenOptions::new().read(true).write(true).open(&doc)?;
-    fs::write(root.join("mnt/.~lock.test.docx#"), b"editor")?;
-    let first = fixture::docx("first")?;
+    fs::write(root.join(format!("mnt/.~lock.{name}#")), b"editor")?;
+    let first = package("first")?;
     writer.write_all_at(&first[..25], 0)?;
     std::thread::sleep(Duration::from_secs(3));
     assert_eq!(fs::read(&remote)?, original);
@@ -562,7 +575,7 @@ fn onlyoffice_truncate_publishes_complete_saves_before_close() -> Result<()> {
         Ok(pilvora::cache::Cache::live_report(&state)?
             .files
             .into_iter()
-            .find(|e| e.path == "/test.docx")
+            .find(|e| e.path == path)
             .map(|e| e.state))
     };
     let wait_for_upload = |expected: &[u8]| -> Result<()> {
@@ -570,7 +583,7 @@ fn onlyoffice_truncate_publishes_complete_saves_before_close() -> Result<()> {
         while let Some(pending) = document_state()? {
             ensure!(
                 start.elapsed() < Duration::from_secs(8),
-                "DOCX still {pending}"
+                "{name} still {pending}"
             );
             std::thread::sleep(Duration::from_millis(30));
         }
@@ -582,7 +595,7 @@ fn onlyoffice_truncate_publishes_complete_saves_before_close() -> Result<()> {
     writer.set_len(first.len() as u64)?;
     assert_eq!(document_state()?.as_deref(), Some("queued"));
     wait_for_upload(&first)?;
-    let second = fixture::docx("second save")?;
+    let second = package("second save")?;
     writer.write_all_at(&second, 0)?;
     writer.set_len(second.len() as u64)?;
     assert_eq!(document_state()?.as_deref(), Some("queued"));
@@ -1383,6 +1396,101 @@ fn desktop_free_skips_queued_edits_until_upload_is_confirmed() -> Result<()> {
 
 #[test]
 #[ignore = "requires /dev/fuse and fusermount3"]
+fn rename_rejects_case_collisions_before_dispatch() -> Result<()> {
+    let tmp = write_back_fixture()?;
+    let root = tmp.path();
+    let remote = root.join("remote");
+    let m = root.join("mnt");
+    fs::write(remote.join("Hello.md"), b"existing")?;
+    fs::create_dir(remote.join("other"))?;
+    fs::write(remote.join("other/hello.md"), b"elsewhere")?;
+    let _session = start_cached(root)?;
+    let reject = |from: &str, to: &str| {
+        let err = fs::rename(m.join(from), m.join(to)).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::EEXIST));
+    };
+    reject("other/hello.md", "hello.md");
+    fs::write(m.join("Untitled.md"), b"new")?;
+    reject("Untitled.md", "hello.md");
+    reject("notes", "UNTITLED.md");
+    fs::rename(m.join("notes"), m.join("Title.md"))?;
+    reject("Title.md", "hello.md");
+    reject("Untitled.md", "title.md");
+    assert_eq!(fs::read(m.join("Title.md"))?, b"before");
+    assert_eq!(fs::read(m.join("Untitled.md"))?, b"new");
+    fs::rename(m.join("Hello.md"), m.join("hello.md"))?;
+    wait_status(root, "0 unsynced file(s)", 1)?;
+    assert_eq!(fs::read(remote.join("hello.md"))?, b"existing");
+    assert!(!remote.join("Hello.md").try_exists()?);
+    assert_eq!(fs::read(remote.join("other/hello.md"))?, b"elsewhere");
+    assert_eq!(fs::read(remote.join("Title.md"))?, b"before");
+    assert_eq!(fs::read(remote.join("Untitled.md"))?, b"new");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires /dev/fuse and fusermount3"]
+fn rapid_titles_follow_one_inode_and_save_at_the_final_name() -> Result<()> {
+    let tmp = write_back_fixture()?;
+    let root = tmp.path();
+    let remote = root.join("remote");
+    let m = root.join("mnt");
+    let _session = start_config(root, true, "0", true)?;
+    let first = m.join("Untitled.md");
+    fs::write(&first, b"before")?;
+    let ino = first.metadata()?.ino();
+    wait_status(root, "0 unsynced file(s)", 1)?;
+    assert_eq!(fs::read(remote.join("Untitled.md"))?, b"before");
+    let partial = m.join("TV sh.md");
+    let title = m.join("TV shows.md");
+    let reader = File::open(&first)?;
+    assert_eq!(reader.metadata()?.ino(), ino);
+    fs::rename(&first, &partial)?;
+    // A new remote sibling proves this listing came from the backend,
+    // which still has Untitled.md while the rename is queued.
+    fs::write(remote.join("sibling.md"), b"other device")?;
+    let names = fs::read_dir(&m)?
+        .map(|entry| entry.map(|e| e.file_name()))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    assert!(names.iter().any(|name| name == "sibling.md"));
+    assert!(names.iter().any(|name| name == "TV sh.md"));
+    assert!(!names.iter().any(|name| name == "Untitled.md"));
+    fs::rename(&partial, &title)?;
+    assert_eq!(title.metadata()?.ino(), ino);
+    assert!(!first.try_exists()? && !partial.try_exists()?);
+    assert_eq!(fs::read(&title)?, b"before");
+    assert_eq!(fs::read(remote.join("Untitled.md"))?, b"before");
+    assert!(!remote.join("TV sh.md").try_exists()?);
+    drop(reader);
+    fs::write(&title, b"after")?;
+    wait_status(root, "0 unsynced file(s)", 1)?;
+    assert_eq!(fs::read(remote.join("TV shows.md"))?, b"after");
+    assert!(!remote.join("Untitled.md").try_exists()?);
+    assert!(!remote.join("TV sh.md").try_exists()?);
+    assert!(!first.try_exists()? && !partial.try_exists()?);
+    assert_eq!(title.metadata()?.ino(), ino);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires /dev/fuse and fusermount3"]
+fn queued_rename_protects_an_unseen_destination() -> Result<()> {
+    let tmp = write_back_fixture()?;
+    let root = tmp.path();
+    let remote = root.join("remote");
+    let m = root.join("mnt");
+    let _session = start_cached(root)?;
+    fs::rename(m.join("notes"), m.join("title"))?;
+    fs::write(remote.join("title"), b"other device")?;
+    wait_status(root, "move-conflict", 1)?;
+    assert_eq!(fs::read(m.join("title"))?, b"before");
+    assert_eq!(fs::read(remote.join("notes"))?, b"before");
+    assert_eq!(fs::read(remote.join("title"))?, b"other device");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires /dev/fuse and fusermount3"]
 fn move_into_new_folder_queues_and_preserves_unseen_files() -> Result<()> {
     let tmp = write_back_fixture()?;
     let root = tmp.path();
@@ -2108,6 +2216,66 @@ fn write_back_combines_editor_saves_and_drains_on_exit() -> Result<()> {
     assert!(events.contains("OneDrive stopped: 0 unsynced files"));
     assert!(events.contains("write-back creation cancelled"));
     assert_eq!(events.matches("write-back retargeted").count(), 2);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires /dev/fuse and fusermount3"]
+fn uploaded_replacement_is_local_before_dispatch_and_survives_a_crash() -> Result<()> {
+    for conflict in [false, true] {
+        let tmp = write_back_fixture()?;
+        let root = tmp.path();
+        let remote = root.join("remote");
+        let mount = root.join("mnt");
+        let mut session = start_cached(root)?;
+        fs::write(mount.join("temp"), b"saved")?;
+        pilvora::sync_now(&root.join("state"))?;
+        wait_status(root, "0 unsynced file(s)", 1)?;
+        assert_eq!(fs::read(remote.join("temp"))?, b"saved");
+        let old = File::open(mount.join("notes"))?;
+        let source = File::open(mount.join("temp"))?;
+        fs::rename(mount.join("temp"), mount.join("notes"))?;
+        assert!(!mount.join("temp").try_exists()?);
+        assert_eq!(fs::read(mount.join("notes"))?, b"saved");
+        assert_eq!(
+            source.metadata()?.ino(),
+            mount.join("notes").metadata()?.ino()
+        );
+        let mut buf = [0; 6];
+        old.read_exact_at(&mut buf, 0)?;
+        assert_eq!(&buf, b"before");
+        assert_eq!(fs::read(remote.join("notes"))?, b"before");
+        assert_eq!(fs::read(remote.join("temp"))?, b"saved");
+        session.child.kill()?;
+        session.child.wait()?;
+        drop(old);
+        drop(source);
+        if conflict {
+            fs::write(remote.join("notes"), b"other device")?;
+        }
+        {
+            let _session = start_cached(root).inspect_err(|_| {
+                let _ = Command::new("fusermount3").arg("-uz").arg(&mount).status();
+            })?;
+            wait_status(
+                root,
+                if conflict {
+                    "move-conflict"
+                } else {
+                    "0 unsynced file(s)"
+                },
+                1,
+            )?;
+            assert_eq!(fs::read(mount.join("notes"))?, b"saved");
+        }
+        if conflict {
+            assert_eq!(fs::read(remote.join("notes"))?, b"other device");
+            assert_eq!(fs::read(remote.join("temp"))?, b"saved");
+        } else {
+            assert_eq!(fs::read(remote.join("notes"))?, b"saved");
+            assert!(!remote.join("temp").try_exists()?);
+        }
+    }
     Ok(())
 }
 
@@ -2851,5 +3019,136 @@ fn explicit_sync_requests_write_access_without_changing_read_only_link_profile()
         assert!(stderr.contains("No remembered sign-in"), "{stderr}");
     }
     assert_eq!(fs::read_to_string(config)?, original);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires /dev/fuse and fusermount3"]
+fn acknowledged_parallel_timestamps_survive_a_crash() -> Result<()> {
+    let tmp = write_back_fixture()?;
+    let root = tmp.path();
+    let mount = root.join("mnt");
+    let remote = root.join("remote");
+    let files: Vec<_> = (0..8)
+        .map(|i| {
+            (
+                format!("note-{i}"),
+                std::time::UNIX_EPOCH + Duration::from_secs(1_600_000_000 + i),
+            )
+        })
+        .collect();
+    for (name, _) in &files {
+        fs::write(remote.join(name), b"original")?;
+    }
+    // Populate the listing first. Offline mode keeps every acknowledged
+    // timestamp local until the forced exit, regardless of worker timing.
+    drop(start_cached(root)?);
+    let mut cmd = client(root);
+    cmd.arg("--state")
+        .arg(root.join("state"))
+        .args(["mount", "--offline", "--write", "--write-back"])
+        .arg(&mount);
+    let mut offline = start_command(cmd, mount.clone())?;
+    std::thread::scope(|scope| -> Result<()> {
+        let mount = &mount;
+        let edits: Vec<_> = files
+            .iter()
+            .map(|(name, stamp)| {
+                scope.spawn(move || File::open(mount.join(name))?.set_modified(*stamp))
+            })
+            .collect();
+        for edit in edits {
+            edit.join().unwrap()?;
+        }
+        Ok(())
+    })?;
+    offline.child.kill()?;
+    offline.child.wait()?;
+    let session = start_cached(root).inspect_err(|_| {
+        let _ = Command::new("fusermount3").arg("-uz").arg(&mount).status();
+    })?;
+    drop(session);
+    for (name, stamp) in files {
+        assert_eq!(remote.join(&name).metadata()?.modified()?, stamp);
+        assert_eq!(fs::read(remote.join(name))?, b"original");
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires /dev/fuse and fusermount3"]
+fn standalone_timestamp_is_local_until_sync_and_folds_into_content() -> Result<()> {
+    let tmp = write_back_fixture()?;
+    let root = tmp.path();
+    let remote = root.join("remote/notes");
+    let path = root.join("mnt/notes");
+    let _session = start_cached(root)?;
+    let stamp = std::time::UNIX_EPOCH + Duration::from_secs(1_600_000_001);
+    let original = remote.metadata()?.modified()?;
+    let file = File::open(&path)?;
+    file.set_modified(stamp)?;
+    assert_eq!(path.metadata()?.modified()?, stamp);
+    assert_eq!(remote.metadata()?.modified()?, original);
+    let state = root.join("state/profiles/default");
+    assert_eq!(pilvora::sync_now(&state)?, 1);
+    wait_status(root, "0 unsynced file(s)", 1)?;
+    assert_eq!(remote.metadata()?.modified()?, stamp);
+    file.set_modified(std::time::UNIX_EPOCH)?;
+    drop(file);
+    fs::write(&path, b"updated")?;
+    File::open(&path)?.set_modified(stamp)?;
+    assert!(pilvora::cache::Cache::live_report(&state)?.times.is_empty());
+    assert_eq!(pilvora::sync_now(&state)?, 1);
+    wait_status(root, "0 unsynced file(s)", 1)?;
+    assert_eq!(fs::read(&remote)?, b"updated");
+    assert_eq!(remote.metadata()?.modified()?, stamp);
+    Ok(())
+}
+
+#[cfg(feature = "local-bench")]
+#[test]
+#[ignore = "requires /dev/fuse and fusermount3"]
+fn foreground_logging_separates_remote_time_and_optional_basenames() -> Result<()> {
+    for names in [false, true] {
+        let tmp = write_back_fixture()?;
+        let root = tmp.path();
+        let mount = root.join("mnt");
+        let log = root.join("events.log");
+        let dir = root.join("remote/private-parent");
+        fs::create_dir(&dir)?;
+        fs::write(dir.join("sample.lock"), "saved")?;
+        let mut cmd = client(root);
+        cmd.env_remove("PILVORA_LOG_FILENAMES")
+            .env("PILVORA_BENCH_DELAY_MS", "40")
+            .arg("--state")
+            .arg(root.join("state"))
+            .arg("--log-file")
+            .arg(&log)
+            .arg("mount")
+            .arg(&mount)
+            .arg("--local")
+            .arg(root.join("remote"))
+            .args(["--write", "--ttl", "60"]);
+        if names {
+            cmd.env("PILVORA_LOG_FILENAMES", "1");
+        }
+        let session = start_command(cmd, mount.clone())?;
+        let folder = mount.join("private-parent");
+        fs::rename(folder.join("sample.lock"), folder.join("sample"))?;
+        drop(session);
+        let events = fs::read_to_string(log)?;
+        let rename = events
+            .lines()
+            .find(|s| s.contains("foreground op=rename "))
+            .unwrap();
+        assert!(rename.contains("remote_rename_ms="));
+        assert!(!rename.contains("private-parent"));
+        assert_eq!(rename.contains(r#"name="sample.lock" to="sample""#), names);
+        assert!(events.lines().any(|s| s.contains("listing_fetch_ms=")));
+        if !names {
+            assert!(!events.contains("sample.lock"));
+            assert!(!events.contains("private-parent"));
+        }
+    }
     Ok(())
 }

@@ -256,7 +256,7 @@ impl Cache {
             params![key,version.id,version.etag,i64::try_from(item.size)?,name,now()])?;
         tx.commit()?;
         tmp.keep()?;
-        DownloadEvent::new(path, item, item.size, retrieved).record(&db);
+        DownloadEvent::new(path, item, item.size, retrieved).record(self, &db);
         drop(db);
         self.cleanup_superseded_batch(old);
         self.evict()

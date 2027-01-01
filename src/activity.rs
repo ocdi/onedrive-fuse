@@ -160,6 +160,10 @@ impl Server {
                     maintenance.recv_timeout(Duration::from_secs(1)),
                     Err(mpsc::RecvTimeoutError::Timeout)
                 ) {
+                    if let Err(err) = storage.flush_buffered_times() {
+                        storage.record_save_error(&err);
+                        event!("timestamp batch failed; retrying");
+                    }
                     let _ = storage.flush_times();
                     if last_pressure.elapsed() < Duration::from_secs(5) {
                         continue;

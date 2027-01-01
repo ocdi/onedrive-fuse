@@ -224,3 +224,43 @@ bandwidth, cache state and desktop settings.
   real cache. Track desktop reads in [#39](https://github.com/ocdi/pilvora/issues/39)
   and [#11](https://github.com/ocdi/pilvora/issues/11), and unexpected
   bandwidth in [#6](https://github.com/ocdi/pilvora/issues/6).
+
+## Git staging during write-back
+
+Run this on a disk-backed checkout with Git and GNU coreutils installed.
+Use the release build above. Temporary repositories, the local backend and
+SQLite state all live under the checkout's `target` directory. Check the
+reported filesystem before comparing disk flush costs.
+
+    python3 benchmarks/git_stage.py --files 20 --runs 3 > git-stage.json
+
+Each sample starts with a fresh repository of tracked Markdown files and
+runs `git status` before copying a second directory into it. The `reuse`
+case copies identical content so Git can reuse existing objects. The `new`
+case changes every file's contents so Git must write new objects. Both
+keep `.git` in the synced tree. Compare these three modes for each case.
+
+- `native` runs directly on the host filesystem.
+- `immediate` runs `git add .` immediately after `cp -R` returns.
+- `settled` waits for the copy's upload queue to empty before staging.
+
+Compare `add_ms` separately from `copy_ms` and the time before and after
+staging. Queue waits include polling at 100 ms intervals. When the journal
+looks empty, the runner calls `sync-now` to flush buffered timestamps and
+checks `status` again before ending the wait. The activity
+counts show which uploads and directory refreshes overlapped staging.
+They cannot establish how long Git was blocked. After sync and unmount,
+the runner checks the backing repository with `git fsck`, verifies the
+staged names and compares both the index contents and copied bytes with
+the generated files.
+
+Use `--delay-ms 100` with a `local-bench` build to add latency per backend
+operation. Use `--debug` for a development build. Keep build type, disk,
+file count, Git version and delay fixed when comparing changes.
+
+Use `--expired-objects` to exercise repeat visits with background refresh.
+Before timing, the runner lists the loose Git object directories, unmounts,
+and marks those snapshots stale in the disposable cache. In the `reuse`
+case, check `during_add.directory_refreshes` for foreground listings while
+Git updates existing objects' timestamps. A first visit without cached
+names can still require a foreground lookup.

@@ -2,6 +2,7 @@
 //! window hits local even when every range worker is waiting for Graph.
 use super::{Cache, Contents, Drive, Index, Mount, WRITER, WriteBack, errno, error};
 use crate::cache::{DownloadEvent, DownloadSender};
+use crate::logging::foreground::{self, measure};
 use crate::setup_protocol::VideoDownloads;
 use anyhow::Result;
 use fuser::{Errno, FileHandle, INodeNo, ReplyData, RequestId};
@@ -211,7 +212,7 @@ pub(super) fn read_prefix(mount: &Mount, ino: INodeNo, buf: &mut [u8]) -> Result
         index: mount.index.clone(),
         cache: mount.cache.clone(),
         drive: mount.drive.clone(),
-        uploads: None,
+        uploads: mount.uploads.clone(),
     }
     .read_at(ino, 0, buf, &|| Ok(()), || true)
 }
@@ -602,7 +603,7 @@ impl Mount {
                 .name("onedrive-history".into())
                 .spawn(move || {
                     for download in completed {
-                        download.record(&cache.db.lock());
+                        download.record(&cache, &cache.db.lock());
                     }
                 })?,
         );
@@ -637,7 +638,7 @@ impl Mount {
         size: usize,
         range_only: impl FnOnce() -> bool,
     ) -> Result<Option<Vec<u8>>> {
-        let _names = self.namespace.read();
+        let _names = measure("namespace_read", || self.namespace.read());
         let n = self.node(ino)?;
         let Some(mut guard) = n.live.try_lock() else {
             return Ok(None);
@@ -825,6 +826,7 @@ impl Queue {
             } = state.pending.remove(i);
             state.running.insert(ino, request);
             drop(state);
+            let _request = foreground::request("read_worker");
             // Sample once under the live lock. A different transfer cancelled
             // later must not interrupt an already admitted download.
             let blocked = std::cell::OnceCell::new();
@@ -895,8 +897,9 @@ impl Reader {
     ) -> Result<usize> {
         let mut retry = self.uploads.as_ref();
         loop {
-            let names = self.namespace.read();
-            let n = self.index.lock().node(ino)?;
+            let names = measure("namespace_read", || self.namespace.read());
+            let n = measure("index", || self.index.lock()).node(ino)?;
+            foreground::names(&n.path, None);
             let mut guard = n.live.lock();
             // Relocation takes live too. Never hold the namespace over a GET.
             drop(names);
@@ -1038,8 +1041,8 @@ impl Reader {
                         return Err(error(libc::ECANCELED));
                     }
                     wanted()?;
-                    let names = self.namespace.read();
-                    if !Arc::ptr_eq(&n, &self.index.lock().node(ino)?) {
+                    let names = measure("namespace_read", || self.namespace.read());
+                    if !Arc::ptr_eq(&n, &measure("index", || self.index.lock()).node(ino)?) {
                         continue;
                     }
                     guard = n.live.lock();
@@ -1189,15 +1192,31 @@ impl Reader {
                     .and_then(|e| e.downcast_ref::<io::Error>())
                     .and_then(io::Error::raw_os_error),
                 Some(libc::ENOENT | libc::ESTALE)
-            ) || self.cache.move_source(&n.path)?.is_none()
-            {
+            ) {
                 return result;
             }
-            drop(guard);
-            wanted()?;
-            uploads.wait_for_publication(&n.path);
-            if self.cache.move_source(&n.path)?.is_some() {
-                return result;
+            if let Contents::Ranged(item, _) = &live.contents
+                && let Some(version) = &item.version
+                && self.cache.time_in_flight_for(&n.path, version)
+            {
+                let version = version.clone();
+                drop(guard);
+                wanted()?;
+                if !uploads.wait_for_timestamp_publication(&n.path, || {
+                    self.cache.time_in_flight_for(&n.path, &version)
+                }) {
+                    return result;
+                }
+            } else {
+                if self.cache.move_source(&n.path)?.is_none() {
+                    return result;
+                }
+                drop(guard);
+                wanted()?;
+                uploads.wait_for_publication(&n.path);
+                if self.cache.move_source(&n.path)?.is_some() {
+                    return result;
+                }
             }
         }
     }

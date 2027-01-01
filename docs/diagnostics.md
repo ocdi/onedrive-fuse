@@ -100,11 +100,50 @@ Log timestamps ending in `Z` are UTC. To match them with service messages,
 use `journalctl --user -u pilvora@default.service --utc -o short-iso`.
 
 The file records operations, HTTP status, elapsed time, Graph error codes,
-cache activity and upload outcomes. It excludes file paths, HTTP bodies,
+cache activity and upload outcomes. By default it excludes names, paths, HTTP bodies,
 URLs and sign-in codes. Shutdown messages can include process names, PIDs
 and terminal numbers. **Review output before sharing it.** Terminal output
 can include a device code, file paths and Graph messages; `status` and the
 systemd journal can also expose private paths. Avoid forwarding all stderr.
+
+### Diagnose slow foreground operations
+
+With logging enabled, look for `foreground op=` events. Each summarizes
+one filesystem callback or read worker taking at least 20 ms. Times are
+in milliseconds. The fields cover selected waits and may overlap, so use
+`elapsed_ms` for the total. A missing field means no measured delay of
+at least 1 ms in that category.
+
+- `namespace_read_ms`, `namespace_write_ms`, `index_ms`, `inode_live_ms`,
+  `inode_writer_ms`, `listing_ms` and `recheck_ms` measure lock acquisition.
+- `sqlite_writer_ms`, `sqlite_reader_ms` and `sqlite_bookkeeping_ms`
+  measure waits for Pilvora's connection locks. `timestamp_commit_ms`
+  measures the SQLite commit and `timestamp_batch_ms` a batch reply.
+- `stage_creation_ms` measures preparation of an empty write-back file.
+  `install_commit_ms` measures the initial journal commit. On flush,
+  `blob_sync_ms` measures the data sync, `queue_commit_ms` the SQLite
+  commit and `queue_wait_ms` the wait for another caller to commit.
+- `rename_source_ms` and `rename_destination_ms` identify which side
+  of a rename waited for the inode writer. These overlap `inode_writer_ms`.
+- `listing_fetch_ms` measures a directory request and `listing_join_ms`
+  time waiting for an existing refresh. `queued_rename_ms` and
+  `queued_timestamp_ms` indicate a dependency on earlier work.
+
+To include basenames for one diagnostic session, set
+`PILVORA_LOG_FILENAMES=1` when starting the mount. For a systemd user
+service with logging already enabled, restart when safe to unmount.
+The following temporarily sets the variable for new user services.
+
+```sh
+systemctl --user set-environment PILVORA_LOG_FILENAMES=1
+pilvora service restart
+systemctl --user unset-environment PILVORA_LOG_FILENAMES
+```
+
+The running process keeps the setting until its next restart. Restart
+again after testing to stop recording names. Slow operations can include
+`name=` and renames can include `to=`. Parent paths are omitted. Filenames
+can reveal private information and remain in the log after the restart.
 
 ### Read the log
 

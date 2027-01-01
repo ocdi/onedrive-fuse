@@ -1,4 +1,5 @@
 //! Only record selected events. HTTP debug tracing could expose credentials.
+pub(crate) mod foreground;
 use anyhow::{Context, Result, ensure};
 use parking_lot::Mutex;
 use std::fmt::Arguments;
@@ -12,6 +13,7 @@ use std::time::SystemTime;
 struct Log {
     file: Option<Mutex<File>>,
     verbose: bool,
+    filenames: bool,
 }
 
 static LOG: OnceLock<Log> = OnceLock::new();
@@ -35,7 +37,12 @@ fn private_file(path: &Path) -> Result<File> {
 pub fn init(verbose: bool, path: Option<&Path>) -> Result<()> {
     if verbose || path.is_some() {
         let file = path.map(private_file).transpose()?.map(Mutex::new);
-        let _ = LOG.set(Log { file, verbose });
+        let filenames = std::env::var_os("PILVORA_LOG_FILENAMES").is_some_and(|value| value == "1");
+        let _ = LOG.set(Log {
+            file,
+            verbose,
+            filenames,
+        });
         record(format_args!(
             "client version={} pid={}",
             env!("CARGO_PKG_VERSION"),

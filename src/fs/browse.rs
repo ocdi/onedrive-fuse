@@ -636,6 +636,56 @@ mod tests {
     use crate::{cache::Cache, drive::Local, fs::Index};
 
     #[test]
+    fn queued_mtime_reuses_browsable_versions_but_rechecks_invalidated_listings() -> Result<()> {
+        use std::time::SystemTime;
+        for checked in [-1, -2] {
+            let tmp = tempfile::tempdir()?;
+            let remote = tmp.path().join("remote");
+            std::fs::create_dir(&remote)?;
+            let path = remote.join("note");
+            std::fs::write(&path, b"old")?;
+            let mut mount = Mount::new(
+                Box::new(Local(remote.clone())),
+                Cache::open(&tmp.path().join("cache"), 0)?,
+                true,
+                Duration::from_secs(60),
+            )?;
+            // Hold both queues so the foreground result is deterministic.
+            mount.uploads = Some(Arc::default());
+            let refresh = Refresh::start(&mount)?;
+            refresh.queue.state.lock().paused = Some(Instant::now() + Duration::from_secs(60));
+            mount.refresh = Some(refresh);
+            let original = mount.drive.list("/")?;
+            mount.cache.store_directory("/", &original)?;
+            mount
+                .cache
+                .db
+                .lock()
+                .execute("UPDATE directories SET checked=? WHERE path='/'", [checked])?;
+            std::fs::rename(&path, remote.join("previous"))?;
+            std::fs::write(&path, b"replacement")?;
+            let replacement = Local::item(&path)?;
+            let node = mount.index.lock().register("/note".into());
+            let time = SystemTime::UNIX_EPOCH + Duration::from_secs(123);
+            let attr = mount.set_modified(&node, time)?.unwrap();
+            assert_eq!(attr.mtime, time);
+            let job = mount.cache.queued_time("/note")?.unwrap();
+            if checked == -1 {
+                assert_eq!(attr.size, 3);
+                assert_eq!(Some(job.version), original["note"].version);
+                assert!(mount.cache.sync_time(&*mount.drive, "/note").is_err());
+                assert_eq!(Local::item(&path)?.modified, replacement.modified);
+            } else {
+                assert_eq!(attr.size, replacement.size);
+                assert_eq!(Some(job.version), replacement.version);
+                mount.cache.sync_time(&*mount.drive, "/note")?;
+                assert_eq!(Local::item(&path)?.modified, time);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn disconnect_stops_background_refresh_before_the_next_page() -> Result<()> {
         use crate::drive::{Drive, Item, Replacement, Version};
         use fuser::Filesystem;

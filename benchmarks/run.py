@@ -125,7 +125,7 @@ def cleanup(tmp):
 
 
 @contextmanager
-def mount(tmp, binary, delay_ms=0, *, offline=False, refresh=False):
+def mount(tmp, binary, delay_ms=0, *, offline=False, refresh=False, write_back=False):
     point = tmp / "mnt"
     point.mkdir()
     env = {"PATH": os.environ["PATH"], "HOME": str(tmp), "LANG": "C"}
@@ -135,6 +135,8 @@ def mount(tmp, binary, delay_ms=0, *, offline=False, refresh=False):
         if offline
         else ["--local", tmp / "source", *OPTIONS]
     )
+    if write_back and not offline:
+        options.append("--write-back")
     if refresh:
         options[options.index("--delta-interval") + 1] = "60"
         options.append("--polling-only")

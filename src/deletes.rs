@@ -269,7 +269,7 @@ impl Cache {
             .ok()
             .and_then(|size| u64::try_from(size).ok())
         };
-        Self::completed_size(
+        self.completed_size(
             &db,
             if job.folder {
                 "delete_folder"

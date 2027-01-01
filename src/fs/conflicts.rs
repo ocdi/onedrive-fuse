@@ -56,12 +56,14 @@ impl Server {
         let desktop = Arc::new(OnceLock::<UnixListener>::new());
         let menu = desktop.clone();
         let schedule = mount.uploads.as_ref().unwrap().rescheduler();
+        let sync_cache = mount.cache.clone();
         let sync_now = mount.uploads.as_ref().unwrap().sync_now();
         let sync = crate::desktop::listen(
             "sync",
             &crate::desktop::state_id(&dir)?,
             move |request, _| {
                 ensure!(request == b"sync-now", "Invalid sync request");
+                sync_cache.flush_buffered_times()?;
                 Ok(sync_now().to_string().into_bytes())
             },
         )
@@ -450,6 +452,7 @@ impl Review {
                     .is_some_and(|n| Arc::ptr_eq(n, &node)),
                 "File moved"
             );
+            let _writer = node.writer.try_lock().context("Busy")?;
             let live = node.live.try_lock().context("Busy")?;
             ensure!(
                 live.is_none() && !cache.local_only(path)? && cache.move_view(path)?.is_none(),
@@ -498,6 +501,12 @@ impl Review {
         // Writes through an existing handle don't need the namespace lock.
         // Hold live through the journal update and only resume a completed save.
         let node = index.paths.get(path).cloned();
+        // An upload may have recorded the conflict but still be publishing
+        // the failure to the open handle.
+        let _writer = node
+            .as_ref()
+            .map(|n| n.writer.try_lock().context("Busy"))
+            .transpose()?;
         let mut guard = node
             .as_ref()
             .map(|n| n.live.try_lock().context("Busy"))

@@ -43,13 +43,26 @@ The new bytes are immediately visible through the mount. **Other devices
 see them only after OneDrive accepts the upload.** Leave enough local space
 for unsynced files and a working copy when editing an already queued file.
 
-OnlyOffice Desktop Editors on Linux can keep a DOCX open without calling
-`fsync` on Ctrl+S. With a matching Office lock observed on this mount,
+During an ordinary upload you can reopen the file for writing. The first
+write uses a private copy, or an empty file for a full overwrite. A local
+save can finish while the previous revision is still uploading. The next
+upload uses the version OneDrive returns for that previous revision.
+If the service stops before the reply, the latest saved contents remain
+[pending](recovery.md#read-the-journal) for review. Lock retries and
+resumed uploads can still delay a writer.
+
+The activity history is for display. A power loss can leave recent entries
+out of the history. The client uses the durable journal to recover pending
+saves and decide which operations to retry.
+
+ONLYOFFICE Desktop Editors on Linux can keep DOCX, XLSX and PPTX files
+open without calling `fsync` on Ctrl+S. With a matching Office lock on this mount,
 write-back recognizes a consecutive rewrite from byte zero followed by
-`ftruncate` to the exact length. It checks the ZIP entries, checksums and
-OnlyOffice metadata before queuing the save. This check covers ordinary
-DOCX packages up to 32 MiB (64 MiB expanded). Other formats, larger or
-unrecognized saves still need the normal application flush or close.
+`ftruncate` to the exact length. It verifies the ZIP entries, checksums,
+ONLYOFFICE metadata and the main XML part for the file extension before
+queuing the save. This check covers packages up to 32 MiB (64 MiB expanded).
+Larger files, other formats and unrecognized saves still need the normal
+application flush or close.
 If `status` stays at `editing` or `queued`, save and close the document
 and check again. A reader can see changes while writing is still in
 progress. Sync Now cannot force an unfinished write to upload.
@@ -93,7 +106,14 @@ progress. Sync Now cannot force an unfinished write to upload.
 - `rmdir` cancels an empty queued folder locally. It returns “Device or
   resource busy” while the request is in flight. Wait for the folder and
   its contents to sync before renaming it.
-- Access to a file may wait for an upload already in progress on that file.
+- A closed, newly saved temporary file can replace a file in the same
+  folder while an earlier save of the destination is uploading. The new
+  contents are readable locally as soon as the rename succeeds. Existing
+  readers keep their original copy. If several replacements arrive during
+  the same upload, only the latest goes next, using the version returned
+  by the first upload. If the service stops before that reply, the latest
+  replacement remains [pending](recovery.md) under its final name.
+- Other access to a file may wait for an upload already in progress on that file.
   Metadata refreshes, downloads and operations such as moving a directory
   can still wait on the network.
 
@@ -106,16 +126,29 @@ and [offline edits](cache.md#work-offline-and-reconnect).
 
 ## Rename and replace files
 
-**Move files between folders.** On an online write-back mount, moving a
+**Names that differ only in case.** You can rename `Hello.md` to `hello.md`.
+If you rename a different note to `hello.md` while `Hello.md` exists in that
+folder, Pilvora returns “File exists” before queuing the rename. This check
+includes pending uploads and renames. A change on another device that
+Pilvora hasn’t seen yet can still cause a sync conflict.
+
+**Rename or move files.** On an online write-back mount, moving a
 clean file to an unused name takes effect locally as soon as the client
 records the move on disk. It reuses the cached listings for the batch.
 An existing directory may need a refresh first. A new folder can receive
 files before OneDrive has created it. The client prioritizes its parents
 and performs the moves in the background.
 
-You can read the file at its new location. Both names are reserved until
-sync finishes; wait before editing, deleting, moving it again or reusing
-the old name. Other devices can still show the original. Each remote move
+You can read the file at its new location immediately. Within one folder,
+Pilvora waits two seconds before sending a rename. If you keep typing a
+note title, each rename before dispatch updates the queued destination.
+Opening the file for writing, deleting it or reusing the old name advances
+the timer and can wait for OneDrive. A rename already in flight must finish
+before another one can proceed.
+
+For moves between folders, wait for sync before editing, deleting, moving
+again or reusing the old name. Other devices can still show the original.
+Each remote move
 checks the source path and eTag and asks OneDrive to fail on a duplicate.
 An unexpected collision stays in [conflict review](recovery.md#review-file-conflicts).
 
@@ -127,8 +160,7 @@ folder during that window, an in-flight file can follow it. The client
 checks the returned parent ID and verifies the new path if the response
 omits the ID or suggests the folder moved.
 
-Folder moves, same-directory renames, open writers and explicit replacement
-of an existing file can still wait for OneDrive. A synchronous move into a
+Folder moves and open writers can still wait for OneDrive. A synchronous move into a
 new folder waits up to 30 seconds for creation. [Check both locations before
 retrying](diagnostics.md#moving-into-a-new-folder).
 
@@ -139,9 +171,16 @@ successfully first. Close files inside a folder before moving it.
 
 **Replace an existing file.** Some editors write `.notes.tmp`, then
 rename it over `notes.txt`. If the temporary file has already reached
-OneDrive, the client uploads its full contents to the existing `notes.txt`,
-verifies the result and recycles `.notes.tmp`. This preserves the destination
-ID. **Replacement is not atomic.** An error can leave both names present
+OneDrive, an online write-back mount records both versions and keeps a
+complete copy of the temporary file. This may require a download first.
+Once recorded, the new contents are visible locally. Readers already using
+the old document keep their original copy.
+
+With the temporary file closed for writing, the client uploads its contents
+to the existing `notes.txt` in the background, verifies the result and
+recycles `.notes.tmp`. This preserves the destination ID. Changes to either
+version can stop sync for [conflict review](recovery.md#review-file-conflicts).
+**Replacement on OneDrive is not atomic.** An error can leave both names present
 with the new contents already saved. Check both before retrying.
 
 Close writable handles on the destination first. An application requesting
@@ -231,7 +270,25 @@ there. It never appears in listings or uploads. See [ADR 0009](adr/0009-gnome-tr
   modification time. From a shell use `cp --preserve=timestamps`; plain `cp`
   normally sets a new time. For moves across filesystems, use `gio move`
   if your `mv` implementation omits timestamps (as uutils 0.12.0 does).
-  Queued saves carry the time on the staged file.
+  Online write-back shows a timestamp-only change immediately and keeps
+  the latest time per file in memory. The mount normally journals these
+  changes within a second, or sooner on Sync Now or clean unmount. Until
+  then, sync status may omit them and a crash can lose those times.
+  Offline changes and saves containing file data still use the durable
+  journal before returning. With background refresh enabled,
+  a closed file can use the version in the last directory listing. Sync
+  checks that version before applying the time so a remote replacement
+  keeps its own timestamp. If a save is already queued, its
+  staged file carries the time with the upload. Empty uploads can require
+  a separate metadata update. A later write sets a new modification time.
+  While OneDrive processes a timestamp update, further touches to the
+  same version take effect locally. The mount keeps only the latest time
+  in memory until the reply, so a crash during the request can lose it.
+  If that time differs from the one sent, the mount journals one follow-up
+  against the returned version. Renaming or deleting the file can still
+  wait for the update.
+  Use [Sync status or the journal](recovery.md#read-the-journal) to check
+  for failed updates before switching devices.
   The mount uses [fileSystemInfo.lastModifiedDateTime](https://learn.microsoft.com/graph/api/resources/filesysteminfo)
   when available, falling back to the service time. OneDrive may round times
   or display the upload time on the web. Access and change times mirror the
