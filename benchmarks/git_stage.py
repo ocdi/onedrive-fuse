@@ -34,11 +34,27 @@ def prime_objects(tmp, binary):
             if len(folder.name) == 2:
                 os.listdir(folder)
     (tmp / "mnt").rmdir()
-    with closing(sqlite3.connect(tmp / "state/index.sqlite")) as db, db:
+    with closing(sqlite3.connect(tmp / "state/profiles/default/index.sqlite")) as db, db:
         updated = db.execute(
             "UPDATE directories SET checked=-1 WHERE path LIKE '/listing/.git/objects/__'"
         )
         check(updated.rowcount > 0)
+
+
+def drain(run, tmp, binary, mode):
+    if mode == "native":
+        return
+    args = (tmp, binary, "--state", tmp / "state")
+    deadline = time.monotonic() + 180
+    while time.monotonic() < deadline:
+        if run(*args, "status").splitlines()[0] == b"0 unsynced file(s)":
+            # The mount flushes buffered touches before acknowledging sync-now.
+            # Only ask after the regular upload timers have drained.
+            run(*args, "sync-now")
+            if run(*args, "status").splitlines()[0] == b"0 unsynced file(s)":
+                return
+        time.sleep(0.1)
+    raise RuntimeError("Write-back did not drain")
 
 
 def sample(base, binary, mode, workload, count, delay, *, expired_objects=False):
@@ -49,17 +65,6 @@ def sample(base, binary, mode, workload, count, delay, *, expired_objects=False)
 
     def run(cwd, *args):
         return subprocess.check_output(args, cwd=cwd, env=env, timeout=180)
-
-    def drain():
-        if mode == "native":
-            return
-        deadline = time.monotonic() + 180
-        while time.monotonic() < deadline:
-            status = run(tmp, binary, "--state", tmp / "state", "status")
-            if status.splitlines()[0] == b"0 unsynced file(s)":
-                return
-            time.sleep(0.1)
-        raise RuntimeError("Write-back did not drain")
 
     try:
         original = notes("Original", count)
@@ -84,7 +89,7 @@ def sample(base, binary, mode, workload, count, delay, *, expired_objects=False)
         with session as (point, _, _):
             work = point / "listing"
             check(not run(work, "git", "status", "--porcelain"))
-            drain()
+            drain(run, tmp, binary, mode)
             with (tmp / "events").open("a+b") as log:
                 if mode != "native" and delay:
                     log.seek(0)
@@ -93,13 +98,13 @@ def sample(base, binary, mode, workload, count, delay, *, expired_objects=False)
                 run(work, "cp", "-R", "../incoming", "copy")
                 copied = time.perf_counter()
                 if mode == "settled":
-                    drain()
+                    drain(run, tmp, binary, mode)
                 log.seek(0, os.SEEK_END)
                 ready = time.perf_counter()
                 run(work, "git", "add", ".")
                 staged = time.perf_counter()
                 events = activity(log)
-            drain()
+            drain(run, tmp, binary, mode)
             finished = time.perf_counter()
         # Read back the persisted index and objects outside the timed mount.
         run(repo, "git", "fsck", "--no-progress")

@@ -245,7 +245,9 @@ keep `.git` in the synced tree. Compare these three modes for each case.
 - `settled` waits for the copy's upload queue to empty before staging.
 
 Compare `add_ms` separately from `copy_ms` and the time before and after
-staging. Queue waits include polling at 100 ms intervals. The activity
+staging. Queue waits include polling at 100 ms intervals. When the journal
+looks empty, the runner calls `sync-now` to flush buffered timestamps and
+checks `status` again before ending the wait. The activity
 counts show which uploads and directory refreshes overlapped staging.
 They cannot establish how long Git was blocked. After sync and unmount,
 the runner checks the backing repository with `git fsck`, verifies the

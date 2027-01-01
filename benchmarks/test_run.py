@@ -14,6 +14,24 @@ from summary import summarize
 
 
 class Baseline(unittest.TestCase):
+    def test_git_drain_waits_for_buffered_touch(self):
+        calls = []
+        buffered = True
+
+        def run(*args):
+            nonlocal buffered
+            calls.append(args[-1])
+            if args[-1] == "sync-now":
+                buffered = False
+            elif not buffered and len(calls) == 3:
+                return b"1 unsynced file(s)"
+            return b"0 unsynced file(s)"
+
+        with patch("git_stage.time.sleep") as sleep:
+            git_stage.drain(run, Path("fixture"), "pilvora", "immediate")
+        sleep.assert_called_once()
+        self.assertEqual(calls, ["status", "sync-now", "status"] * 2)
+
     def test_git_staging_counts_only_activity_inside_window(self):
         log = io.BytesIO(b"0 upload committed\n")
         log.seek(0, 2)
