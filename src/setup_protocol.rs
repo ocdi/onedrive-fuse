@@ -80,8 +80,17 @@ impl Account {
     }
 }
 
+#[derive(Clone, Default, PartialEq, Deserialize, Serialize)]
+pub struct DirectoryRules {
+    pub local_only: Vec<String>,
+    pub developer_compatibility: bool,
+    pub ignore_file: Option<PathBuf>,
+}
+
 #[derive(Clone, PartialEq, Deserialize, Serialize)]
 pub struct Options {
+    // None means an older peer did not send any directory settings.
+    pub directory_rules: Option<DirectoryRules>,
     pub folder: String,
     pub mountpoint: PathBuf,
     pub cache_mib: u32,
@@ -147,6 +156,8 @@ pub enum Reply {
         supports_indexing: bool,
         #[serde(default)]
         supports_video_downloads: bool,
+        #[serde(default)]
+        supports_directory_rules: bool,
     },
     Folders {
         names: Vec<String>,

@@ -10,6 +10,7 @@ description = "Pilvora desktop app and tray for pilvora"
 anyhow = "1"
 async-channel = "2"
 gtk = { package = "gtk4", version = "0.10", features = ["v4_8"] }
+ignore = "0.4.23"
 ksni = { version = "0.4", features = ["blocking"] }
 rusqlite = { version = "0.41", features = ["bundled"] }
 rustix = { version = "1", features = ["fs", "process", "net"] }

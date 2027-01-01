@@ -125,7 +125,9 @@ impl Editor {
         let before = self.before.as_ref().context("Reopen Settings.")?;
         let original = self.original_options.as_ref().context("Reopen Settings.")?;
         ensure!(
-            (original.indexing.is_some() || options.indexing == before.1.indexing)
+            (original.directory_rules.is_some()
+                || options.directory_rules == before.1.directory_rules)
+                && (original.indexing.is_some() || options.indexing == before.1.indexing)
                 && (original.fixed_cache
                     || original.cache_free_percent.is_some()
                     || options.cache_free_percent.is_none())
@@ -443,6 +445,7 @@ fn apply_verified(
             Ok(Outcome::Restarted)
         }
         Update::Stop(options) => {
+            options.check_ignore_file()?;
             let path = p.mount.as_ref().context("Missing mount folder.")?;
             let state = p.state.as_ref().context("Missing profile state.")?;
             if p.managed {

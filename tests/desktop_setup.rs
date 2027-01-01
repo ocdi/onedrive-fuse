@@ -59,6 +59,44 @@ fn finish() -> Value {
 }
 
 #[test]
+fn directory_rules_round_trip_without_mounting() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let config = local(tmp.path())?;
+    let ignore = tmp.path().join("ignore");
+    fs::write(&ignore, "generated/")?;
+    let mut update = finish();
+    update["directory_rules"] = json!({
+        "developer_compatibility": true, "local_only": ["build", "target"], "ignore_file": ignore
+    });
+    let events = run(&mut client(tmp.path()), &[connect(), update.clone()])?;
+    assert_eq!(
+        events[0]["options"]["directory_rules"]["developer_compatibility"],
+        false
+    );
+    assert_eq!(events[1]["supports_directory_rules"], true);
+    assert_eq!(events.last().unwrap()["event"], "done");
+    let events = run(&mut client(tmp.path()), &[connect(), finish()])?;
+    assert_eq!(
+        events[0]["options"]["directory_rules"],
+        update["directory_rules"]
+    );
+    let check = |preset: bool| -> Result<()> {
+        let profile: toml::Value = toml::from_str(&fs::read_to_string(&config)?)?;
+        let names = profile["local_only"].as_array().unwrap();
+        assert_eq!(names.len(), 2);
+        assert_eq!(names[1].as_str(), Some("target"));
+        assert_eq!(profile.get("developer_compatibility").is_some(), preset);
+        assert_eq!(profile.get("ignore_file").is_some(), preset);
+        Ok(())
+    };
+    check(true)?;
+    update["directory_rules"]["developer_compatibility"] = json!(false);
+    update["directory_rules"]["ignore_file"] = Value::Null;
+    run(&mut client(tmp.path()), &[connect(), update])?;
+    check(false)
+}
+
+#[test]
 fn legacy_edit_preserves_percentage_until_explicit_fixed_choice() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let config = local(tmp.path())?;

@@ -79,6 +79,8 @@ pub struct Settings {
     pub video_downloads: VideoDownloads,
     #[serde(skip_serializing_if = "default_thumbnail_limit")]
     pub thumbnail_limit: std::num::NonZeroU16,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub developer_compatibility: bool,
     pub local_only: Vec<String>,
     pub ignore_file: Option<PathBuf>,
     pub verbose: bool,
@@ -110,6 +112,7 @@ impl Default for Settings {
             cloud_thumbnails: false,
             video_downloads: VideoDownloads::default(),
             thumbnail_limit: crate::setup_protocol::DEFAULT_THUMBNAIL_LIMIT,
+            developer_compatibility: false,
             local_only: Vec::new(),
             ignore_file: None,
             verbose: false,
@@ -191,6 +194,33 @@ pub(crate) fn expand(p: &Path) -> Result<PathBuf> {
         p.display()
     );
     Ok(p.to_owned())
+}
+
+#[test]
+fn developer_names_are_additive_and_opt_in() -> Result<()> {
+    let mut settings = Settings::default();
+    let default = settings.rules()?;
+    settings.local_only = vec!["target".into(), "build".into()];
+    settings.developer_compatibility = true;
+    let preset = settings.rules()?;
+    settings.developer_compatibility = false;
+    let custom = settings.rules()?;
+    for name in [
+        ".git",
+        "node_modules",
+        ".venv",
+        "__pycache__",
+        "target",
+        "build",
+    ] {
+        let path = format!("/project/{name}/file");
+        assert!(!default.excluded(&path)?);
+        assert!(preset.excluded(&path)?);
+        assert_eq!(custom.excluded(&path)?, matches!(name, "build" | "target"));
+    }
+    assert!(!preset.excluded("/project/target")?);
+    assert!(!preset.excluded("/project/src/")?);
+    Ok(())
 }
 
 #[test]
@@ -348,7 +378,11 @@ impl Settings {
     }
 
     pub fn rules(&self) -> Result<pilvora::local_only::Rules> {
-        pilvora::local_only::Rules::new(self.local_only.clone(), self.ignore_file.as_deref())
+        let mut names = self.local_only.clone();
+        if self.developer_compatibility {
+            names.extend(pilvora::directory_rules::DEVELOPER_NAMES.map(String::from));
+        }
+        pilvora::local_only::Rules::new(names, self.ignore_file.as_deref())
     }
 
     pub(crate) fn save(&self, path: &Path, original: Option<&Self>) -> Result<()> {
