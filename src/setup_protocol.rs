@@ -103,6 +103,10 @@ pub struct Options {
 #[serde(tag = "request", rename_all = "snake_case")]
 pub enum Request {
     Connect(Account),
+    ConnectLink {
+        account: Account,
+        link: String,
+    },
     Select {
         index: usize,
     },
@@ -121,6 +125,8 @@ pub enum Reply {
         account: Account,
         options: Options,
         library: bool,
+        #[serde(default)]
+        link_profile: bool,
         local: bool,
         managed: bool,
     },
@@ -136,6 +142,7 @@ pub enum Reply {
         names: Vec<String>,
     },
     Connected {
+        link_name: Option<String>,
         #[serde(default)]
         supports_indexing: bool,
         #[serde(default)]

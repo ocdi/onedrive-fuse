@@ -1,5 +1,69 @@
 # Sharing and shared folders (experimental)
 
+## Mount a folder from a link
+
+In **Manage profiles → Add profile**, choose **Shared folder link**. Paste
+the folder link, choose an empty local folder and sign in with the account
+that received the invitation. Check the resolved folder name before choosing
+**Finish**. Select **Remember sign-in** to use the desktop keyring and
+optionally mount at login. The folder appears in Files or Dolphin at the
+chosen location. No shortcut in My files is required.
+
+To create a named profile from a terminal, run the following and paste the
+link at the hidden prompt. Omit `--remember` to sign in on each mount.
+
+```sh
+mkdir -p "$HOME/Shared"
+pilvora --profile shared mount-link "$HOME/Shared" --remember
+```
+
+Press Ctrl+C to unmount. Use `pilvora --profile shared mount` next time.
+The profile stores the owner drive, folder and signed-in user IDs. Each
+mount checks the account and direct folder access before reusing the
+profile cache. A renamed folder keeps its ID. Use a new profile to change
+the target. Edit startup and storage in **Manage profiles**.
+
+**Read only** is the default. To save changes online, choose **Read and
+write · immediate uploads** under **File access** during setup or in the
+profile's settings. In a terminal, add `--write` to the named `mount-link`
+command above to save that choice. For one mount of an existing profile,
+use `pilvora --profile shared mount --write` or
+`pilvora --profile shared mount --read-only`. These overrides leave the saved
+mode unchanged.
+
+Changes and deletions affect the owner's files. Pilvora requests
+`Files.ReadWrite.All` for writable access. Microsoft still checks permissions
+on each item, and may refuse writes to a view-only share. Saves wait for
+upload on sync or close. A failed upload stays in the profile cache. Check
+**Sync status** and the remote file, then unmount and run
+`pilvora --profile shared sync` to [retry online](recovery.md#retry-online).
+This requests write access for the retry and leaves the saved mount mode
+unchanged, including after a one-off `mount --write`. Background uploads and
+offline edits are unavailable.
+
+Writable mounts require a named profile so unsynced edits survive unmounting.
+For a temporary read-only session, run `pilvora mount-link "$HOME/Shared"` without
+a profile. It uses a fresh sign-in and removes its private temporary cache
+on normal exit. A crash may leave files in the system temporary directory.
+
+- Use a folder link from `1drv.ms`, `onedrive.live.com` or a tenant on
+  `sharepoint.com`. File links and nested shortcuts are unsupported.
+- Pilvora requests a [metadata preview](https://learn.microsoft.com/en-us/graph/api/shares-get?view=graph-rest-1.0)
+  and checks that your account can open the folder directly by ID. If it
+  cannot, review the invitation in OneDrive before retrying. Links that only
+  work anonymously or require a password may be unavailable.
+- For read-only setup, Microsoft requires `Files.ReadWrite` to resolve a link. Pilvora also requests
+  `Files.Read.All` to read shared files and `offline_access` for token renewal.
+  Use `--client-id` and
+  `--tenant` for a custom registration.
+- Saved profiles also request `User.Read` to check the signed-in account.
+  Remounting read-only by ID skips link lookup and requests only read permissions
+  and token renewal. The original link is never saved in the profile.
+- Listings refresh on access. There is no background change feed, offline
+  mounting, pinning or automatic discovery. A saved profile retains cached
+  content on disk. Cached bytes can remain available during a session after
+  access changes. Link expiry does not remove independent account access.
+
 ## Inspect and add access
 
 On a running online mount, select one synced file or folder in Files and

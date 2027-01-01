@@ -1,6 +1,6 @@
 # Pilvora privacy policy
 
-Last updated: 28 December 2026
+Last updated: 1 January 2027
 
 This policy covers the `pilvora` Linux client, Pilvora and
 the project's file manager integration.
@@ -22,6 +22,13 @@ The client requests access based on the features you choose:
 - Shared folders and SharePoint can require broader access to files you
   can reach, your account details and site information. Selecting a folder
   limits what the mount shows. Microsoft may grant access beyond that folder.
+- Shared folder setup sends the encoded link to Microsoft Graph. Microsoft
+  requires `Files.ReadWrite` for lookup during read-only setup. Choosing
+  immediate uploads requests `Files.ReadWrite.All` and allows changes to
+  shared files. A saved profile stores the drive, folder and user IDs and requests
+  `User.Read` to check the account. It retains a private cache across mounts.
+  The original link is discarded. Without a profile, `mount-link` uses a
+  temporary cache removed on normal exit.
 - `offline_access` lets the client refresh sign-in tokens. A mount or login
   service can continue checking for changes in the background.
 

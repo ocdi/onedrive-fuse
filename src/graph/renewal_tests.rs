@@ -93,7 +93,7 @@ fn read_request(
         let form: std::collections::HashMap<_, _> = url::form_urlencoded::parse(&body).collect();
         assert_eq!(form["refresh_token"], "original");
         assert_eq!(form["scope"], "Files.ReadWrite offline_access");
-    } else if method_path.starts_with("PATCH") {
+    } else if method_path == "PATCH /item" {
         assert!(headers.contains("\r\nif-match: version\r\n"));
         assert_eq!(body, b"payload");
     } else if method_path == "DELETE /empty" {
@@ -164,6 +164,7 @@ fn upload_fixture() -> Result<(TcpListener, Graph, Value)> {
         health,
         sharepoint: Arc::default(),
         shared_writes: false,
+        link_root: None,
         owner: None,
         drive_id: "test".into(),
         work_drive: false,
@@ -703,7 +704,7 @@ fn desktop_refreshes_matching_custom_registration_without_saving_before_finish()
                 app.into(),
                 "example.org",
                 true,
-                &Target::OneDrive,
+                Target::OneDrive.scope(true),
                 |write| {
                     assert!(write);
                     Ok(Some(store))
@@ -748,7 +749,7 @@ fn desktop_registration_switch_prompts_instead_of_refreshing() -> Result<()> {
                     APP.into(),
                     "example.org",
                     false,
-                    &Target::OneDrive,
+                    Target::OneDrive.scope(false),
                     |_| Ok(Some(store)),
                     SignIn::Desktop {
                         prompt: |_, _| panic!("unexpected device code"),
@@ -790,7 +791,7 @@ fn verify_missing_login_preserves_saved_sessions_in_recovery_advice() -> Result<
             "00000000-0000-0000-0000-000000000001".into(),
             "common",
             false,
-            &Target::OneDrive,
+            Target::OneDrive.scope(false),
             |_| Ok(Some(credential)),
             SignIn::Verify {
                 writable_profile: true,
@@ -825,7 +826,7 @@ fn verify_reuses_profile_slot_with_read_scopes_and_no_saved_renewals() -> Result
                     app.into(),
                     "common",
                     false,
-                    &Target::OneDrive,
+                    Target::OneDrive.scope(false),
                     |slot| {
                         assert_eq!(slot, writable_profile);
                         Ok(Some(store))
@@ -1374,3 +1375,5 @@ fn graph_success_cannot_clear_sharepoint_or_keyring_failures() -> Result<()> {
     assert_eq!(health.issue(), None);
     Ok(())
 }
+
+mod link_mount;
