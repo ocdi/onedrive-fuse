@@ -5,7 +5,7 @@ at `9d8779b` plus the tests below. Scope: [#33](https://github.com/ocdi/pilvora/
 
 Local tests cover writing through a rename, [rename and unlink during a first
 upload](#upload-races), rejected moves, lost replies, queued children and
-[remote deletion](#remote-deletion).
+[remote deletion](#remote-deletion). See also the [folder rename and listing expiry tests](#folder-renames-and-listing-expiry).
 
 ## Coverage
 
@@ -102,6 +102,38 @@ same file. They call mount operations directly against a disposable drive.
   synchronous moves to a free name, outside the write-back queue. Graph
   transport retries and replacement of an existing destination are separate
   [recovery cases](https://github.com/ocdi/pilvora/issues/8).
+
+### Folder renames and listing expiry
+
+Follow-up on 2026-12-31 against `5ebe71a`. These tests use disposable local
+directories and the mount's internal operations. They do not exercise live
+Graph delta delivery or kernel FUSE caching.
+
+- [abraunegg/onedrive #3810](https://github.com/abraunegg/onedrive/issues/3810)
+  reported child deletion and re-upload after a populated folder moved online.
+  [`remote_folder_rename_preserves_pending_edit_across_reconnect`](../src/fs/reconnect_tests.rs)
+  queues an edit, moves the remote folder and reopens the journal for
+  write-back. The edit stays pending when the old parent is missing and
+  becomes a conflict when an unrelated file occupies the old path. Rescue
+  recovers the exact edit after another restart. The moved files and any
+  replacement retain their contents. No deletion remains queued.
+- [rclone #10231](https://github.com/rclone/rclone/issues/10231) reported a
+  stale listing resetting the append offset.
+  [`delayed_listing_cannot_roll_back_append_offset`](../src/fs/upload_race_tests.rs)
+  captures a listing during upload and releases it after publication.
+  The refresh fails, both memory and disk retain the new size and version,
+  and a second append using the reopened file's size preserves every byte.
+- [rclone #10152](https://github.com/rclone/rclone/issues/10152) reported
+  detached handles after directory cache expiry.
+  [`open_handles_follow_rename_across_listing_expiry`](../src/fs/upload_race_tests.rs)
+  expires and refreshes two listings with a reader and writer open. The file
+  follows its rename with the same inode and both handles see the edit.
+  Moving the parent returns `EBUSY` until close. The first move after close
+  now succeeds even when child edits changed the folder version. Both inode
+  numbers survive. A replacement at the old path still returns `ESTALE`.
+  The [Graph loopback test](../src/graph/renewal_tests.rs)
+  `folder_rename_conditions_on_current_version_of_same_folder` checks the
+  current `If-Match` header and verifies that a later change stops the move.
 
 ### Folder recovery
 

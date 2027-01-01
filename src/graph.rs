@@ -3119,6 +3119,59 @@ impl Drive for Graph {
         let source = self
             .verify_path(from, version)
             .map_err(crate::drive::before_mutation)?;
+        self.patch_move(from, to, &source, parent_id)
+    }
+
+    fn rename_folder(&self, from: &str, to: &str, expected: &Version) -> Result<Item> {
+        // Reuse the normal move preflight. A path lookup can resolve a case
+        // alias, a shortcut or a replacement, none of which we may follow.
+        let row = self
+            .get("check_path", &endpoint(&self.root, from, ""))
+            .map_err(crate::drive::before_mutation)?;
+        let name = split(from).1;
+        if self.shared_writes {
+            shared::check_member(&row, &self.drive_id, name)?;
+        }
+        ensure!(
+            row["id"] == expected.id
+                && row["name"] == name
+                && row["folder"].is_object()
+                && row["remoteItem"].is_null()
+                && row["deleted"].is_null()
+                && single_tag(text(&row, "eTag")?),
+            error(libc::ESTALE)
+        );
+        self.patch_move(from, to, &item(&row)?, None)
+    }
+
+    fn remove_file(&self, path: &str, version: &Version) -> Result<()> {
+        let current = self
+            .verify_path(path, version)
+            .map_err(crate::drive::before_mutation)?;
+        check(Some(&current), Some(version))?;
+        let delete = self
+            .request(Method::DELETE, &self.by_id(&version.id))?
+            .header("If-Match", &version.etag);
+        ensure!(
+            self.send("recycle_file", delete)?.status() == StatusCode::NO_CONTENT,
+            "Unexpected OneDrive delete response"
+        );
+        Ok(())
+    }
+}
+
+impl Graph {
+    fn patch_move(
+        &self,
+        from: &str,
+        to: &str,
+        source: &Item,
+        parent_id: Option<&str>,
+    ) -> Result<Item> {
+        let version = source
+            .version
+            .as_ref()
+            .context("Missing move source version")?;
         let (parent, name) = split(to);
         let folder = if parent == split(from).0 {
             None
@@ -3166,23 +3219,6 @@ impl Drive for Graph {
         result
     }
 
-    fn remove_file(&self, path: &str, version: &Version) -> Result<()> {
-        let current = self
-            .verify_path(path, version)
-            .map_err(crate::drive::before_mutation)?;
-        check(Some(&current), Some(version))?;
-        let delete = self
-            .request(Method::DELETE, &self.by_id(&version.id))?
-            .header("If-Match", &version.etag);
-        ensure!(
-            self.send("recycle_file", delete)?.status() == StatusCode::NO_CONTENT,
-            "Unexpected OneDrive delete response"
-        );
-        Ok(())
-    }
-}
-
-impl Graph {
     fn forget_upload_session(&self, key: &str) {
         if let Some(store) = &self.sessions {
             if store.update(key, None).is_err() {

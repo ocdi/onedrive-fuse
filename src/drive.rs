@@ -623,6 +623,17 @@ pub trait Drive: Send + Sync {
             .filter(|item| item.folder && item.version.is_some())
             .ok_or_else(|| error(libc::EEXIST))
     }
+    /// Child changes can advance a folder's version. Only follow the same
+    /// folder at the original path, and never replace a destination.
+    fn rename_folder(&self, from: &str, to: &str, expected: &Version) -> Result<Item> {
+        let current = self.existing_folder(from)?;
+        let version = current
+            .version
+            .filter(|v| current.folder && v.id == expected.id)
+            .ok_or_else(|| error(libc::ESTALE))?;
+        self.rename(from, to, &version, None)
+    }
+
     /// Without a replacement, fail if another item occupies the destination.
     fn rename(
         &self,

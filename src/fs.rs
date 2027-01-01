@@ -2297,14 +2297,20 @@ impl Mount {
         };
         self.cache.invalidate(from)?;
         self.cache.invalidate(to)?;
-        let moved = self.drive.rename(
-            self.cache.relative(from)?,
-            self.cache.relative(to)?,
-            old,
-            replacement
-                .as_ref()
-                .map(|(target, contents)| Replacement { target, contents }),
-        );
+        let source_path = self.cache.relative(from)?;
+        let destination_path = self.cache.relative(to)?;
+        let moved = if source.folder {
+            self.drive.rename_folder(source_path, destination_path, old)
+        } else {
+            self.drive.rename(
+                source_path,
+                destination_path,
+                old,
+                replacement
+                    .as_ref()
+                    .map(|(target, contents)| Replacement { target, contents }),
+            )
+        };
         // A transport error can also mean a lost response after a successful move.
         *self.parent(src).listing.lock() = None;
         *self.parent(dst).listing.lock() = None;
