@@ -18,7 +18,11 @@ cargo run --locked --manifest-path gui/Cargo.toml
 
 Click the cloud to open **Sync status**. Right-click for the menu. Some
 panels always show a menu; choose **Sync status…** there. With multiple
-profiles, switch accounts below the title bar. If no profile has a local
+local sync journals, **All profiles** combines activity and labels each entry
+with its profile. Select a profile below the title bar to focus on it or
+review all its conflicts. With one journal, the selector stays hidden.
+Renames show the old filename below the new path. Moves between folders
+show the original path relative to the mounted folder. If no profile has a local
 sync journal yet, the cloud opens **Manage profiles** instead.
 
 Choose **Manage profiles** for account setup, service controls and settings,
