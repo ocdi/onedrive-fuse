@@ -34,7 +34,7 @@ descriptions = {
     "files-on-demand": "Pin a folder, check download progress and test offline access before you travel.",
     "sharepoint-linux": "Find your SharePoint site URL and mount a document library with a work or school account.",
     "compare": "Compare Pilvora, onedriver, rclone, abraunegg/onedrive and Insync for offline access, file caching and local sync on Linux.",
-    "compatibility": "Check how ONLYOFFICE and LibreOffice save to OneDrive on Linux and how to preview a Calc spreadsheet without opening Excel for the web.",
+    "compatibility": "See how Git, LibreOffice, ONLYOFFICE and other Linux apps work with OneDrive. Check Git performance and learn how to avoid spreadsheet conflicts.",
     "benchmarks": "Reproduce local Pilvora filesystem benchmarks and see which reads fetch file contents.",
 }
 urls = []

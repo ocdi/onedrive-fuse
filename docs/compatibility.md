@@ -112,19 +112,24 @@ reopened successfully.
 
 ## Git repositories
 
-**Staging and committing can be slow.** After copying a tracked folder,
-staging the copy was slow and committing 20 files took about 10 seconds
-in a OneDrive test. In a separate local test with 20 copied files, Git
-updated 20 existing object timestamps during staging. Write-back now
-queues these updates. With a simulated 100 ms delay per storage request,
-staging took 0.14 seconds compared with 2.22 seconds before the change.
-We haven’t verified the improvement against live OneDrive.
+**Staging and committing passed with a performance caveat.** On a live
+OneDrive write-back mount with `.git` syncing, we copied a tracked folder
+of 20 files, immediately ran `git add .` and committed the copy. We repeated
+this while earlier uploads were still running. Staging and committing were
+more consistent on the development build, though slower than on a native
+filesystem. Git can still pause while Pilvora refreshes a directory listing.
 
-For a new repository, you can [keep new directories local](cache.md#local-only-directories)
-by adding `.git` to the profile’s `local_only` list before running `git init`.
-This applies across the profile and leaves existing synced repositories
-unchanged. Back up your Git history separately. OneDrive won’t receive
-the local-only directory.
+For frequent development, consider keeping Git history local. Before
+running `git init`, add `.git` to the profile’s
+[`local_only` list](cache.md#local-only-directories) and remount. This
+applies to new directories throughout the profile. Existing synced
+repositories keep syncing. **Back up your history separately** or push
+your commits to a Git remote. OneDrive won’t receive a local-only `.git`
+directory.
+
+The live test covered one working copy on one computer. We haven’t verified
+the repository independently after a OneDrive remount or tested concurrent
+Git operations from multiple computers.
 
 ## Test another application
 
