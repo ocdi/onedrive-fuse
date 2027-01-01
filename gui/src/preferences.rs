@@ -108,7 +108,11 @@ fn detect(dir: &Path, env_id: Option<String>) -> Option<(String, &'static str)> 
     if let Some(id) = usable_id(env_id) {
         return Some((id, "PILVORA_CLIENT_ID"));
     }
-    if let Some(id) = usable_id(profile_client_id(&dir.join("config.toml"))) {
+    if let Ok(Some(name)) = crate::profile_layout::selected(dir)
+        && let Some(id) = usable_id(profile_client_id(
+            &dir.join(format!("profiles/{name}.toml")),
+        ))
+    {
         return Some((id, "your default profile"));
     }
     // Without a default profile, only infer a registration if all the
@@ -353,7 +357,8 @@ mod tests {
     fn only_public_id_is_inferred_and_overrides_do_not_change_profiles() -> Result<()> {
         let dir = tempdir()?;
         let root = dir.path();
-        let default = root.join("config.toml");
+        fs::create_dir(root.join("profiles"))?;
+        let default = root.join("profiles/default.toml");
         profile(&default, PERSONAL);
         let before = fs::read(&default)?;
         let prefs = Preferences::load(root, None)?;
@@ -416,7 +421,11 @@ mod tests {
         assert!(inferred().unwrap().eq_ignore_ascii_case(WORK));
         profile(&profiles.join("personal.toml"), PERSONAL);
         assert_eq!(inferred(), None);
-        profile(&root.join("config.toml"), PERSONAL);
+        fs::write(root.join("default-profile"), "personal")?;
+        fs::set_permissions(
+            root.join("default-profile"),
+            fs::Permissions::from_mode(0o600),
+        )?;
         assert_eq!(inferred().as_deref(), Some(PERSONAL));
         Ok(())
     }
@@ -437,7 +446,8 @@ mod tests {
         assert!(!prefs.path.exists());
         let other = root.join("other.toml");
         profile(&other, PERSONAL);
-        symlink(&other, root.join("config.toml"))?;
+        fs::create_dir(root.join("profiles"))?;
+        symlink(&other, root.join("profiles/default.toml"))?;
         assert!(detect(root, None).is_none());
         symlink(&other, &prefs.path)?;
         assert!(Preferences::load(root, None).is_err());

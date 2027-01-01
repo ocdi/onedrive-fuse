@@ -8,6 +8,7 @@ use std::{cell::RefCell, rc::Rc};
 pub struct StatusWindow {
     window: gtk::ApplicationWindow,
     selector: gtk::DropDown,
+    profile_bar: gtk::Box,
     all: gtk::ToggleButton,
     profiles: Rc<RefCell<Vec<Profile>>>,
     heading: gtk::Label,
@@ -24,7 +25,7 @@ fn caption(text: &str, class: &str) -> gtk::Label {
 }
 
 // Only build widgets for visible operations, even with a full journal.
-type Resolve = Rc<dyn Fn(&gtk::Button, Option<FileSelection>)>;
+type Resolve = Rc<dyn Fn(&gtk::Button, Option<(Option<String>, FileSelection)>)>;
 
 fn list(model: &gio::ListStore, resolve: Option<Resolve>) -> gtk::ListView {
     let factory = gtk::SignalListItemFactory::new();
@@ -126,7 +127,8 @@ fn rows(mut report: Report, completed_only: bool) -> Vec<Row> {
     } else {
         report.history.retain(|row| row.icon != PARTIAL);
     }
-    if report.history.is_empty()
+    if report.notices.is_empty()
+        && report.history.is_empty()
         && result.is_empty()
         && (completed_only || report.attention.is_empty())
     {
@@ -168,6 +170,18 @@ fn rows(mut report: Report, completed_only: bool) -> Vec<Row> {
             detail: "Run pilvora status for the full list.".into(),
         });
     }
+    for title in report.notices {
+        result.push(Row {
+            title,
+            detail: String::new(),
+            icon: "dialog-information-symbolic",
+            resolve: None,
+            retrieved: None,
+            size: None,
+            progress: None,
+            at: None,
+        });
+    }
     result
 }
 
@@ -207,6 +221,58 @@ fn replace(view: &gtk::ListView, model: &gio::ListStore, previous: &mut Vec<Row>
         let _ = view.activate_action("list.scroll-to-item", Some(&0u32.to_variant()));
     }
     *previous = next;
+}
+
+type Journal = (Option<String>, std::path::PathBuf);
+
+fn read_selection(journals: &[Journal]) -> Result<Report> {
+    let mut combined = Report::default();
+    for (name, dir) in journals {
+        let label = name.as_deref().unwrap_or("Default");
+        let mut report = match read(dir) {
+            Ok(report) => report,
+            Err(_) if journals.len() > 1 => {
+                combined
+                    .notices
+                    .push(format!("{label} · Sync details unavailable. Retrying…"));
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        for row in &mut report.conflicts {
+            if let Some((owner, _)) = &mut row.resolve {
+                owner.clone_from(name);
+            }
+        }
+        if journals.len() == 1 {
+            return Ok(report);
+        }
+        for (dest, rows) in [
+            (&mut combined.conflicts, report.conflicts),
+            (&mut combined.operations, report.operations),
+            (&mut combined.attention, report.attention),
+            (&mut combined.cancelled, report.cancelled),
+            (&mut combined.history, report.history),
+        ] {
+            dest.extend(rows.into_iter().map(|mut row| {
+                row.detail = format!("{label} · {}", row.detail);
+                row
+            }));
+        }
+        if report.history_unavailable {
+            combined
+                .notices
+                .push(format!("{label} · History unavailable"));
+        }
+        combined.more_conflicts |= report.more_conflicts;
+        if report.more {
+            combined.notices.push(format!("{label} · Showing the first 500 pending items. Run pilvora status for the full list."));
+        }
+    }
+    combined
+        .conflicts
+        .sort_by_key(|row| (row.resolve.is_none(), std::cmp::Reverse(row.at)));
+    Ok(combined)
 }
 
 impl StatusWindow {
@@ -261,9 +327,15 @@ impl StatusWindow {
         let resolve: Resolve = Rc::new(move |button, file| {
             if let Some(choice) = choice.upgrade()
                 && let Some(parent) = button.root().and_downcast::<gtk::ApplicationWindow>()
-                && let Some(profile) = items.borrow().get(choice.selected() as usize)
             {
-                crate::conflicts::open(&parent, profile, tx.clone(), file);
+                let items = items.borrow();
+                let (profile, file) = match file {
+                    Some((name, file)) => (items.iter().find(|p| p.name == name), Some(file)),
+                    None => (items.get(choice.selected() as usize), None),
+                };
+                if let Some(profile) = profile {
+                    crate::conflicts::open(&parent, profile, tx.clone(), file);
+                }
             }
         });
         let conflicts = gtk::Box::new(Vertical, 0);
@@ -315,6 +387,7 @@ impl StatusWindow {
         let view = Self {
             window,
             selector,
+            profile_bar: profile,
             all: all.clone(),
             profiles,
             heading,
@@ -352,18 +425,29 @@ impl StatusWindow {
             section.set_visible(false);
             clear_conflicts.remove_all();
             let _ = wake.try_send(());
-            if let Some(p) = profiles.borrow().get(choice.selected() as usize) {
-                Self::show_profile(p, &summary.0, &summary.1, &summary.2);
-            }
+            Self::show_selection(
+                &profiles.borrow(),
+                choice.selected() as usize,
+                &summary.0,
+                &summary.1,
+                &summary.2,
+            );
         });
         // Keep a single in-flight read. Discard its result if the user
         // switched accounts or closed the window while SQLite was busy.
         glib::spawn_future_local(async move {
             let selected = || {
-                items
-                    .borrow()
-                    .get(choice.selected() as usize)
-                    .and_then(|p| p.state.clone())
+                let profiles = items.borrow();
+                let index = choice.selected() as usize;
+                let selected = if index == profiles.len() && index > 1 {
+                    profiles.as_slice()
+                } else {
+                    std::slice::from_ref(profiles.get(index)?)
+                };
+                selected
+                    .iter()
+                    .map(|p| Some((p.name.clone(), p.state.clone()?)))
+                    .collect::<Option<Vec<Journal>>>()
             };
             let mut previous = Vec::new();
             let mut previous_conflicts = Vec::new();
@@ -380,7 +464,7 @@ impl StatusWindow {
                     continue;
                 };
                 let path = dir.clone();
-                let result = gio::spawn_blocking(move || read(&path))
+                let result = gio::spawn_blocking(move || read_selection(&path))
                     .await
                     .ok()
                     .and_then(Result::ok);
@@ -408,8 +492,10 @@ impl StatusWindow {
                             row.icon = "dialog-warning-symbolic";
                         }
                         let available = files.iter().filter(|r| r.resolve.is_some()).count();
-                        review
-                            .set_visible(available > 1 || (report.review && report.more_conflicts));
+                        review.set_visible(
+                            dir.len() == 1
+                                && (available > 1 || (report.review && report.more_conflicts)),
+                        );
                         let suffix = if report.more_conflicts { "+" } else { "" };
                         count.set_text(&format!("Conflicts ({}{suffix})", files.len()));
                         conflicts.set_visible(!completed.is_active() && !files.is_empty());
@@ -448,8 +534,39 @@ impl StatusWindow {
         self.window.is_visible()
     }
 
-    fn show_profile(p: &Profile, cloud: &gtk::Image, heading: &gtk::Label, totals: &gtk::Label) {
-        if p.state.is_none() {
+    fn show_selection(
+        profiles: &[Profile],
+        index: usize,
+        cloud: &gtk::Image,
+        heading: &gtk::Label,
+        totals: &gtk::Label,
+    ) {
+        let combined = index == profiles.len() && index > 1;
+        let Some(p) = (if combined {
+            profiles.iter().max_by_key(|p| p.status())
+        } else {
+            profiles.get(index)
+        }) else {
+            return;
+        };
+        if combined {
+            heading.set_text("All profiles");
+            use crate::profiles::Status;
+            let mut counts = Vec::new();
+            for (status, label) in [
+                (Status::Error, "with issues"),
+                (Status::Waiting, "waiting"),
+                (Status::Busy, "busy"),
+                (Status::Idle, "idle"),
+                (Status::Stopped, "stopped"),
+            ] {
+                let count = profiles.iter().filter(|p| p.status() == status).count();
+                if count > 0 {
+                    counts.push(format!("{count} {label}"));
+                }
+            }
+            totals.set_text(&counts.join(" · "));
+        } else if p.state.is_none() {
             cloud.set_icon_name(Some("dialog-warning-symbolic"));
             heading.set_text("Sync status unavailable");
             totals.set_text("Retrying…");
@@ -463,8 +580,10 @@ impl StatusWindow {
             &glib::Bytes::from_owned(image.data),
             (image.width * 4) as usize,
         )));
-        heading.set_text(&p.description());
-        totals.set_text(&crate::window::transfer_totals(p));
+        if !combined {
+            heading.set_text(&p.description());
+            totals.set_text(&crate::window::transfer_totals(p));
+        }
     }
 
     pub fn update(&self, state: &Snapshot) {
@@ -500,22 +619,27 @@ impl StatusWindow {
             let selected = old
                 .get(self.selector.selected() as usize)
                 .and_then(|old| profiles.iter().position(|p| p.name == old.name))
-                .or_else(|| {
-                    profiles
-                        .iter()
-                        .enumerate()
-                        .max_by_key(|(_, p)| p.status())
-                        .map(|(i, _)| i)
-                })
-                .unwrap_or(0);
-            let names: Vec<_> = profiles.iter().map(Profile::label).collect();
+                .unwrap_or(if profiles.len() > 1 {
+                    profiles.len()
+                } else {
+                    0
+                });
+            let mut names: Vec<_> = profiles.iter().map(Profile::label).collect();
+            self.profile_bar.set_visible(profiles.len() > 1);
+            if profiles.len() > 1 {
+                names.push("All profiles");
+            }
             self.selector.set_selected(gtk::INVALID_LIST_POSITION);
             self.selector.set_model(Some(&gtk::StringList::new(&names)));
             self.selector.set_selected(selected as u32);
         }
-        if let Some(p) = profiles.get(self.selector.selected() as usize) {
-            Self::show_profile(p, &self.cloud, &self.heading, &self.totals);
-        }
+        Self::show_selection(
+            &profiles,
+            self.selector.selected() as usize,
+            &self.cloud,
+            &self.heading,
+            &self.totals,
+        );
     }
 
     pub fn present(&self, state: &Snapshot, target: Option<Option<String>>) {
@@ -533,6 +657,36 @@ impl StatusWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn combined_conflicts_keep_their_owner_when_a_journal_fails() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut journals = Vec::new();
+        for name in ["home", "work", "unavailable"] {
+            let dir = tmp.path().join(name);
+            if name != "unavailable" {
+                std::fs::create_dir(&dir)?;
+                Connection::open(dir.join("index.sqlite"))?.execute_batch(
+                    "CREATE TABLE files(path,state); INSERT INTO files VALUES('/same','conflict');",
+                )?;
+            }
+            journals.push((Some(name.to_owned()), dir));
+        }
+        let report = read_selection(&journals)?;
+        assert_eq!(report.conflicts.len(), 2);
+        for (row, (name, _)) in report.conflicts.iter().zip(journals) {
+            let (owner, file) = row.resolve.as_ref().unwrap();
+            assert_eq!(owner, &name);
+            assert_eq!(file.path, "/same");
+        }
+        assert!(
+            report
+                .notices
+                .iter()
+                .any(|n| n.starts_with("unavailable · Sync details"))
+        );
+        Ok(())
+    }
 
     #[test]
     fn completed_filter_shows_history_even_with_a_full_queue() {
@@ -693,6 +847,7 @@ mod tests {
             ..Default::default()
         });
         view.present(&state, None);
+        assert!(!view.profile_bar.is_visible());
         fn find(widget: &gtk::Widget) -> Option<gtk::Button> {
             if widget.tooltip_text().as_deref() == Some("Review /b") {
                 return widget.clone().downcast().ok();
@@ -845,7 +1000,15 @@ mod tests {
         }
         let view = StatusWindow::new(&app, &async_channel::unbounded().0);
         view.present(&state, None);
-        assert_eq!(view.selector.selected(), 1);
+        assert!(view.profile_bar.is_visible());
+        assert_eq!(view.selector.selected(), 2);
+        let start = std::time::Instant::now();
+        while !contains(view.window.upcast_ref(), "home · Upload")
+            || !contains(view.window.upcast_ref(), "work · The original")
+        {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            glib::timeout_future(Duration::from_millis(20)).await;
+        }
         for (name, expected, absent) in [
             ("work", "missing or replaced", "/notes"),
             ("home", "/notes", "/project/draft"),

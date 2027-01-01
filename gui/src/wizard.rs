@@ -80,6 +80,7 @@ struct Wizard {
     quick_mount: bool,
     supports_indexing: bool,
     supports_video_downloads: bool,
+    supports_directory_rules: bool,
     short_review: bool,
     open_folder: Option<Action>,
     managed: bool,
@@ -194,6 +195,7 @@ impl Wizard {
             .profiles
             .iter()
             .filter_map(|p| p.name.clone())
+            .chain(state.archived.iter().cloned())
             .collect();
         if create {
             form.new_profile(&existing);
@@ -302,6 +304,7 @@ impl Wizard {
             quick_mount,
             supports_indexing: false,
             supports_video_downloads: false,
+            supports_directory_rules: false,
             short_review: false,
             open_folder: None,
             managed: false,
@@ -469,7 +472,9 @@ impl Wizard {
             }
             Request::Finish(options) if self.edit.mounted() => {
                 ensure!(
-                    self.supports_indexing && self.supports_video_downloads,
+                    self.supports_indexing
+                        && self.supports_video_downloads
+                        && self.can_save_directories(&options),
                     "Update pilvora to match the tray before restarting."
                 );
                 self.start_update(edit::Update::Stop(options))
@@ -489,6 +494,19 @@ impl Wizard {
         Ok(())
     }
 
+    fn can_save_directories(&self, options: &Options) -> bool {
+        self.supports_directory_rules
+            || (options
+                .directory_rules
+                .as_ref()
+                .is_none_or(|rules| *rules == Default::default())
+                && self
+                    .edit
+                    .original_options
+                    .as_ref()
+                    .is_none_or(|o| o.directory_rules.is_none()))
+    }
+
     fn save(&mut self, options: Options) -> Result<()> {
         ensure!(
             self.supports_indexing,
@@ -497,6 +515,10 @@ impl Wizard {
         ensure!(
             self.supports_video_downloads,
             "Update pilvora to match the tray before saving video download settings."
+        );
+        ensure!(
+            self.can_save_directories(&options),
+            "Update pilvora to match the tray before saving local-only directories."
         );
         self.send(Request::Finish(options))?;
         self.show(Step::Saving);
@@ -593,6 +615,7 @@ impl Wizard {
             link_name,
             supports_indexing,
             supports_video_downloads,
+            supports_directory_rules,
         } = &event
         {
             if let Some(name) = link_name {
@@ -601,6 +624,7 @@ impl Wizard {
                     .set_text(&format!("Shared folder {name:?}"));
             }
             self.supports_indexing = *supports_indexing;
+            self.supports_directory_rules = *supports_directory_rules;
             self.supports_video_downloads = *supports_video_downloads;
         }
         match event {
@@ -790,6 +814,9 @@ impl Wizard {
                     let tabs = self.settings.as_ref().unwrap();
                     let account = self.form.account(true)?;
                     let options = self.form.values();
+                    options
+                        .validate_directories()
+                        .inspect_err(|_| tabs.set_visible_child_name("options"))?;
                     let change = self.edit.change(&account, &options)?;
                     ensure!(change != Change::None, "There are no changes to apply.");
                     if change == Change::Setup {
@@ -836,7 +863,8 @@ impl Wizard {
                     self.status.set_text("Opening the document library…");
                 }
                 Step::Folders => {
-                    self.form.options()?;
+                    form::check_folder(&self.form.remote.text())?;
+                    self.form.check_mountpoint()?;
                     self.form.preferences(self.managed);
                     self.show(Step::Options);
                 }
@@ -1068,6 +1096,7 @@ mod tests {
                 link_name: Some("Project".into()),
                 supports_indexing: true,
                 supports_video_downloads: true,
+                supports_directory_rules: true,
             })
             .unwrap();
         assert!(wizard.step == Step::Review);
@@ -1138,6 +1167,20 @@ mod tests {
                 .unwrap_err()
                 .to_string()
                 .contains("video download")
+        );
+        let mut options = wizard.form.options().unwrap();
+        options
+            .directory_rules
+            .as_mut()
+            .unwrap()
+            .developer_compatibility = true;
+        wizard.supports_video_downloads = true;
+        assert!(
+            wizard
+                .save(options)
+                .unwrap_err()
+                .to_string()
+                .contains("local-only")
         );
         assert!(wizard.step == Step::Folders);
         wizard.back();

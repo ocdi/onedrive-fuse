@@ -3,11 +3,11 @@ use crate::{Settings, auth_status, service::Service, settings, state_path};
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OpenFlags};
 use std::fs::{self, File};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 pub fn run(
-    profile: Option<&str>,
+    profile: &str,
     path: &Path,
     override_state: Option<PathBuf>,
     expected: Option<&str>,
@@ -19,22 +19,6 @@ pub fn run(
         "Remove the state override before removing a profile. Use the state saved in its settings."
     );
     let root = state_path(settings.state.clone(), profile)?;
-    // Setup publishes default and named profiles under different locks.
-    // Hold both across the alias check and removal.
-    let base = settings::config_home()?.join("pilvora");
-    let other = if profile.is_some() {
-        base
-    } else {
-        base.join("profiles")
-    };
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&other)?;
-    let other_dir = File::open(other)?;
-    other_dir
-        .try_lock()
-        .context("Configuration busy. Retry removal later.")?;
     remove(
         path,
         &settings,
@@ -64,18 +48,26 @@ pub fn run(
     Ok(())
 }
 
-fn check_exclusive_state(profile: Option<&str>, root: &Path) -> Result<()> {
+fn check_exclusive_state(profile: &str, root: &Path) -> Result<()> {
+    // The old root configuration can point directly at a named state directory.
+    let legacy = settings::config_home()?.join("pilvora/config.toml");
+    ensure!(
+        matches!(legacy.symlink_metadata(),Err(e) if e.kind()==std::io::ErrorKind::NotFound),
+        "Migrate the unnamed profile before removing or archiving profiles."
+    );
+    check_named_siblings(profile, root)
+}
+
+// Caller holds the profiles directory lock. Migration also holds the legacy lock.
+pub(crate) fn check_named_siblings(profile: &str, root: &Path) -> Result<()> {
     let target = root.metadata().context("Cannot verify profile state.")?;
-    let check = |name: Option<&str>| -> Result<()> {
+    let check = |name: &str| -> Result<()> {
         let path = settings::path(name)?;
         if name == profile || !path.try_exists()? {
             return Ok(());
         }
         let sibling = Settings::for_removal(&path).map_err(|_| {
-            let label = name.map_or_else(
-                || "the unnamed default profile".to_string(),
-                |name| format!("profile “{name}”"),
-            );
+            let label = format!("profile “{name}”");
             anyhow::anyhow!(
                 "Cannot verify shared state. Check the settings for {label} before retrying."
             )
@@ -87,7 +79,7 @@ fn check_exclusive_state(profile: Option<&str>, root: &Path) -> Result<()> {
         };
         ensure!(
             (meta.dev(), meta.ino()) != (target.dev(), target.ino()),
-            "Another saved profile uses this state directory. Separate the profiles before removal."
+            "Another saved profile uses this state directory. Separate the profiles before continuing."
         );
         // Siblings may link individual cache components across state roots.
         for (entry, label) in [
@@ -98,10 +90,13 @@ fn check_exclusive_state(profile: Option<&str>, root: &Path) -> Result<()> {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                 result => result?,
             };
-            let own = root.join(entry).symlink_metadata()?;
+            let own = match root.join(entry).symlink_metadata() {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                result => result?,
+            };
             ensure!(
                 (sibling.dev(), sibling.ino()) != (own.dev(), own.ino()),
-                "Another saved profile uses this {label}. Separate the profiles before removal."
+                "Another saved profile uses this {label}. Separate the profiles before continuing."
             );
             if entry == "files" {
                 // Even separate stores can contain links to individual
@@ -119,7 +114,7 @@ fn check_exclusive_state(profile: Option<&str>, root: &Path) -> Result<()> {
                             .metadata()?;
                         ensure!(
                             (parent.dev(), parent.ino()) != (own.dev(), own.ino()),
-                            "Another saved profile links to files in this cache. Separate the profiles before removal."
+                            "Another saved profile links to files in this cache. Separate the profiles before continuing."
                         );
                     }
                 }
@@ -127,14 +122,13 @@ fn check_exclusive_state(profile: Option<&str>, root: &Path) -> Result<()> {
         }
         Ok(())
     };
-    check(None)?;
-    let profiles = settings::path(None)?.with_file_name("profiles");
+    let profiles = settings::config_home()?.join("pilvora/profiles");
     for entry in fs::read_dir(profiles)? {
         let name = entry?.file_name();
         if let Some(name) = name.to_str().and_then(|s| s.strip_suffix(".toml"))
             && crate::profile_name(name).is_ok()
         {
-            check(Some(name))?;
+            check(name)?;
         }
     }
     Ok(())
@@ -291,6 +285,7 @@ fn remove(
     directory.sync_all()?;
     fs::remove_file(saved)?;
     lifecycle.sync_all()?;
+    settings::clear_selection(path)?;
     Ok(())
 }
 
@@ -571,4 +566,53 @@ mod tests {
         assert!(sibling.join("index.sqlite").exists() && state.join("unrelated").exists());
         Ok(())
     }
+}
+
+/// Preserve even unrecognised journals and local-only files. A dot-prefixed
+/// sibling cannot be a profile and rename never crosses a filesystem boundary.
+pub fn archive(name: &str, base: Option<PathBuf>, expected: Option<&str>) -> Result<()> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    let path = settings::path(name)?;
+    let directory = File::open(Settings::prepare_directory(&path)?)?;
+    directory
+        .try_lock()
+        .context("Configuration busy. Retry later.")?;
+    ensure!(
+        matches!(path.symlink_metadata(), Err(e) if e.kind()==std::io::ErrorKind::NotFound),
+        "Only profiles missing their settings can be archived."
+    );
+    let root = state_path(base, name)?;
+    let meta = root.symlink_metadata()?;
+    ensure!(
+        meta.is_dir() && meta.uid() == unsafe { libc::getuid() } && meta.mode() & 0o077 == 0,
+        "Expected a private state directory."
+    );
+    let lifecycle = File::open(&root)?;
+    lifecycle.try_lock().context("Profile busy. Retry later.")?;
+    let lock = File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(root.join("lock"))
+        .context("Cannot verify profile lock.")?;
+    lock.try_lock()
+        .context("Unmount the profile before archiving.")?;
+    let journal = root.join("index.sqlite").symlink_metadata()?;
+    ensure!(
+        journal.is_file()
+            && expected
+                .is_none_or(|id| id == crate::profile_layout::archive_identity(&meta, &journal)),
+        "Profile changed. Refresh and review it again."
+    );
+    ensure!(
+        !Service::new(name)?.managed()?,
+        "Disable startup before archiving."
+    );
+    check_exclusive_state(name, &root)?;
+    let dest = root.with_file_name(format!(".archived-{name}"));
+    renameat_with(CWD, &root, CWD, &dest, RenameFlags::NOREPLACE)
+        .context("Cannot archive profile. Check for a previous archive with this name.")?;
+    File::open(root.parent().unwrap())?.sync_all()?;
+    settings::clear_selection(&path)?;
+    println!("Kept all profile data at {}", dest.display());
+    Ok(())
 }

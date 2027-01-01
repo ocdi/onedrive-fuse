@@ -137,7 +137,7 @@ select the original remote folder during recovery.
   ID for a single-tenant app.
 - **OneDrive folder:** choose `/` for the entire drive or an existing folder
   such as `/Documents`. **Local mount directory** is where that folder will
-  appear on Linux. Setup can create `~/OneDriveMount` for you.
+  appear on Linux. Setup suggests `~/OneDrive - NAME` for OneDrive.
 - **Access:** new profiles default to [write-back](filesystem.md#choose-a-write-mode).
   Saves upload in the background and deletions affect OneDrive. Choose
   `read-only` to browse and download without changing files.
@@ -163,7 +163,7 @@ if Microsoft rejects the request.
 
 To unmount, close open files and tabs and leave the mounted directory in
 all shells. Press Ctrl+C in the foreground terminal or run
-`fusermount3 -u "$HOME/OneDriveMount"` using your actual path. For a service,
+`fusermount3 -u "$HOME/OneDrive - default"` using your actual path. For a service,
 run `pilvora service stop`. Wait for the client to finish and check
 `pilvora status` for unsynced changes.
 

@@ -503,6 +503,25 @@ impl Cache {
             })?;
         }
         lock.try_lock().context("State directory already in use")?;
+        // An archive may have moved both descriptors while we waited.
+        for (held, path) in [(&lifecycle, root.to_owned()), (&lock, root.join("lock"))] {
+            let current = path.metadata().context("Profile moved during startup")?;
+            let held = held.metadata()?;
+            ensure!(
+                (held.dev(), held.ino()) == (current.dev(), current.ino()),
+                "Profile changed during startup. Retry the command."
+            );
+        }
+        if root.parent().is_some_and(|dir| dir.ends_with("profiles"))
+            && let Some(name) = root.file_name().and_then(|n| n.to_str())
+        {
+            ensure!(
+                !root
+                    .with_file_name(format!(".archived-{name}"))
+                    .try_exists()?,
+                "Profile was archived."
+            );
+        }
         check()?;
         let blobs = root.join("files");
         fs::create_dir_all(&blobs)?;

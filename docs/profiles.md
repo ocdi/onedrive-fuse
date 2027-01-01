@@ -7,24 +7,47 @@ the client uses the [built-in Pilvora registration](setup.md).
 
 ## Find your profile
 
-| | Default | Named example: `work` |
+| | Profile named `default` | Profile named `work` |
 | --- | --- | --- |
-| Command | `pilvora status` | `pilvora --profile work status` |
-| Configuration under `~/.config/pilvora/` | `config.toml` | `profiles/work.toml` |
-| State under `~/.local/state/pilvora/` | The base directory | `profiles/work/` |
-| User service | `pilvora.service` | `pilvora@work.service` |
+| Command | `pilvora --profile default status` | `pilvora --profile work status` |
+| Configuration under `~/.config/pilvora/` | `profiles/default.toml` | `profiles/work.toml` |
+| State under `~/.local/state/pilvora/` | `profiles/default/` | `profiles/work/` |
+| User service | `pilvora@default.service` | `pilvora@work.service` |
 
-**Omit `--profile` for the default profile.** `--profile personal` selects
-a separate profile, even if the default account is personal. To adapt any
-example here, put `--profile work` immediately after `pilvora`.
+On a fresh installation, `pilvora setup` creates a profile named `default`.
+Use `pilvora --profile personal setup` to choose another name. The first
+saved profile becomes the default. Change it with **Manage profiles → Set
+as default** or `pilvora --profile work set-default`. Now `pilvora status`
+uses `work`. Existing mounts and login services stay with their original profiles.
+
+The selection lives in `~/.config/pilvora/default-profile`. A single saved
+profile needs no selection file. If several profiles remain after removal
+or import and none is selected, specify a name or choose a new default.
+Use explicit names in scripts that should always use the same account.
+
 Use a different profile and empty mount directory per account or library.
 Names accept 1–64 ASCII letters, digits, hyphens or underscores.
 
 An absolute `XDG_CONFIG_HOME` replaces `~/.config`, including for the
 `systemd/user` unit directory. `state` sets the base for cached files and
-the upload journal. Named profiles append `profiles/<name>/` to that base.
+the upload journal. All profiles append `profiles/<name>/` to that base.
 Keep the state private and outside other sync trees. It includes
 [unencrypted data](cache.md#disk-space-and-eviction).
+
+## Recover or archive missing settings
+
+A journal without a matching settings file appears as **Missing settings**.
+Use **Recover profile…** with the original account, library and remote folder.
+Restore local-only rules before enabling writes. If you still have the original
+settings file, restore it under the same name while the profile is stopped.
+
+To take a stopped profile off the list while keeping all its files, disable
+startup and choose **Archive local data…** or run
+`pilvora --profile personal archive-profile --confirm`. This renames
+`profiles/personal` to `profiles/.archived-personal` under the state base.
+It preserves pending edits, cached files and keyring entries. It frees no
+disk space. The archive reserves that name to protect the saved sign-in.
+To undo it, quit the tray and rename the directory back. Never merge directories or overwrite an existing profile.
 
 ## Remove a profile
 
@@ -128,7 +151,8 @@ again; it rewrites the file after confirmation.
   The default of 30 seconds gives 15-minute reconciliation while WebSocket
   notifications are connected. `polling_only = true` disables notifications
   and uses adaptive polling (5 seconds during use and 5 minutes when idle).
-  `local_only` and `ignore_file` apply [directory rules](cache.md#local-only-directories).
+- `local_only`, `developer_compatibility` and `ignore_file` set
+  [local-only directory rules](cache.md#local-only-directories).
 - `verbose` and `log_file` enable [diagnostics](diagnostics.md#collect-a-private-log)
   for mounts and `sync`.
 

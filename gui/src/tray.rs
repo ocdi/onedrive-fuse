@@ -136,11 +136,29 @@ pub fn profile_actions(
         }
         if !p.configured && p.kind != "Local" {
             items.push((
-                "Set up profile…",
+                "Recover profile…",
                 "preferences-system",
                 Action::Setup(p.name.clone()),
             ));
         }
+    }
+    if p.configured
+        && !p.is_default
+        && p.problem.is_none()
+        && let Some(name) = &p.name
+    {
+        items.push((
+            "Set as default",
+            "emblem-favorite",
+            Action::SetDefault(name.clone()),
+        ));
+    }
+    if !p.configured && p.live.is_none() && !p.managed && !p.removal_identity.is_empty() {
+        items.push((
+            "Archive local data…",
+            "package-x-generic",
+            Action::ArchiveProfile(p.name.clone(), p.removal_identity.clone()),
+        ));
     }
     if p.configured {
         items.push((

@@ -273,9 +273,12 @@ fn reads_activity_from_a_private_profile_socket() {
 fn delete_notices_follow_the_mounted_folder_without_inflating_pending_counts() -> Result<()> {
     let home = tempdir()?;
     let mut paths = paths(home.path());
-    fs::create_dir_all(&paths.state)?;
-    fs::set_permissions(&paths.state, fs::Permissions::from_mode(0o700))?;
-    let db = Connection::open(paths.state.join("index.sqlite"))?;
+    fs::create_dir_all(paths.state.join("profiles/default"))?;
+    fs::set_permissions(
+        paths.state.join("profiles/default"),
+        fs::Permissions::from_mode(0o700),
+    )?;
+    let db = Connection::open(paths.state.join("profiles/default/index.sqlite"))?;
     db.execute_batch(
         "CREATE TABLE files(state);
          CREATE TABLE mount_scope(path); INSERT INTO mount_scope VALUES('/A');
@@ -296,11 +299,15 @@ fn empty_state_directory_does_not_offer_sync_status() {
     let home = tempdir().unwrap();
     let mut paths = paths(home.path());
     write(
-        &paths.config.join("pilvora/config.toml"),
+        &paths.config.join("pilvora/profiles/default.toml"),
         "mountpoint = '~/Drive'",
     );
-    fs::create_dir_all(&paths.state).unwrap();
-    fs::set_permissions(&paths.state, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::create_dir_all(paths.state.join("profiles/default")).unwrap();
+    fs::set_permissions(
+        paths.state.join("profiles/default"),
+        fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
     let snapshot = paths.scan();
     assert!(snapshot.profiles[0].problem.is_none());
     assert!(snapshot.profiles[0].state.is_none());
@@ -379,11 +386,14 @@ fn existing_journal_reports_conflicts_without_running_recovery() {
 fn browser_links_follow_the_cache_scope_and_reject_untrusted_links() -> Result<()> {
     let home = tempdir()?;
     let mut paths = paths(home.path());
-    let config = paths.config.join("pilvora/config.toml");
+    let config = paths.config.join("pilvora/profiles/default.toml");
     write(&config, "tenant = 'organizations'");
-    fs::create_dir_all(&paths.state)?;
-    fs::set_permissions(&paths.state, fs::Permissions::from_mode(0o700))?;
-    let db = Connection::open(paths.state.join("index.sqlite"))?;
+    fs::create_dir_all(paths.state.join("profiles/default"))?;
+    fs::set_permissions(
+        paths.state.join("profiles/default"),
+        fs::Permissions::from_mode(0o700),
+    )?;
+    let db = Connection::open(paths.state.join("profiles/default/index.sqlite"))?;
     db.execute_batch(
         "CREATE TABLE files(state TEXT);
          CREATE TABLE mount_scope(singleton INTEGER, identity TEXT, path TEXT);
@@ -434,7 +444,10 @@ fn unsafe_profile_does_not_hide_other_profiles_or_leak_its_contents() {
     let home = tempdir().unwrap();
     let mut paths = paths(home.path());
     let config = paths.config.join("pilvora");
-    write(&config.join("config.toml"), "mountpoint = '~/Drive'");
+    write(
+        &config.join("profiles/Default.toml"),
+        "mountpoint = '~/Drive'",
+    );
     write(&config.join("profiles/bad.toml"), "client_id = broken");
     write(&config.join("profiles/bad.name.toml"), "");
     write(&config.join("profiles/other.toml"), "local = '~/sandbox'");
@@ -526,18 +539,30 @@ fn private_copy_migration_survives_a_broken_journal() -> Result<()> {
     let package = dir.path().join("package");
     write(&package, "release");
     write(
-        &paths.config.join("pilvora/config.toml"),
+        &paths.config.join("pilvora/profiles/default.toml"),
         "mountpoint = '~/mount'\nremember = true\n",
     );
     write(
-        &paths.config.join("systemd/user/pilvora.service"),
+        &paths.config.join("systemd/user/pilvora@default.service"),
         "# Managed by pilvora service install\n",
     );
-    write(&paths.home.join(".local/lib/pilvora/pilvora"), "copy");
-    write(&paths.state.join("index.sqlite"), "invalid");
-    fs::set_permissions(&paths.state, fs::Permissions::from_mode(0o700))?;
+    write(
+        &paths.home.join(".local/lib/pilvora/pilvora@default"),
+        "copy",
+    );
+    write(
+        &paths.state.join("profiles/default/index.sqlite"),
+        "invalid",
+    );
+    fs::set_permissions(
+        paths.state.join("profiles/default"),
+        fs::Permissions::from_mode(0o700),
+    )?;
     for pkg in [None, Some(package.as_path())] {
-        let mut p = Profile::default();
+        let mut p = Profile {
+            name: Some("default".into()),
+            ..Default::default()
+        };
         assert_eq!(
             paths.read_profile(&mut p, pkg).unwrap_err().to_string(),
             "Journal unavailable"
@@ -624,16 +649,81 @@ fn removal_requires_a_stopped_profile_with_a_clean_journal() {
 }
 
 #[test]
-fn removal_distinguishes_the_unnamed_profile_from_one_named_default() {
+fn removal_identifies_profiles_even_when_names_differ_only_in_case() {
     let mut profile = Profile {
         mount: Some("fixture-folder".into()),
         ..Default::default()
     };
-    let unnamed = profile.removal_title();
+    profile.name = Some("default".into());
+    let lower = profile.removal_title();
     profile.name = Some("Default".into());
     let named = profile.removal_title();
-    assert_ne!(unnamed, named);
-    assert!(unnamed.contains("fixture-folder") && named.contains("fixture-folder"));
+    assert_ne!(lower, named);
+    assert!(lower.contains("fixture-folder") && named.contains("fixture-folder"));
+}
+
+#[test]
+fn named_defaults_and_archived_profiles_follow_the_cli_layout() -> Result<()> {
+    use crate::{Action, tray::profile_actions};
+    let home = tempdir()?;
+    let mut paths = paths(home.path());
+    let config = paths.config.join("pilvora");
+    write(&config.join("profiles/work.toml"), "");
+    write(&config.join("profiles/default.toml"), "");
+    write(&config.join("default-profile"), "work\n");
+    for name in ["personal", ".archived-other"] {
+        let dir = paths.state.join("profiles").join(name);
+        fs::create_dir_all(&dir)?;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+        Connection::open(dir.join("index.sqlite"))?
+            .execute_batch("CREATE TABLE files(state TEXT)")?;
+    }
+    let snapshot = paths.scan();
+    assert_eq!(snapshot.profiles.len(), 3);
+    assert!(snapshot.archived.contains("other"));
+    let selected = snapshot.profiles.iter().find(|p| p.is_default).unwrap();
+    assert_eq!(selected.label(), "work");
+    let actions = |p: &Profile| profile_actions(p, &snapshot);
+    assert!(
+        !actions(selected)
+            .iter()
+            .any(|a| matches!(a.2, Action::SetDefault(_)))
+    );
+    assert!(
+        actions(&snapshot.profiles[0])
+            .iter()
+            .any(|a| matches!(&a.2,Action::SetDefault(n) if n=="default"))
+    );
+    let orphan = &snapshot.profiles[1];
+    assert!(
+        actions(orphan)
+            .iter()
+            .any(|a| matches!(a.2, Action::Setup(_)))
+    );
+    assert!(
+        actions(orphan)
+            .iter()
+            .any(|a| matches!(a.2, Action::ArchiveProfile(..)))
+    );
+    assert!(
+        !actions(orphan)
+            .iter()
+            .any(|a| matches!(a.2, Action::RemoveProfile(..)))
+    );
+    write(
+        &paths.state.join("profiles/personal/index.sqlite"),
+        "unsupported",
+    );
+    let broken = paths.scan();
+    assert!(broken.profiles[1].problem.is_some());
+    assert!(
+        actions(&broken.profiles[1])
+            .iter()
+            .any(|a| matches!(a.2, Action::ArchiveProfile(..)))
+    );
+    write(&config.join("config.toml"), "");
+    assert!(paths.scan().migration.is_some());
+    Ok(())
 }
 
 #[test]

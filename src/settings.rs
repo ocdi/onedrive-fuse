@@ -79,6 +79,8 @@ pub struct Settings {
     pub video_downloads: VideoDownloads,
     #[serde(skip_serializing_if = "default_thumbnail_limit")]
     pub thumbnail_limit: std::num::NonZeroU16,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub developer_compatibility: bool,
     pub local_only: Vec<String>,
     pub ignore_file: Option<PathBuf>,
     pub verbose: bool,
@@ -110,6 +112,7 @@ impl Default for Settings {
             cloud_thumbnails: false,
             video_downloads: VideoDownloads::default(),
             thumbnail_limit: crate::setup_protocol::DEFAULT_THUMBNAIL_LIMIT,
+            developer_compatibility: false,
             local_only: Vec::new(),
             ignore_file: None,
             verbose: false,
@@ -131,12 +134,54 @@ pub fn config_home() -> Result<PathBuf> {
     }
 }
 
-pub fn path(profile: Option<&str>) -> Result<PathBuf> {
+pub fn check_archive(base: &Path, name: &str) -> Result<()> {
+    let archive = base.join("profiles").join(format!(".archived-{name}"));
+    ensure!(
+        matches!(archive.symlink_metadata(), Err(e) if e.kind()==std::io::ErrorKind::NotFound),
+        "This profile name is reserved by archived data. Restore the archive or choose another name."
+    );
+    Ok(())
+}
+
+pub fn path(profile: &str) -> Result<PathBuf> {
     let root = config_home()?.join("pilvora");
-    Ok(match profile {
-        Some(name) => root.join("profiles").join(format!("{name}.toml")),
-        None => root.join("config.toml"),
-    })
+    Ok(root.join("profiles").join(format!("{profile}.toml")))
+}
+
+pub(crate) fn write_selection(root: &Path, name: &str) -> Result<()> {
+    let mut tmp = NamedTempFile::new_in(root)?;
+    writeln!(tmp, "{name}")?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(root.join(crate::profile_layout::SELECTOR))?;
+    File::open(root)?.sync_all()?;
+    Ok(())
+}
+
+// Called under the profiles directory lock after removal or archival.
+pub fn clear_selection(path: &Path) -> Result<()> {
+    let Some(parent) = path.parent().filter(|p| p.ends_with("profiles")) else {
+        return Ok(());
+    };
+    let root = parent.parent().context("Missing configuration directory")?;
+    if let Ok(Some(name)) = crate::profile_layout::marker(root)
+        && Some(name.as_str()) == path.file_stem().and_then(|s| s.to_str())
+    {
+        fs::remove_file(root.join(crate::profile_layout::SELECTOR))?;
+        File::open(root)?.sync_all()?;
+    }
+    Ok(())
+}
+
+pub fn set_default(name: &str) -> Result<()> {
+    let path = path(name)?;
+    let dir = File::open(path.parent().unwrap()).context("No saved profiles")?;
+    dir.try_lock()
+        .context("Configuration busy. Try again later.")?;
+    ensure!(path.try_exists()?, "No saved profile with that name.");
+    Settings::load(&path)?;
+    write_selection(&config_home()?.join("pilvora"), name)?;
+    println!("Default profile is now {name}.");
+    Ok(())
 }
 
 pub(crate) fn expand(p: &Path) -> Result<PathBuf> {
@@ -149,6 +194,33 @@ pub(crate) fn expand(p: &Path) -> Result<PathBuf> {
         p.display()
     );
     Ok(p.to_owned())
+}
+
+#[test]
+fn developer_names_are_additive_and_opt_in() -> Result<()> {
+    let mut settings = Settings::default();
+    let default = settings.rules()?;
+    settings.local_only = vec!["target".into(), "build".into()];
+    settings.developer_compatibility = true;
+    let preset = settings.rules()?;
+    settings.developer_compatibility = false;
+    let custom = settings.rules()?;
+    for name in [
+        ".git",
+        "node_modules",
+        ".venv",
+        "__pycache__",
+        "target",
+        "build",
+    ] {
+        let path = format!("/project/{name}/file");
+        assert!(!default.excluded(&path)?);
+        assert!(preset.excluded(&path)?);
+        assert_eq!(custom.excluded(&path)?, matches!(name, "build" | "target"));
+    }
+    assert!(!preset.excluded("/project/target")?);
+    assert!(!preset.excluded("/project/src/")?);
+    Ok(())
 }
 
 #[test]
@@ -306,7 +378,11 @@ impl Settings {
     }
 
     pub fn rules(&self) -> Result<pilvora::local_only::Rules> {
-        pilvora::local_only::Rules::new(self.local_only.clone(), self.ignore_file.as_deref())
+        let mut names = self.local_only.clone();
+        if self.developer_compatibility {
+            names.extend(pilvora::directory_rules::DEVELOPER_NAMES.map(String::from));
+        }
+        pilvora::local_only::Rules::new(names, self.ignore_file.as_deref())
     }
 
     pub(crate) fn save(&self, path: &Path, original: Option<&Self>) -> Result<()> {
@@ -350,6 +426,14 @@ impl Settings {
             );
             tmp.persist(path)?;
         } else {
+            // A lone profile is implicitly selected. Pin it before adding another.
+            if let Some(root) = parent.parent()
+                && parent.ends_with("profiles")
+                && !root.join(crate::profile_layout::SELECTOR).try_exists()?
+                && let Ok(Some(first)) = crate::profile_layout::selected(root)
+            {
+                write_selection(root, &first)?;
+            }
             tmp.persist_noclobber(path)?;
         }
         Ok(directory)
@@ -366,7 +450,7 @@ impl Settings {
     pub fn setup(
         &mut self,
         path: &Path,
-        profile: Option<&str>,
+        profile: &str,
         site: Option<&str>,
         advanced: bool,
         original: Option<&Self>,
@@ -445,10 +529,7 @@ impl Settings {
             &self.tenant,
             &self.folder,
         )?;
-        let suggested = match profile {
-            Some(name) => PathBuf::from(format!("~/OneDrive - {name}")),
-            None => PathBuf::from("~/OneDriveMount"),
-        };
+        let suggested = PathBuf::from(format!("~/OneDrive - {profile}"));
         let default = self.mountpoint.as_deref().unwrap_or(&suggested);
         let mount = expand(Path::new(&ask(
             "Local mount directory",

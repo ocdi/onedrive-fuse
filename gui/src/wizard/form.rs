@@ -3,8 +3,8 @@ use crate::{
     preferences::{CacheControls, Defaults, valid_id},
     profiles::valid_name,
     setup_protocol::{
-        Account, DEFAULT_CLIENT_ID, DEFAULT_THUMBNAIL_LIMIT, Indexing, Mode, Options,
-        VideoDownloads,
+        Account, DEFAULT_CLIENT_ID, DEFAULT_THUMBNAIL_LIMIT, DirectoryRules, Indexing, Mode,
+        Options, VideoDownloads,
     },
     window::label,
 };
@@ -42,6 +42,139 @@ fn entry(hint: &str) -> Entry {
         .build()
 }
 
+fn connect_chooser(
+    window: &gtk::Window,
+    choose: &Button,
+    target: &Entry,
+    title: &'static str,
+    action: gtk::FileChooserAction,
+) {
+    let parent = window.downgrade();
+    let target = target.clone();
+    choose.connect_clicked(move |_| {
+        let dialog = gtk::FileChooserNative::new(
+            Some(title),
+            parent.upgrade().as_ref(),
+            action,
+            Some("Select"),
+            Some("Cancel"),
+        );
+        let target = target.clone();
+        gtk::glib::spawn_future_local(async move {
+            if dialog.run_future().await == gtk::ResponseType::Accept
+                && let Some(path) = dialog.file().and_then(|f| f.path())
+                && let Some(text) = path.to_str()
+            {
+                target.set_text(text);
+            }
+            dialog.destroy();
+        });
+    });
+}
+
+#[derive(Clone)]
+struct Directories {
+    names: Box,
+    developer: CheckButton,
+    file: Entry,
+}
+
+impl Directories {
+    fn add(names: &Box, name: &str) -> Entry {
+        let input = entry("Directory name");
+        input.set_text(name);
+        input.set_icon_from_icon_name(
+            gtk::EntryIconPosition::Secondary,
+            Some("edit-delete-symbolic"),
+        );
+        input.set_icon_tooltip_text(gtk::EntryIconPosition::Secondary, Some("Remove name"));
+        let list = names.downgrade();
+        input.connect_icon_press(move |input, _| {
+            if let Some(list) = list.upgrade() {
+                list.remove(input);
+            }
+        });
+        names.append(&input);
+        input
+    }
+
+    fn new(window: &gtk::Window, preferences: &Box) -> Self {
+        preferences.append(&label("Local-only directories", "heading"));
+        preferences.append(&note("Only new matching directories and their contents stay on this computer, with no cloud backup. Existing synced folders keep syncing. Existing local-only folders stay local even if you remove a rule."));
+        let developer = CheckButton::with_label("Developer compatibility");
+        preferences.append(&developer);
+        preferences.append(&note(&format!(
+            "Also keep these directory names local at any depth: {}",
+            crate::directory_rules::DEVELOPER_NAMES.join(", ")
+        )));
+        let names = Box::new(Orientation::Vertical, 5);
+        let add = Button::with_label("Add directory name");
+        add.set_halign(Align::Start);
+        let list = names.clone();
+        add.connect_clicked(move |_| {
+            Self::add(&list, "").grab_focus();
+        });
+        preferences.append(&field("Custom names at any depth", &names));
+        preferences.append(&add);
+        let row = Box::new(Orientation::Horizontal, 6);
+        let file = entry("No ignore file");
+        file.set_editable(false);
+        let choose = Button::with_label("Choose…");
+        let clear = Button::with_label("Clear");
+        let target = file.clone();
+        clear.connect_clicked(move |_| target.set_text(""));
+        connect_chooser(
+            window,
+            &choose,
+            &file,
+            "Choose a trusted local ignore file",
+            gtk::FileChooserAction::Open,
+        );
+        row.append(&file);
+        row.append(&choose);
+        row.append(&clear);
+        preferences.append(&field("Ignore file (optional)", &row));
+        preferences.append(&note("Choose a trusted file outside the mount. Git ignore patterns apply to directories relative to the mount root at startup."));
+        Self {
+            names,
+            developer,
+            file,
+        }
+    }
+
+    fn load(&self, rules: DirectoryRules) {
+        while let Some(input) = self.names.first_child() {
+            self.names.remove(&input);
+        }
+        for name in rules.local_only {
+            Self::add(&self.names, &name);
+        }
+        self.developer.set_active(rules.developer_compatibility);
+        self.file.set_text(
+            rules
+                .ignore_file
+                .as_deref()
+                .and_then(Path::to_str)
+                .unwrap_or_default(),
+        );
+    }
+
+    fn values(&self) -> DirectoryRules {
+        let mut local_only = Vec::new();
+        let mut child = self.names.first_child();
+        while let Some(input) = child {
+            child = input.next_sibling();
+            local_only.push(input.downcast::<Entry>().unwrap().text().to_string());
+        }
+        let file = self.file.text();
+        DirectoryRules {
+            local_only,
+            developer_compatibility: self.developer.is_active(),
+            ignore_file: (!file.is_empty()).then(|| PathBuf::from(file.as_str())),
+        }
+    }
+}
+
 pub struct Form {
     pub name: Entry,
     pub kind: DropDown,
@@ -63,6 +196,7 @@ pub struct Form {
     account_slot: Box,
     folder_slot: Box,
     pub customize: CheckButton,
+    directories: Directories,
     cache: CacheControls,
     video_downloads: DropDown,
     pin: CheckButton,
@@ -274,27 +408,13 @@ impl Form {
         let choose = Button::from_icon_name("folder-open-symbolic");
         choose.set_tooltip_text(Some("Choose local mount folder"));
         row.append(&choose);
-        let parent = window.downgrade();
-        let destination = mountpoint.clone();
-        choose.connect_clicked(move |_| {
-            let dialog = gtk::FileChooserNative::new(
-                Some("Choose an empty folder"),
-                parent.upgrade().as_ref(),
-                gtk::FileChooserAction::SelectFolder,
-                Some("Select"),
-                Some("Cancel"),
-            );
-            let destination = destination.clone();
-            gtk::glib::spawn_future_local(async move {
-                if dialog.run_future().await == gtk::ResponseType::Accept
-                    && let Some(path) = dialog.file().and_then(|f| f.path())
-                    && let Some(text) = path.to_str()
-                {
-                    destination.set_text(text);
-                }
-                dialog.destroy();
-            });
-        });
+        connect_chooser(
+            window,
+            &choose,
+            &mountpoint,
+            "Choose an empty folder",
+            gtk::FileChooserAction::SelectFolder,
+        );
         let destination = field("Local mount folder", &row);
         destination.append(&note(
             "Choose an empty folder outside other sync folders. Missing folders will be created.",
@@ -321,6 +441,7 @@ impl Form {
         let pin = CheckButton::with_label("Download the selected folder for offline use");
         preferences.append(&pin);
         preferences.append(&note("Pinned files can exceed a fixed limit. Existing pins and unsynced edits are protected."));
+        let directories = Directories::new(window, &preferences);
         let video_downloads = DropDown::from_strings(&[
             "Conservative — download ranges as needed",
             "Balanced — download full videos for playback",
@@ -372,6 +493,7 @@ impl Form {
             "Login startup uses a systemd user service and requires a remembered sign-in.",
         ));
         if create {
+            let reset_directories = directories.clone();
             let reset_cache = cache.clone();
             let reset_videos = video_downloads.clone();
             let reset_pin = pin.clone();
@@ -383,6 +505,7 @@ impl Form {
             let reset_remote = remote.clone();
             customize.connect_toggled(move |choice| {
                 if !choice.is_active() {
+                    reset_directories.load(DirectoryRules::default());
                     reset_remote.set_text("/");
                     reset_pin.set_active(false);
                     reset_mount.set_active(true);
@@ -478,6 +601,7 @@ impl Form {
             folder_slot,
             customize,
             cache,
+            directories,
             video_downloads,
             pin,
             no_trash,
@@ -617,6 +741,7 @@ impl Form {
         self.shared_folders
             .set_active(a.shared_folders == Some(true));
         self.no_trash.set_active(o.no_trash.unwrap_or(false));
+        self.directories.load(o.directory_rules.unwrap_or_default());
         self.video_downloads
             .set_selected(o.video_downloads.unwrap_or_default() as u32);
         self.cloud_thumbnails
@@ -685,13 +810,16 @@ impl Form {
     pub fn options(&self) -> Result<Options> {
         check_folder(&self.remote.text())?;
         self.check_mountpoint()?;
-        Ok(self.values())
+        let options = self.values();
+        options.validate_directories()?;
+        Ok(options)
     }
 
     pub fn values(&self) -> Options {
         self.thumbnail_limit.update();
         let (cache_mib, cache_free_percent) = self.cache.values();
         Options {
+            directory_rules: Some(self.directories.values()),
             folder: self.remote.text().to_string(),
             mountpoint: PathBuf::from(self.mountpoint.text().as_str()),
             cache_mib,
@@ -771,6 +899,13 @@ impl Form {
             yes(o.mount),
             yes(o.login)
         );
+        if let Some(rules) = &o.directory_rules
+            && *rules != DirectoryRules::default()
+        {
+            text.push_str(&format!("\n\nLocal-only directories (new only, no cloud backup)\nDeveloper compatibility: {}\nCustom names: {}\nIgnore file: {}",
+                yes(rules.developer_compatibility), rules.local_only.join(", "),
+                rules.ignore_file.as_deref().and_then(Path::to_str).unwrap_or("None")));
+        }
         if o.login {
             text.push_str("\n\nFinish replaces any existing login service executable. The system client (/usr/bin/pilvora) links the service to future package upgrades. Other clients install a private copy.");
         }
@@ -954,6 +1089,19 @@ mod tests {
         assert!(form.fresh.is_sensitive());
         assert_eq!(form.cache.values(), (384, None));
         form.customize.set_active(true);
+        assert!(form.values().directory_rules.unwrap() == DirectoryRules::default());
+        let custom = Directories::add(&form.directories.names, "bad/path");
+        assert!(form.options().is_err());
+        custom.set_text("target");
+        form.directories.developer.set_active(true);
+        form.directories.file.set_text("/fixture/ignore");
+        let rules = form.options().unwrap().directory_rules.unwrap();
+        form.directories.load(rules.clone());
+        assert!(form.directories.values() == rules);
+        form.directories.developer.set_active(false);
+        assert_eq!(form.directories.values().local_only, ["target"]);
+        form.review(None).unwrap();
+        assert!(form.review.text().contains("no cloud backup"));
         form.remote.set_text("/Photos");
         form.cache.load(32, None);
         form.mount.set_active(false);
@@ -973,6 +1121,7 @@ mod tests {
         assert!(form.options().unwrap().indexing == Some(Indexing::Selected));
         form.customize.set_active(false);
         let reset = form.options().unwrap();
+        assert!(reset.directory_rules.unwrap() == DirectoryRules::default());
         assert_eq!(reset.folder, "/");
         assert!(reset.mount && !reset.pin);
         assert_eq!(reset.no_trash, Some(true));

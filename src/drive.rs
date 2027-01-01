@@ -674,9 +674,7 @@ pub fn split(path: &str) -> (&str, &str) {
     (if parent.is_empty() { "/" } else { parent }, name)
 }
 
-pub fn valid_name(name: &str) -> bool {
-    !matches!(name, "" | "." | "..") && !name.contains(['/', '\0'])
-}
+pub use crate::directory_rules::valid_name;
 
 /// For experiments on a private, trusted directory. No credentials required.
 pub struct Local(pub PathBuf);

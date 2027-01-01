@@ -18,7 +18,11 @@ cargo run --locked --manifest-path gui/Cargo.toml
 
 Click the cloud to open **Sync status**. Right-click for the menu. Some
 panels always show a menu; choose **Sync status…** there. With multiple
-profiles, switch accounts below the title bar. If no profile has a local
+local sync journals, **All profiles** combines activity and labels each entry
+with its profile. Select a profile below the title bar to focus on it or
+review all its conflicts. With one journal, the selector stays hidden.
+Renames show the old filename below the new path. Moves between folders
+show the original path relative to the mounted folder. If no profile has a local
 sync journal yet, the cloud opens **Manage profiles** instead.
 
 Choose **Manage profiles** for account setup, service controls and settings,
@@ -134,7 +138,7 @@ limit, remembered sign-in and **Skip Trash in GNOME Files** (`no_trash`) for
 future profiles. **Add profile** opens the setup wizard.
 
 Leave the application ID blank for automatic detection. The wizard checks
-`PILVORA_CLIENT_ID`, then `client_id` in the default profile (`config.toml`).
+`PILVORA_CLIENT_ID`, then `client_id` in the selected default profile.
 If neither is available, it reuses an ID only when the named profiles
 with valid IDs agree. Otherwise it uses the built-in Pilvora
 registration. No sign-in, tenant or file permissions are copied
@@ -207,9 +211,21 @@ the old sign-in. Use **Add profile** for another account or library.
 Use **Back** during sign-in to retry without losing your choices. If consent
 is blocked, ask your administrator to approve the application. If the
 keyring is unavailable, unlock it or clear **Remember sign-in**.
-If saving sign-in fails after the cache is created, use **Set up profile**
+If saving sign-in fails after the cache is created, use **Recover profile**
 on that entry in **Manage profiles** with the same drive and folder. This recovery
 path keeps the full setup steps so you can check the previous folder.
+
+Under **Configure profile → Storage and startup → Local-only directories**,
+use **Add directory name** for each custom name. Edit a name in place or
+use its delete icon to remove it. **Choose…** selects a trusted local
+Git ignore file and **Clear** removes the selection. **Developer compatibility**
+adds `.git`, `node_modules`, `.venv`, `__pycache__` and `target`. It starts
+off and leaves custom names and the ignore file intact when turned off.
+
+After remounting, only newly created matching directories stay local.
+Existing synced directories keep syncing. Existing local-only directories
+stay local and have **no cloud backup**. See
+[local-only directories](../docs/cache.md#local-only-directories).
 
 For writable profiles, **Storage and startup** also offers
 [Skip Trash in GNOME Files](../docs/filesystem.md#skip-gnome-trash).
@@ -274,7 +290,11 @@ and keeps `common` for the saved sign-in.
   locally and unsynced. See [conflict recovery](../docs/recovery.md#review-file-conflicts)
   for manual recovery and terminal commands.
 
-The app discovers default and named profiles using the CLI's configuration
+Use **Set as default** to choose which profile terminal commands use when
+you omit `--profile`. A profile with **Missing settings** can be
+[recovered or archived](../docs/profiles.md#recover-or-archive-missing-settings).
+
+The app discovers named profiles using the CLI's configuration
 and state directories. While download progress is enabled or Sync status
 is open, it requests live transfer
 names and byte counts from the mount's private `transfers.sock`. It reads

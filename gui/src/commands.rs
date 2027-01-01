@@ -191,6 +191,29 @@ pub fn run(action: Action) -> Result<()> {
             );
             unmount(path)?;
         }
+        Action::SetDefault(name) => {
+            let result = cli(Some(&name), client()?)?.arg("set-default").output()?;
+            ensure!(
+                result.status.success(),
+                "Could not set default. {}",
+                String::from_utf8_lossy(&result.stderr).trim()
+            );
+        }
+        Action::ArchiveProfile(Some(name), expected) => {
+            let result = cli(Some(&name), client()?)?
+                .args([
+                    "archive-profile",
+                    "--confirm",
+                    "--expected-profile",
+                    &expected,
+                ])
+                .output()?;
+            ensure!(
+                result.status.success(),
+                "Could not archive profile. {}",
+                String::from_utf8_lossy(&result.stderr).trim()
+            );
+        }
         Action::RemoveProfile(name, expected) => {
             let result = cli(name.as_deref(), client()?)?
                 .args([

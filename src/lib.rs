@@ -12,6 +12,7 @@ pub mod deletes;
 mod delta;
 mod desktop;
 pub use desktop::sync_now;
+pub mod directory_rules;
 pub mod drive;
 mod folders;
 pub mod fs;

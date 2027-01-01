@@ -125,7 +125,9 @@ impl Editor {
         let before = self.before.as_ref().context("Reopen Settings.")?;
         let original = self.original_options.as_ref().context("Reopen Settings.")?;
         ensure!(
-            (original.indexing.is_some() || options.indexing == before.1.indexing)
+            (original.directory_rules.is_some()
+                || options.directory_rules == before.1.directory_rules)
+                && (original.indexing.is_some() || options.indexing == before.1.indexing)
                 && (original.fixed_cache
                     || original.cache_free_percent.is_some()
                     || options.cache_free_percent.is_none())
@@ -225,11 +227,14 @@ impl Wizard {
                 saved,
                 options,
                 restart,
-                service: self.managed.then(|| {
-                    self.name
-                        .as_ref()
-                        .map_or_else(|| "pilvora".to_owned(), |name| format!("pilvora@{name}"))
-                }),
+                service: if self.managed {
+                    Some(format!(
+                        "pilvora@{}",
+                        self.name.as_deref().context("Missing profile name")?
+                    ))
+                } else {
+                    None
+                },
             })
         } else {
             // A manual remount needs an authenticated helper to own the new mount.
@@ -370,10 +375,10 @@ fn apply(
     );
     let owner = if p.managed {
         // A login unit can exist while a manually launched process owns the folder.
-        let unit = match &p.name {
-            Some(name) => format!("pilvora@{name}.service"),
-            None => "pilvora.service".into(),
-        };
+        let unit = format!(
+            "pilvora@{}.service",
+            p.name.as_deref().context("Missing profile name")?
+        );
         let owner = std::process::Command::new("systemctl")
             .args(["--user", "show", "--property=MainPID", "--value", &unit])
             .output()?;
@@ -440,6 +445,7 @@ fn apply_verified(
             Ok(Outcome::Restarted)
         }
         Update::Stop(options) => {
+            options.check_ignore_file()?;
             let path = p.mount.as_ref().context("Missing mount folder.")?;
             let state = p.state.as_ref().context("Missing profile state.")?;
             if p.managed {
@@ -532,12 +538,12 @@ mod tests {
         };
         let dir = tempfile::tempdir()?;
         let home = dir.path();
-        let config = home.join("pilvora/config.toml");
+        let config = home.join("pilvora/profiles/default.toml");
         let mount = home.join("mount");
-        let state = home.join("state");
+        let state = home.join("state/profiles/default");
         fs::create_dir(home.join("remote"))?;
         fs::write(home.join("remote/example"), "fixture")?;
-        fs::create_dir(home.join("pilvora"))?;
+        fs::create_dir_all(home.join("pilvora/profiles"))?;
         fs::write(&config, "local = '~/remote'\nmountpoint = '~/mount'\n")?;
         fs::set_permissions(&config, fs::Permissions::from_mode(0o600))?;
         struct Helper<'a>(Child, &'a std::path::Path);
@@ -561,7 +567,7 @@ mod tests {
                     .env("HOME", home)
                     .env("XDG_CONFIG_HOME", home)
                     .arg("--state")
-                    .arg(&state)
+                    .arg(home.join("state"))
                     .arg("desktop-setup")
                     .stdin(Stdio::piped())
                     .stdout(Stdio::piped())
@@ -759,7 +765,9 @@ mod tests {
         let parent = gtk::Window::new();
         let (tx, rx) = async_channel::unbounded();
         let mut state = Snapshot::default();
+        let name = Some("work".to_string());
         state.profiles.push(Profile {
+            name: name.clone(),
             configured: true,
             managed: false,
             mount: Some("/fixture".into()),
@@ -767,7 +775,7 @@ mod tests {
             live: Some(Default::default()),
             ..Default::default()
         });
-        let mut editor = Wizard::new(&parent, Action::Setup(None), &state, tx, None);
+        let mut editor = Wizard::new(&parent, Action::Setup(name.clone()), &state, tx, None);
         editor.edit.file = Some(Arc::new(ProfileFile::load(path.clone()).unwrap()));
         editor.edit.mount_id = Some(1);
         editor.show(Step::Loading);
@@ -825,7 +833,7 @@ mod tests {
         let options = editor.form.values();
         editor.start_update(Update::Stop(options.clone())).unwrap();
         assert!(matches!(
-            editor.edit.registry.borrow().get(&None),
+            editor.edit.registry.borrow().get(&name),
             Some(None)
         ));
         assert!(editor.start_update(Update::Stop(options)).is_err());
@@ -843,10 +851,10 @@ mod tests {
         editor.handle(Input::Next).unwrap();
         respond(ResponseType::Accept, true, true);
         editor.confirm_edit().await.unwrap();
-        let dialog = editor.edit.registry.borrow()[&None].clone().unwrap();
+        let dialog = editor.edit.registry.borrow()[&name].clone().unwrap();
         dialog.present();
         dialog.hide();
-        editor.edit.registry.borrow()[&None]
+        editor.edit.registry.borrow()[&name]
             .as_ref()
             .unwrap()
             .present();
@@ -854,10 +862,10 @@ mod tests {
         assert!(editor.commit_edit(false).is_err());
         assert!(matches!(rx.recv().await.unwrap(), Input::Applied(Err(_))));
         assert!(editor.edit.registry.borrow().is_empty());
-        editor.edit.registry.borrow_mut().insert(None, None);
+        editor.edit.registry.borrow_mut().insert(name.clone(), None);
         assert!(editor.commit_edit(false).is_err());
-        editor.edit.release(&None);
-        assert!(editor.edit.registry.borrow().contains_key(&None));
+        editor.edit.release(&name);
+        assert!(editor.edit.registry.borrow().contains_key(&name));
         editor.edit.registry.borrow_mut().clear();
         assert_eq!(fs::read_to_string(&path).unwrap(), original);
         editor.show(Step::Settings);

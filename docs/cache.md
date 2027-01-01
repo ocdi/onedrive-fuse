@@ -85,7 +85,7 @@ These are space checks, not a dedicated disk allocation. Active transfers
 in one mount share a budget. Other profiles, applications, quotas, filesystem
 overhead and in-flight operations can still exhaust space. Keep backups.
 
-The state directory defaults to `~/.local/state/pilvora`. Each mount
+The state directory defaults to `~/.local/state/pilvora/profiles/NAME`. Each mount
 needs exclusive access to its own state. SQLite records paths, OneDrive
 IDs, eTags and write states. The directory must be private (`0700`).
 **Cached contents and the journal are unencrypted.** Keep them on reliable
@@ -287,13 +287,21 @@ recovery and use a new profile if the original folder is unavailable.
 
 ## Local-only directories
 
-To keep newly created build directories on this computer, add either or
-both options to the [profile](profiles.md#profile-settings) and remount:
+Open **Configure profile → Storage and startup → Local-only directories**
+or edit the [profile](profiles.md#profile-settings) and remount.
+No directories are excluded by default. Combine any of these options:
 
 ```toml
-local_only = ["node_modules", ".venv", "__pycache__", "target"]
+developer_compatibility = true
+local_only = ["build", "scratch"]
 ignore_file = "~/projects/example/.gitignore"
 ```
+
+**Developer compatibility** adds `.git`, `node_modules`, `.venv`, `__pycache__`
+and `target` at any depth. Turning it off preserves custom names, including
+any that overlap the preset, and the ignore file. Back up local Git history
+separately. Upgrade the client and login service before enabling the preset.
+For a single mount, use `pilvora mount --developer-compatibility`.
 
 `local_only` matches directory names at any depth. `ignore_file` reads one
 trusted local file with Git ignore syntax at startup. Rules are relative to

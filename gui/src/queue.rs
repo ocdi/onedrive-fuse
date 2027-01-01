@@ -52,7 +52,7 @@ pub fn notify(app: &gtk::Application, old: &Snapshot, new: &Snapshot) {
 
 #[derive(Clone, Debug, PartialEq)]
 struct Row {
-    resolve: Option<FileSelection>,
+    resolve: Option<(Option<String>, FileSelection)>,
     retrieved: Option<u64>,
     size: Option<u64>,
     icon: &'static str,
@@ -64,6 +64,7 @@ struct Row {
 
 #[derive(Debug, Default, PartialEq)]
 struct Report {
+    notices: Vec<String>,
     conflicts: Vec<Row>,
     more_conflicts: bool,
     attention: Vec<Row>,
@@ -77,6 +78,19 @@ struct Report {
 
 fn display(path: &str) -> String {
     path.chars().flat_map(char::escape_debug).collect()
+}
+
+fn move_detail(from: &str, to: &str, pending: bool) -> String {
+    if let (Some((old_dir, name)), Some((new_dir, _))) =
+        (from.rsplit_once('/'), to.rsplit_once('/'))
+        && old_dir == new_dir
+    {
+        let action = if pending { "Rename" } else { "Renamed" };
+        format!("{action} from {}", display(name))
+    } else {
+        let action = if pending { "Move" } else { "Moved" };
+        format!("{action} from {}", display(from))
+    }
 }
 
 fn read(dir: &Path) -> Result<Report> {
@@ -387,24 +401,24 @@ fn read_with_pin(
             let state: String = row.get(1)?;
             let action: String = row.get(2)?;
             let source = row.get::<_, Option<String>>(3)?.and_then(relative);
-            let title = match &source {
-                Some(from) => format!("{} → {}", display(from), display(&path)),
-                None => display(&path),
-            };
+            let title = display(&path);
+            let action = source
+                .as_deref()
+                .map_or(action, |from| move_detail(from, &path, true));
             let resolvable = state == "conflict"
                 && !row.get::<_, bool>(4)?
                 && (table == "files" || (table == "pending_moves" && source.is_some()));
             let detail = match state.as_str() {
                 "conflict" if row.get::<_, bool>(4)? => "The original OneDrive folder was missing or replaced. Your file is saved locally. Stop the mount and use pilvora rescue to save it elsewhere.".into(),
                 "conflict" if table == "pending_dirs" => "Folder conflict · Check the online folder and run pilvora status for recovery options.".into(),
-                "conflict" if resolvable => format!("{action} conflict"),
-                "conflict" => format!("{action} conflict · Run pilvora status for recovery options."),
+                "conflict" if resolvable => format!("Conflict · {action}"),
+                "conflict" => format!("Conflict · {action} · Run pilvora status for recovery options."),
                 "interrupted" => "Interrupted edit · The local file may be incomplete. Stop the mount and use pilvora rescue to inspect it.".into(),
                 "locked" => "Upload pending · Locked online · The last save is stored locally. Online write-back retries automatically. Unfinished edits pause retries until you save or close the file.".into(),
                 _ => format!("{action} · {state}"),
             };
             let item = Row {
-                resolve: resolvable.then_some(FileSelection { path, source }),
+                resolve: resolvable.then_some((None, FileSelection { path, source })),
                 retrieved: None,
                 size: None,
                 progress: None,
@@ -478,10 +492,8 @@ fn read_with_pin(
                 "pin" => "Available offline",
                 _ => continue,
             };
-            let title = match row.get::<_, Option<String>>(2)?.and_then(relative) {
-                Some(from) => format!("{} → {}", display(&from), display(&path)),
-                None => display(&path),
-            };
+            let title = display(&path);
+            let source = row.get::<_, Option<String>>(2)?.and_then(relative);
             entries.push(Row {
                 resolve: None,
                 retrieved: amount(5),
@@ -495,6 +507,9 @@ fn read_with_pin(
                 title,
                 detail: match (operation.as_str(), amount(6)) {
                     ("partial", Some(read)) => format!("Partial read · {}", bytes(read)),
+                    ("move", _) => source
+                        .as_deref()
+                        .map_or_else(|| detail.into(), |from| move_detail(from, &path, false)),
                     _ => detail.into(),
                 },
                 at: row.get(3)?,
@@ -553,7 +568,13 @@ mod tests {
         assert_eq!(report.operations[0].at, Some(123));
         assert_eq!(report.history.len(), 4);
         assert_eq!(report.history[0].title, "/incoming");
-        assert_eq!(report.history[1].title, "/note → /new");
+        assert_eq!(report.history[1].title, "/new");
+        assert_eq!(report.history[1].detail, "Renamed from note");
+        assert_eq!(report.history[0].detail, "Moved or renamed");
+        assert_eq!(
+            move_detail("/docs/a", "/archive/b", false),
+            "Moved from /docs/a"
+        );
         assert_eq!(report.history[2].detail, "Uploaded");
         assert_eq!(report.history[3].title, "/");
         assert!(report.history.iter().all(|r| r.at.is_some()));
@@ -592,7 +613,10 @@ mod tests {
         assert!(report.more && report.review);
         assert_eq!(report.conflicts.len(), 2);
         assert_eq!(report.operations.len(), 498);
-        assert_eq!(report.conflicts[0].resolve.as_ref().unwrap().path, "/other");
+        assert_eq!(
+            report.conflicts[0].resolve.as_ref().unwrap().1.path,
+            "/other"
+        );
         assert_eq!(report.conflicts[1].title, "/z/draft");
         assert!(report.conflicts[1].resolve.is_none());
         assert!(report.conflicts[1].detail.contains("missing or replaced"));
@@ -660,11 +684,10 @@ mod tests {
             "Upload · queued",
             "Upload pending · Locked online",
             "Unfinished edits pause retries until you save or close the file",
-            "Move · moving",
+            "Rename from old · moving",
             "Update timestamp · queued",
             "/touched",
             "Delete folder · queued",
-            "/old",
             "/new",
             "/kept",
             "OneDrive Recycle Bin",

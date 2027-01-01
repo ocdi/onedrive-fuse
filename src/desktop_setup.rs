@@ -4,7 +4,7 @@ use crate::{
     mountpoint, separate, serve,
     service::Service,
     settings::{self, Mode, Settings},
-    setup_protocol::{Account, Options, Reply, Request},
+    setup_protocol::{self, Account, Options, Reply, Request},
     state_path,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -268,13 +268,14 @@ fn resolved_application_id_keeps_the_original_cache() {
     assert!(resolved.state.is_some() && resolved.client_id.is_some());
 }
 
-fn session(profile: Option<&str>, create: bool, override_state: Option<PathBuf>) -> Result<()> {
+fn session(profile: &str, create: bool, override_state: Option<PathBuf>) -> Result<()> {
+    super::check_pending_migration(profile)?;
     let path = settings::path(profile)?;
     let exists = path.try_exists()?;
     let service = Service::new(profile)?;
     let managed = service.managed()?;
     ensure!(
-        !create || (!exists && !managed && profile.is_some()),
+        !create || (!exists && !managed),
         "Profile already exists. Choose a new name."
     );
     let original = Settings::load(&path)?;
@@ -288,6 +289,11 @@ fn session(profile: Option<&str>, create: bool, override_state: Option<PathBuf>)
         "This profile already has a cache. Choose a new name."
     );
     let saved = Options {
+        directory_rules: Some(setup_protocol::DirectoryRules {
+            local_only: settings.local_only.clone(),
+            developer_compatibility: settings.developer_compatibility,
+            ignore_file: settings.ignore_file.clone(),
+        }),
         folder: settings.folder.clone(),
         mountpoint: settings.mountpoint.clone().unwrap_or_default(),
         cache_mib: settings.cache_mib,
@@ -352,6 +358,7 @@ fn session(profile: Option<&str>, create: bool, override_state: Option<PathBuf>)
         },
         supports_indexing: true,
         supports_video_downloads: true,
+        supports_directory_rules: true,
     })?;
     let unchanged = || -> Result<()> {
         ensure!(
@@ -401,6 +408,15 @@ fn session(profile: Option<&str>, create: bool, override_state: Option<PathBuf>)
     };
     if options.login {
         service.check_install()?;
+    }
+    if let Some(rules) = options.directory_rules {
+        settings.local_only = rules.local_only;
+        settings.developer_compatibility = rules.developer_compatibility;
+        settings.ignore_file = rules
+            .ignore_file
+            .as_deref()
+            .map(settings::expand)
+            .transpose()?;
     }
     settings.folder = options.folder;
     settings.mountpoint = Some(mount.clone());
@@ -479,7 +495,7 @@ fn session(profile: Option<&str>, create: bool, override_state: Option<PathBuf>)
                 if settings.remember {
                     return graph.remember_after_bind(&state, write, save_profile).with_context(|| {
                         if !exists {
-                            "Could not save the profile or sign-in. Keep the cache. In Manage profiles choose Set up profile for this account, unlock the keyring or clear Remember sign-in, and use the same drive and folder."
+                            "Could not save the profile or sign-in. Keep the cache. In Manage profiles choose Recover profile for this account, unlock the keyring or clear Remember sign-in, and use the same drive and folder."
                         } else {
                             "Could not save the profile or sign-in. Check the configuration and keyring, then retry."
                         }
@@ -569,7 +585,7 @@ fn session(profile: Option<&str>, create: bool, override_state: Option<PathBuf>)
     })
 }
 
-pub fn run(profile: Option<&str>, create: bool, state: Option<PathBuf>) -> Result<()> {
+pub fn run(profile: &str, create: bool, state: Option<PathBuf>) -> Result<()> {
     if let Err(e) = session(profile, create, state) {
         reply(Reply::Error {
             message: format!("{e:#}"),
