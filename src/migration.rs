@@ -58,6 +58,7 @@ pub fn run(name: &str, state: Option<PathBuf>) -> Result<()> {
     let published = pending.is_some() && !present(&old)?;
     let source = if published { &dest } else { &old };
     let saved = present(source)?;
+    let state = state.map(std::path::absolute).transpose()?;
     let custom = state.is_some();
     let settings = Settings::load(source)?;
     if let Some(path) = settings.mountpoint {
@@ -88,26 +89,43 @@ pub fn run(name: &str, state: Option<PathBuf>) -> Result<()> {
     );
     let has_state = present(&journal)?;
     ensure!(saved || has_state, "No unnamed profile to migrate.");
-    // Tie retries to both original files, even across a crash between renames.
-    let identity = |index: &Path| -> Result<String> {
+    // Bind retries to the original settings and, when present, the journal.
+    // A settings-only retry must still have no source or destination state.
+    let identity = |index: Option<&Path>| -> Result<String> {
         let cfg = source.symlink_metadata()?;
-        let db = index.symlink_metadata()?;
+        let journal_id = match index {
+            Some(path) => {
+                let db = path.symlink_metadata()?;
+                format!("{}:{}", db.dev(), db.ino())
+            }
+            None => "no-journal".to_owned(),
+        };
         Ok(format!(
-            "{name}\n{}:{}\n{}:{}\n",
+            "{name}\n{}:{}\n{journal_id}\n",
             cfg.dev(),
-            cfg.ino(),
-            db.dev(),
-            db.ino()
+            cfg.ino()
         ))
+    };
+    let record_start = |index: Option<&Path>| -> Result<()> {
+        let mut file = tempfile::NamedTempFile::new_in(&config)?;
+        file.write_all(identity(index)?.as_bytes())?;
+        file.as_file().sync_all()?;
+        file.persist_noclobber(&record)?;
+        legacy.sync_all()?;
+        Ok(())
     };
     if let Some(expected) = &pending {
         let moved = target.join("index.sqlite");
+        let index = if has_state {
+            ensure!(!present(&target)?, "Conflicting migration destination.");
+            Some(journal.as_path())
+        } else if present(&target)? {
+            Some(moved.as_path())
+        } else {
+            None
+        };
         ensure!(
-            !has_state || !present(&target)?,
-            "Conflicting migration destination."
-        );
-        ensure!(
-            identity(if has_state { &journal } else { &moved })? == *expected,
+            identity(index)? == *expected,
             "Migration files changed. Check the backup before continuing."
         );
     }
@@ -162,11 +180,7 @@ pub fn run(name: &str, state: Option<PathBuf>) -> Result<()> {
             }
         }
         if saved && pending.is_none() {
-            let mut file = tempfile::NamedTempFile::new_in(&config)?;
-            file.write_all(identity(&journal)?.as_bytes())?;
-            file.as_file().sync_all()?;
-            file.persist_noclobber(&record)?;
-            legacy.sync_all()?;
+            record_start(Some(&journal))?;
         }
         fs::DirBuilder::new().mode(0o700).create(&staged)?;
         let mut moved = Vec::new();
@@ -189,6 +203,8 @@ pub fn run(name: &str, state: Option<PathBuf>) -> Result<()> {
         }
         File::open(&profiles)?.sync_all()?;
         lifecycle.sync_all()?;
+    } else if saved && pending.is_none() {
+        record_start(None)?;
     }
     if saved {
         if !published {
@@ -198,10 +214,8 @@ pub fn run(name: &str, state: Option<PathBuf>) -> Result<()> {
         directory.sync_all()?;
         legacy.sync_all()?;
         settings::write_selection(&config, name)?;
-        if pending.is_some() || has_state {
-            fs::remove_file(&record)?;
-            legacy.sync_all()?;
-        }
+        fs::remove_file(&record)?;
+        legacy.sync_all()?;
         println!(
             "Migrated the default profile to {name}. Sign in again before installing its service."
         );

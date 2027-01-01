@@ -90,7 +90,10 @@ pub(crate) fn check_named_siblings(profile: &str, root: &Path) -> Result<()> {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                 result => result?,
             };
-            let own = root.join(entry).symlink_metadata()?;
+            let own = match root.join(entry).symlink_metadata() {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                result => result?,
+            };
             ensure!(
                 (sibling.dev(), sibling.ino()) != (own.dev(), own.ino()),
                 "Another saved profile uses this {label}. Separate the profiles before continuing."

@@ -310,3 +310,85 @@ fn unmigrated_custom_state_blocks_named_removal_and_archival() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn migration_compares_relative_overrides_to_the_saved_absolute_base() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let root = home.path();
+    let old = root.join("config/pilvora/config.toml");
+    save(&old)?;
+    fs::write(&old, "state = '~/cache'\n")?;
+    drop(Cache::open(&root.join("cache"), 0)?);
+    let migrate = |base: &str| {
+        client(root)
+            .current_dir(root)
+            .args([
+                "--profile",
+                "home",
+                "--state",
+                base,
+                "migrate-profile",
+                "--confirm",
+            ])
+            .output()
+    };
+    assert!(!migrate("./other")?.status.success());
+    assert!(old.exists());
+    assert!(migrate("./cache")?.status.success());
+    assert!(root.join("cache/profiles/home/index.sqlite").is_file());
+    Ok(())
+}
+
+#[test]
+fn settings_only_migration_resumes_after_default_selection_fails() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let root = home.path();
+    let config = root.join("config/pilvora");
+    save(&config.join("config.toml"))?;
+    let selector = config.join("default-profile");
+    fs::create_dir(&selector)?;
+    let migrate = |name: &str| {
+        client(root)
+            .args(["--profile", name, "migrate-profile", "--confirm"])
+            .output()
+    };
+    assert!(!migrate("home")?.status.success());
+    assert!(config.join("profiles/home.toml").exists());
+    fs::remove_dir(&selector)?;
+    assert!(!migrate("other")?.status.success());
+    assert!(migrate("home")?.status.success());
+    assert_eq!(fs::read_to_string(selector)?.trim(), "home");
+    assert!(!config.join(".profile-migration").exists());
+    assert!(!root.join(".local/state/pilvora").exists());
+    Ok(())
+}
+
+#[test]
+fn orphan_without_files_still_checks_for_shared_journals_before_archive() -> Result<()> {
+    use std::os::unix::fs::symlink;
+    let home = tempfile::tempdir()?;
+    let root = home.path();
+    let profiles = root.join(".local/state/pilvora/profiles");
+    let orphan = profiles.join("orphan");
+    let sibling = profiles.join("work");
+    save(&root.join("config/pilvora/profiles/work.toml"))?;
+    drop(Cache::open(&orphan, 0)?);
+    fs::remove_dir(orphan.join("files"))?;
+    fs::create_dir_all(sibling.join("files"))?;
+    let link = sibling.join("index.sqlite");
+    symlink(orphan.join("index.sqlite"), &link)?;
+    let archive = || {
+        client(root)
+            .args(["--profile", "orphan", "archive-profile", "--confirm"])
+            .output()
+    };
+    let blocked = archive()?;
+    assert!(!blocked.status.success());
+    assert!(String::from_utf8(blocked.stderr)?.contains("uses this sync journal"));
+    fs::remove_file(&link)?;
+    fs::write(&link, b"unrelated")?;
+    assert!(archive()?.status.success());
+    assert!(profiles.join(".archived-orphan/index.sqlite").exists());
+    assert_eq!(fs::read(link)?, b"unrelated");
+    Ok(())
+}
