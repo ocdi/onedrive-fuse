@@ -55,6 +55,11 @@ fn check_exclusive_state(profile: &str, root: &Path) -> Result<()> {
         matches!(legacy.symlink_metadata(),Err(e) if e.kind()==std::io::ErrorKind::NotFound),
         "Migrate the unnamed profile before removing or archiving profiles."
     );
+    check_named_siblings(profile, root)
+}
+
+// Caller holds the profiles directory lock. Migration also holds the legacy lock.
+pub(crate) fn check_named_siblings(profile: &str, root: &Path) -> Result<()> {
     let target = root.metadata().context("Cannot verify profile state.")?;
     let check = |name: &str| -> Result<()> {
         let path = settings::path(name)?;
@@ -74,7 +79,7 @@ fn check_exclusive_state(profile: &str, root: &Path) -> Result<()> {
         };
         ensure!(
             (meta.dev(), meta.ino()) != (target.dev(), target.ino()),
-            "Another saved profile uses this state directory. Separate the profiles before removal."
+            "Another saved profile uses this state directory. Separate the profiles before continuing."
         );
         // Siblings may link individual cache components across state roots.
         for (entry, label) in [
@@ -88,7 +93,7 @@ fn check_exclusive_state(profile: &str, root: &Path) -> Result<()> {
             let own = root.join(entry).symlink_metadata()?;
             ensure!(
                 (sibling.dev(), sibling.ino()) != (own.dev(), own.ino()),
-                "Another saved profile uses this {label}. Separate the profiles before removal."
+                "Another saved profile uses this {label}. Separate the profiles before continuing."
             );
             if entry == "files" {
                 // Even separate stores can contain links to individual
@@ -106,7 +111,7 @@ fn check_exclusive_state(profile: &str, root: &Path) -> Result<()> {
                             .metadata()?;
                         ensure!(
                             (parent.dev(), parent.ino()) != (own.dev(), own.ino()),
-                            "Another saved profile links to files in this cache. Separate the profiles before removal."
+                            "Another saved profile links to files in this cache. Separate the profiles before continuing."
                         );
                     }
                 }

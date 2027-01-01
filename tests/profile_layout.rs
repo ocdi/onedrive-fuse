@@ -284,12 +284,20 @@ fn unmigrated_custom_state_blocks_named_removal_and_archival() -> Result<()> {
     let config = root.join("config/pilvora");
     let path = config.join("profiles/work.toml");
     save(&path)?;
+    save(&config.join("config.toml"))?;
     let state = root.join(".local/state/pilvora/profiles/work");
     drop(Cache::open(&state, 0)?);
     fs::write(
         config.join("config.toml"),
         "state = '~/.local/state/pilvora/profiles/work'\n",
     )?;
+    let result = client(root)
+        .args(["--profile", "home", "migrate-profile", "--confirm"])
+        .output()?;
+    assert!(!result.status.success());
+    assert!(String::from_utf8(result.stderr)?.contains("Another saved profile"));
+    assert!(state.join("index.sqlite").is_file());
+    assert!(!state.join("profiles").exists());
     for command in ["remove-profile", "archive-profile"] {
         let output = client(root)
             .args(["--profile", "work", command, "--confirm"])

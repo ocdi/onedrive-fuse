@@ -125,6 +125,7 @@ pub fn run(name: &str, state: Option<PathBuf>) -> Result<()> {
             .open(root.join("lock"))?;
         lock.try_lock()
             .context("Unmount the profile before migration")?;
+        crate::remove::check_named_siblings(name, &root)?;
         fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
