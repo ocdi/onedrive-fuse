@@ -402,7 +402,9 @@ impl Wizard {
 
     fn suggest_destination(&self, account: &Account) {
         if self.settings.is_none() && self.form.mountpoint.text().is_empty() {
-            let kind = if account.site.is_some() {
+            let kind = if self.form.kind.selected() == 3 {
+                "Shared"
+            } else if account.site.is_some() {
                 "SharePoint"
             } else {
                 "OneDrive"
@@ -424,7 +426,20 @@ impl Wizard {
         if self.session.is_none() {
             self.start()?;
         }
-        self.send(Request::Connect(account.clone()))?;
+        if self.form.kind.is_sensitive() && self.form.kind.selected() == 3 {
+            let link = self.form.link.text().trim().to_string();
+            ensure!(
+                link.starts_with("https://"),
+                "Paste an HTTPS sharing link for a folder."
+            );
+            self.send(Request::ConnectLink {
+                account: account.clone(),
+                link,
+            })?;
+            self.form.link.set_text("");
+        } else {
+            self.send(Request::Connect(account.clone()))?;
+        }
         self.connected_account = Some(account);
         self.show(Step::SigningIn);
         Ok(())
@@ -575,10 +590,16 @@ impl Wizard {
             }
         }
         if let Reply::Connected {
+            link_name,
             supports_indexing,
             supports_video_downloads,
         } = &event
         {
+            if let Some(name) = link_name {
+                self.form
+                    .link_name
+                    .set_text(&format!("Shared folder {name:?}"));
+            }
             self.supports_indexing = *supports_indexing;
             self.supports_video_downloads = *supports_video_downloads;
         }
@@ -587,6 +608,7 @@ impl Wizard {
                 account,
                 options,
                 library,
+                link_profile,
                 local,
                 managed,
             } => {
@@ -597,8 +619,14 @@ impl Wizard {
                 self.local = local;
                 self.managed = managed;
                 self.edit.original_options = Some(options.clone());
-                self.form
-                    .load(account, options, library, managed, self.install);
+                self.form.load(
+                    account,
+                    options,
+                    library,
+                    link_profile,
+                    managed,
+                    self.install,
+                );
                 if self.settings.is_some() {
                     ensure!(!local, "Local test profiles cannot be configured here.");
                     self.form.edit_settings(managed, self.edit.mounted());
@@ -1007,6 +1035,47 @@ pub fn open(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gtk::test]
+    #[ignore = "needs a GTK display"]
+    fn link_profile_defaults_to_read_only_and_offers_only_immediate_writes() {
+        let parent = gtk::Window::new();
+        let (tx, _) = async_channel::unbounded();
+        let mut wizard = Wizard::new(
+            &parent,
+            Action::Add,
+            &Snapshot::default(),
+            tx,
+            Some(Defaults {
+                client_id: Some(crate::setup_protocol::DEFAULT_CLIENT_ID.into()),
+                ..Defaults::default()
+            }),
+        );
+        wizard.show(Step::Account);
+        wizard.form.kind.set_selected(3);
+        assert_eq!(wizard.form.name.text(), "shared");
+        assert_eq!(wizard.form.mountpoint.text(), "~/Shared - shared");
+        let account = wizard.form.account(false).unwrap();
+        assert!(account.mode == crate::setup_protocol::Mode::ReadOnly);
+        assert_eq!(account.tenant, "common");
+        assert!(account.site.is_none());
+        assert!(!wizard.form.folders.is_visible());
+        assert_eq!(wizard.form.mode.model().unwrap().n_items(), 2);
+        wizard.form.mode.set_selected(1);
+        assert!(wizard.form.account(false).unwrap().mode == crate::setup_protocol::Mode::Write);
+        wizard
+            .message(Reply::Connected {
+                link_name: Some("Project".into()),
+                supports_indexing: true,
+                supports_video_downloads: true,
+            })
+            .unwrap();
+        assert!(wizard.step == Step::Review);
+        assert!(wizard.form.review.text().contains("Project"));
+        wizard.back();
+        wizard.form.kind.set_selected(0);
+        assert!(wizard.form.account(false).unwrap().mode == crate::setup_protocol::Mode::WriteBack);
+    }
 
     #[gtk::test]
     #[ignore = "needs a GTK display"]

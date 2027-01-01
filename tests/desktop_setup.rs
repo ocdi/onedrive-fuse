@@ -439,3 +439,53 @@ fn check_mount(request: Value, saving: bool) -> Result<()> {
     assert_eq!(fs::read(path)? != before, saving);
     Ok(())
 }
+
+#[test]
+fn shared_link_desktop_setup_protects_saved_target_and_read_only_mode() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let home = tmp.path();
+    let mut account = connect();
+    account["client_id"] = json!("00000000-0000-0000-0000-000000000001");
+    account.as_object_mut().unwrap().remove("request");
+    let request = json!({"request":"connect_link","account":account,"link":"https://untrusted.invalid/secret"});
+    let rejected = run(client(home).arg("--create"), std::slice::from_ref(&request))?;
+    assert!(
+        rejected[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Expected an HTTPS")
+    );
+    assert!(!format!("{rejected:?}").contains("secret"));
+    let config = home.join("config/pilvora/profiles/team.toml");
+    assert!(!config.exists());
+    fs::create_dir_all(config.parent().unwrap())?;
+    let original = "mountpoint = '~/Shared'\nmode = 'read-only'\n[link_target]\ndrive='owner'\nfolder='folder'\nuser='reader'\n";
+    fs::write(&config, original)?;
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o600))?;
+    let events = run(&mut client(home), &[request])?;
+    assert_eq!(events[0]["link_profile"], true);
+    assert_eq!(events[0]["account"]["mode"], "read-only");
+    assert_eq!(events[1]["event"], "error");
+    let mut edit = connect();
+    edit["mode"] = json!("write-back");
+    let events = run(&mut client(home), &[edit])?;
+    assert!(events[1]["message"].as_str().unwrap().contains("read-only"));
+    for flags in [
+        &["--offline"][..],
+        &["--shared-folders"],
+        &["--cloud-thumbnails"],
+        &["--write", "--write-back"],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_pilvora"))
+            .env("HOME", home)
+            .env("XDG_CONFIG_HOME", home.join("config"))
+            .env_remove("PILVORA_STATE")
+            .args(["--profile=team", "mount"])
+            .args(flags)
+            .output()?;
+        assert!(!output.status.success());
+        assert!(String::from_utf8(output.stderr)?.contains("require online access"));
+    }
+    assert_eq!(fs::read_to_string(config)?, original);
+    Ok(())
+}

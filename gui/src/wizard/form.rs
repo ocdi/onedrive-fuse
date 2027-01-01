@@ -46,10 +46,12 @@ pub struct Form {
     pub name: Entry,
     pub kind: DropDown,
     pub site: Entry,
+    pub link: Entry,
+    pub link_name: Label,
     client: Entry,
     advanced: gtk::Expander,
     pub(super) tenant: Entry,
-    mode: DropDown,
+    pub(super) mode: DropDown,
     shared_folders: CheckButton,
     remember: CheckButton,
     fresh: CheckButton,
@@ -111,6 +113,7 @@ impl Form {
             "OneDrive Personal",
             "OneDrive for Business",
             "SharePoint Online",
+            "Shared folder link",
         ]);
         kind.set_sensitive(!configured);
         account.append(&field("Account type", &kind));
@@ -118,18 +121,25 @@ impl Form {
         let site_field = field("SharePoint site URL", &site);
         site_field.set_visible(false);
         account.append(&site_field);
+        let link = entry("Paste a OneDrive or SharePoint folder link");
+        link.set_visibility(false);
+        link.set_max_length(8192);
+        let link_field = field("Sharing link", &link);
+        link_field.append(&note("Pilvora saves the folder and account IDs and discards the link. Read-only setup requires Files.ReadWrite for link lookup."));
+        link_field.set_visible(false);
+        account.append(&link_field);
         let client = entry("xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx");
         client.set_text(defaults.client_id.as_deref().unwrap_or_default());
         let app = field("Application (client) ID", &client);
-        let link = gtk::LinkButton::with_label(
+        let registration_link = gtk::LinkButton::with_label(
             "https://entra.microsoft.com/#view/Microsoft_AAD_RegisteredApps/ApplicationsListBlade",
             "Find your public client ID in Microsoft Entra",
         );
-        link.set_halign(Align::Start);
-        link.set_tooltip_text(Some(
+        registration_link.set_halign(Align::Start);
+        registration_link.set_tooltip_text(Some(
             "Use an app with public client flows enabled. Never enter a client secret.",
         ));
-        app.append(&link);
+        app.append(&registration_link);
         let tenant = entry("common, consumers, organizations or a directory ID");
         tenant.set_text(&std::env::var("PILVORA_TENANT").unwrap_or_else(|_| "common".into()));
         let mode = DropDown::from_strings(&ACCESS);
@@ -142,9 +152,11 @@ impl Form {
             note("Read-only lets you browse and download files without changing OneDrive.");
         account.append(&access);
         let shared_help = shared_note.clone();
+        let account_kind = kind.downgrade();
         mode.connect_selected_notify(move |m| {
             access.set_text(match m.selected() {
                 0 => "Read-only lets you browse and download files without changing OneDrive.",
+                1 if account_kind.upgrade().is_some_and(|k|k.selected()==3) => "Requires Files.ReadWrite.All. Saves and deletions affect the owner’s files immediately. Microsoft checks your permission for each change.",
                 1 => "Edits and deletions change files on OneDrive. Saves wait for upload.",
                 _ => "Edits and deletions affect OneDrive. Saves can finish locally before upload.",
             });
@@ -201,12 +213,13 @@ impl Form {
         advanced.set_child(Some(&extra));
         let directory = tenant.clone();
         kind.connect_selected_notify(move |k| {
+            link_field.set_visible(k.selected() == 3 && !configured);
             site_field.set_visible(k.selected() == 2 && !configured);
             if matches!(
                 directory.text().trim().to_ascii_lowercase().as_str(),
                 "common" | "consumers" | "organizations"
             ) {
-                directory.set_text(if k.selected() == 0 {
+                directory.set_text(if matches!(k.selected(), 0 | 3) {
                     "common"
                 } else {
                     "organizations"
@@ -224,7 +237,11 @@ impl Form {
         row.append(&up);
         let browse = Button::with_label("Browse");
         row.append(&browse);
-        folders.append(&field("Remote folder", &row));
+        let remote_field = field("Remote folder", &row);
+        folders.append(&remote_field);
+        let link_name = note("This profile mounts the linked folder.");
+        link_name.set_visible(false);
+        folders.append(&link_name);
         let path = remote.clone();
         let sink = tx.clone();
         up.connect_clicked(move |_| {
@@ -389,6 +406,41 @@ impl Form {
                 "Profile name, folders, cache, shared shortcuts and sign-in options",
             ));
         }
+        let access_mode = mode.clone();
+        let shortcuts = shared_folders.clone();
+        let downloads = pin.clone();
+        let previews = cloud_thumbnails.clone();
+        let selected = remote.clone();
+        let listing = items.clone();
+        let linked = link_name.clone();
+        let secret = link.clone();
+        let previous = std::cell::Cell::new(None);
+        kind.connect_selected_notify(move |k| {
+            let is_link = k.selected() == 3;
+            if is_link {
+                previous.set(Some(access_mode.selected()));
+                access_mode.set_model(Some(&gtk::StringList::new(&[
+                    "Read only",
+                    "Read and write · immediate uploads",
+                ])));
+                access_mode.set_selected(0);
+                selected.set_text("/");
+                shortcuts.set_active(false);
+                downloads.set_active(false);
+                previews.set_active(false);
+            } else if let Some(old) = previous.take() {
+                access_mode.set_model(Some(&gtk::StringList::new(&ACCESS)));
+                access_mode.set_selected(old);
+                secret.set_text("");
+            }
+
+            shortcuts.set_sensitive(!is_link);
+            downloads.set_sensitive(!is_link);
+            previews.set_sensitive(!is_link);
+            remote_field.set_visible(!is_link);
+            listing.set_visible(!is_link);
+            linked.set_visible(is_link);
+        });
         account.append(&advanced);
         let privacy = gtk::LinkButton::with_label(
             "https://pilvora.ocdi.au/privacy",
@@ -408,6 +460,8 @@ impl Form {
             name,
             kind,
             site,
+            link,
+            link_name,
             client,
             advanced,
             tenant,
@@ -450,7 +504,8 @@ impl Form {
     }
 
     pub fn new_profile(&self, existing: &[String]) {
-        let names = ["personal", "work", "sharepoint"].map(|base| suggested_name(base, existing));
+        let names =
+            ["personal", "work", "sharepoint", "shared"].map(|base| suggested_name(base, existing));
         self.name.set_text(&names[0]);
         let folder = format!("~/OneDrive - {}", names[0]);
         self.mountpoint.set_text(&folder);
@@ -461,7 +516,9 @@ impl Form {
             let Some(kind) = kind.upgrade() else { return };
             let name = entry.text();
             if valid_name(name.trim()) && destination.text().as_str() == *previous.borrow() {
-                let provider = if kind.selected() == 2 {
+                let provider = if kind.selected() == 3 {
+                    "Shared"
+                } else if kind.selected() == 2 {
                     "SharePoint"
                 } else {
                     "OneDrive"
@@ -530,8 +587,18 @@ impl Form {
         self.folders.set_child(Some(&view));
     }
 
-    pub fn load(&self, a: Account, o: Options, library: bool, managed: bool, install: bool) {
-        self.kind.set_selected(if library {
+    pub fn load(
+        &self,
+        a: Account,
+        o: Options,
+        library: bool,
+        link_profile: bool,
+        managed: bool,
+        install: bool,
+    ) {
+        self.kind.set_selected(if link_profile {
+            3
+        } else if library {
             2
         } else if matches!(a.tenant.as_str(), "common" | "consumers") {
             0
@@ -568,7 +635,7 @@ impl Form {
     }
 
     pub fn mixed_onedrive(&self) -> bool {
-        self.kind.selected() != 2 && self.tenant.text().trim().eq_ignore_ascii_case("common")
+        self.kind.selected() < 2 && self.tenant.text().trim().eq_ignore_ascii_case("common")
     }
 
     pub fn account(&self, local: bool) -> Result<Account> {
@@ -708,6 +775,7 @@ impl Form {
             text.push_str("\n\nFinish replaces any existing login service executable. The system client (/usr/bin/pilvora) links the service to future package upgrades. Other clients install a private copy.");
         }
         let heading = match library {
+            _ if self.kind.selected() == 3 => format!("{}\n\n", self.link_name.text()),
             Some(library) => format!(
                 "SharePoint library: {library}\n{}\n\n",
                 self.site.text().trim()
@@ -728,6 +796,9 @@ impl Form {
         }
         if o.pin {
             warning.push_str("All files under the selected folder will be downloaded. This may take a long time and use significant disk space.\n");
+        }
+        if self.kind.selected() == 3 && self.mode.selected() == 1 {
+            warning.push_str("Changes and deletions affect everyone using this shared folder. Saves wait for upload.\n");
         }
         if self.shared_folders.is_active() {
             warning.push_str("Shared folders are excluded from offline downloads.\n");

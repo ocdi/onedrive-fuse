@@ -635,3 +635,22 @@ fn removal_distinguishes_the_unnamed_profile_from_one_named_default() {
     assert_ne!(unnamed, named);
     assert!(unnamed.contains("fixture-folder") && named.contains("fixture-folder"));
 }
+
+#[test]
+fn sharing_link_profile_has_its_own_kind_and_no_drive_root_link() {
+    let home = tempdir().unwrap();
+    let mut paths = paths(home.path());
+    write(
+        &paths.config.join("pilvora/profiles/shared.toml"),
+        "mountpoint='~/Shared'\nremember=true\n[link_target]\ndrive='owner'\nfolder='rootid'\nuser='reader'",
+    );
+    let snapshot = paths.scan();
+    let profile = snapshot
+        .profiles
+        .iter()
+        .find(|p| p.label() == "shared")
+        .unwrap();
+    assert_eq!(profile.kind, "Shared folder");
+    assert!(profile.web_url.is_none());
+    assert!(profile.can_install);
+}

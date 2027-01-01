@@ -152,12 +152,14 @@ must be from the same build. The wizard runs entirely on the desktop and
 uses your default web browser for Microsoft sign-in.
 
 1. Choose OneDrive Personal, OneDrive for
-   Business or SharePoint Online. For SharePoint, enter the **site** URL,
+   Business, SharePoint Online or [Shared folder link](../docs/sharing.md#mount-a-folder-from-a-link).
+   Shared folder links default to **Read only**. Choose **Read and write · immediate uploads** to edit the owner’s files online. Paste the sharing link and
+   review the resolved folder before saving. For SharePoint Online, enter the **site** URL,
    for example `https://contoso.sharepoint.com/sites/Design`. Check the
    [SharePoint permissions](../docs/setup.md#sharepoint-online) for site discovery.
 2. Check the suggested folder is empty and outside other sync folders.
    Choose file access, whether to remember sign-in and whether to mount at
-   login. New profiles default to **Read and write · background uploads**.
+   login. New writable profiles default to **Read and write · background uploads**.
    Choose **Read only** to prevent changes. The wizard suggests a unique profile
    name and a folder for each account.
 3. Choose **Sign in with Microsoft**. New profiles using the built-in

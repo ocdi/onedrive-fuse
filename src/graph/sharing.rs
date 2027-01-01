@@ -1,7 +1,7 @@
 use super::*;
 use crate::sharing::{Direct, Grant, Permission, Removal, Reply, Section};
 
-fn sharing_url(value: &Value) -> Option<String> {
+pub(super) fn sharing_url(value: &Value) -> Option<String> {
     let raw = value.as_str()?;
     if raw.len() > 8192
         || raw.contains('\\')

@@ -14,7 +14,7 @@ use pilvora::{
     cache::Cache,
     drive::{Drive, Local},
     fs::Mount,
-    graph::{Graph, SignIn, Target},
+    graph::{Graph, LinkFolder, LinkSource, SignIn, Target},
     setup_protocol::{self, VideoDownloads},
 };
 use settings::{Indexing, Mode, Settings};
@@ -51,6 +51,20 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Mount a shared folder (default read-only). Use --profile NAME to save a new profile.
+    MountLink {
+        mountpoint: PathBuf,
+        /// Save changes immediately to the owner's drive. Requires a profile for recovery.
+        #[arg(long, requires = "profile")]
+        write: bool,
+        /// Save sign-in in the desktop keyring for this new profile.
+        #[arg(long, requires = "profile")]
+        remember: bool,
+        #[arg(long, env = "PILVORA_CLIENT_ID", hide_env_values = true)]
+        client_id: Option<String>,
+        #[arg(long, env = "PILVORA_TENANT", default_value = "common")]
+        tenant: String,
+    },
     /// Private pipe protocol for the matching desktop companion.
     #[command(hide = true)]
     DesktopSetup {
@@ -305,6 +319,25 @@ impl Source {
         prompt: SignIn,
         expected_drive: Option<&str>,
     ) -> Result<Box<dyn Drive>> {
+        if let Some(target) = &settings.link_target {
+            ensure!(
+                self.local.is_none() && self.folder.is_none() && self.drive_id.is_none(),
+                "Shared folder profiles require the original folder"
+            );
+            let (drive, _, _) = LinkFolder::login(
+                self.client_id.unwrap_or_else(|| settings.setup_client_id()),
+                self.tenant.as_deref().unwrap_or(&settings.tenant),
+                LinkSource::Saved(target),
+                write,
+                ((self.remember || settings.remember) && !self.no_remember).then_some(state),
+                prompt,
+            )?;
+            ensure!(
+                expected_drive.is_none_or(|id| drive.drive_identity() == id),
+                "Shared folder does not match the cache"
+            );
+            return Ok(Box::new(drive));
+        }
         let folder = self.folder.as_deref().unwrap_or(&settings.folder);
         if let Some(local) = self.local.as_ref().or(settings.local.as_ref()) {
             ensure!(
@@ -452,8 +485,158 @@ fn slow_unattended_restart() -> Result<()> {
     Ok(())
 }
 
+fn read_link() -> Result<String> {
+    use rustix::termios::{LocalModes, OptionalActions, SpecialCodeIndex, tcgetattr, tcsetattr};
+    use std::io::{IsTerminal, Read};
+    let stdin = std::io::stdin();
+    let original = stdin.is_terminal().then(|| tcgetattr(&stdin)).transpose()?;
+    if let Some(mut hidden) = original.clone() {
+        // Handle Ctrl+C as input so cancellation restores terminal echo.
+        hidden
+            .local_modes
+            .remove(LocalModes::ECHO | LocalModes::ISIG | LocalModes::ICANON);
+        hidden.special_codes[SpecialCodeIndex::VMIN] = 1;
+        hidden.special_codes[SpecialCodeIndex::VTIME] = 0;
+        tcsetattr(&stdin, OptionalActions::Now, &hidden)?;
+    }
+    eprint!("Paste the Microsoft folder link and press Enter: ");
+    let result = (|| -> Result<String> {
+        let mut bytes = Vec::new();
+        for byte in stdin.lock().bytes() {
+            match byte? {
+                b'\n' | b'\r' => break,
+                3 | 4 | 26 => anyhow::bail!("Mount cancelled"),
+                8 | 127 if original.is_some() => {
+                    bytes.pop();
+                }
+                byte => bytes.push(byte),
+            }
+            ensure!(bytes.len() <= 8192, "Sharing link is too long");
+        }
+        String::from_utf8(bytes).map_err(|_| anyhow::anyhow!("Invalid sharing link"))
+    })();
+    if let Some(original) = original {
+        tcsetattr(&stdin, OptionalActions::Now, &original)?;
+    }
+    eprintln!();
+    result
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    if let Command::MountLink {
+        mountpoint,
+        write,
+        remember,
+        client_id,
+        tenant,
+    } = cli.command
+    {
+        pilvora::logging::init(cli.verbose, cli.log_file.as_deref())?;
+        let mount = mountpoint::prepare(&mountpoint)?;
+        if let Some(profile) = cli.profile.as_deref() {
+            let path = settings::path(Some(profile))?;
+            let mut settings = Settings {
+                tenant,
+                client_id,
+                remember,
+                mountpoint: Some(mount.clone()),
+                mode: if write { Mode::Write } else { Mode::ReadOnly },
+                state: cli.state.map(std::path::absolute).transpose()?,
+                cache_mib: cli.cache_mib.unwrap_or(1024),
+                cache_free_percent: cli.cache_free_percent,
+                ..Settings::default()
+            };
+            let state = state_path(settings.state.clone(), Some(profile))?;
+            ensure!(
+                !path.try_exists()?
+                    && !state.join("index.sqlite").try_exists()?
+                    && !service::Service::new(Some(profile))?.managed()?,
+                "Choose a new profile name for the shared folder"
+            );
+            separate(&mount, &state)?;
+            let access = if write {
+                eprintln!(
+                    "Link setup requests User.Read and Files.ReadWrite.All. Changes and deletions affect the owner's files immediately."
+                );
+                "read/write"
+            } else {
+                eprintln!(
+                    "Link setup requests User.Read, Files.Read.All and Files.ReadWrite. The mount is read-only."
+                );
+                "read-only"
+            };
+            let (mut drive, target, name) = LinkFolder::login(
+                settings.setup_client_id(),
+                &settings.tenant,
+                LinkSource::New(&read_link()?),
+                write,
+                None,
+                SignIn::Terminal,
+            )?;
+            ensure!(
+                settings::confirm(
+                    &format!("Save {name:?} as {profile} and mount {access}?"),
+                    false
+                )?,
+                "Mount cancelled"
+            );
+            settings.link_target = Some(target);
+            let cache = Cache::open_checked(
+                &state,
+                u64::from(settings.cache_mib) * 1024 * 1024,
+                true,
+                || {
+                    ensure!(!path.try_exists()?, "Profile already exists");
+                    Ok(())
+                },
+            )?
+            .with_free_percent(settings.cache_free_percent)?
+            .with_profile_path(&path);
+            let state = state.canonicalize()?;
+            separate(&mount, &state)?;
+            cache.bind_for_setup(&mut drive, true, |drive| {
+                let publish = || settings.publish(&path, None).map(Some);
+                if remember {
+                    drive.remember_after_bind(&state, publish)
+                } else {
+                    publish()
+                }
+            })?;
+            let fs = Mount::new(Box::new(drive), cache, write, Duration::ZERO)?;
+            return serve(fs, &mount, &state, write, settings.indexing, || {});
+        }
+        let session = tempfile::Builder::new().prefix("pilvora-link-").tempdir()?;
+        let state = session.path().canonicalize()?.join("cache");
+        separate(&state, &mount)?;
+        let cache = Cache::open(
+            &state,
+            u64::from(cli.cache_mib.unwrap_or(1024)) * 1024 * 1024,
+        )?
+        .with_free_percent(cli.cache_free_percent)?;
+        eprintln!(
+            "Microsoft requires Files.ReadWrite for link lookup and Files.Read.All for shared reads. Pilvora mounts read-only."
+        );
+        let link = read_link()?;
+        let drive = Graph::open_link(
+            client_id.unwrap_or_else(|| setup_protocol::DEFAULT_CLIENT_ID.into()),
+            &tenant,
+            &link,
+            |name| {
+                eprint!("Mount {name:?} read-only for this session? [y/N] ");
+                let mut answer = String::new();
+                std::io::stdin().read_line(&mut answer)?;
+                ensure!(
+                    matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes"),
+                    "Mount cancelled"
+                );
+                Ok(())
+            },
+        )?;
+        drop(link);
+        let fs = Mount::new(drive, cache, false, Duration::ZERO)?;
+        return serve(fs, &mount, &state, false, Indexing::Allow, || {});
+    }
     let profile = cli.profile.as_deref();
     if let Command::DesktopSetup { create } = cli.command {
         return desktop_setup::run(profile, create, cli.state);
@@ -514,6 +697,10 @@ fn main() -> Result<()> {
         drive_id,
     } = cli.command
     {
+        ensure!(
+            settings.link_target.is_none(),
+            "Edit shared folder profiles in Manage profiles"
+        );
         if sharepoint.is_some() || drive_id.is_some() {
             ensure!(
                 !path.try_exists()?,
@@ -789,11 +976,16 @@ fn main() -> Result<()> {
             println!("Removed {} cached blobs", cache.clear_clean()?)
         }
         Command::Cache(CacheCommand::Pin { path, source }) => {
+            ensure!(
+                settings.link_target.is_none(),
+                "Shared folder profiles do not support offline downloads"
+            );
             let drive = source.connect(&settings, &state, None, settings.mode != Mode::ReadOnly)?;
             cache.pin(&*drive, &path)?;
         }
         Command::Cache(CacheCommand::Unpin { path }) => cache.unpin(&path)?,
-        Command::DesktopSetup { .. }
+        Command::MountLink { .. }
+        | Command::DesktopSetup { .. }
         | Command::Setup { .. }
         | Command::RemoveProfile { .. }
         | Command::Preview { .. }
@@ -809,6 +1001,10 @@ fn main() -> Result<()> {
             println!("Saved {path:?} to {destination:?}");
         }
         Command::Sync(source) => {
+            ensure!(
+                settings.link_target.is_none() || settings.mode == Mode::Write,
+                "Enable immediate read/write access in this profile before syncing edits"
+            );
             let drive = source.connect(&settings, &state, None, true)?;
             cache.bind(&*drive)?;
             // Absolute paths sort parents before their descendants.
@@ -866,6 +1062,16 @@ fn main() -> Result<()> {
                 !offline || !write || write_back,
                 "Offline writes require --write --write-back"
             );
+            if settings.link_target.is_some() {
+                ensure!(
+                    !offline
+                        && !write_back
+                        && !shared_folders
+                        && !cloud_thumbnails
+                        && thumbnail_limit.is_none(),
+                    "Shared folder profiles require online access and do not support background uploads, nested shortcuts or cloud thumbnails"
+                );
+            }
             let write_back = write_back
                 || (!offline && !write && !read_only && settings.mode == Mode::WriteBack);
             let write = write || (!offline && !read_only && settings.mode != Mode::ReadOnly);
@@ -878,7 +1084,11 @@ fn main() -> Result<()> {
                 !settings.shared_folders || settings.local.is_none(),
                 "Shared folders require an online Microsoft mount"
             );
-            let ttl = ttl.unwrap_or(settings.ttl);
+            let ttl = if settings.link_target.is_some() {
+                0
+            } else {
+                ttl.unwrap_or(settings.ttl)
+            };
             let mountpoint = mountpoint
                 .as_deref()
                 .or(settings.mountpoint.as_deref())

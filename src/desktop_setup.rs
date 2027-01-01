@@ -12,7 +12,7 @@ use pilvora::{
     cache::Cache,
     drive::{Drive, Local},
     fs::Mount,
-    graph::{Graph, Library, SignIn, Target},
+    graph::{Graph, Library, LinkFolder, LinkSource, SignIn, Target},
 };
 use std::fs;
 use std::io::{self, Write};
@@ -89,7 +89,18 @@ fn registration_switch_requires_fresh_login_independent_of_the_keyring_slot() {
     }
 }
 
-fn sign_in(settings: &mut Settings, state: &Path, account: Account) -> Result<Option<Graph>> {
+enum Connection {
+    Local,
+    Drive(Graph),
+    Link(LinkFolder, String),
+}
+
+fn sign_in(
+    settings: &mut Settings,
+    state: &Path,
+    account: Account,
+    raw: Option<&str>,
+) -> Result<Connection> {
     settings.mode = account.mode;
     settings.shared_folders = account.shared_folders.unwrap_or(settings.shared_folders);
     ensure!(
@@ -101,7 +112,7 @@ fn sign_in(settings: &mut Settings, state: &Path, account: Account) -> Result<Op
             !account.remember && account.site.is_none(),
             "Local profiles cannot use Microsoft sign-in"
         );
-        return Ok(None);
+        return Ok(Connection::Local);
     }
     let target = match account.site.as_deref() {
         Some(url) => Target::Site {
@@ -125,42 +136,66 @@ fn sign_in(settings: &mut Settings, state: &Path, account: Account) -> Result<Op
     } else {
         None
     };
-    let graph = Graph::login_target(
-        account.client_id.clone(),
-        &account.tenant,
-        target,
-        "/",
-        settings.mode != Mode::ReadOnly,
-        account
-            .remember
-            .then_some(existing.as_deref().unwrap_or(state)),
-        SignIn::Desktop {
-            prompt: |code, url| {
-                reply(Reply::Code {
-                    code: code.to_owned(),
-                    verification_uri: Some(url.to_owned()),
-                })
-            },
-            browser: account.browser.then_some(open_browser),
-            fresh: account.browser || account.fresh || existing.is_none(),
-            personal: !library
-                && account.tenant.eq_ignore_ascii_case("common")
-                && Graph::cached_personal_drive(state)?,
+    let remember = account
+        .remember
+        .then_some(existing.as_deref().unwrap_or(state));
+    let source = raw
+        .map(LinkSource::New)
+        .or_else(|| settings.link_target.as_ref().map(LinkSource::Saved));
+    let prompt = SignIn::Desktop {
+        prompt: |code, url| {
+            reply(Reply::Code {
+                code: code.to_owned(),
+                verification_uri: Some(url.to_owned()),
+            })
         },
-    )?;
-    graph.check_profile(state)?;
-    if library {
-        settings.drive_id = Some(graph.drive_id().to_owned());
-    }
+        browser: account.browser.then_some(open_browser),
+        fresh: raw.is_some() || account.browser || account.fresh || existing.is_none(),
+        personal: source.is_none()
+            && !library
+            && account.tenant.eq_ignore_ascii_case("common")
+            && Graph::cached_personal_drive(state)?,
+    };
+    let connection = if let Some(source) = source {
+        ensure!(
+            account.site.is_none() && settings.mode != Mode::WriteBack && !settings.shared_folders,
+            "Shared folder profiles support read-only or immediate writes only"
+        );
+        let (link, target, name) = LinkFolder::login(
+            account.client_id.clone(),
+            &account.tenant,
+            source,
+            settings.mode == Mode::Write,
+            remember,
+            prompt,
+        )?;
+        settings.link_target = Some(target);
+        Connection::Link(link, name)
+    } else {
+        let graph = Graph::login_target(
+            account.client_id.clone(),
+            &account.tenant,
+            target,
+            "/",
+            settings.mode != Mode::ReadOnly,
+            remember,
+            prompt,
+        )?;
+        graph.check_profile(state)?;
+        if library {
+            settings.drive_id = Some(graph.drive_id().to_owned());
+        }
+        Connection::Drive(graph)
+    };
     settings.client_id = Some(account.client_id);
     settings.tenant = account.tenant;
     settings.remember = account.remember;
-    Ok(Some(graph))
+    Ok(connection)
 }
 
 fn prepare(
     settings: &Settings,
-    graph: Option<&mut Graph>,
+    graph: &mut Connection,
     options: &Options,
     state: &Path,
     managed: bool,
@@ -175,7 +210,13 @@ fn prepare(
     );
     let mount = settings::expand(&options.mountpoint)?;
     separate(&mount, state)?;
-    if graph.is_none() {
+    if matches!(graph, Connection::Link(..)) {
+        ensure!(
+            options.folder == "/" && !options.pin && !options.cloud_thumbnails.unwrap_or(false),
+            "Shared folder profiles use the linked folder without offline downloads or cloud thumbnails"
+        );
+    }
+    if matches!(graph, Connection::Local) {
         ensure!(
             options.folder == "/",
             "Local profiles use the entire test folder"
@@ -197,7 +238,7 @@ fn prepare(
         separate(&local, state)?;
     }
     // Keep browsing relative to the drive root on validation failures.
-    if let Some(graph) = graph {
+    if let Connection::Drive(graph) = graph {
         graph.select_folder(&options.folder)?;
     }
     Ok(mount)
@@ -283,20 +324,32 @@ fn session(profile: Option<&str>, create: bool, override_state: Option<PathBuf>)
             },
             options: saved.clone(),
             library: settings.drive_id.is_some(),
+            link_profile: settings.link_target.is_some(),
             local: settings.local.is_some(),
             managed,
         })?;
     }
-    let Request::Connect(mut account) = request()? else {
-        bail!("Expected sign-in settings")
+    let (mut account, link) = match request()? {
+        Request::Connect(account) => (account, None),
+        Request::ConnectLink { account, link }
+            if !exists && !managed && settings.local.is_none() =>
+        {
+            (account, Some(link))
+        }
+        _ => bail!("Use a new profile to connect a sharing link"),
     };
     ensure!(
         !exists || account.site.is_none(),
         "Use a new profile for a different SharePoint library"
     );
     let changed_registration = apply_registration_change(&settings, &mut account);
-    let mut graph = sign_in(&mut settings, &state, account)?;
+    let mut graph = sign_in(&mut settings, &state, account, link.as_deref())?;
+    drop(link);
     reply(Reply::Connected {
+        link_name: match &graph {
+            Connection::Link(_, name) => Some(name.clone()),
+            _ => None,
+        },
         supports_indexing: true,
         supports_video_downloads: true,
     })?;
@@ -313,7 +366,9 @@ fn session(profile: Option<&str>, create: bool, override_state: Option<PathBuf>)
         let command = request()?;
         let result = match command {
             Request::Browse { folder } => {
-                let drive = graph.as_ref().context("Expected a Microsoft drive")?;
+                let Connection::Drive(drive) = &graph else {
+                    bail!("Remote folder selection is unavailable for this profile")
+                };
                 drive
                     .child_folders(&folder)
                     .map(|names| Reply::Folders { names })
@@ -326,13 +381,14 @@ fn session(profile: Option<&str>, create: bool, override_state: Option<PathBuf>)
                     ensure!(
                         exists
                             && !managed
+                            && (settings.link_target.is_none() || settings.mode == original.mode)
                             && !changed_registration
                             && original.mountpoint.is_some(),
                         "Reopen the profile to check its mount settings."
                     );
                     (saved.clone(), false)
                 };
-                match prepare(&settings, graph.as_mut(), &options, &state, managed) {
+                match prepare(&settings, &mut graph, &options, &state, managed) {
                     Ok(mount) => break (options, mount, save),
                     Err(e) => Err(e),
                 }
@@ -406,7 +462,18 @@ fn session(profile: Option<&str>, create: bool, override_state: Option<PathBuf>)
         Ok(None)
     };
     let drive: Box<dyn Drive> = match graph {
-        Some(mut graph) => {
+        Connection::Link(mut link, _) => {
+            cache.bind_for_setup(&mut link, publishing, |link| {
+                unchanged()?;
+                if settings.remember {
+                    link.remember_after_bind(&state, save_profile)
+                } else {
+                    save_profile()
+                }
+            })?;
+            Box::new(link)
+        }
+        Connection::Drive(mut graph) => {
             cache.bind_for_setup(&mut graph, publishing, |graph| {
                 unchanged()?;
                 if settings.remember {
@@ -422,7 +489,7 @@ fn session(profile: Option<&str>, create: bool, override_state: Option<PathBuf>)
             })?;
             Box::new(graph)
         }
-        None => {
+        Connection::Local => {
             let local = settings
                 .local
                 .as_deref()
@@ -458,20 +525,29 @@ fn session(profile: Option<&str>, create: bool, override_state: Option<PathBuf>)
     } else if options.mount {
         // Stay in this process: even memory-only sign-ins need just one
         // browser visit. Losing the tray must never tear down the mount.
-        let mut fs = Mount::new(drive, cache, write, Duration::from_secs(settings.ttl))?
-            .with_cache_refresh_mib(settings.cache_refresh_mib)
-            .with_rules(rules)
-            .with_no_trash(settings.no_trash)
-            .with_shared_folders(settings.shared_folders)?
-            .with_cloud_thumbnails(
-                &mount,
-                settings.cloud_thumbnails && settings.local.is_none(),
-                settings.thumbnail_limit,
-            )
-            .with_delta_options(
-                Duration::from_secs(settings.delta_interval),
-                settings.polling_only,
-            )?;
+        let mut fs = Mount::new(
+            drive,
+            cache,
+            write,
+            if settings.link_target.is_some() {
+                Duration::ZERO
+            } else {
+                Duration::from_secs(settings.ttl)
+            },
+        )?
+        .with_cache_refresh_mib(settings.cache_refresh_mib)
+        .with_rules(rules)
+        .with_no_trash(settings.no_trash)
+        .with_shared_folders(settings.shared_folders)?
+        .with_cloud_thumbnails(
+            &mount,
+            settings.cloud_thumbnails && settings.local.is_none(),
+            settings.thumbnail_limit,
+        )
+        .with_delta_options(
+            Duration::from_secs(settings.delta_interval),
+            settings.polling_only,
+        )?;
         if settings.mode == Mode::WriteBack {
             fs = fs.with_write_back()?;
         }

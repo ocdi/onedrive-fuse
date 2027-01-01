@@ -2769,3 +2769,41 @@ fn preview_then_edit() -> Result<()> {
     assert_eq!(&buf, b"%EOF");
     Ok(())
 }
+
+#[test]
+fn mount_link_rejects_untrusted_input_without_using_profile_state() -> Result<()> {
+    use std::process::Stdio;
+    let tmp = tempfile::tempdir()?;
+    let mount = tmp.path().join("mount");
+    fs::create_dir(&mount)?;
+    let mut child = client(tmp.path())
+        .env("TMPDIR", tmp.path())
+        .arg("mount-link")
+        .arg(&mount)
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"https://1drv.ms.example.invalid/secret\n")?;
+    let result = child.wait_with_output()?;
+    let err = String::from_utf8(result.stderr)?;
+    assert!(!result.status.success());
+    assert!(err.contains("Expected an HTTPS"), "{err}");
+    assert!(!err.contains("secret"));
+    assert_eq!(fs::read_dir(tmp.path())?.count(), 1);
+    for flag in ["--write", "--write-back", "--offline", "--remember"] {
+        assert!(
+            !client(tmp.path())
+                .arg("mount-link")
+                .arg(&mount)
+                .arg(flag)
+                .output()?
+                .status
+                .success()
+        );
+    }
+    Ok(())
+}
