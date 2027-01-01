@@ -389,6 +389,7 @@ pub struct Cache {
     pub(crate) range_readers: Arc<RangeReaders>,
     pub(crate) scope: std::sync::OnceLock<String>,
     pub(crate) profile_path: Option<PathBuf>,
+    active_times: Mutex<HashMap<String, timestamps::Timestamp>>,
     buffered_times: Mutex<HashMap<String, timestamps::Timestamp>>,
     creations: Mutex<creation::Pool>,
     saves: Mutex<Vec<creation::Save>>,
@@ -709,6 +710,7 @@ impl Cache {
             profile_path: None,
             use_listing_ids: true,
             fresh_folders: Default::default(),
+            active_times: Default::default(),
             buffered_times: Default::default(),
             creations: Default::default(),
             saves: Default::default(),
@@ -942,7 +944,13 @@ impl Cache {
 
     // A metadata PATCH changes the validator without changing the bytes.
     // Only relabel a full copy of the exact version we updated.
-    pub(crate) fn commit_modified(&self, path: &str, old: &Version, item: &Item) -> Result<()> {
+    pub(crate) fn commit_modified(
+        &self,
+        path: &str,
+        old: &Version,
+        item: &Item,
+        followup: Option<SystemTime>,
+    ) -> Result<()> {
         let version = item.version.as_ref().context("Missing timestamp version")?;
         ensure!(
             old.id == version.id && !item.folder,
@@ -960,7 +968,20 @@ impl Cache {
                 params![version.etag, path],
             )?;
         }
-        tx.execute("DELETE FROM pending_times WHERE path=?", [path])?;
+        if let Some(modified) = followup {
+            // Publish the PATCH and rebase the next touch atomically.
+            let next = timestamps::Timestamp {
+                version: version.clone(),
+                modified,
+            };
+            let changed = tx.execute(
+                "UPDATE pending_times SET job=? WHERE path=? AND state='queued'",
+                params![serde_json::to_vec(&next)?, path],
+            )?;
+            ensure!(changed == 1, "Missing timestamp during publication");
+        } else {
+            tx.execute("DELETE FROM pending_times WHERE path=?", [path])?;
+        }
         Self::store_member(&tx, path, item)?;
         tx.commit()?;
         Ok(())
@@ -1057,7 +1078,9 @@ impl Cache {
         path: &str,
         truncate: bool,
     ) -> Result<Option<(File, TempPath)>> {
-        let Some(entry) = self.queued(path)? else {
+        let Some(entry) = Self::get(&self.lookup.lock(), path)?
+            .filter(|entry| entry.queued() || entry.state == "pending")
+        else {
             return Ok(None);
         };
         #[cfg(test)]
@@ -1104,6 +1127,21 @@ impl Cache {
     /// Keep the acknowledged blob intact until its replacement is durable.
     /// Switching the journal pointer preserves the remote ID, eTag and locks.
     pub(crate) fn enqueue(&self, path: &str, file: &File, working: Option<TempPath>) -> Result<()> {
+        self.enqueue_revision(path, file, working, None, false)
+            .map(|_| ())
+    }
+
+    // A writer can span publication of its base revision. Only switch the
+    // pointer if the journal still refers to the descriptor we copied.
+    // Return the old blob when the transfer still needs it by name.
+    pub(crate) fn enqueue_revision(
+        &self,
+        path: &str,
+        file: &File,
+        working: Option<TempPath>,
+        previous: Option<&File>,
+        retain: bool,
+    ) -> Result<Option<String>> {
         measure("blob_sync", || file.sync_all())?;
         if let Some(mut tmp) = working {
             #[cfg(test)]
@@ -1114,22 +1152,42 @@ impl Cache {
             let name = tmp.file_name().unwrap().to_str().unwrap();
             let mut db = self.db.lock();
             let tx = db.transaction()?;
-            let old = Self::get(&tx, path)?
-                .filter(Entry::queued)
-                .context("Missing previous save")?;
+            let old = Self::get(&tx, path)?.context("Missing previous save")?;
+            if let Some(previous) = previous {
+                let expected = previous.metadata()?;
+                let current = self.blobs.join(&old.blob).metadata()?;
+                ensure!(
+                    expected.dev() == current.dev() && expected.ino() == current.ino(),
+                    "Previous save changed"
+                );
+                ensure!(
+                    old.queued() || matches!(old.state.as_str(), "clean" | "pending" | "conflict"),
+                    "Unexpected previous save state"
+                );
+            } else {
+                ensure!(old.queued(), "Missing queued save");
+            }
             Self::record_superseded(&tx, &old.blob)?;
-            let changed =
-                tx.execute("UPDATE files SET blob=? WHERE path=?", params![name, path])?;
+            // Keep pending/conflict/locked outcomes. If publication won the
+            // race, the clean row already has the new conditional version.
+            let changed = tx.execute(
+                "UPDATE files SET blob=?,size=?,state=CASE WHEN state='clean' THEN 'queued' ELSE state END WHERE path=?",
+                params![name, i64::try_from(file.metadata()?.len())?, path],
+            )?;
             ensure!(changed == 1, "Could not replace queued save");
             tx.commit()?;
             tmp.disable_cleanup(true);
             drop(db);
+            if retain {
+                return Ok(Some(old.blob));
+            }
             self.cleanup_superseded(old.blob);
         } else {
+            ensure!(!retain, "Missing private revision");
             self.queue_edit(path)?;
         }
         event!("write-back queued");
-        Ok(())
+        Ok(None)
     }
 
     pub(crate) fn observe_folders(&self, dir: &str, items: &Listing) -> Vec<String> {
@@ -2297,6 +2355,15 @@ impl Cache {
     }
 
     pub(crate) fn transfer(&self, drive: &dyn Drive, path: &str) -> Result<Item> {
+        self.transfer_with(drive, path, |send| send())
+    }
+
+    pub(crate) fn transfer_with(
+        &self,
+        drive: &dyn Drive,
+        path: &str,
+        request: impl FnOnce(&mut dyn FnMut() -> Result<Item>) -> Result<Item>,
+    ) -> Result<Item> {
         let relative = self.relative(path)?;
         self.require_parent(path)?;
         let entry = Self::get(&self.db.lock(), path)?.context("Missing upload")?;
@@ -2333,14 +2400,16 @@ impl Cache {
             0,
             false,
         );
-        let item = match drive.upload_revision(
-            relative,
-            entry.version.as_ref(),
-            &blob,
-            parent_id.as_deref(),
-            locked.as_ref(),
-            resume_only,
-        ) {
+        let item = match request(&mut || {
+            drive.upload_revision(
+                relative,
+                entry.version.as_ref(),
+                &blob,
+                parent_id.as_deref(),
+                locked.as_ref(),
+                resume_only,
+            )
+        }) {
             Ok(item) => item,
             Err(err) => {
                 let code = err

@@ -51,7 +51,30 @@ impl Cache {
         pending(&self.lookup.lock())
     }
 
+    // Mounted callers hold the inode live lock while opening, updating or
+    // closing this window. Maintenance must never flush a follow-up with
+    // the old validator, so keep these separate from buffered_times.
+    pub(crate) fn begin_time_request(&self, path: &str, job: &Timestamp) {
+        self.active_times
+            .lock()
+            .insert(path.to_owned(), job.clone());
+    }
+
+    pub(crate) fn time_in_flight(&self, path: &str) -> bool {
+        self.active_times.lock().contains_key(path)
+    }
+
+    pub(crate) fn end_time_request(&self, path: &str) -> Timestamp {
+        self.active_times
+            .lock()
+            .remove(path)
+            .expect("active timestamp request")
+    }
+
     pub(crate) fn timestamp(&self, path: &str) -> Result<Option<Timestamp>> {
+        if let Some(job) = self.active_times.lock().get(path).cloned() {
+            return Ok(Some(job));
+        }
         if let Some(job) = self.buffered_times.lock().get(path).cloned() {
             return Ok(Some(job));
         }
@@ -85,6 +108,11 @@ impl Cache {
         modified: SystemTime,
     ) -> Result<()> {
         const LIMIT: usize = 256;
+        if let Some(active) = self.active_times.lock().get_mut(path) {
+            ensure!(active.version == *version, error(libc::ESTALE));
+            active.modified = modified;
+            return Ok(());
+        }
         let mut times = self.buffered_times.lock();
         if let Some(job) = times.get_mut(path) {
             ensure!(job.version == *version, error(libc::ESTALE));
@@ -252,27 +280,35 @@ impl Cache {
 
     pub(crate) fn send_time(&self, drive: &dyn Drive, path: &str, job: &Timestamp) -> Result<Item> {
         let relative = self.relative(path)?;
-        drive
-            .set_modified(relative, &job.version, job.modified)
-            .inspect_err(|err| {
-                let conflict = err.downcast_ref::<io::Error>().is_some_and(|e| {
-                    matches!(
-                        e.raw_os_error(),
-                        Some(libc::ESTALE | libc::ENOENT | libc::ENOTDIR)
-                    )
-                });
-                let state = if conflict { "conflict" } else { "pending" };
-                let _ = self.db.lock().execute(
-                    "UPDATE pending_times SET state=? WHERE path=?",
-                    params![state, path],
-                );
-            })
+        drive.set_modified(relative, &job.version, job.modified)
+    }
+
+    pub(crate) fn time_failed(
+        &self,
+        path: &str,
+        latest: &Timestamp,
+        err: &anyhow::Error,
+    ) -> Result<()> {
+        let conflict = err.downcast_ref::<io::Error>().is_some_and(|e| {
+            matches!(
+                e.raw_os_error(),
+                Some(libc::ESTALE | libc::ENOENT | libc::ENOTDIR)
+            )
+        });
+        let state = if conflict { "conflict" } else { "pending" };
+        self.db.lock().execute(
+            "UPDATE pending_times SET state=?,job=? WHERE path=?",
+            params![state, serde_json::to_vec(latest)?, path],
+        )?;
+        Ok(())
     }
 
     pub fn sync_time(&self, drive: &dyn Drive, path: &str) -> Result<()> {
         let job = self.timestamp(path)?.context("Missing timestamp update")?;
-        let saved = self.send_time(drive, path, &job)?;
-        self.commit_modified(path, &job.version, &saved)
+        let saved = self.send_time(drive, path, &job).inspect_err(|err| {
+            let _ = self.time_failed(path, &job, err);
+        })?;
+        self.commit_modified(path, &job.version, &saved, None)
     }
 
     pub fn cancel_time(&self, path: &str) -> Result<()> {

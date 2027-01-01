@@ -232,14 +232,14 @@ impl Reservation<'_> {
         true
     }
 
-    pub fn uploaded(&self) {
+    pub fn uploaded(&self, superseded: bool) {
         let mut state = self.queue.state.lock();
         state.saves.uploaded(&self.path);
         state.locks.remove(&self.path);
-        // Publication still owns the inode, so a save scheduled between
-        // reservation and inode acquisition was included in this upload.
-        // A duplicate timer can already be waiting on this reservation.
-        if state.saves.pending.remove(&self.path).is_some()
+        // A private revision saved during the request owns its own timer.
+        // Otherwise a duplicate timer refers to the just-published bytes.
+        if !superseded
+            && state.saves.pending.remove(&self.path).is_some()
             && let Some(when) = state.deadlines.remove(&self.path)
             && !state.timers.remove(&(when, self.path.clone()))
             && let Some(waiters) = state.waiting.get_mut(&self.path)

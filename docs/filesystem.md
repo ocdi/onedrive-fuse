@@ -43,6 +43,14 @@ The new bytes are immediately visible through the mount. **Other devices
 see them only after OneDrive accepts the upload.** Leave enough local space
 for unsynced files and a working copy when editing an already queued file.
 
+During an ordinary upload you can reopen the file for writing. The first
+write uses a private copy, or an empty file for a full overwrite. A local
+save can finish while the previous revision is still uploading. The next
+upload uses the version OneDrive returns for that previous revision.
+If the service stops before the reply, the latest saved contents remain
+[pending](recovery.md#read-the-journal) for review. Lock retries and
+resumed uploads can still delay a writer.
+
 The activity history is for display. A power loss can leave recent entries
 out of the history. The client uses the durable journal to recover pending
 saves and decide which operations to retry.
@@ -101,9 +109,10 @@ progress. Sync Now cannot force an unfinished write to upload.
 - A closed, newly saved temporary file can replace a file in the same
   folder while an earlier save of the destination is uploading. The new
   contents are readable locally as soon as the rename succeeds. Existing
-  readers keep their original copy. The next upload uses the version
-  returned by the first upload. If the service stops before that reply,
-  the replacement remains [pending](recovery.md) under its final name.
+  readers keep their original copy. If several replacements arrive during
+  the same upload, only the latest goes next, using the version returned
+  by the first upload. If the service stops before that reply, the latest
+  replacement remains [pending](recovery.md) under its final name.
 - Other access to a file may wait for an upload already in progress on that file.
   Metadata refreshes, downloads and operations such as moving a directory
   can still wait on the network.
@@ -268,7 +277,12 @@ there. It never appears in listings or uploads. See [ADR 0009](adr/0009-gnome-tr
   keeps its own timestamp. If a save is already queued, its
   staged file carries the time with the upload. Empty uploads can require
   a separate metadata update. A later write sets a new modification time.
-  Renaming or deleting a file can wait for a pending timestamp update.
+  While OneDrive processes a timestamp update, further touches to the
+  same version take effect locally. The mount keeps only the latest time
+  in memory until the reply, so a crash during the request can lose it.
+  If that time differs from the one sent, the mount journals one follow-up
+  against the returned version. Renaming or deleting the file can still
+  wait for the update.
   Use [Sync status or the journal](recovery.md#read-the-journal) to check
   for failed updates before switching devices.
   The mount uses [fileSystemInfo.lastModifiedDateTime](https://learn.microsoft.com/graph/api/resources/filesysteminfo)

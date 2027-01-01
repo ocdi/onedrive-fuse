@@ -177,18 +177,11 @@ fn onlyoffice_edit_during_first_upload_uses_published_version() -> Result<()> {
     mount.resize(&node, Some(writer), first.len() as u64, None)?;
     assert_eq!(uploads.sync_now()(), 1);
     reached.recv_timeout(TIMEOUT)?;
-    let (started, waiting) = mpsc::sync_channel(0);
-    thread::scope(|scope| -> Result<()> {
-        let edit = scope.spawn(|| {
-            started.send(())?;
-            mount.write_at(&node, 0, &second)
-        });
-        waiting.recv_timeout(TIMEOUT)?;
-        assert!(node.writer.is_locked());
-        assert!(!edit.is_finished());
-        resume.send(())?;
-        edit.join().unwrap()
-    })?;
+    // The edit starts while the first revision is still being sent, but
+    // its save completes only after the first reply updates the base.
+    mount.write_at(&node, 0, &second)?;
+    resume.send(())?;
+    uploads.wait_for_folder(path);
     assert_eq!(fs::read(root.join("new.docx"))?, first);
     mount.resize(&node, Some(writer), second.len() as u64, None)?;
     assert_eq!(uploads.sync_now()(), 1);
@@ -207,6 +200,10 @@ struct FaultDrive {
 }
 
 enum Fault {
+    PauseTimestamp {
+        paused: mpsc::Sender<()>,
+        resume: Mutex<mpsc::Receiver<()>>,
+    },
     DelayedListing {
         uploading: mpsc::Sender<()>,
         commit: Mutex<Option<mpsc::Receiver<()>>>,
@@ -244,6 +241,14 @@ impl Drive for FaultDrive {
             resume.lock().recv_timeout(TIMEOUT)?;
         }
         Ok(page)
+    }
+    fn set_modified(&self, path: &str, version: &Version, time: SystemTime) -> Result<Item> {
+        let Fault::PauseTimestamp { paused, resume } = &self.fault else {
+            return Err(error(libc::EOPNOTSUPP));
+        };
+        paused.send(())?;
+        resume.lock().recv_timeout(TIMEOUT)?;
+        self.local.set_modified(path, version, time)
     }
     fn upload(&self, path: &str, version: Option<&Version>, source: &Path) -> Result<Item> {
         if let Fault::DelayedListing {
@@ -977,6 +982,53 @@ fn refresh_keeps_git_working_directory_attached() -> Result<()> {
 }
 
 #[test]
+fn lookup_sees_local_time_while_timestamp_request_is_blocked() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("remote");
+    fs::create_dir(&root)?;
+    fs::write(root.join("object"), b"contents")?;
+    let (paused, reached) = mpsc::channel();
+    let (resume, go) = mpsc::channel();
+    let drive = FaultDrive {
+        local: Local(root.clone()),
+        fault: Fault::PauseTimestamp {
+            paused,
+            resume: Mutex::new(go),
+        },
+    };
+    let mount = Mount::new(
+        Box::new(drive),
+        Cache::open(&tmp.path().join("state"), 0)?,
+        true,
+        Duration::from_secs(60),
+    )?
+    .with_write_back()?;
+    let node = mount.child(INodeNo(1), OsStr::new("object"))?;
+    let stamp = SystemTime::UNIX_EPOCH + Duration::from_secs(123456);
+    mount.set_modified(&node, stamp)?;
+    let uploads = mount.uploads.as_ref().unwrap();
+    uploads.rescheduler()("/object");
+    reached.recv_timeout(TIMEOUT)?;
+    assert!(node.writer.is_locked());
+    assert!(node.live.try_lock().is_some());
+    let attr = mount.visible_attr(&node, true)?.unwrap();
+    assert_eq!(attr.mtime, stamp);
+    assert_eq!(attr.size, 8);
+    let reader = mount.begin(&node, OpenFlags(libc::O_RDONLY), false)?;
+    assert_eq!(mount.attr(&node)?.mtime, stamp);
+    resume.send(())?;
+    uploads.wait_for_folder("/object");
+    assert!(mount.cache.timestamp("/object")?.is_none());
+    assert_eq!(mount.attr(&node)?.mtime, stamp);
+    let mut bytes = [0; 8];
+    assert_eq!(reads::read_prefix(&mount, node.ino, &mut bytes)?, 8);
+    assert_eq!(&bytes, b"contents");
+    mount.finish(&node, reader, true)?;
+    assert_eq!(fs::metadata(root.join("object"))?.modified()?, stamp);
+    Ok(())
+}
+
+#[test]
 fn closed_replacement_does_not_wait_for_destination_upload() -> Result<()> {
     for (after_commit, conflict) in [(false, false), (true, false), (false, true)] {
         let tmp = tempfile::tempdir()?;
@@ -1048,7 +1100,35 @@ fn closed_replacement_does_not_wait_for_destination_upload() -> Result<()> {
             bytes.len()
         );
         assert_eq!(&bytes, b"replacement");
-        mount.finish(&new, reader, true)?;
+        // Git can create and replace index.lock multiple times while the
+        // first request still needs its original blob by name.
+        for contents in [b"intermediate".as_slice(), b"latest"] {
+            let retired = mount.cache.blobs.join(&mount.cache.pending()?[0].blob);
+            let temp_node = mount.child(parent, temp)?;
+            let writer = mount.begin(&temp_node, OpenFlags(libc::O_RDWR), true)?;
+            mount.write_at(&temp_node, 0, contents)?;
+            mount.finish(&temp_node, writer, true)?;
+            rename()?;
+            let current = mount.child(parent, name)?;
+            assert_eq!(current.ino, temp_node.ino);
+            assert!(current.writer.is_locked());
+            let pending = mount.cache.pending()?;
+            assert_eq!(pending.len(), 1);
+            assert_eq!(
+                fs::read(mount.cache.blobs.join(&pending[0].blob))?,
+                contents
+            );
+            assert!(!retired.try_exists()?);
+        }
+        let displaced = mount.index.lock().node(new.ino)?;
+        assert!(displaced.unlinked);
+        bytes.fill(0);
+        assert_eq!(
+            reads::read_prefix(&mount, new.ino, &mut bytes)?,
+            bytes.len()
+        );
+        assert_eq!(&bytes, b"replacement");
+        mount.finish(&displaced, reader, true)?;
         if conflict {
             fs::write(&target, b"changed elsewhere")?;
         }
@@ -1060,7 +1140,7 @@ fn closed_replacement_does_not_wait_for_destination_upload() -> Result<()> {
             assert_eq!(entries[0].state, "conflict");
             assert_eq!(
                 fs::read(mount.cache.blobs.join(&entries[0].blob))?,
-                b"replacement"
+                b"latest"
             );
             assert_eq!(fs::read(&target)?, b"changed elsewhere");
         } else {
@@ -1068,7 +1148,7 @@ fn closed_replacement_does_not_wait_for_destination_upload() -> Result<()> {
             resume.send(())?;
             uploads.wait_for_folder("/index");
             assert!(mount.cache.pending()?.is_empty());
-            assert_eq!(fs::read(&target)?, b"replacement");
+            assert_eq!(fs::read(&target)?, b"latest");
         }
         if let Some(reader) = old_reader {
             let old = mount.index.lock().node(dst.ino)?;
@@ -1079,6 +1159,167 @@ fn closed_replacement_does_not_wait_for_destination_upload() -> Result<()> {
             mount.finish(&old, reader, true)?;
         }
         assert!(!root.join("index.lock").exists());
+    }
+    Ok(())
+}
+
+#[test]
+fn writable_reopen_during_upload_preserves_each_revision() -> Result<()> {
+    for (truncate, conflict) in [(false, false), (true, false), (false, true)] {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().join("remote");
+        let state = tmp.path().join("state");
+        fs::create_dir(&root)?;
+        let target = root.join("log");
+        fs::write(&target, b"original")?;
+        let (paused, reached) = mpsc::channel();
+        let (resume, go) = mpsc::channel();
+        let drive = FaultDrive {
+            local: Local(root.clone()),
+            fault: Fault::PauseUpload {
+                after_commit: false,
+                paused,
+                resume: Mutex::new(go),
+            },
+        };
+        let mount = Mount::new(
+            Box::new(drive),
+            Cache::open(&state, 0)?,
+            true,
+            Duration::from_secs(60),
+        )?
+        .with_write_back()?;
+        let node = mount.child(INodeNo(1), OsStr::new("log"))?;
+        let flags = OpenFlags(libc::O_RDWR | libc::O_TRUNC);
+        let writer = mount.begin(&node, flags, false)?;
+        mount.write_at(&node, 0, b"first")?;
+        mount.finish(&node, writer, true)?;
+        let uploads = mount.uploads.as_ref().unwrap();
+        uploads.rescheduler()("/log");
+        reached.recv_timeout(TIMEOUT)?;
+        let old = mount.cache.blobs.join(&mount.cache.pending()?[0].blob);
+        let writer = mount.begin(
+            &node,
+            if truncate {
+                flags
+            } else {
+                OpenFlags(libc::O_RDWR)
+            },
+            false,
+        )?;
+        let offset = if truncate { 0 } else { 5 };
+        mount.write_at(&node, offset, b"new")?;
+        mount.finish(&node, writer, false)?;
+        mount.write_at(&node, offset + 3, b"!")?;
+        mount.finish(&node, writer, true)?;
+        let expected: &[u8] = if truncate { b"new!" } else { b"firstnew!" };
+        assert_eq!(fs::read(&old)?, b"first");
+        let pending = mount.cache.pending()?;
+        assert_eq!(pending[0].state, "pending");
+        assert_eq!(
+            fs::read(mount.cache.blobs.join(&pending[0].blob))?,
+            expected
+        );
+        if conflict {
+            fs::write(&target, b"online edit")?;
+        }
+        resume.send(())?;
+        if !conflict {
+            // A second dispatch proves publication retained the newer timer.
+            reached.recv_timeout(TIMEOUT)?;
+            assert_eq!(fs::read(&target)?, b"first");
+            resume.send(())?;
+        }
+        uploads.wait_for_folder("/log");
+        assert!(!old.exists());
+        drop(mount);
+        let cache = Cache::open(&state, 0)?;
+        if conflict {
+            assert_eq!(fs::read(&target)?, b"online edit");
+            let saved = cache.pending()?;
+            assert_eq!(saved[0].state, "conflict");
+            assert_eq!(fs::read(cache.blobs.join(&saved[0].blob))?, expected);
+        } else {
+            assert!(cache.pending()?.is_empty());
+            assert_eq!(fs::read(&target)?, expected);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn timestamp_requests_coalesce_while_sending() -> Result<()> {
+    for (conflict, revert) in [(false, false), (false, true), (true, false)] {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().join("remote");
+        fs::create_dir(&root)?;
+        let target = root.join("object");
+        fs::write(&target, b"contents")?;
+        let (paused, reached) = mpsc::channel();
+        let (resume, go) = mpsc::channel();
+        let drive = FaultDrive {
+            local: Local(root.clone()),
+            fault: Fault::PauseTimestamp {
+                paused,
+                resume: Mutex::new(go),
+            },
+        };
+        let mount = Mount::new(
+            Box::new(drive),
+            Cache::open(&tmp.path().join("state"), 0)?,
+            true,
+            Duration::from_secs(60),
+        )?
+        .with_write_back()?;
+        let node = mount.child(INodeNo(1), OsStr::new("object"))?;
+        let uploads = mount.uploads.as_ref().unwrap();
+        let first = SystemTime::UNIX_EPOCH + Duration::from_secs(123456);
+        let latest = if revert {
+            first
+        } else {
+            first + Duration::from_secs(9)
+        };
+        mount.set_modified(&node, first)?;
+        uploads.rescheduler()("/object");
+        reached.recv_timeout(TIMEOUT)?;
+        for time in [
+            first + Duration::from_secs(1),
+            first + Duration::from_secs(2),
+            latest,
+        ] {
+            mount.set_modified(&node, time)?;
+            assert_eq!(mount.attr(&node)?.mtime, time);
+            mount.cache.flush_buffered_times()?;
+            assert_eq!(mount.cache.queued_time("/object")?.unwrap().modified, first);
+        }
+        if conflict {
+            fs::write(&target, b"changed elsewhere")?;
+        }
+        resume.send(())?;
+        if !conflict && !revert {
+            reached.recv_timeout(TIMEOUT)?;
+            assert_eq!(fs::metadata(&target)?.modified()?, first);
+            let next = mount.cache.queued_time("/object")?.unwrap();
+            assert_eq!(next.modified, latest);
+            assert_eq!(
+                Some(next.version),
+                Local(root.clone()).list("/")?["object"].version
+            );
+            resume.send(())?;
+        }
+        uploads.wait_for_folder("/object");
+        assert!(reached.try_recv().is_err());
+        if conflict {
+            assert_eq!(fs::read(&target)?, b"changed elsewhere");
+            assert_eq!(
+                mount.cache.pending_times()?,
+                vec![("/object".into(), "conflict".into())]
+            );
+            assert_eq!(mount.cache.timestamp("/object")?.unwrap().modified, latest);
+        } else {
+            assert_eq!(fs::metadata(&target)?.modified()?, latest);
+            assert!(mount.cache.timestamp("/object")?.is_none());
+        }
     }
     Ok(())
 }

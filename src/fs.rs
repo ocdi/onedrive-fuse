@@ -313,6 +313,7 @@ enum UploadSlot {
     #[default]
     Idle,
     Sending,
+    Edited(String),
     Replaced(String),
 }
 
@@ -323,7 +324,7 @@ struct Node {
     // Acquire before live for mutations and background uploads. Readers
     // can then inspect the file during fsync and content transfer.
     writer: Arc<TimedMutex<()>>,
-    upload: Mutex<UploadSlot>,
+    upload: Arc<Mutex<UploadSlot>>,
     live: TimedMutex<Option<Live>>,
     refresh: Mutex<std::sync::Weak<PinFetch>>,
     released: Condvar,
@@ -339,6 +340,36 @@ struct Node {
     // Parent listing that supplied a stale ID for this child.
     rejected_parent: Mutex<Option<Instant>>,
     requested: std::sync::atomic::AtomicBool,
+}
+
+// A transfer owns writer for namespace stability. While its immutable
+// request is on the wire, local mutations serialize on the upload slot
+// instead. Take the idle slot before writer, matching worker startup, so
+// a local open cannot slip into a network-length wait during preparation.
+struct EditGuard<'a> {
+    _writer: Option<MutexGuard<'a, ()>>,
+    transfer: Option<MutexGuard<'a, UploadSlot>>,
+}
+
+impl Node {
+    fn edit(&self) -> EditGuard<'_> {
+        let slot = self.upload.lock();
+        if matches!(*slot, UploadSlot::Sending | UploadSlot::Edited(_)) {
+            EditGuard {
+                _writer: None,
+                transfer: Some(slot),
+            }
+        } else {
+            // A displaced inode belongs to a transfer still closing its slot.
+            if matches!(*slot, UploadSlot::Replaced(_)) {
+                drop(slot);
+            }
+            EditGuard {
+                _writer: Some(self.writer.lock()),
+                transfer: None,
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -431,12 +462,7 @@ impl Index {
         self.relocate_with_writer(from, to, None);
     }
 
-    fn relocate_with_writer(
-        &mut self,
-        from: &str,
-        to: Option<&str>,
-        mut writer: Option<Arc<TimedMutex<()>>>,
-    ) {
+    fn relocate_with_writer(&mut self, from: &str, to: Option<&str>, destination: Option<&Node>) {
         let prefix = format!("{from}/");
         let paths: Vec<_> = self
             .paths
@@ -446,6 +472,7 @@ impl Index {
             .collect();
         for path in paths {
             let old = self.paths.remove(&path).unwrap();
+            let inherited = destination.filter(|_| path == from);
             let node = Arc::new(Node {
                 ino: old.ino,
                 path: to.map_or_else(
@@ -453,9 +480,10 @@ impl Index {
                     |dest| format!("{dest}{}", &path[from.len()..]),
                 ),
                 unlinked: to.is_none(),
-                writer: if path == from { writer.take() } else { None }
+                writer: inherited
+                    .map(|dst| dst.writer.clone())
                     .unwrap_or_else(|| Arc::new(TimedMutex::new("inode_writer", ()))),
-                upload: Default::default(),
+                upload: inherited.map(|dst| dst.upload.clone()).unwrap_or_default(),
                 live: TimedMutex::new("inode_live", old.live.lock().take()),
                 refresh: Mutex::default(),
                 released: Condvar::new(),
@@ -943,6 +971,7 @@ impl Mount {
                 let mut index = index.lock();
                 (index.register(path.into()), index.register(dir.into()))
             };
+            let slot = node.upload.lock();
             let writer = node.writer.lock();
             let mut live = node.live.lock();
             // A temporary name can be reused while the previous worker
@@ -973,36 +1002,56 @@ impl Mount {
             }
             // Keep this inode stable during the upload. Do not block unrelated
             // names or hold the SQLite or directory lock over the network.
+            let mut slot = replaceable.then_some(slot);
             drop(names);
             let mut replaced = false;
             let mut publish = || -> Result<()> {
+                let mut followup = None;
                 let item = if let Some(update) = &timestamp {
-                    cache.send_time(&*drive, path, update)?
+                    // The writer still protects the name and version. A
+                    // timestamp request does not change the file contents,
+                    // so lookups can use the local time overlay meanwhile.
+                    cache.begin_time_request(path, update);
+                    let response =
+                        MutexGuard::unlocked(&mut live, || cache.send_time(&*drive, path, update));
+                    let latest = cache.end_time_request(path);
+                    if latest.modified != update.modified {
+                        followup = Some(latest.modified);
+                    }
+                    response.inspect_err(|err| {
+                        if cache.time_failed(path, &latest, err).is_err() {
+                            event!("failed to record timestamp request failure");
+                        }
+                    })?
                 } else {
-                    // The queued blob is complete and immutable. Keep writers
-                    // out but let stat/open/read use it during the network I/O.
+                    // Only the network call can overlap new local saves.
+                    // Close the slot before processing errors or publishing.
                     MutexGuard::unlocked(&mut live, || {
-                        // Offer only ordinary saves, never uncertain session
-                        // resumes or locked retries. Close the slot before
-                        // reacquiring live so relocation can take that lock.
-                        if replaceable {
-                            *node.upload.lock() = UploadSlot::Sending;
-                        }
-                        let result =
-                            crate::writeback::with_queue_retry(|| cache.transfer(&*drive, path));
-                        let slot = std::mem::take(&mut *node.upload.lock());
-                        if let UploadSlot::Replaced(blob) = slot {
-                            replaced = true;
-                            cache.cleanup_superseded(blob);
-                        }
-                        result
+                        crate::writeback::with_queue_retry(|| {
+                            cache.transfer_with(&*drive, path, |send| {
+                                let Some(mut active) = slot.take() else {
+                                    return send();
+                                };
+                                *active = UploadSlot::Sending;
+                                let result = MutexGuard::unlocked(&mut active, send);
+                                let slot = std::mem::take(&mut *active);
+                                drop(active);
+                                if let UploadSlot::Replaced(blob) | UploadSlot::Edited(blob) = slot
+                                {
+                                    replaced = true;
+                                    cache.cleanup_superseded(blob);
+                                }
+                                result
+                            })
+                        })
                     })?
                 };
                 // Serialize publication with list refreshes and sibling
                 // uploads. Apply only this member to the persistent snapshot.
                 let mut cached = parent.listing.lock();
                 if let Some(update) = &timestamp {
-                    cache.commit_modified(path, &update.version, &item)?;
+                    cache.commit_modified(path, &update.version, &item, followup)?;
+                    replaced = followup.is_some();
                     if let Some(Live {
                         contents: Contents::Ranged(current, _),
                         ..
@@ -1046,14 +1095,16 @@ impl Mount {
                     job.retry_locked(lock.0);
                     return Ok(());
                 }
-                if let Some(live) = live.as_mut() {
+                if let Some(live) = live.as_mut()
+                    && live.working.is_none()
+                {
                     live.upload_failed = !live.failed;
                     live.failed = true;
                 }
                 job.clear_lock();
                 return Err(err);
             }
-            job.uploaded();
+            job.uploaded(replaced);
             drop(live);
             drop(writer);
             cache.evict()
@@ -1691,7 +1742,8 @@ impl Mount {
         } else if write {
             self.ordinary_write(n, false)?;
         }
-        let _writer = write.then(|| n.writer.lock());
+        let writer = write.then(|| n.edit());
+        let sending = writer.as_ref().is_some_and(|w| w.transfer.is_some());
         let mut guard = n.live.lock();
         let native = self.local.path(&n.path)?;
         if write && native.is_none() && self.uploads.is_none() {
@@ -1709,6 +1761,7 @@ impl Mount {
             self.cache.require_parent(&n.path)?;
         }
         if write
+            && !sending
             && native.is_none()
             && self.cache.unsynced(&n.path)?.is_some()
             && (self.uploads.is_none() || self.cache.queued(&n.path)?.is_none())
@@ -1716,6 +1769,13 @@ impl Mount {
             bail!(error(libc::EBUSY));
         }
         let acquire = |item: Option<&Item>| {
+            if sending {
+                // The first mutation forks these bytes in modify().
+                return self
+                    .cache
+                    .open_reader(&n.path, item)?
+                    .context("Missing active upload");
+            }
             if let Some(file) = self.cache.cached(&n.path, item, true)? {
                 return Ok(file);
             }
@@ -1963,6 +2023,15 @@ impl Mount {
 
     // Caller holds either the inode's writer lock or the exclusive namespace.
     fn commit(&self, n: &Node, guard: &mut MutexGuard<'_, Option<Live>>) -> Result<()> {
+        self.commit_edit(n, guard, None)
+    }
+
+    fn commit_edit(
+        &self,
+        n: &Node,
+        guard: &mut MutexGuard<'_, Option<Live>>,
+        transfer: Option<&mut UploadSlot>,
+    ) -> Result<()> {
         let Some(live) = guard.as_mut() else {
             return Ok(());
         };
@@ -1988,8 +2057,23 @@ impl Mount {
                 // live before scheduling the new timer and clearing dirty.
                 let file = file.clone();
                 let (working, previous) = live.working.take().unzip();
-                let result =
-                    MutexGuard::unlocked(guard, || self.cache.enqueue(&n.path, &file, working));
+                let retain = matches!(transfer, Some(UploadSlot::Sending));
+                let result = MutexGuard::unlocked(guard, || {
+                    if previous.is_none() && transfer.is_none() {
+                        return self.cache.enqueue(&n.path, &file, working);
+                    }
+                    if let Some(blob) = self.cache.enqueue_revision(
+                        &n.path,
+                        &file,
+                        working,
+                        previous.as_deref(),
+                        retain,
+                    )? {
+                        *transfer.expect("retained only during transfer") =
+                            UploadSlot::Edited(blob);
+                    }
+                    Ok(())
+                });
                 if result.is_err()
                     && let Some(previous) = previous
                 {
@@ -2018,13 +2102,17 @@ impl Mount {
     }
 
     fn finish(&self, n: &Node, fh: FileHandle, release: bool) -> Result<()> {
-        let _writer = (fh == WRITER).then(|| n.writer.lock());
+        let mut writer = (fh == WRITER).then(|| n.edit());
         let mut guard = n.live.lock();
         if guard.is_none() {
             bail!(error(libc::EBADF));
         }
         let result = if fh == WRITER {
-            self.commit(n, &mut guard)
+            self.commit_edit(
+                n,
+                &mut guard,
+                writer.as_mut().and_then(|w| w.transfer.as_deref_mut()),
+            )
         } else {
             Ok(())
         };
@@ -2151,7 +2239,7 @@ impl Mount {
             return Ok(false);
         };
         let (from, to) = (src.path.as_str(), dst.path.as_str());
-        if !matches!(*dst.upload.lock(), UploadSlot::Sending)
+        if matches!(*dst.upload.lock(), UploadSlot::Idle)
             || src.ino == dst.ino
             || split(from).0 != split(to).0
             || src.writer.try_lock().is_none()
@@ -2182,24 +2270,38 @@ impl Mount {
         }
         self.check_rename_case(src, dst)?;
         let mut slot = dst.upload.lock();
-        if !matches!(*slot, UploadSlot::Sending) {
+        if matches!(*slot, UploadSlot::Idle) {
             return Ok(false);
         }
         let Some(blob) = self.cache.replace_upload(from, to)? else {
             return Ok(false);
         };
-        *slot = UploadSlot::Replaced(blob);
-        // The moved inode inherits the destination writer until publication.
-        // Reads see the replacement immediately, later writers wait for the
-        // validator. Existing readers keep their old descriptor on the
-        // unlinked inode, even after the upload worker unlinks its blob.
+        // The worker needs only the original blob until the request ends.
+        // Subsequent replacements retire the intervening local revisions.
+        // Readers keep their descriptors even after those names are gone.
+        let retired = match std::mem::take(&mut *slot) {
+            UploadSlot::Sending => {
+                *slot = UploadSlot::Replaced(blob);
+                None
+            }
+            UploadSlot::Edited(original) | UploadSlot::Replaced(original) => {
+                *slot = UploadSlot::Replaced(original);
+                Some(blob)
+            }
+            UploadSlot::Idle => unreachable!(),
+        };
+        // Keep both the writer and the active request on the new inode.
         let mut index = self.lock_index();
         index.relocate(to, None);
-        index.relocate_with_writer(from, Some(to), Some(dst.writer.clone()));
+        index.relocate_with_writer(from, Some(to), Some(dst));
         drop(index);
         uploads.forget_lock(from);
         uploads.schedule(to);
         uploads.renamed(from, to);
+        drop(slot);
+        if let Some(blob) = retired {
+            self.cache.cleanup_superseded(blob);
+        }
         event!("replacement queued during destination upload");
         Ok(true)
     }
@@ -2836,8 +2938,19 @@ impl Mount {
                 .set_modified(time)?;
             return Ok(None);
         }
-        let _writer = n.writer.lock();
-        let mut guard = n.live.lock();
+        // Only a timestamp worker can share this path. Recheck under
+        // live so publication cannot race the version check or timer.
+        let (_writer, mut guard) = if let Some(writer) = n.writer.try_lock() {
+            (Some(writer), n.live.lock())
+        } else {
+            let live = n.live.lock();
+            if self.cache.time_in_flight(&n.path) {
+                (None, live)
+            } else {
+                drop(live);
+                (Some(n.writer.lock()), n.live.lock())
+            }
+        };
         if let Some(live) = guard.as_ref() {
             if live.failed {
                 bail!(error(libc::EIO));
@@ -2900,7 +3013,8 @@ impl Mount {
         parent.invalidations.fetch_add(1, Ordering::Relaxed);
         *listing = None;
         let saved = result?;
-        self.cache.commit_modified(&n.path, &version, &saved)?;
+        self.cache
+            .commit_modified(&n.path, &version, &saved, None)?;
         if let Some(Contents::Ranged(item, _)) = guard.as_mut().map(|l| &mut l.contents) {
             *item = saved;
         }
@@ -2908,7 +3022,7 @@ impl Mount {
     }
 
     fn write_at(&self, n: &Node, offset: u64, data: &[u8]) -> Result<()> {
-        let _writer = n.writer.lock();
+        let _writer = n.edit();
         let mut guard = n.live.lock();
         let live = guard.as_mut().ok_or_else(|| error(libc::EBADF))?;
         self.modify(
@@ -2943,7 +3057,7 @@ impl Mount {
             bail!(error(libc::EBADF));
         }
         let result = (|| {
-            let _writer = n.writer.lock();
+            let mut writer = n.edit();
             let mut guard = n.live.lock();
             let live = guard.as_mut().ok_or_else(|| error(libc::EBADF))?;
             let rewritten = live.rewritten.take();
@@ -2960,7 +3074,7 @@ impl Mount {
                 && let Contents::Complete(file) = &live.contents
                 && onlyoffice::complete(file, size, main_part).is_ok()
             {
-                self.commit(n, &mut guard)?;
+                self.commit_edit(n, &mut guard, writer.transfer.as_deref_mut())?;
             }
             Ok(())
         })();

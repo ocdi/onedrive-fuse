@@ -359,7 +359,7 @@ mod tests {
         let path = "/doc";
         uploads.queue.state.lock().save_at(path, None, now - DELAY);
         let job = uploads.queue.next(&|| unreachable!()).unwrap();
-        job.uploaded();
+        job.uploaded(false);
         uploads
             .queue
             .state
@@ -385,7 +385,7 @@ mod tests {
             if waiting {
                 assert!(uploads.queue.state.lock().take_due().is_none());
             }
-            job.uploaded();
+            job.uploaded(false);
             assert!(!uploads.queue.state.lock().deadlines.contains_key(path));
             uploads.queue.state.lock().save_at(path, Some(now), now);
             drop(job);
@@ -555,7 +555,7 @@ mod tests {
         drop(job);
         assert_eq!(uploads.deadline(lock), now);
         let job = uploads.queue.next(&|| unreachable!()).unwrap();
-        job.uploaded();
+        job.uploaded(false);
         drop(job);
         replace(now);
         assert_eq!(uploads.deadline(lock), now + QUIET);
