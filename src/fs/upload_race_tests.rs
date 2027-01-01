@@ -686,14 +686,11 @@ fn open_handles_follow_rename_across_listing_expiry() -> Result<()> {
     assert_eq!(&buf, b"original-edit");
     mount.finish(&moved, writer, true)?;
     mount.finish(&moved, reader, true)?;
-    // Child mutations can change the local backend's directory ctime.
-    // A conditional move must reject a stale version and retire its listing.
-    if mount.lookup_item(&folder)?.unwrap().version != Local::item(&remote.join("folder"))?.version
+    // Make the stale listing deterministic even on coarse timestamp filesystems.
     {
-        assert_eq!(errno(rename_folder().unwrap_err()), Errno::ESTALE);
-        assert_eq!(mount.node(node.ino)?.path, "/folder/new");
-        assert_eq!(fs::read(remote.join("folder/new"))?, b"original-edit");
-        assert!(!remote.join("moved").exists());
+        let mut listing = root.listing.lock();
+        let folder = listing.as_mut().unwrap().1.get_mut("folder").unwrap();
+        folder.version.as_mut().unwrap().etag = "before-edit".into();
     }
     rename_folder()?;
     assert_eq!(mount.node(folder.ino)?.path, "/moved");
@@ -701,5 +698,37 @@ fn open_handles_follow_rename_across_listing_expiry() -> Result<()> {
     assert_eq!(fs::read(remote.join("moved/new"))?, b"original-edit");
     assert!(!remote.join("moved/note").exists());
     assert!(!remote.join("folder").exists());
+    Ok(())
+}
+
+#[test]
+fn folder_rename_rejects_replacement_at_cached_path() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let remote = tmp.path().join("remote");
+    fs::create_dir_all(remote.join("folder"))?;
+    fs::write(remote.join("folder/note"), b"original")?;
+    let mount = Mount::new(
+        Box::new(Local(remote.clone())),
+        Cache::open(&tmp.path().join("state"), 0)?,
+        true,
+        Duration::from_secs(60),
+    )?;
+    let root = INodeNo(1);
+    let name = OsStr::new("folder");
+    let folder = mount.child(root, name)?;
+    assert!(mount.lookup_item(&folder)?.unwrap().folder);
+    fs::rename(remote.join("folder"), remote.join("elsewhere"))?;
+    fs::create_dir(remote.join("folder"))?;
+    fs::write(remote.join("folder/note"), b"replacement")?;
+    let result = mount.change_name(
+        Some((root, name, RenameFlags::empty())),
+        root,
+        OsStr::new("moved"),
+    );
+    assert_eq!(errno(result.unwrap_err()), Errno::ESTALE);
+    assert_eq!(mount.node(folder.ino)?.path, "/folder");
+    assert!(!remote.join("moved").exists());
+    assert_eq!(fs::read(remote.join("elsewhere/note"))?, b"original");
+    assert_eq!(fs::read(remote.join("folder/note"))?, b"replacement");
     Ok(())
 }

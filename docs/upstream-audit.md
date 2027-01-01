@@ -128,10 +128,12 @@ Graph delta delivery or kernel FUSE caching.
   [`open_handles_follow_rename_across_listing_expiry`](../src/fs/upload_race_tests.rs)
   expires and refreshes two listings with a reader and writer open. The file
   follows its rename with the same inode and both handles see the edit.
-  Moving the parent returns `EBUSY` until close. Child changes can also
-  change the local folder version. In that case the first move returns
-  `ESTALE` without moving anything. A retry refreshes the version and moves
-  the tree with both inode numbers intact.
+  Moving the parent returns `EBUSY` until close. The first move after close
+  now succeeds even when child edits changed the folder version. Both inode
+  numbers survive. A replacement at the old path still returns `ESTALE`.
+  The [Graph loopback test](../src/graph/renewal_tests.rs)
+  `folder_rename_conditions_on_current_version_of_same_folder` checks the
+  current `If-Match` header and verifies that a later change stops the move.
 
 ### Folder recovery
 

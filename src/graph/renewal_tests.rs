@@ -93,7 +93,7 @@ fn read_request(
         let form: std::collections::HashMap<_, _> = url::form_urlencoded::parse(&body).collect();
         assert_eq!(form["refresh_token"], "original");
         assert_eq!(form["scope"], "Files.ReadWrite offline_access");
-    } else if method_path.starts_with("PATCH") {
+    } else if method_path == "PATCH /item" {
         assert!(headers.contains("\r\nif-match: version\r\n"));
         assert_eq!(body, b"payload");
     } else if method_path == "DELETE /empty" {
@@ -183,6 +183,85 @@ fn upload_fixture() -> Result<(TcpListener, Graph, Value)> {
     let row = json!({"id":"abc","eTag":"original","size":3,"file":{},
             "lastModifiedDateTime":"2026-01-01T00:00:00Z"});
     Ok((server, graph, row))
+}
+
+#[test]
+fn folder_rename_conditions_on_current_version_of_same_folder() -> Result<()> {
+    for change in [
+        "children",
+        "late",
+        "replacement",
+        "case",
+        "shortcut",
+        "deleted",
+        "file",
+        "wildcard",
+    ] {
+        let (server, graph, mut row) = upload_fixture()?;
+        let addr = server.local_addr()?;
+        row.as_object_mut().unwrap().remove("file");
+        row["folder"] = json!({});
+        row["name"] = json!("Docs");
+        row["eTag"] = json!("current");
+        match change {
+            "replacement" => row["id"] = json!("other"),
+            "case" => row["name"] = json!("docs"),
+            "shortcut" => row["remoteItem"] = json!({}),
+            "deleted" => row["deleted"] = json!({}),
+            "file" => {
+                row["folder"] = Value::Null;
+                row["file"] = json!({});
+            }
+            "wildcard" => row["eTag"] = json!("*"),
+            _ => {}
+        }
+        std::thread::scope(|scope| -> Result<()> {
+            let worker = scope.spawn(move || {
+                LOOPBACK.set(Some(addr));
+                let old = Version {
+                    id: "abc".into(),
+                    etag: "original".into(),
+                };
+                graph.rename_folder("/Docs", "/Moved", &old)
+            });
+            reply(
+                receive(&server, "GET /v1.0/drives/test/root:/Docs", Some("old"))?,
+                200,
+                &row.to_string(),
+            )?;
+            if matches!(change, "children" | "late") {
+                let (patch, headers, body) =
+                    read_request(&server, "PATCH /v1.0/drives/test/items/abc", Some("old"))?;
+                assert!(headers.contains("\r\nif-match: current\r\n"));
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&body)?,
+                    json!({"name":"Moved","@microsoft.graph.conflictBehavior":"fail"})
+                );
+                if change == "late" {
+                    reply(patch, 412, "{}")?;
+                } else {
+                    row["name"] = json!("Moved");
+                    row["eTag"] = json!("moved");
+                    reply(patch, 200, &row.to_string())?;
+                }
+            }
+            let result = worker.join().unwrap();
+            if change == "children" {
+                assert_eq!(result?.version.unwrap().etag, "moved");
+            } else {
+                assert_eq!(
+                    result
+                        .unwrap_err()
+                        .downcast_ref::<io::Error>()
+                        .and_then(io::Error::raw_os_error),
+                    Some(libc::ESTALE),
+                    "{change}"
+                );
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
 }
 
 #[test]
