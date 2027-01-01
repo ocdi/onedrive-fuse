@@ -124,7 +124,14 @@ impl<T> TimedMutex<T> {
     }
 
     pub(crate) fn lock(&self) -> MutexGuard<'_, T> {
-        measure(self.0, || self.1.lock())
+        self.lock_with(|| {})
+    }
+
+    fn lock_with(&self, started: impl FnOnce()) -> MutexGuard<'_, T> {
+        measure(self.0, || {
+            started();
+            self.1.lock()
+        })
     }
 }
 
@@ -177,14 +184,12 @@ mod tests {
                     names: None,
                     waits: Vec::new(),
                 }));
-                measure("blocked", || {
-                    ready.send(()).unwrap();
-                    drop(lock.lock());
-                });
+                drop(lock.lock_with(|| ready.send(()).unwrap()));
                 CURRENT.take().unwrap()
             });
             waiting.recv().unwrap();
-            std::thread::sleep(Duration::from_millis(40));
+            // The worker is already inside the measured interval.
+            std::thread::sleep(SLOW);
             drop(guard);
             let sample = worker.join().unwrap();
             assert!(
