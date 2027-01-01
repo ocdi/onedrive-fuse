@@ -670,6 +670,23 @@ pub fn valid_name(name: &str) -> bool {
 /// For experiments on a private, trusted directory. No credentials required.
 pub struct Local(pub PathBuf);
 
+// One synthetic delay per local backend operation, never on Graph or cache hits.
+#[cfg(feature = "local-bench")]
+fn bench_request(operation: &str) {
+    static DELAY: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    let delay = DELAY.get_or_init(|| {
+        let ms = std::env::var("PILVORA_BENCH_DELAY_MS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        Duration::from_millis(ms)
+    });
+    if !delay.is_zero() {
+        event!("local-request {operation} delay_ms={}", delay.as_millis());
+        std::thread::sleep(*delay);
+    }
+}
+
 impl Local {
     fn entries(root: &Path) -> Result<Listing> {
         let mut entries = Listing::new();
@@ -747,6 +764,8 @@ impl Drive for Local {
     }
 
     fn list_folder_id(&self, path: &str, id: &str) -> Result<(Listing, Shortcuts)> {
+        #[cfg(feature = "local-bench")]
+        bench_request("list_folder_id");
         use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
         let folder = File::options()
             .read(true)
@@ -761,9 +780,13 @@ impl Drive for Local {
         Ok((Self::entries(&root)?, Shortcuts::new()))
     }
     fn quota(&self) -> Result<Option<(u64, u64)>> {
+        #[cfg(feature = "local-bench")]
+        bench_request("quota");
         Ok(Some(space(&self.0)?))
     }
     fn remove_dir(&self, path: &str, version: &Version) -> Result<()> {
+        #[cfg(feature = "local-bench")]
+        bench_request("remove_dir");
         let p = self.path(path)?;
         let current = Self::item(&p)?;
         if !current.folder || current.version.as_ref().map(|v| &v.id) != Some(&version.id) {
@@ -776,23 +799,35 @@ impl Drive for Local {
     }
 
     fn list(&self, path: &str) -> Result<Listing> {
+        #[cfg(feature = "local-bench")]
+        bench_request("list");
         Self::entries(&self.path(path)?)
     }
 
     fn download(&self, path: &str, version: &Version, dest: &mut File) -> Result<()> {
+        #[cfg(feature = "local-bench")]
+        bench_request("download");
         let p = self.path(path)?;
-        io::copy(&mut File::open(&p)?, dest)?;
+        let _bytes = io::copy(&mut File::open(&p)?, dest)?;
+        #[cfg(feature = "local-bench")]
+        event!("local-content bytes={_bytes}");
         check(Some(&Self::item(&p)?), Some(version))
     }
 
     fn read_range(&self, path: &str, item: &Item, offset: u64, dest: &mut [u8]) -> Result<()> {
+        #[cfg(feature = "local-bench")]
+        bench_request("read_range");
         let p = self.path(path)?;
         check(Some(&Self::item(&p)?), item.version.as_ref())?;
         File::open(&p)?.read_exact_at(dest, offset)?;
+        #[cfg(feature = "local-bench")]
+        event!("local-content bytes={}", dest.len());
         check(Some(&Self::item(&p)?), item.version.as_ref())
     }
 
     fn upload(&self, path: &str, version: Option<&Version>, source: &Path) -> Result<Item> {
+        #[cfg(feature = "local-bench")]
+        bench_request("upload");
         let p = self.path(path)?;
         let mut tmp = NamedTempFile::new_in(p.parent().unwrap())?;
         io::copy(&mut File::open(source)?, &mut tmp)?;
@@ -809,6 +844,8 @@ impl Drive for Local {
     }
 
     fn set_modified(&self, path: &str, version: &Version, time: SystemTime) -> Result<Item> {
+        #[cfg(feature = "local-bench")]
+        bench_request("set_modified");
         let path = self.path(path)?;
         let file = File::open(&path)?;
         check(Some(&Self::item(&path)?), Some(version))?;
@@ -817,10 +854,14 @@ impl Drive for Local {
     }
 
     fn mkdir(&self, path: &str) -> Result<()> {
+        #[cfg(feature = "local-bench")]
+        bench_request("mkdir");
         Ok(fs::create_dir(self.path(path)?)?)
     }
 
     fn existing_folder(&self, path: &str) -> Result<Item> {
+        #[cfg(feature = "local-bench")]
+        bench_request("existing_folder");
         let item = Self::item(&self.path(path)?)?;
         if !item.folder {
             bail!(error(libc::EEXIST));
@@ -835,6 +876,8 @@ impl Drive for Local {
         version: &Version,
         replace: Option<Replacement<'_>>,
     ) -> Result<Item> {
+        #[cfg(feature = "local-bench")]
+        bench_request("rename");
         use rustix::fs::{CWD, RenameFlags, renameat_with};
         let from = self.path(from)?;
         let to = self.path(to)?;
@@ -853,6 +896,8 @@ impl Drive for Local {
     }
 
     fn remove_file(&self, path: &str, version: &Version) -> Result<()> {
+        #[cfg(feature = "local-bench")]
+        bench_request("remove_file");
         let p = self.path(path)?;
         check(Some(&Self::item(&p)?), Some(version))?;
         Ok(fs::remove_file(p)?)

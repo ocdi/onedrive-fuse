@@ -1,0 +1,88 @@
+{
+  "date": "2027-01-01",
+  "version": "pilvora 0.8.0",
+  "repetitions": 3,
+  "samples": [
+    {
+      "delay_ms": 0,
+      "ack_ms": 5.836,
+      "sync_verified_ms": 3.494,
+      "backend_bytes": 0,
+      "backend_reads": 0
+    },
+    {
+      "delay_ms": 250,
+      "ack_ms": 4.774,
+      "sync_verified_ms": 264.282,
+      "backend_bytes": 0,
+      "backend_reads": 0,
+      "requests": {
+        "upload": 1
+      }
+    },
+    {
+      "delay_ms": 500,
+      "ack_ms": 2.63,
+      "sync_verified_ms": 515.329,
+      "backend_bytes": 0,
+      "backend_reads": 0,
+      "requests": {
+        "upload": 1
+      }
+    },
+    {
+      "delay_ms": 0,
+      "ack_ms": 2.97,
+      "sync_verified_ms": 7.41,
+      "backend_bytes": 0,
+      "backend_reads": 0
+    },
+    {
+      "delay_ms": 250,
+      "ack_ms": 3.109,
+      "sync_verified_ms": 264.074,
+      "backend_bytes": 0,
+      "backend_reads": 0,
+      "requests": {
+        "upload": 1
+      }
+    },
+    {
+      "delay_ms": 500,
+      "ack_ms": 14.94,
+      "sync_verified_ms": 515.139,
+      "backend_bytes": 0,
+      "backend_reads": 0,
+      "requests": {
+        "upload": 1
+      }
+    },
+    {
+      "delay_ms": 0,
+      "ack_ms": 8.413,
+      "sync_verified_ms": 15.66,
+      "backend_bytes": 0,
+      "backend_reads": 0
+    },
+    {
+      "delay_ms": 250,
+      "ack_ms": 9.053,
+      "sync_verified_ms": 264.497,
+      "backend_bytes": 0,
+      "backend_reads": 0,
+      "requests": {
+        "upload": 1
+      }
+    },
+    {
+      "delay_ms": 500,
+      "ack_ms": 10.755,
+      "sync_verified_ms": 515.323,
+      "backend_bytes": 0,
+      "backend_reads": 0,
+      "requests": {
+        "upload": 1
+      }
+    }
+  ]
+}
