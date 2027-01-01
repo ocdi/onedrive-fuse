@@ -232,6 +232,16 @@ impl Reservation<'_> {
         true
     }
 
+    // A publication retry may consume the timer for a newer touch.
+    // Preserve existing deadlines and never spin while draining on exit.
+    pub fn ensure_followup(&self) {
+        let mut state = self.queue.state.lock();
+        if !state.stopping && !state.deadlines.contains_key(&self.path) {
+            state.schedule(self.path.clone(), Instant::now() + DELAY);
+            self.queue.changed.notify_one();
+        }
+    }
+
     pub fn uploaded(&self, superseded: bool) {
         let mut state = self.queue.state.lock();
         state.saves.uploaded(&self.path);

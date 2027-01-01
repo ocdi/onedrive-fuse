@@ -1011,18 +1011,22 @@ impl Mount {
                     // The writer still protects the name and version. A
                     // timestamp request does not change the file contents,
                     // so lookups can use the local time overlay meanwhile.
-                    cache.begin_time_request(path, update);
-                    let response =
-                        MutexGuard::unlocked(&mut live, || cache.send_time(&*drive, path, update));
-                    let latest = cache.end_time_request(path);
+                    let item = if let Some(reply) = cache.begin_time_request(path, update) {
+                        reply
+                    } else {
+                        MutexGuard::unlocked(&mut live, || cache.send_time(&*drive, path, update))
+                            .inspect_err(|err| {
+                            let latest = cache.end_time_request(path);
+                            if cache.time_failed(path, &latest, err).is_err() {
+                                event!("failed to record timestamp request failure");
+                            }
+                        })?
+                    };
+                    let latest = cache.timestamp(path)?.context("Missing active timestamp")?;
                     if latest.modified != update.modified {
                         followup = Some(latest.modified);
                     }
-                    response.inspect_err(|err| {
-                        if cache.time_failed(path, &latest, err).is_err() {
-                            event!("failed to record timestamp request failure");
-                        }
-                    })?
+                    item
                 } else {
                     // Only the network call can overlap new local saves.
                     // Close the slot before processing errors or publishing.
@@ -1050,8 +1054,17 @@ impl Mount {
                 // uploads. Apply only this member to the persistent snapshot.
                 let mut cached = parent.listing.lock();
                 if let Some(update) = &timestamp {
-                    cache.commit_modified(path, &update.version, &item, followup)?;
+                    cache
+                        .commit_modified(path, &update.version, &item, followup)
+                        .inspect_err(|_| {
+                            cache.retain_time_reply(path, &item);
+                            job.ensure_followup();
+                        })?;
+                    cache.end_time_request(path);
                     replaced = followup.is_some();
+                    if replaced {
+                        job.ensure_followup();
+                    }
                     if let Some(Live {
                         contents: Contents::Ranged(current, _),
                         ..

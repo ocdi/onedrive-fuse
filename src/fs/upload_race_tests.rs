@@ -200,6 +200,11 @@ struct FaultDrive {
 }
 
 enum Fault {
+    AppliedTime {
+        applied: mpsc::Sender<()>,
+        stale: mpsc::Sender<()>,
+        resume: Mutex<mpsc::Receiver<()>>,
+    },
     PauseTimestamp {
         paused: mpsc::Sender<()>,
         resume: Mutex<mpsc::Receiver<()>>,
@@ -243,6 +248,15 @@ impl Drive for FaultDrive {
         Ok(page)
     }
     fn set_modified(&self, path: &str, version: &Version, time: SystemTime) -> Result<Item> {
+        if let Fault::AppliedTime {
+            applied, resume, ..
+        } = &self.fault
+        {
+            let saved = self.local.set_modified(path, version, time)?;
+            applied.send(())?;
+            resume.lock().recv_timeout(TIMEOUT)?;
+            return Ok(saved);
+        }
         let Fault::PauseTimestamp { paused, resume } = &self.fault else {
             return Err(error(libc::EOPNOTSUPP));
         };
@@ -287,7 +301,17 @@ impl Drive for FaultDrive {
         self.local.download(path, version, dest)
     }
     fn read_range(&self, path: &str, item: &Item, offset: u64, dest: &mut [u8]) -> Result<()> {
-        self.local.read_range(path, item, offset, dest)
+        self.local
+            .read_range(path, item, offset, dest)
+            .inspect_err(|err| {
+                if let Fault::AppliedTime { stale, .. } = &self.fault {
+                    assert_eq!(
+                        err.downcast_ref::<std::io::Error>().unwrap().raw_os_error(),
+                        Some(libc::ESTALE)
+                    );
+                    stale.send(()).unwrap();
+                }
+            })
     }
     fn mkdir(&self, path: &str) -> Result<()> {
         self.local.mkdir(path)
@@ -1321,5 +1345,100 @@ fn timestamp_requests_coalesce_while_sending() -> Result<()> {
             assert!(mount.cache.timestamp("/object")?.is_none());
         }
     }
+    Ok(())
+}
+
+#[test]
+fn ranged_read_retries_after_timestamp_publication() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("remote");
+    fs::create_dir(&root)?;
+    fs::write(root.join("object"), b"contents")?;
+    let (applied, reached) = mpsc::channel();
+    let (stale, rejected) = mpsc::channel();
+    let (resume, go) = mpsc::channel();
+    let drive = FaultDrive {
+        local: Local(root),
+        fault: Fault::AppliedTime {
+            applied,
+            stale,
+            resume: Mutex::new(go),
+        },
+    };
+    let mount = Mount::new(
+        Box::new(drive),
+        Cache::open(&tmp.path().join("state"), 0)?,
+        true,
+        Duration::from_secs(60),
+    )?
+    .with_write_back()?;
+    let node = mount.child(INodeNo(1), OsStr::new("object"))?;
+    let reader = mount.begin(&node, OpenFlags(libc::O_RDONLY), false)?;
+    mount.set_modified(&node, SystemTime::UNIX_EPOCH + Duration::from_secs(123456))?;
+    mount.uploads.as_ref().unwrap().rescheduler()("/object");
+    reached.recv_timeout(TIMEOUT)?;
+    let mut bytes = [0; 8];
+    thread::scope(|scope| -> Result<()> {
+        let read = scope.spawn(|| reads::read_prefix(&mount, node.ino, &mut bytes));
+        rejected.recv_timeout(TIMEOUT)?;
+        resume.send(())?;
+        assert_eq!(read.join().unwrap()?, 8);
+        Ok(())
+    })?;
+    assert_eq!(&bytes, b"contents");
+    mount.finish(&node, reader, true)?;
+    Ok(())
+}
+
+#[test]
+fn failed_time_publication_retries_locally_before_sending_latest() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("remote");
+    fs::create_dir(&root)?;
+    let target = root.join("object");
+    fs::write(&target, b"data")?;
+    let (paused, reached) = mpsc::channel();
+    let (resume, go) = mpsc::channel();
+    let drive = FaultDrive {
+        local: Local(root),
+        fault: Fault::PauseTimestamp {
+            paused,
+            resume: Mutex::new(go),
+        },
+    };
+    let mount = Mount::new(
+        Box::new(drive),
+        Cache::open(&tmp.path().join("state"), 0)?,
+        true,
+        Duration::from_secs(60),
+    )?
+    .with_write_back()?;
+    let node = mount.child(INodeNo(1), OsStr::new("object"))?;
+    let uploads = mount.uploads.as_ref().unwrap();
+    let first = SystemTime::UNIX_EPOCH + Duration::from_secs(123456);
+    let latest = first + Duration::from_secs(10);
+    mount.set_modified(&node, first)?;
+    uploads.rescheduler()("/object");
+    reached.recv_timeout(TIMEOUT)?;
+    mount.set_modified(&node, latest)?;
+    mount.cache.db.lock().execute_batch("CREATE TEMP TRIGGER reject_publication BEFORE UPDATE ON pending_times BEGIN SELECT RAISE(ABORT,'publication failed'); END;")?;
+    resume.send(())?;
+    uploads.wait_for_publication("/object");
+    assert_eq!(mount.attr(&node)?.mtime, latest);
+    assert_eq!(fs::metadata(&target)?.modified()?, first);
+    mount
+        .cache
+        .db
+        .lock()
+        .execute_batch("DROP TRIGGER reject_publication")?;
+    uploads.rescheduler()("/object");
+    reached.recv_timeout(TIMEOUT)?;
+    let next = mount.cache.queued_time("/object")?.unwrap();
+    assert_eq!(next.modified, latest);
+    assert_eq!(Some(next.version), Local::item(&target)?.version);
+    resume.send(())?;
+    uploads.wait_for_folder("/object");
+    assert!(mount.cache.timestamp("/object")?.is_none());
+    assert_eq!(fs::metadata(target)?.modified()?, latest);
     Ok(())
 }

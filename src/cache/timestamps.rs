@@ -12,6 +12,12 @@ pub(crate) struct Timestamp {
     pub modified: SystemTime,
 }
 
+pub(super) struct ActiveTime {
+    latest: Timestamp,
+    // Retain the server's confirmation across local publication failures.
+    reply: Option<Item>,
+}
+
 pub(super) struct TimeWrite {
     path: String,
     bytes: Vec<u8>,
@@ -54,10 +60,24 @@ impl Cache {
     // Mounted callers hold the inode live lock while opening, updating or
     // closing this window. Maintenance must never flush a follow-up with
     // the old validator, so keep these separate from buffered_times.
-    pub(crate) fn begin_time_request(&self, path: &str, job: &Timestamp) {
+    pub(crate) fn begin_time_request(&self, path: &str, job: &Timestamp) -> Option<Item> {
         self.active_times
             .lock()
-            .insert(path.to_owned(), job.clone());
+            .entry(path.to_owned())
+            .or_insert_with(|| ActiveTime {
+                latest: job.clone(),
+                reply: None,
+            })
+            .reply
+            .clone()
+    }
+
+    pub(crate) fn retain_time_reply(&self, path: &str, item: &Item) {
+        self.active_times
+            .lock()
+            .get_mut(path)
+            .expect("active timestamp request")
+            .reply = Some(item.clone());
     }
 
     pub(crate) fn time_in_flight(&self, path: &str) -> bool {
@@ -69,10 +89,11 @@ impl Cache {
             .lock()
             .remove(path)
             .expect("active timestamp request")
+            .latest
     }
 
     pub(crate) fn timestamp(&self, path: &str) -> Result<Option<Timestamp>> {
-        if let Some(job) = self.active_times.lock().get(path).cloned() {
+        if let Some(job) = self.active_times.lock().get(path).map(|a| a.latest.clone()) {
             return Ok(Some(job));
         }
         if let Some(job) = self.buffered_times.lock().get(path).cloned() {
@@ -82,7 +103,9 @@ impl Cache {
     }
 
     pub(crate) fn queued_time(&self, path: &str) -> Result<Option<Timestamp>> {
-        self.flush_time_for(path)?;
+        if !self.time_in_flight(path) {
+            self.flush_time_for(path)?;
+        }
         self.read_time(path, true)
     }
 
@@ -108,9 +131,22 @@ impl Cache {
         modified: SystemTime,
     ) -> Result<()> {
         const LIMIT: usize = 256;
+        // RFC 3339 requires four year digits. Check before converting a
+        // potentially extreme SystemTime to OffsetDateTime.
+        let seconds = match modified.duration_since(UNIX_EPOCH) {
+            Ok(age) => i128::from(age.as_secs()),
+            Err(err) => {
+                -i128::from(err.duration().as_secs())
+                    - i128::from(err.duration().subsec_nanos() != 0)
+            }
+        };
+        ensure!(
+            (-62_167_219_200..253_402_300_800).contains(&seconds),
+            error(libc::EINVAL)
+        );
         if let Some(active) = self.active_times.lock().get_mut(path) {
-            ensure!(active.version == *version, error(libc::ESTALE));
-            active.modified = modified;
+            ensure!(active.latest.version == *version, error(libc::ESTALE));
+            active.latest.modified = modified;
             return Ok(());
         }
         let mut times = self.buffered_times.lock();
@@ -147,6 +183,8 @@ impl Cache {
     }
 
     pub(super) fn flush_time_for(&self, path: &str) -> Result<()> {
+        // A content edit cannot supersede an unpublished validator.
+        ensure!(!self.time_in_flight(path), error(libc::EBUSY));
         if self.buffered_times.lock().contains_key(path) {
             self.flush_buffered_times()?;
         }
@@ -327,6 +365,32 @@ mod tests {
     use super::*;
     use crate::drive::Local;
     use std::time::Duration;
+
+    #[test]
+    fn invalid_touches_cannot_poison_a_batch_or_replace_an_accepted_time() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let drive = Local(tmp.path().join("remote"));
+        fs::create_dir(&drive.0)?;
+        let file = drive.0.join("valid");
+        fs::write(&file, b"contents")?;
+        let cache = Cache::open(&tmp.path().join("state"), 0)?;
+        cache.bind(&drive)?;
+        let version = Local::item(&file)?.version.unwrap();
+        let invalid = UNIX_EPOCH + Duration::from_secs(253_402_300_800);
+        let valid = UNIX_EPOCH + Duration::from_secs(12345);
+        assert!(cache.buffer_time("/invalid", &version, invalid).is_err());
+        cache.buffer_time("/valid", &version, valid)?;
+        assert!(cache.buffer_time("/valid", &version, invalid).is_err());
+        cache.flush_buffered_times()?;
+        let job = cache.queued_time("/valid")?.unwrap();
+        cache.begin_time_request("/valid", &job);
+        assert!(cache.buffer_time("/valid", &version, invalid).is_err());
+        assert_eq!(cache.end_time_request("/valid").modified, valid);
+        cache.sync_time(&drive, "/valid")?;
+        assert_eq!(fs::metadata(file)?.modified()?, valid);
+        assert!(cache.pending_times()?.is_empty());
+        Ok(())
+    }
 
     #[test]
     fn buffered_touches_coalesce_and_survive_failed_or_overlapping_flushes() -> Result<()> {

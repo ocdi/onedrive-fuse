@@ -3089,7 +3089,7 @@ fn standalone_timestamp_is_local_until_sync_and_folds_into_content() -> Result<(
     file.set_modified(stamp)?;
     assert_eq!(path.metadata()?.modified()?, stamp);
     assert_eq!(remote.metadata()?.modified()?, original);
-    let state = root.join("state");
+    let state = root.join("state/profiles/default");
     assert_eq!(pilvora::sync_now(&state)?, 1);
     wait_status(root, "0 unsynced file(s)", 1)?;
     assert_eq!(remote.metadata()?.modified()?, stamp);

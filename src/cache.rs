@@ -389,7 +389,7 @@ pub struct Cache {
     pub(crate) range_readers: Arc<RangeReaders>,
     pub(crate) scope: std::sync::OnceLock<String>,
     pub(crate) profile_path: Option<PathBuf>,
-    active_times: Mutex<HashMap<String, timestamps::Timestamp>>,
+    active_times: Mutex<HashMap<String, timestamps::ActiveTime>>,
     buffered_times: Mutex<HashMap<String, timestamps::Timestamp>>,
     creations: Mutex<creation::Pool>,
     saves: Mutex<Vec<creation::Save>>,

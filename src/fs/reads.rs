@@ -212,7 +212,7 @@ pub(super) fn read_prefix(mount: &Mount, ino: INodeNo, buf: &mut [u8]) -> Result
         index: mount.index.clone(),
         cache: mount.cache.clone(),
         drive: mount.drive.clone(),
-        uploads: None,
+        uploads: mount.uploads.clone(),
     }
     .read_at(ino, 0, buf, &|| Ok(()), || true)
 }
@@ -1192,8 +1192,11 @@ impl Reader {
                     .and_then(|e| e.downcast_ref::<io::Error>())
                     .and_then(io::Error::raw_os_error),
                 Some(libc::ENOENT | libc::ESTALE)
-            ) || self.cache.move_source(&n.path)?.is_none()
-            {
+            ) {
+                return result;
+            }
+            let timestamp = self.cache.time_in_flight(&n.path);
+            if !timestamp && self.cache.move_source(&n.path)?.is_none() {
                 return result;
             }
             drop(guard);
