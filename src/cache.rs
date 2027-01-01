@@ -1,5 +1,6 @@
 use crate::activity;
 use crate::drive::{Drive, Item, Listing, Version, error, split};
+use crate::logging::foreground::{TimedMutex, measure};
 use crate::scope;
 use anyhow::{Context, Result, bail, ensure};
 use parking_lot::Mutex;
@@ -18,6 +19,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tempfile::{NamedTempFile, TempPath};
 
 mod capacity;
+mod creation;
+mod timestamps;
 pub(crate) mod video;
 
 pub(crate) enum Admission {
@@ -335,6 +338,7 @@ pub struct Entry {
 }
 
 pub struct Status {
+    pub times: Vec<(String, String)>,
     pub files: Vec<Entry>,
     pub folders: Vec<(String, String)>,
     pub moves: Vec<crate::moves::PendingMove>,
@@ -385,14 +389,21 @@ pub struct Cache {
     pub(crate) range_readers: Arc<RangeReaders>,
     pub(crate) scope: std::sync::OnceLock<String>,
     pub(crate) profile_path: Option<PathBuf>,
-    pub(crate) db: Mutex<Connection>,
-    pub(crate) lookup: Mutex<Connection>,
+    buffered_times: Mutex<HashMap<String, timestamps::Timestamp>>,
+    creations: Mutex<creation::Pool>,
+    saves: Mutex<Vec<creation::Save>>,
+    time_writes: Mutex<Vec<timestamps::TimeWrite>>,
+    pub(crate) db: TimedMutex<Connection>,
+    pub(crate) lookup: TimedMutex<Connection>,
+    // Only for transient handle pins, LRU touches and display history.
+    // Take db first so these updates cannot race journal changes or eviction.
+    bookkeeping: TimedMutex<Connection>,
     pub(crate) blobs: PathBuf,
     pub(crate) limit: u64,
     pub(crate) video_downloads: crate::setup_protocol::VideoDownloads,
     capacity: capacity::Capacity,
     // Fields drop in declaration order. Keep exclusive ownership through
-    // both SQLite closes and any final WAL checkpoint.
+    // all SQLite closes and any final WAL checkpoint.
     _lock: File,
     lifecycle: File,
 }
@@ -404,6 +415,7 @@ impl Drop for Cache {
         if self.lifecycle.lock().is_err() {
             event!("cache shutdown lock failed");
         }
+        let _ = self.flush_buffered_times();
         let _ = self.flush_times();
     }
 }
@@ -513,6 +525,7 @@ impl Cache {
         event!("cache opened limit_bytes={limit}");
         db.execute_batch(
             "
+            CREATE TABLE IF NOT EXISTS pending_times(path TEXT PRIMARY KEY, job BLOB NOT NULL, state TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS drive (identity TEXT PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS files (
                 path TEXT PRIMARY KEY, parent TEXT NOT NULL, blob TEXT UNIQUE NOT NULL,
@@ -669,6 +682,13 @@ impl Cache {
             tx.commit()?;
         }
         revalidate::track_listings(&db)?;
+        // Handle pins reset on startup. History and LRU order are best effort.
+        // A dedicated WAL connection makes these updates visible immediately
+        // without syncing the disk twice per read. Never change synchronous
+        // on the journal connection, even temporarily.
+        let bookkeeping =
+            Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        bookkeeping.pragma_update(None, "synchronous", "NORMAL")?;
         let lookup = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         lifecycle.unlock()?;
         Ok(Self {
@@ -689,8 +709,13 @@ impl Cache {
             profile_path: None,
             use_listing_ids: true,
             fresh_folders: Default::default(),
-            db: Mutex::new(db),
-            lookup: Mutex::new(lookup),
+            buffered_times: Default::default(),
+            creations: Default::default(),
+            saves: Default::default(),
+            time_writes: Default::default(),
+            db: TimedMutex::new("sqlite_writer", db),
+            lookup: TimedMutex::new("sqlite_reader", lookup),
+            bookkeeping: TimedMutex::new("sqlite_bookkeeping", bookkeeping),
             blobs,
             limit,
             video_downloads: Default::default(),
@@ -834,7 +859,7 @@ impl Cache {
                     count(*) FILTER (WHERE state IN ('pending','moving','deleting')),
                     count(*) FILTER (WHERE state='conflict'),
                     (SELECT count(*) FROM pending_dirs)+(SELECT count(*) FROM pending_deletes WHERE folder)
-             FROM (SELECT state FROM files WHERE state!='clean' UNION ALL SELECT state FROM pending_moves
+             FROM (SELECT state FROM files WHERE state!='clean' UNION ALL SELECT state FROM pending_times UNION ALL SELECT state FROM pending_moves
                    UNION ALL SELECT state FROM pending_deletes WHERE NOT folder)",
             [],
             |row| Ok((row.get::<_,i64>(0)? + shared, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
@@ -875,7 +900,12 @@ impl Cache {
                 Some((scope::relative(&selected, &path).ok()?.to_owned(), reason))
             })
             .collect();
+        let mut times = timestamps::pending(&tx)?;
+        for (path, _) in &mut times {
+            *path = scope::relative(&selected, path)?.into();
+        }
         Ok(Status {
+            times,
             files: entries,
             folders,
             moves,
@@ -892,12 +922,12 @@ impl Cache {
     }
 
     pub(crate) fn queued(&self, path: &str) -> Result<Option<Entry>> {
-        Ok(Self::get(&self.db.lock(), path)?.filter(Entry::queued))
+        Ok(Self::get(&self.lookup.lock(), path)?.filter(Entry::queued))
     }
 
-    pub(crate) fn background_upload(&self, drive: &dyn Drive, path: &str) -> Result<bool> {
+    pub(crate) fn background_upload(&self, drive: &dyn Drive, path: &str) -> Result<Option<Entry>> {
         let entry = Self::get(&self.db.lock(), path)?;
-        Ok(entry.is_some_and(|e| e.queued() || self.can_resume(drive, &e)))
+        Ok(entry.filter(|e| e.queued() || self.can_resume(drive, e)))
     }
 
     pub(crate) fn can_resume(&self, drive: &dyn Drive, entry: &Entry) -> bool {
@@ -930,6 +960,7 @@ impl Cache {
                 params![version.etag, path],
             )?;
         }
+        tx.execute("DELETE FROM pending_times WHERE path=?", [path])?;
         Self::store_member(&tx, path, item)?;
         tx.commit()?;
         Ok(())
@@ -1057,7 +1088,7 @@ impl Cache {
     }
 
     // Startup retries the recorded unlink if cleanup fails after commit.
-    fn cleanup_superseded(&self, blob: String) {
+    pub(crate) fn cleanup_superseded(&self, blob: String) {
         self.cleanup_superseded_batch(vec![blob]);
     }
 
@@ -1073,7 +1104,7 @@ impl Cache {
     /// Keep the acknowledged blob intact until its replacement is durable.
     /// Switching the journal pointer preserves the remote ID, eTag and locks.
     pub(crate) fn enqueue(&self, path: &str, file: &File, working: Option<TempPath>) -> Result<()> {
-        file.sync_all()?;
+        measure("blob_sync", || file.sync_all())?;
         if let Some(mut tmp) = working {
             #[cfg(test)]
             if self.capacity.fail_revision_sync.swap(false, Relaxed) {
@@ -1095,11 +1126,7 @@ impl Cache {
             drop(db);
             self.cleanup_superseded(old.blob);
         } else {
-            let n = self.db.lock().execute(
-                "UPDATE files SET state='queued' WHERE path=? AND state='editing'",
-                [path],
-            )?;
-            ensure!(n == 1, "Missing edit to queue");
+            self.queue_edit(path)?;
         }
         event!("write-back queued");
         Ok(())
@@ -1218,6 +1245,47 @@ impl Cache {
             .optional()?)
     }
 
+    /// A closed temporary file supersedes an in-flight save. Keep the
+    /// destination's uncertain state and original validator until the server
+    /// replies. On interruption, recovery sees the latest bytes as pending.
+    pub(crate) fn replace_upload(&self, from: &str, to: &str) -> Result<Option<String>> {
+        let mut db = self.db.lock();
+        let tx = db.transaction()?;
+        let Some(old) = Self::get(&tx, to)?.filter(|e| e.state == "pending") else {
+            return Ok(None);
+        };
+        let Some(new) =
+            Self::get(&tx, from)?.filter(|e| e.state == "queued" && e.version.is_none())
+        else {
+            return Ok(None);
+        };
+        let source_parent = Self::creation_parent(&tx, from)?;
+        for parent in [
+            Self::creation_parent(&tx, to)?,
+            self.observed_parent(&tx, to)?,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if source_parent.as_ref().is_some_and(|id| id != &parent) {
+                bail!(error(libc::ESTALE));
+            }
+        }
+        // The transfer can still reopen its immutable blob by name. Its
+        // worker performs the recorded unlink only after the request ends.
+        Self::record_superseded(&tx, &old.blob)?;
+        tx.execute("DELETE FROM files WHERE path=?", [from])?;
+        let size = self.blobs.join(&new.blob).metadata()?.len();
+        let changed = tx.execute(
+            "UPDATE files SET blob=?,size=?,touched=?,pinned=0
+             WHERE path=? AND state='pending'",
+            params![new.blob, i64::try_from(size)?, now(), to],
+        )?;
+        ensure!(changed == 1, "Missing active upload");
+        tx.commit()?;
+        Ok(Some(old.blob))
+    }
+
     /// Fold an editor's never-uploaded temporary file into its final name.
     /// Either the old names or the new save survive a crash, never a gap.
     pub(crate) fn retarget(&self, from: &str, to: &str, target: Option<&Version>) -> Result<()> {
@@ -1301,8 +1369,11 @@ impl Cache {
     }
 
     pub(crate) fn require_no_deletes(&self, path: &str) -> Result<()> {
+        Self::check_deletes(&self.lookup.lock(), path)
+    }
+
+    fn check_deletes(db: &Connection, path: &str) -> Result<()> {
         let base = path.trim_end_matches('/');
-        let db = self.lookup.lock();
         if db
             .prepare_cached("SELECT 1 FROM pending_deletes WHERE path>=?1 AND path<?2")?
             .exists(params![format!("{base}/"), format!("{base}0")])?
@@ -1321,11 +1392,24 @@ impl Cache {
     }
 
     pub(crate) fn require_no_edits(&self, path: &str) -> Result<()> {
-        let busy: bool = self.db.lock().query_row(
+        if self
+            .buffered_times
+            .lock()
+            .keys()
+            .any(|p| Path::new(p).starts_with(path))
+        {
+            bail!(error(libc::EBUSY));
+        }
+        Self::check_edits(&self.db.lock(), path)
+    }
+
+    fn check_edits(db: &Connection, path: &str) -> Result<()> {
+        let busy: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM files WHERE state!='clean'
                AND (path=?1 OR instr(path,?2)=1)
                UNION ALL SELECT 1 FROM pending_dirs WHERE path=?1 OR instr(path,?2)=1
                UNION ALL SELECT 1 FROM pending_deletes WHERE state='recycling' AND instr(path,?2)=1
+               UNION ALL SELECT 1 FROM pending_times WHERE path=?1 OR instr(path,?2)=1
                UNION ALL SELECT 1 FROM pending_moves WHERE path=?1 OR source=?1
                 OR instr(path,?2)=1 OR instr(source,?2)=1)",
             params![path, format!("{}/", path.trim_end_matches('/'))],
@@ -1360,6 +1444,70 @@ impl Cache {
             db.execute("DELETE FROM files WHERE path=?", [path])?;
             let _ = fs::remove_file(self.blobs.join(entry.blob));
         }
+        Ok(())
+    }
+
+    /// Reserve both names and transfer the complete source to the move
+    /// journal atomically. Open destination readers retain their old fd.
+    pub(crate) fn queue_replacement(
+        &self,
+        from: &str,
+        to: &str,
+        item: &Item,
+        target: &Version,
+        temporary_pin: bool,
+    ) -> Result<()> {
+        let version = item
+            .version
+            .as_ref()
+            .context("Missing replacement source")?;
+        ensure!(
+            !item.folder && from != to && version.id != target.id,
+            error(libc::ESTALE)
+        );
+        let mut db = self.db.lock();
+        let tx = db.transaction()?;
+        let parent = self.observed_parent(&tx, to)?;
+        ensure!(
+            split(to).0 == self.root() || parent.is_some(),
+            error(libc::ESTALE)
+        );
+        let saved = Self::get(&tx, from)?.context("Missing replacement copy")?;
+        ensure!(
+            saved.state == "clean"
+                && saved.version.as_ref() == Some(version)
+                && self.blobs.join(&saved.blob).metadata()?.len() == item.size,
+            error(libc::ESTALE)
+        );
+        let mut obsolete = tx
+            .prepare("DELETE FROM ranges WHERE path=? RETURNING blob")?
+            .query_map([to], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if let Some(old) = Self::get(&tx, to)? {
+            ensure!(old.state == "clean", error(libc::EBUSY));
+            tx.execute("DELETE FROM files WHERE path=?", [to])?;
+            obsolete.push(old.blob);
+        }
+        for blob in &obsolete {
+            Self::record_superseded(&tx, blob)?;
+        }
+        tx.execute(
+            "INSERT INTO pending_moves(path,source,parent,source_parent,item,parent_id,state,replacement)
+             VALUES(?,?,?,?,?,?,'queued',?)",
+            params![to, from, split(to).0, split(from).0, serde_json::to_vec(item)?, parent,
+                serde_json::to_vec(target)?],
+        )?;
+        Self::rekey(&tx, from, to, version, version)?;
+        if temporary_pin {
+            // pending_moves now protects the blob from eviction.
+            tx.execute("UPDATE files SET pinned=0 WHERE path=?", [to])?;
+        }
+        tx.commit()?;
+        drop(db);
+        if !obsolete.is_empty() {
+            self.cleanup_superseded_batch(obsolete);
+        }
+        event!("write-back replacement queued");
         Ok(())
     }
 
@@ -1398,7 +1546,7 @@ impl Cache {
             tx.execute("UPDATE members SET parent=?2||substr(parent,length(?1)+1) WHERE parent=?1 OR instr(parent,?1||'/')=1",params![from,to])?;
         }
         tx.commit()?;
-        Self::completed_size(&db, "move", to, Some(from), (!folder).then_some(moved.size));
+        self.completed_size(&db, "move", to, Some(from), (!folder).then_some(moved.size));
         if folder && !self.use_listing_ids {
             let mut ids = self.fresh_folders.lock();
             let (src, name) = split(from);
@@ -1463,22 +1611,63 @@ impl Cache {
     }
 
     pub fn overlay(&self, parent: &str, entries: &mut Listing) -> Result<()> {
-        let db = self.db.lock();
-        crate::folders::overlay(&db, parent, entries)?;
-        crate::moves::overlay(&db, parent, entries)?;
+        // Read all journals at one WAL snapshot, even while an unrelated
+        // upload is committing. A replaced edit can lose its blob after
+        // the snapshot starts. Retry under the writer lock in that case.
+        {
+            let mut reader = self.lookup.lock();
+            let tx = reader.transaction()?;
+            match self.overlay_from(&tx, parent, entries) {
+                Err(err)
+                    if err
+                        .downcast_ref::<io::Error>()
+                        .is_some_and(|e| e.kind() == io::ErrorKind::NotFound) => {}
+                result => return result,
+            }
+        }
+        self.overlay_from(&self.db.lock(), parent, entries)
+    }
+
+    fn overlay_from(&self, db: &Connection, parent: &str, entries: &mut Listing) -> Result<()> {
+        // Open the blobs before mutating entries so a retry starts clean.
+        let mut files = Listing::new();
+        let mut stmt =
+            db.prepare_cached("SELECT * FROM files WHERE parent=? AND state!='clean'")?;
+        for row in stmt.query_map([parent], Entry::row)? {
+            let e = row?;
+            let f = File::open(self.blobs.join(e.blob)).context("Missing unsynced file")?;
+            files.insert(split(&e.path).1.into(), Item::local(&f)?);
+        }
+        crate::folders::overlay(db, parent, entries)?;
+        crate::moves::overlay(db, parent, entries)?;
         for path in db
             .prepare_cached("SELECT path FROM pending_deletes WHERE parent=?")?
             .query_map([parent], |row| row.get::<_, String>(0))?
         {
             entries.remove(split(&path?).1);
         }
-        let mut stmt = db.prepare("SELECT * FROM files WHERE parent=? AND state!='clean'")?;
-        for row in stmt.query_map([parent], Entry::row)? {
-            let e = row?;
-            let f = File::open(self.blobs.join(e.blob)).context("Missing unsynced file")?;
-            entries.insert(split(&e.path).1.into(), Item::local(&f)?);
-        }
+        entries.extend(files);
         Ok(())
+    }
+
+    /// Called under the inode's live lock. Saved blobs are already protected
+    /// from eviction by the journal. If the reader outlasts the transfer,
+    /// publish_upload pins the clean copy in the same transaction.
+    pub(crate) fn open_reader(&self, path: &str, item: Option<&Item>) -> Result<Option<File>> {
+        if item.is_some_and(|i| i.version.is_none()) {
+            self.relative(path)?;
+            let entry = Self::get(&self.lookup.lock(), path)?;
+            if let Some(entry) = entry.filter(|e| e.queued() || e.state == "pending") {
+                let file = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(self.blobs.join(entry.blob))?;
+                event!("cache hit unsynced=true");
+                activity::HITS.fetch_add(1, Relaxed);
+                return Ok(Some(file));
+            }
+        }
+        self.cached(path, item, false)
     }
 
     /// Pin a complete cached copy, including any local changes. A miss does
@@ -1489,7 +1678,15 @@ impl Cache {
         let version = remote.and_then(|m| m.version.as_ref());
         // Foreground opens, truncation and pin publication hold filesystem
         // locks. Leave full-file hashing to the refresh and pin workers.
-        let db = self.db.lock();
+        let db = if let Some(db) = self.db.try_lock() {
+            db
+        } else {
+            // Range-only reads do not need a writer just to discover a miss.
+            if !write && Self::get(&self.lookup.lock(), path)?.is_none() {
+                return Ok(None);
+            }
+            self.db.lock()
+        };
         if let Some(e) = Self::get(&db, path)? {
             let blob = self.blobs.join(&e.blob);
             let dirty = e.state != "clean";
@@ -1506,7 +1703,7 @@ impl Cache {
                 let file = OpenOptions::new().read(true).write(true).open(blob)?;
                 event!("cache hit unsynced={dirty}");
                 activity::HITS.fetch_add(1, Relaxed);
-                db.execute(
+                self.bookkeeping.lock().execute(
                     "UPDATE files SET touched=?, pinned=1 WHERE path=?",
                     params![now(), path],
                 )?;
@@ -1595,15 +1792,17 @@ impl Cache {
                 Admission::Save => self.live.start(relative, false, total, 0, false),
                 _ => self.live.download(relative, total),
             };
-            let result = drive.download_checked(
-                self.relative(source.as_deref().unwrap_or(path))?,
-                version.context("Missing version")?,
-                tmp.as_file_mut(),
-                &|| {
-                    transfer.check()?;
-                    wanted()
-                },
-            );
+            let result = crate::logging::foreground::measure("download", || {
+                drive.download_checked(
+                    self.relative(source.as_deref().unwrap_or(path))?,
+                    version.context("Missing version")?,
+                    tmp.as_file_mut(),
+                    &|| {
+                        transfer.check()?;
+                        wanted()
+                    },
+                )
+            });
             transfer.finish()?;
             result?;
             wanted()?;
@@ -1655,6 +1854,9 @@ impl Cache {
     ) -> Result<File> {
         let version = remote.and_then(|m| m.version.as_ref());
         let editing = remote.is_none() || truncate;
+        if editing {
+            self.flush_time_for(path)?;
+        }
         let name = tmp.path().file_name().unwrap().to_str().unwrap();
         let mut conn = self.db.lock();
         let db = conn.transaction()?;
@@ -1671,6 +1873,9 @@ impl Cache {
             old.as_ref().is_none_or(|e| e.state == "clean"),
             "Outstanding edit"
         );
+        if editing {
+            Self::supersede_time(&db, path, version)?;
+        }
         // Keep the old extents readable if SQLite rolls back the install.
         let mut obsolete = db
             .prepare("SELECT blob FROM ranges WHERE path=?")?
@@ -1702,10 +1907,11 @@ impl Cache {
                 params![path, id],
             )?;
         }
-        db.commit()?;
+        measure("install_commit", || db.commit())?;
         let (file, _) = tmp.keep()?;
         if let Some(item) = remote.filter(|_| !editing) {
-            DownloadEvent::new(path, item, item.size, retrieved.unwrap_or(item.size)).record(&conn);
+            DownloadEvent::new(path, item, item.size, retrieved.unwrap_or(item.size))
+                .record(self, &conn);
         }
         drop(conn);
         self.cleanup_superseded_batch(obsolete);
@@ -1754,7 +1960,7 @@ impl Cache {
         Self::store_member(&tx, path, item)?;
         staged.keep()?;
         tx.commit()?;
-        DownloadEvent::new(path, item, item.size, item.size).record(&db);
+        DownloadEvent::new(path, item, item.size, item.size).record(self, &db);
         drop(db);
         for blob in std::iter::once(old).chain(ranges.iter().map(String::as_str)) {
             if fs::remove_file(self.blobs.join(blob)).is_err() {
@@ -1854,7 +2060,7 @@ impl Cache {
                     let file = self.blobs.join(&blob);
                     if file.metadata().is_ok_and(|m| m.len() == len) {
                         let file = File::open(file)?;
-                        if let Err(e) = db.execute(
+                        if let Err(e) = self.bookkeeping.lock().execute(
                             "UPDATE ranges SET touched=? WHERE blob=?",
                             params![now(), blob],
                         ) && e.sqlite_error_code() != Some(rusqlite::ErrorCode::DiskFull)
@@ -2050,13 +2256,24 @@ impl Cache {
     }
 
     pub fn start_edit(&self, path: &str) -> Result<()> {
-        let n = self.db.lock().execute(
+        self.flush_time_for(path)?;
+        let mut db = self.db.lock();
+        let tx = db.transaction()?;
+        if tx
+            .prepare_cached("SELECT 1 FROM pending_times WHERE path=?")?
+            .exists([path])?
+        {
+            let entry = Self::get(&tx, path)?.context("Missing edited file")?;
+            Self::supersede_time(&tx, path, entry.version.as_ref())?;
+        }
+        let n = tx.execute(
             "UPDATE files SET state='editing' WHERE path=? AND pinned=1 AND state IN ('clean','editing')",
             [path],
         )?;
         if n != 1 {
             bail!(error(libc::EBUSY));
         }
+        tx.commit()?;
         Ok(())
     }
 
@@ -2204,16 +2421,43 @@ impl Cache {
     }
 
     pub(crate) fn commit_upload(&self, path: &str, item: &Item) -> Result<()> {
+        self.publish_upload(path, item, false)
+    }
+
+    pub(crate) fn publish_upload(&self, path: &str, item: &Item, open: bool) -> Result<()> {
+        self.publish_transfer(path, item, open, false)
+    }
+
+    pub(crate) fn publish_transfer(
+        &self,
+        path: &str,
+        item: &Item,
+        open: bool,
+        replaced: bool,
+    ) -> Result<()> {
         let v = item.version.as_ref().context("Missing new version")?;
         let mut db = self.db.lock();
         let tx = db.transaction()?;
-        tx.execute(
-            "UPDATE files SET state='clean',id=?,etag=?,size=?,touched=? WHERE path=?",
-            params![v.id, v.etag, i64::try_from(item.size)?, now(), path],
-        )?;
+        if replaced {
+            // The returned version belongs to the previous contents. Use
+            // it as the next conditional base, leaving local size intact.
+            ensure!(
+                tx.execute(
+                    "UPDATE files SET state='queued',id=?,etag=? WHERE path=? AND state='pending'",
+                    params![v.id, v.etag, path]
+                )? == 1,
+                "Missing replacement upload"
+            );
+        } else {
+            tx.execute(
+                "UPDATE files SET state='clean',id=?,etag=?,size=?,touched=?,pinned=max(pinned,?)
+                 WHERE path=?",
+                params![v.id, v.etag, i64::try_from(item.size)?, now(), open, path],
+            )?;
+        }
         Self::store_member(&tx, path, item)?;
         tx.commit()?;
-        Self::completed_size(&db, "upload", path, None, Some(item.size));
+        self.completed_size(&db, "upload", path, None, Some(item.size));
         event!("upload committed");
         Ok(())
     }
@@ -2286,9 +2530,19 @@ impl Cache {
     }
 
     pub(crate) fn release_handle(&self, path: &str) -> Result<()> {
-        self.db
+        if !self
+            .lookup
             .lock()
-            .execute("UPDATE files SET pinned=0 WHERE path=?", [path])?;
+            .prepare_cached("SELECT 1 FROM files WHERE path=? AND pinned=1")?
+            .exists([path])?
+        {
+            return Ok(());
+        }
+        let _db = self.db.lock();
+        self.bookkeeping.lock().execute(
+            "UPDATE files SET pinned=0 WHERE path=? AND pinned=1",
+            [path],
+        )?;
         Ok(())
     }
 
@@ -2306,6 +2560,29 @@ impl Cache {
         Ok(u64::try_from(total)?)
     }
 
+    // Every last close checks the budget. When even the protected copies
+    // fit, skip joining every cached file against pin and move metadata.
+    // Only the exact disposable count may trigger eviction.
+    fn excess_bytes(&self, staged: u64) -> Result<u64> {
+        let db = self.lookup.lock();
+        let (files, ranges): (i64, i64) = db
+            .prepare_cached(
+                "SELECT (SELECT coalesce(sum(size),0) FROM files WHERE state='clean' AND pinned=0),
+                        (SELECT coalesce(sum(size),0) FROM ranges)",
+            )?
+            .query_row([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        if u64::try_from(files)?
+            .saturating_add(u64::try_from(ranges)?)
+            .saturating_add(staged)
+            <= self.limit
+        {
+            return Ok(0);
+        }
+        Ok(Self::disposable_bytes_in(&db)?
+            .saturating_add(staged)
+            .saturating_sub(self.limit))
+    }
+
     pub fn evict(&self) -> Result<()> {
         self.evict_after_update(false)
     }
@@ -2321,10 +2598,7 @@ impl Cache {
         if self.limit == i64::MAX as u64 {
             return self.remove_batch(pressure, true, protect).map(drop);
         }
-        let mut excess = self
-            .disposable_bytes()?
-            .saturating_add(staged)
-            .saturating_sub(self.limit);
+        let mut excess = self.excess_bytes(staged)?;
         if excess > 0 {
             while excess > 0 {
                 let Some(removed) = self.remove_batch(excess, false, protect)? else {
@@ -2506,6 +2780,81 @@ mod tests {
     }
 
     #[test]
+    fn directory_and_range_probes_use_committed_state_during_a_write() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let drive = Local(tmp.path().join("remote"));
+        fs::create_dir(&drive.0)?;
+        let cache = Cache::open(&tmp.path().join("state"), 1024)?;
+        cache.bind(&drive)?;
+        let edit = cache.acquire(&drive, "/note", None, true, true)?;
+        edit.write_all_at(b"saved", 0)?;
+        cache.enqueue("/note", &edit, None)?;
+        cache.release("/note")?;
+
+        // Hold the writer through an uncommitted state transition. Release
+        // it on timeout too, so a regression fails instead of hanging.
+        std::thread::scope(|scope| -> Result<()> {
+            let mut db = cache.db.lock();
+            let tx = db.transaction()?;
+            tx.execute("UPDATE files SET state='clean' WHERE path='/note'", [])?;
+            let (send, recv) = std::sync::mpsc::channel();
+            let cache = &cache;
+            let probe = scope.spawn(move || -> Result<()> {
+                let mut entries = Listing::new();
+                cache.overlay("/", &mut entries)?;
+                assert_eq!(entries["note"].size, 5);
+                assert!(cache.queued("/note")?.is_some());
+                let file = cache.open_reader("/note", entries.get("note"))?.unwrap();
+                let mut buf = [0; 5];
+                file.read_exact_at(&mut buf, 0)?;
+                assert_eq!(&buf, b"saved");
+                cache.release_handle("/note")?;
+                assert!(cache.cached("/range", None, false)?.is_none());
+                cache.release_handle("/range")?;
+                assert_eq!(cache.excess_bytes(0)?, 0);
+                send.send(())?;
+                Ok(())
+            });
+            let done = recv.recv_timeout(std::time::Duration::from_secs(3));
+            tx.rollback()?;
+            drop(db);
+            probe.join().unwrap()?;
+            done?;
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn cached_reads_protect_open_files_without_syncing_the_save_journal() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let drive = Local(tmp.path().join("remote"));
+        fs::create_dir(&drive.0)?;
+        fs::write(drive.0.join("note"), b"saved")?;
+        let state = tmp.path().join("state");
+        let cache = Cache::open(&state, 0)?;
+        cache.bind(&drive)?;
+        let item = &drive.list("/")?["note"];
+        drop(cache.acquire(&drive, "/note", Some(item), false, false)?);
+        cache.release_handle("/note")?;
+        let changes = cache.db.lock().total_changes();
+        let reader = cache.cached("/note", Some(item), false)?.unwrap();
+        cache.evict()?;
+        assert_eq!(cache.disposable_bytes()?, 0);
+        assert_eq!(reader.metadata()?.len(), 5);
+        drop(reader);
+        cache.release_handle("/note")?;
+        assert_eq!(cache.disposable_bytes()?, 5);
+        assert_eq!(cache.db.lock().total_changes(), changes);
+        let sync =
+            |db: &Connection| db.pragma_query_value(None, "synchronous", |r| r.get::<_, i64>(0));
+        assert_eq!(sync(&cache.db.lock())?, 2);
+        assert_eq!(sync(&cache.bookkeeping.lock())?, 1);
+        cache.evict()?;
+        assert!(cache.cached("/note", Some(item), false)?.is_none());
+        Ok(())
+    }
+
+    #[test]
     fn lock_recreation_preserves_version_and_never_cancels_claimed_deletes() -> Result<()> {
         for claimed in [false, true] {
             let tmp = tempfile::tempdir()?;
@@ -2583,6 +2932,39 @@ mod tests {
         assert_eq!(saved.version, item.version);
         assert_eq!(fs::read(cache.blobs.join(saved.blob))?, b"acknowledged");
         assert_eq!(cache.blobs.read_dir()?.count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn interrupted_upload_replacement_recovers_latest_bytes_as_pending() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let state = tmp.path().join("state");
+        let drive = Local(tmp.path().join("remote"));
+        fs::create_dir(&drive.0)?;
+        {
+            let cache = Cache::open(&state, 0)?;
+            cache.bind(&drive)?;
+            for (path, text) in [("/index", "first"), ("/index.lock", "latest")] {
+                let file = cache.acquire(&drive, path, None, true, true)?;
+                file.write_all_at(text.as_bytes(), 0)?;
+                cache.enqueue(path, &file, None)?;
+                cache.release(path)?;
+            }
+            cache.mark("/index", "pending")?;
+            let old = cache.replace_upload("/index.lock", "/index")?.unwrap();
+            assert_eq!(fs::read(cache.blobs.join(old))?, b"first");
+            // Stop before the reply or cleanup of the in-flight revision.
+        }
+        let cache = Cache::open(&state, 0)?;
+        cache.bind(&drive)?;
+        let entries = cache.pending()?;
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].path, "/index");
+        assert_eq!(entries[0].state, "pending");
+        assert_eq!(cache.blobs.read_dir()?.count(), 1);
+        let rescued = tmp.path().join("rescued");
+        cache.rescue("/index", &rescued)?;
+        assert_eq!(fs::read(rescued)?, b"latest");
         Ok(())
     }
 

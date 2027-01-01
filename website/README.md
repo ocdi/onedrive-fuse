@@ -18,7 +18,7 @@ The homepage screenshots (`static/profiles.png` and `static/download.png`)
 show the GTK windows with fictional profiles and transfer data. Refresh both the
 light and `-dark.png` versions with the same disposable fixtures in GTK’s
 Adwaita and Adwaita:dark themes. The site follows the system color scheme.
-Edit the comparison and walkthroughs in `docs/compare.md`,
+Edit the comparison and walkthroughs in `docs/compare.md`, `docs/compatibility.md`,
 `docs/files-on-demand.md` and `docs/sharepoint-linux.md`. The build publishes
 these at their filenames without `.md` and links other guides to GitHub main.
 The benchmarks page shares `benchmarks/README.md` with the repository.

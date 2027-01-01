@@ -329,7 +329,7 @@ impl Cache {
         )?;
         ensure!(removed == 1, "Missing folder creation");
         reused.commit(tx, self)?;
-        Self::completed(&db, "folder", path, None);
+        self.completed(&db, "folder", path, None);
         self.remember_folder(path, item);
         event!("write-back folder committed");
         Ok(())

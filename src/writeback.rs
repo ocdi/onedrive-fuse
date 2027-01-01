@@ -493,6 +493,10 @@ impl WriteBack {
         self.queue.changed.notify_one();
     }
 
+    pub fn running(&self, path: &str) -> bool {
+        self.queue.state.lock().running.contains(path)
+    }
+
     pub fn schedule_move(&self, path: &str) {
         let mut state = self.queue.state.lock();
         state.expedite_folder(crate::drive::split(path).0);

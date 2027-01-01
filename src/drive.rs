@@ -150,7 +150,7 @@ pub struct Item {
     pub modified: SystemTime,
 }
 
-mod timestamp {
+pub(crate) mod timestamp {
     use serde::{Deserialize, Deserializer, Serializer};
     use std::time::SystemTime;
     use time::{OffsetDateTime, format_description::well_known::Rfc3339};

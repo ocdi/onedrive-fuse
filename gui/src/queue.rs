@@ -335,6 +335,12 @@ fn read_with_pin(
     let parent_conflicts = db.table_exists(None, "upload_parent_conflicts")?;
     for (table, fields, filter, icon) in [
         ("files", "'Upload',NULL", "state!='clean'", "go-up-symbolic"),
+        (
+            "pending_times",
+            "'Update timestamp',NULL",
+            "1",
+            "document-properties-symbolic",
+        ),
         ("pending_moves", "'Move',source", "1", "go-next-symbolic"),
         (
             "pending_dirs",
@@ -640,13 +646,14 @@ mod tests {
         let db = Connection::open(tmp.path().join("index.sqlite"))?;
         db.execute_batch("CREATE TABLE mount_scope(path); INSERT INTO mount_scope VALUES('/scope');
             CREATE TABLE files(path,state); INSERT INTO files VALUES('/scope/doc','queued'),('/scope/skip','clean'),('/scope/report','locked');
+            CREATE TABLE pending_times(path,state); INSERT INTO pending_times VALUES('/scope/touched','queued');
             CREATE TABLE pending_moves(path,state,source); INSERT INTO pending_moves VALUES('/scope/new','moving','/scope/old');
             CREATE TABLE pending_deletes(path,state,folder); INSERT INTO pending_deletes VALUES('/scope/folder','queued',1);
             CREATE TABLE delete_notices(path,reason,at); INSERT INTO delete_notices VALUES('/scope/kept','unsupported',unixepoch());")?;
         let report = read(tmp.path())?;
         assert_eq!(report.cancelled.len(), 1);
         assert!(report.cancelled[0].at.is_some());
-        assert_eq!(report.operations.len(), 4);
+        assert_eq!(report.operations.len(), 5);
         assert!(report.conflicts.is_empty());
         let text = format!("{report:?}");
         for expected in [
@@ -654,6 +661,8 @@ mod tests {
             "Upload pending · Locked online",
             "Unfinished edits pause retries until you save or close the file",
             "Move · moving",
+            "Update timestamp · queued",
+            "/touched",
             "Delete folder · queued",
             "/old",
             "/new",

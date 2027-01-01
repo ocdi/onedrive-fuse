@@ -77,6 +77,12 @@ pub(super) fn init(db: &Connection) -> Result<()> {
             "old.state!=new.state OR old.blob!=new.blob",
             "new.state!='clean'",
         ),
+        (
+            "pending_times",
+            "state,path,job",
+            "old.state!=new.state OR old.job!=new.job",
+            "1",
+        ),
         ("pending_moves", "state,path", "old.state!=new.state", "1"),
         ("pending_dirs", "state,path", "old.state!=new.state", "1"),
         ("pending_deletes", "state,path", "old.state!=new.state", "1"),
@@ -147,8 +153,8 @@ impl DownloadEvent {
         }
     }
 
-    pub(crate) fn record(&self, db: &Connection) {
-        if self.save(db).is_err() {
+    pub(crate) fn record(&self, cache: &Cache, _writer: &parking_lot::MutexGuard<'_, Connection>) {
+        if self.save(&cache.bookkeeping.lock()).is_err() {
             event!("sync history unavailable");
         }
     }
@@ -227,18 +233,29 @@ impl Cache {
 
     /// Record only confirmed operations. A history failure must never roll
     /// back the journal or cause a successful remote change to be replayed.
-    pub(crate) fn completed(db: &Connection, operation: &str, path: &str, source: Option<&str>) {
-        Self::completed_size(db, operation, path, source, None)
+    pub(crate) fn completed(
+        &self,
+        db: &parking_lot::MutexGuard<'_, Connection>,
+        operation: &str,
+        path: &str,
+        source: Option<&str>,
+    ) {
+        self.completed_size(db, operation, path, source, None)
     }
 
+    // Serialize history with the journal, but avoid a second disk flush
+    // for display data after the actual operation is durable.
     pub(crate) fn completed_size(
-        db: &Connection,
+        &self,
+        _writer: &parking_lot::MutexGuard<'_, Connection>,
         operation: &str,
         path: &str,
         source: Option<&str>,
         size: Option<u64>,
     ) {
-        if db
+        if self
+            .bookkeeping
+            .lock()
             .execute(
                 "INSERT INTO sync_history(operation,path,source,size) VALUES(?,?,?,?)",
                 params![
@@ -524,6 +541,34 @@ mod tests {
     }
 
     #[test]
+    fn publishing_an_upload_commits_the_durable_journal_only_once() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let drive = Local(tmp.path().join("remote"));
+        fs::create_dir(&drive.0)?;
+        let cache = Cache::open(&tmp.path().join("state"), 1024)?;
+        cache.bind(&drive)?;
+        let file = cache.acquire(&drive, "/save", None, true, true)?;
+        file.write_all_at(b"saved", 0)?;
+        cache.enqueue("/save", &file, None)?;
+        cache.release("/save")?;
+        let item = cache.transfer(&drive, "/save")?;
+
+        let count = Arc::new(AtomicU64::new(0));
+        let commits = count.clone();
+        cache.db.lock().commit_hook(Some(move || {
+            commits.fetch_add(1, Relaxed);
+            false
+        }))?;
+        cache.commit_upload("/save", &item)?;
+        assert_eq!(count.load(Relaxed), 1);
+        assert!(cache.pending()?.is_empty());
+        assert!(cache.lookup.lock().prepare(
+            "SELECT 1 FROM sync_history WHERE operation='upload' AND path='/save' AND size=5"
+        )?.exists([])?);
+        Ok(())
+    }
+
+    #[test]
     fn only_successful_uploads_enter_history_and_survive_restart() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let state = tmp.path().join("state");
@@ -581,9 +626,9 @@ mod tests {
         };
         assert_eq!(uploads()?, (1, 3));
         for n in 0..98 {
-            Cache::completed(&db, "upload", &format!("/{n}/note"), None);
+            cache.completed(&db, "upload", &format!("/{n}/note"), None);
         }
-        Cache::completed_size(&db, "upload", "/note", None, Some(4));
+        cache.completed_size(&db, "upload", "/note", None, Some(4));
         assert_eq!(uploads()?, (1, 4));
         let upload_paths: i64 = db.query_row(
             "SELECT count(DISTINCT path) FROM sync_history WHERE operation='upload'",
@@ -610,7 +655,7 @@ mod tests {
         let cache = Cache::open(&tmp.path().join("state"), 0)?;
         let db = cache.db.lock();
         for n in 0..104 {
-            Cache::completed(&db, "move", &format!("/{n}"), Some("/old"));
+            cache.completed(&db, "move", &format!("/{n}"), Some("/old"));
         }
         let count = || {
             db.query_row("SELECT count(*) FROM sync_history", [], |row| {
@@ -625,7 +670,7 @@ mod tests {
         )?;
         assert_eq!(oldest, "/4");
         db.execute("UPDATE sync_history SET at=unixepoch()-86401", [])?;
-        Cache::completed(&db, "pin", "/new", None);
+        cache.completed(&db, "pin", "/new", None);
         assert_eq!(count()?, 1);
         Ok(())
     }

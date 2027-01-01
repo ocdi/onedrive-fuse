@@ -34,6 +34,7 @@ descriptions = {
     "files-on-demand": "Pin a folder, check download progress and test offline access before you travel.",
     "sharepoint-linux": "Find your SharePoint site URL and mount a document library with a work or school account.",
     "compare": "Compare Pilvora, onedriver, rclone, abraunegg/onedrive and Insync for offline access, file caching and local sync on Linux.",
+    "compatibility": "Check how ONLYOFFICE and LibreOffice save to OneDrive on Linux and how to preview a Calc spreadsheet without opening Excel for the web.",
     "benchmarks": "Reproduce local Pilvora filesystem benchmarks and see which reads fetch file contents.",
 }
 urls = []
@@ -68,7 +69,7 @@ for slug, title in {
     page(slug, f"{title} · Pilvora", f"<article>{body}</article>")
 
 # Share walkthroughs with the repository and keep other guides on GitHub.
-guides = ("release-notes", "files-on-demand", "sharepoint-linux", "compare", "benchmarks")
+guides = ("release-notes", "files-on-demand", "sharepoint-linux", "compare", "compatibility", "benchmarks")
 (out / "images").mkdir()
 for state in ("online", "pinned"):
     copy(root / f"docs/images/dolphin-{state}.png", out / "images")

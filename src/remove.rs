@@ -314,6 +314,12 @@ fn verify(tx: &Connection) -> Result<std::collections::BTreeSet<String>> {
         tx.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))? == "ok",
         "Cannot verify the sync journal."
     );
+    if tx.table_exists(None, "pending_times")? {
+        ensure!(
+            !tx.prepare("SELECT 1 FROM pending_times")?.exists([])?,
+            "Sync pending timestamps before removing this profile."
+        );
+    }
     for (condition, message) in [
         (
             "EXISTS(SELECT 1 FROM setup_pending)",

@@ -1,4 +1,4 @@
-//! Editing hints control timers and gate the additional DOCX save check.
+//! Editing hints control timers and gate the additional OnlyOffice save check.
 //! A lock alone never establishes a save or bypasses version checks.
 use super::{DELAY, State, WriteBack};
 use std::{

@@ -1,4 +1,4 @@
-//! OnlyOffice Desktop Editors rewrites a locked DOCX, then ftruncates to
+//! OnlyOffice Desktop Editors rewrites a locked Office file, then ftruncates to
 //! the exact byte count, retaining the writer without fsync. Recognize only
 //! complete packages at that boundary. Any uncertainty leaves the ordinary
 //! flush/fsync/release path in charge.
@@ -9,7 +9,18 @@ use std::{
     os::unix::fs::FileExt,
 };
 
-pub(super) fn complete(file: &File, size: u64) -> Result<()> {
+pub(super) fn main_part(path: &str) -> Option<&'static str> {
+    let (_, ext) = path.rsplit_once('.')?;
+    [
+        ("docx", "word/document.xml"),
+        ("xlsx", "xl/workbook.xml"),
+        ("pptx", "ppt/presentation.xml"),
+    ]
+    .into_iter()
+    .find_map(|(suffix, part)| ext.eq_ignore_ascii_case(suffix).then_some(part))
+}
+
+pub(super) fn complete(file: &File, size: u64, main_part: &str) -> Result<()> {
     // Bound work on untrusted input while holding the inode. Require the
     // single-disk, comment-free classic ZIP footer emitted by OnlyOffice.
     ensure!((22..=32 * 1024 * 1024).contains(&size));
@@ -35,7 +46,7 @@ pub(super) fn complete(file: &File, size: u64) -> Result<()> {
             .sum::<usize>();
         directory = directory
             .get(46 + variable..)
-            .context("Short DOCX directory")?;
+            .context("Short ZIP directory")?;
     }
     ensure!(directory.is_empty());
     let mut archive = zip::ZipArchive::new(Cursor::new(bytes))?;
@@ -44,7 +55,7 @@ pub(super) fn complete(file: &File, size: u64) -> Result<()> {
     for name in [
         "[Content_Types].xml",
         "_rels/.rels",
-        "word/document.xml",
+        main_part,
         "docProps/app.xml",
     ] {
         ensure!(archive.by_name(name)?.size() > 0);
@@ -61,7 +72,7 @@ pub(super) fn complete(file: &File, size: u64) -> Result<()> {
         previous_end = entry
             .data_start()
             .and_then(|offset| offset.checked_add(entry.compressed_size()))
-            .context("Invalid DOCX member range")?;
+            .context("Invalid ZIP member range")?;
         ensure!(previous_end <= start);
         let len = entry.size();
         ensure!(len <= remaining);

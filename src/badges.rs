@@ -228,6 +228,7 @@ fn changes(db: &Connection, dir: &str) -> Result<Badges> {
     let end = format!("{}0", dir.trim_end_matches('/'));
     let mut journal = db.prepare_cached(
         "SELECT path,state FROM files WHERE path>=?1 AND path<?2 AND state!='clean'
+         UNION ALL SELECT path,state FROM pending_times WHERE path>=?1 AND path<?2
          UNION ALL SELECT path,state FROM pending_dirs WHERE path>=?1 AND path<?2
          UNION ALL SELECT path,state FROM pending_deletes WHERE path>=?1 AND path<?2
          UNION ALL SELECT path,state FROM pending_moves WHERE path>=?1 AND path<?2

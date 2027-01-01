@@ -125,6 +125,8 @@ copy it back manually if needed.
 | `locked` | OneDrive refused the upload because the file was locked. Close the document in Office or on other devices. Online write-back retries automatically. Otherwise [retry online](#retry-online). |
 | `pending` | An upload is in progress, failed or has an uncertain outcome. Once stopped, check the remote file and use `sync` to recheck its version. |
 | `conflict` | The remote version changed or the name is taken. [Review the versions](#review-file-conflicts) or [rescue the local copy](#rescue-a-file). |
+| `timestamp-queued` | The local modification time is waiting to sync. Sync Now can advance the update. |
+| `timestamp-pending` / `timestamp-conflict` | The time update failed or the online version changed. Check the online file. After unmounting, run `pilvora sync` to retry against the original version or `pilvora cancel-time /path` to forget only the local timestamp request. Cancellation leaves file contents untouched and cannot undo a completed online update. |
 | `move-queued` / `move-moving` | The file is visible at its destination. OneDrive is still processing the move. |
 | `move-pending` | Check both locations, then run `sync` while unmounted. The client checks the item's ID at the destination before retrying. |
 | `move-conflict` | The source, destination or parent has changed. [Review the conflict](#review-file-conflicts). |

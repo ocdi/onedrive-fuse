@@ -4,9 +4,11 @@ use std::{fs, path::Path, sync::mpsc, thread};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 
-#[path = "../../tests/support/docx.rs"]
+#[path = "../../tests/support/onlyoffice.rs"]
 mod fixture;
-use fixture::docx;
+fn docx(text: &str) -> Result<Vec<u8>> {
+    fixture::package("word/document.xml", text, "ONLYOFFICE/10")
+}
 
 #[test]
 fn onlyoffice_rejects_understated_directory_count() -> Result<()> {
@@ -20,7 +22,7 @@ fn onlyoffice_rejects_understated_directory_count() -> Result<()> {
     data[footer + 8..footer + 12].copy_from_slice(&[4, 0, 4, 0]);
     let file = tempfile::tempfile()?;
     file.write_all_at(&data, 0)?;
-    assert!(onlyoffice::complete(&file, data.len() as u64).is_err());
+    assert!(onlyoffice::complete(&file, data.len() as u64, "word/document.xml").is_err());
     Ok(())
 }
 
@@ -42,19 +44,32 @@ fn onlyoffice_rejects_overflowing_zip64_member_in_classic_archive() -> Result<()
     data[end + 12..end + 16].copy_from_slice(&u32::try_from(end - dir)?.to_le_bytes());
     let file = tempfile::tempfile()?;
     file.write_all_at(&data, 0)?;
-    assert!(onlyoffice::complete(&file, data.len() as u64).is_err());
+    assert!(onlyoffice::complete(&file, data.len() as u64, "word/document.xml").is_err());
     Ok(())
 }
 
 #[test]
 fn onlyoffice_requires_a_complete_rewrite_and_preserves_conflicts() -> Result<()> {
+    for (name, part) in [
+        ("test.docx", "word/document.xml"),
+        ("test.XLSX", "xl/workbook.xml"),
+        ("test.pptx", "ppt/presentation.xml"),
+    ] {
+        check_rewrite(name, part)?;
+    }
+    Ok(())
+}
+
+fn check_rewrite(name: &str, part: &str) -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let root = tmp.path().join("remote");
     let state = tmp.path().join("state");
     fs::create_dir(&root)?;
-    let remote = root.join("test.docx");
-    let path = "/test.docx";
-    let old = docx("original document")?;
+    let remote = root.join(name);
+    let path = format!("/{name}");
+    let path = path.as_str();
+    let package = |text| fixture::package(part, text, "ONLYOFFICE/10");
+    let old = package("original document")?;
     fs::write(&remote, &old)?;
     let mount = Mount::new(
         Box::new(Local(root.clone())),
@@ -70,15 +85,22 @@ fn onlyoffice_requires_a_complete_rewrite_and_preserves_conflicts() -> Result<()
         mount.write_at(&node, 0, data)?;
         mount.resize(&node, Some(writer), data.len() as u64, None)
     };
-    let edit = docx("edited")?;
+    let edit = package("edited")?;
     save(&edit)?; // No lock.
     assert_eq!(mount.cache.pending()?[0].state, "editing");
-    uploads.office_changed("/.~lock.test.docx#", OfficeLock::Created);
+    uploads.office_changed(&format!("/.~lock.{name}#"), OfficeLock::Created);
     // Rewriting just a prefix leaves a valid old archive on disk.
     mount.write_at(&node, 0, &edit[..10])?;
     mount.resize(&node, Some(writer), edit.len() as u64, None)?;
     assert_eq!(uploads.sync_now()(), 0);
-    let other = fixture::docx_from("other editor", "OtherEditor/1")?;
+    let wrong_part = if part == "xl/workbook.xml" {
+        "ppt/presentation.xml"
+    } else {
+        "xl/workbook.xml"
+    };
+    save(&fixture::package(wrong_part, "edited", "ONLYOFFICE/10")?)?;
+    assert_eq!(mount.cache.pending()?[0].state, "editing");
+    let other = fixture::package(part, "other editor", "OtherEditor/1")?;
     save(&other)?;
     assert_eq!(uploads.sync_now()(), 0);
     assert_eq!(mount.cache.pending()?[0].state, "editing");
@@ -106,7 +128,7 @@ fn onlyoffice_requires_a_complete_rewrite_and_preserves_conflicts() -> Result<()
     save(&edit)?;
     uploads.wait_for_folder(path);
     assert_eq!(fs::read(&remote)?, edit);
-    let newer = docx("retained after conflict")?;
+    let newer = package("retained after conflict")?;
     fs::write(&remote, b"other device")?;
     save(&newer)?;
     uploads.wait_for_folder(path);
@@ -155,13 +177,15 @@ fn onlyoffice_edit_during_first_upload_uses_published_version() -> Result<()> {
     mount.resize(&node, Some(writer), first.len() as u64, None)?;
     assert_eq!(uploads.sync_now()(), 1);
     reached.recv_timeout(TIMEOUT)?;
+    let (started, waiting) = mpsc::sync_channel(0);
     thread::scope(|scope| -> Result<()> {
-        let edit = scope.spawn(|| mount.write_at(&node, 0, &second));
-        let deadline = Instant::now() + TIMEOUT;
-        while !node.writer.is_locked() {
-            ensure!(Instant::now() < deadline, "writer did not start");
-            thread::yield_now();
-        }
+        let edit = scope.spawn(|| {
+            started.send(())?;
+            mount.write_at(&node, 0, &second)
+        });
+        waiting.recv_timeout(TIMEOUT)?;
+        assert!(node.writer.is_locked());
+        assert!(!edit.is_finished());
         resume.send(())?;
         edit.join().unwrap()
     })?;
@@ -284,6 +308,46 @@ impl Drive for FaultDrive {
     }
 }
 
+#[test]
+fn publishing_a_saved_file_protects_an_open_reader_until_last_close() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("remote");
+    fs::create_dir(&root)?;
+    let (paused, reached) = mpsc::channel();
+    let (resume, go) = mpsc::channel();
+    let drive = FaultDrive {
+        local: Local(root),
+        fault: Fault::PauseUpload {
+            after_commit: false,
+            paused,
+            resume: Mutex::new(go),
+        },
+    };
+    let mount = Mount::new(
+        Box::new(drive),
+        Cache::open(&tmp.path().join("state"), 0)?,
+        true,
+        Duration::from_secs(60),
+    )?
+    .with_write_back()?;
+    let node = mount.child(INodeNo(1), OsStr::new("note"))?;
+    let writer = mount.begin(&node, OpenFlags(libc::O_RDWR), true)?;
+    mount.write_at(&node, 0, b"saved")?;
+    mount.finish(&node, writer, true)?;
+    let uploads = mount.uploads.as_ref().unwrap();
+    uploads.rescheduler()("/note");
+    reached.recv_timeout(TIMEOUT)?;
+    let reader = mount.begin(&node, OpenFlags(libc::O_RDONLY), false)?;
+    resume.send(())?;
+    uploads.wait_for_folder("/note");
+    mount.cache.evict()?;
+    let (_, blob) = mount.cache.pinned("/note")?;
+    assert_eq!(fs::read(&blob)?, b"saved");
+    mount.finish(&node, reader, true)?;
+    assert!(!blob.try_exists()?);
+    Ok(())
+}
+
 fn race_first_upload(destination: Option<&str>, after_commit: bool) -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let root = tmp.path().join("remote");
@@ -321,25 +385,45 @@ fn race_first_upload(destination: Option<&str>, after_commit: bool) -> Result<()
     reached.recv_timeout(TIMEOUT)?;
     assert_eq!(root.join("note").try_exists()?, after_commit);
 
-    // The worker holds the inode through publication. Wait for change_name
-    // to take the namespace exclusively before allowing the worker to finish.
-    let namespace = mount.namespace.clone();
-    let release = thread::spawn(move || -> Result<()> {
+    // Git must be able to stat, open, read and close the saved bytes
+    // even before the backend has created the remote file.
+    assert!(node.live.try_lock().is_some());
+    assert_eq!(mount.attr(&node)?.size, 5);
+    let reader = mount.begin(&node, OpenFlags(libc::O_RDONLY), false)?;
+    let mut buf = [0; 5];
+    assert_eq!(reads::read_prefix(&mount, node.ino, &mut buf)?, 5);
+    assert_eq!(&buf, b"saved");
+    mount.finish(&node, reader, true)?;
+
+    // Hold the index until change_name has taken the namespace. It must
+    // release the namespace before waiting for the paused upload.
+    let source = destination.map(|_| (parent, name, RenameFlags::empty()));
+    thread::scope(|scope| -> Result<()> {
+        let index = mount.index.lock();
+        let change = scope.spawn(|| {
+            mount.change_name(source, parent, destination.map(OsStr::new).unwrap_or(name))
+        });
         let deadline = Instant::now() + TIMEOUT;
-        while !namespace.is_locked_exclusive() {
+        while !mount.namespace.is_locked_exclusive() {
             ensure!(
                 Instant::now() < deadline,
                 "mutation never entered namespace"
             );
-            thread::park_timeout(Duration::from_millis(1));
+            thread::yield_now();
+        }
+        drop(index);
+        {
+            let _names = mount
+                .namespace
+                .try_read_for(Duration::from_secs(2))
+                .context("upload stalled unrelated lookups")?;
+            let sibling = mount.child(parent, OsStr::new("other"))?;
+            assert!(mount.lookup_item(&sibling)?.is_none());
+            assert!(!change.is_finished());
         }
         resume.send(())?;
-        Ok(())
-    });
-    let source = destination.map(|_| (parent, name, RenameFlags::empty()));
-    let result = mount.change_name(source, parent, destination.map(OsStr::new).unwrap_or(name));
-    release.join().unwrap()?;
-    result?;
+        change.join().unwrap()
+    })?;
     let old = mount.child(parent, name)?;
     assert!(mount.lookup_item(&old)?.is_none());
     if let Some(to) = destination {
@@ -376,6 +460,113 @@ fn rename_during_first_upload_preserves_bytes_only_at_destination() -> Result<()
 fn unlink_during_first_upload_leaves_no_remote_file() -> Result<()> {
     race_first_upload(None, false)?;
     race_first_upload(None, true)
+}
+
+#[test]
+fn waiting_rename_rejects_a_replaced_destination() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("remote");
+    fs::create_dir(&root)?;
+    fs::write(root.join("source"), b"original")?;
+    fs::write(root.join("other"), b"replacement")?;
+    let mount = Mount::new(
+        Box::new(Local(root.clone())),
+        Cache::open(&tmp.path().join("state"), 0)?,
+        true,
+        Duration::from_secs(60),
+    )?;
+    let parent = INodeNo(1);
+    let source = mount.child(parent, OsStr::new("source"))?;
+    let rename = |name: &str| {
+        mount.change_name(
+            Some((parent, OsStr::new(name), RenameFlags::empty())),
+            parent,
+            OsStr::new("target"),
+        )
+    };
+    thread::scope(|scope| -> Result<()> {
+        let writer = source.writer.lock();
+        let index = mount.index.lock();
+        let change = scope.spawn(|| rename("source"));
+        let deadline = Instant::now() + TIMEOUT;
+        while !mount.namespace.is_locked_exclusive() {
+            ensure!(Instant::now() < deadline, "rename never entered namespace");
+            thread::yield_now();
+        }
+        drop(index);
+        drop(
+            mount
+                .namespace
+                .try_read_for(Duration::from_secs(2))
+                .context("rename kept namespace while waiting")?,
+        );
+        rename("other")?;
+        drop(writer);
+        assert_eq!(errno(change.join().unwrap().unwrap_err()), Errno::ESTALE);
+        Ok(())
+    })?;
+    assert_eq!(fs::read(root.join("source"))?, b"original");
+    assert_eq!(fs::read(root.join("target"))?, b"replacement");
+    Ok(())
+}
+
+#[test]
+fn replacement_rollback_and_source_conflict_preserve_both_copies() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("remote");
+    fs::create_dir(&root)?;
+    fs::write(root.join("index.lock"), b"saved")?;
+    fs::write(root.join("index"), b"original")?;
+    let mut mount = Mount::new(
+        Box::new(Local(root.clone())),
+        Cache::open(&tmp.path().join("state"), 1024)?,
+        true,
+        Duration::from_secs(60),
+    )?;
+    // Dispatch manually so neither the rollback nor the conflict is timed.
+    mount.uploads = Some(Arc::default());
+    let parent = INodeNo(1);
+    let src = mount.child(parent, OsStr::new("index.lock"))?;
+    let dst = mount.child(parent, OsStr::new("index"))?;
+    let source = mount.lookup_item(&src)?.unwrap();
+    let target = mount.lookup_item(&dst)?.unwrap();
+    let cache = &mount.cache;
+    cache.acquire(&*mount.drive, &dst.path, Some(&target), false, false)?;
+    cache.release(&dst.path)?;
+    let rename = |flags| {
+        mount.change_name(
+            Some((parent, OsStr::new("index.lock"), flags)),
+            parent,
+            OsStr::new("index"),
+        )
+    };
+    assert_eq!(
+        errno(rename(RenameFlags::RENAME_NOREPLACE).unwrap_err()),
+        Errno::EEXIST
+    );
+    cache.db.lock().execute_batch(
+        "CREATE TEMP TRIGGER reject_move BEFORE INSERT ON pending_moves
+         BEGIN SELECT RAISE(ABORT, 'interrupted replacement'); END;",
+    )?;
+    assert!(rename(RenameFlags::empty()).is_err());
+    cache.db.lock().execute_batch("DROP TRIGGER reject_move")?;
+    assert!(cache.pending_moves()?.is_empty());
+    assert_eq!(mount.lookup_item(&src)?.unwrap(), source);
+    let old = cache.cached(&dst.path, Some(&target), false)?.unwrap();
+    assert_eq!(io::read_to_string(old)?, "original");
+    cache.release(&dst.path)?;
+
+    rename(RenameFlags::empty())?;
+    assert!(cache.pinned(&dst.path).is_err());
+    assert_eq!(cache.clear_clean()?, 0);
+    fs::write(root.join("index.lock"), b"another device")?;
+    assert!(cache.sync_move(&*mount.drive, &dst.path).is_err());
+    assert_eq!(cache.pending_moves()?[0].state, "conflict");
+    assert_eq!(fs::read(root.join("index"))?, b"original");
+    assert_eq!(fs::read(root.join("index.lock"))?, b"another device");
+    let copy = cache.cached(&dst.path, Some(&source), false)?.unwrap();
+    assert_eq!(io::read_to_string(copy)?, "saved");
+    Ok(())
 }
 
 #[test]
@@ -730,5 +921,164 @@ fn folder_rename_rejects_replacement_at_cached_path() -> Result<()> {
     assert!(!remote.join("moved").exists());
     assert_eq!(fs::read(remote.join("elsewhere/note"))?, b"original");
     assert_eq!(fs::read(remote.join("folder/note"))?, b"replacement");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires /dev/fuse, fusermount3 and git"]
+fn refresh_keeps_git_working_directory_attached() -> Result<()> {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::fs::MetadataExt;
+    use std::process::{Command, Stdio};
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let remote = root.join("remote");
+    let m = root.join("mnt");
+    fs::create_dir_all(remote.join("vault"))?;
+    fs::create_dir(&m)?;
+    let mount = Mount::new(
+        Box::new(Local(remote)),
+        Cache::open(&root.join("state"), 0)?,
+        true,
+        Duration::from_secs(60),
+    )?
+    .with_write_back()?;
+    let session = fuser::Session::new(mount, &m, &fuser::Config::default())?.spawn()?;
+    // Keep one shell in the vault across the parent listing refresh.
+    let script = "git init -q -b initial
+        echo ready
+        read line
+        git branch -m main
+        git symbolic-ref HEAD";
+    let mut shell = Command::new("sh")
+        .current_dir(m.join("vault"))
+        .env_clear()
+        .env("HOME", root)
+        .env("PATH", "/usr/bin:/bin")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .args(["-ec", script])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut output = BufReader::new(shell.stdout.take().unwrap()).lines();
+    assert_eq!(output.next().transpose()?.as_deref(), Some("ready"));
+    let notify = session.notifier();
+    let ino = INodeNo(m.join("vault").metadata()?.ino());
+    refresh_entry(&notify, INodeNo::ROOT, "vault", ino);
+    writeln!(shell.stdin.take().unwrap(), "continue")?;
+    let status = shell.wait()?;
+    session.umount_and_join()?;
+    ensure!(status.success(), "git failed: {status}");
+    assert_eq!(
+        output.next().transpose()?.as_deref(),
+        Some("refs/heads/main")
+    );
+    Ok(())
+}
+
+#[test]
+fn closed_replacement_does_not_wait_for_destination_upload() -> Result<()> {
+    for (after_commit, conflict) in [(false, false), (true, false), (false, true)] {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().join("remote");
+        fs::create_dir(&root)?;
+        let target = root.join("index");
+        fs::write(&target, b"original")?;
+        let (paused, reached) = mpsc::channel();
+        let (resume, go) = mpsc::channel();
+        let drive = FaultDrive {
+            local: Local(root.clone()),
+            fault: Fault::PauseUpload {
+                after_commit,
+                paused,
+                resume: Mutex::new(go),
+            },
+        };
+        let mount = Mount::new(
+            Box::new(drive),
+            Cache::open(&tmp.path().join("state"), 0)?,
+            true,
+            Duration::from_secs(60),
+        )?
+        .with_write_back()?;
+        let parent = INodeNo(1);
+        let name = OsStr::new("index");
+        let temp = OsStr::new("index.lock");
+        let dst = mount.child(parent, name)?;
+        let src = mount.child(parent, temp)?;
+        let writer = mount.begin(&dst, OpenFlags(libc::O_RDWR | libc::O_TRUNC), false)?;
+        mount.write_at(&dst, 0, b"first")?;
+        mount.finish(&dst, writer, true)?;
+        let uploads = mount.uploads.as_ref().unwrap();
+        uploads.rescheduler()("/index");
+        reached.recv_timeout(TIMEOUT)?;
+        let old_reader = if after_commit {
+            Some(mount.begin(&dst, OpenFlags(libc::O_RDONLY), false)?)
+        } else {
+            None
+        };
+        let writer = mount.begin(&src, OpenFlags(libc::O_RDWR), true)?;
+        mount.write_at(&src, 0, b"replacement")?;
+        mount.finish(&src, writer, true)?;
+        let rename = || mount.change_name(Some((parent, temp, RenameFlags::empty())), parent, name);
+        mount.cache.db.lock().execute_batch(
+            "CREATE TEMP TRIGGER reject_swap BEFORE UPDATE OF blob ON files
+            BEGIN SELECT RAISE(ABORT, 'rollback'); END;",
+        )?;
+        assert!(rename().is_err());
+        assert_eq!(mount.cache.pending()?.len(), 2);
+        mount
+            .cache
+            .db
+            .lock()
+            .execute_batch("DROP TRIGGER reject_swap")?;
+        rename()?;
+        let new = mount.child(parent, name)?;
+        assert_eq!(new.ino, src.ino);
+        assert!(new.writer.is_locked());
+        assert!(
+            mount
+                .lookup_item(mount.child(parent, temp)?.as_ref())?
+                .is_none()
+        );
+        let reader = mount.begin(&new, OpenFlags(libc::O_RDONLY), false)?;
+        let mut bytes = [0; 11];
+        assert_eq!(
+            reads::read_prefix(&mount, new.ino, &mut bytes)?,
+            bytes.len()
+        );
+        assert_eq!(&bytes, b"replacement");
+        mount.finish(&new, reader, true)?;
+        if conflict {
+            fs::write(&target, b"changed elsewhere")?;
+        }
+        resume.send(())?;
+        if conflict {
+            uploads.wait_for_folder("/index");
+            let entries = mount.cache.pending()?;
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].state, "conflict");
+            assert_eq!(
+                fs::read(mount.cache.blobs.join(&entries[0].blob))?,
+                b"replacement"
+            );
+            assert_eq!(fs::read(&target)?, b"changed elsewhere");
+        } else {
+            reached.recv_timeout(TIMEOUT)?;
+            resume.send(())?;
+            uploads.wait_for_folder("/index");
+            assert!(mount.cache.pending()?.is_empty());
+            assert_eq!(fs::read(&target)?, b"replacement");
+        }
+        if let Some(reader) = old_reader {
+            let old = mount.index.lock().node(dst.ino)?;
+            assert!(old.unlinked);
+            let mut bytes = [0; 5];
+            assert_eq!(reads::read_prefix(&mount, old.ino, &mut bytes)?, 5);
+            assert_eq!(&bytes, b"first");
+            mount.finish(&old, reader, true)?;
+        }
+        assert!(!root.join("index.lock").exists());
+    }
     Ok(())
 }

@@ -261,6 +261,13 @@ impl Snapshot {
                 snapshot.pins.insert(key, row.get(1)?);
             }
         }
+        for (key, state) in super::timestamps::pending(&tx)? {
+            if under(&key, &target) || under(&target, &key) {
+                snapshot
+                    .jobs
+                    .insert((relative(key)?, format!("timestamp-{state}")));
+            }
+        }
         let mut jobs = tx.prepare(
             "SELECT path,'folder-'||state FROM pending_dirs
              UNION ALL SELECT path,'move-'||state FROM pending_moves

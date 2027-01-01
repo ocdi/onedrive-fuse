@@ -234,7 +234,7 @@ impl Cache {
         let total = files
             .iter()
             .try_fold(0u64, |n, (_, item)| n.checked_add(item.size));
-        Self::completed_size(&self.db.lock(), "pin", &absolute, None, total);
+        self.completed_size(&self.db.lock(), "pin", &absolute, None, total);
         Ok(count)
     }
 

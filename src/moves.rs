@@ -1,6 +1,6 @@
 //! Write-back for clean file moves. Keep the remote source and its version
-//! until a conditional rename is confirmed. Only an explicit conflict
-//! overwrite can require uploading the file contents.
+//! until a conditional rename is confirmed. Replacements also retain the
+//! destination version and a complete source copy for conditional upload.
 use crate::{
     cache::Cache,
     drive::{Drive, Item, Listing, Replacement, Version, error, split},
@@ -101,6 +101,71 @@ impl Cache {
             .optional()?)
     }
 
+    // Only names are needed here. Building the full overlay would open
+    // every unsynced file in the directory for each title change.
+    pub(crate) fn check_pending_names(
+        &self,
+        dir: &str,
+        clashes: impl Fn(&str) -> bool,
+    ) -> Result<()> {
+        let db = self.lookup.lock();
+        let mut stmt = db.prepare_cached(
+            "SELECT path FROM pending_moves WHERE parent=?1
+             UNION ALL SELECT path FROM pending_dirs WHERE parent=?1
+             UNION ALL SELECT path FROM files WHERE parent=?1 AND state!='clean'",
+        )?;
+        let mut rows = stmt.query([dir])?;
+        while let Some(row) = rows.next()? {
+            if clashes(split(row.get_ref(0)?.as_str()?).1) {
+                bail!(error(libc::EEXIST));
+            }
+        }
+        Ok(())
+    }
+
+    /// Find a same-folder rename holding either name. A dependent operation
+    /// can advance its timer and wait without holding the namespace.
+    pub(crate) fn rename_destination(&self, path: &str) -> Result<Option<String>> {
+        Ok(self
+            .lookup
+            .lock()
+            .prepare_cached(
+                "SELECT path FROM pending_moves WHERE (path=?1 OR source=?1)
+                 AND parent=source_parent AND state IN ('queued','moving')",
+            )?
+            .query_row([path], |r| r.get(0))
+            .optional()?)
+    }
+
+    /// The caller holds the exclusive namespace and has excluded an active
+    /// worker. Keep the original remote identity across partial title edits.
+    pub(crate) fn retarget_rename(&self, from: &str, to: &str) -> Result<bool> {
+        ensure!(
+            split(from).0 == split(to).0 && from != to,
+            "Expected a rename"
+        );
+        self.require_clean(to)?;
+        self.discard(to)?;
+        let mut db = self.db.lock();
+        let tx = db.transaction()?;
+        let Some(bytes) = tx
+            .query_row(
+                "UPDATE pending_moves SET path=? WHERE path=? AND parent=source_parent
+                 AND state='queued' AND replacement IS NULL RETURNING item",
+                params![to, from],
+                |r| r.get::<_, Vec<u8>>(0),
+            )
+            .optional()?
+        else {
+            return Ok(false);
+        };
+        let item: Item = serde_json::from_slice(&bytes)?;
+        let version = item.version.context("Missing rename version")?;
+        Self::rekey(&tx, from, to, &version, &version)?;
+        tx.commit()?;
+        Ok(true)
+    }
+
     pub(crate) fn queue_move(
         &self,
         from: &str,
@@ -110,7 +175,7 @@ impl Cache {
     ) -> Result<()> {
         let (src, dst) = (split(from).0, split(to).0);
         ensure!(
-            !item.folder && src != dst && self.relative(from)? != "/" && self.relative(to)? != "/",
+            !item.folder && from != to && self.relative(from)? != "/" && self.relative(to)? != "/",
             "Expected a file move within this mount"
         );
         let version = item.version.as_ref().context("Missing source version")?;
@@ -165,7 +230,8 @@ impl Cache {
             )?;
             row
         };
-        let can_defer = !manual && replacement.is_none() && state == "queued";
+        let replacing = replacement.is_some();
+        let can_defer = !manual && !replacing && state == "queued";
         let result = (|| {
             let original: Item = serde_json::from_slice(&bytes)?;
             let v = original.version.context("Missing move version")?;
@@ -251,7 +317,10 @@ impl Cache {
             // to retain a complete, verified copy even if only a thumbnail
             // was cached. A stale or unreachable source must never displace
             // the version and ranges already in the journal.
-            if is_conflict(err)
+            // Replacements already own a complete copy. Reopening and
+            // releasing it here would unpin an existing reader's handle.
+            if !replacing
+                && is_conflict(err)
                 && let Ok(item) = serde_json::from_slice::<Item>(&bytes)
             {
                 match self.acquire(drive, path, Some(&item), false, true) {
@@ -297,7 +366,7 @@ impl Cache {
         Self::remove_member(&tx, &from, &old)?;
         Self::store_member(&tx, path, moved)?;
         tx.commit()?;
-        Self::completed_size(
+        self.completed_size(
             &db,
             "move",
             path,
@@ -390,6 +459,44 @@ mod tests {
     use super::*;
     use crate::drive::Local;
     use std::{fs, time::Duration};
+
+    #[test]
+    fn renamed_title_survives_restart_and_preserves_the_original_version() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let drive = Local(tmp.path().join("remote"));
+        fs::create_dir_all(drive.0.join("vault"))?;
+        fs::write(drive.0.join("vault/note"), "original")?;
+        let open = || -> Result<_> {
+            let cache = Cache::open(&tmp.path().join("state"), 0)?;
+            cache.bind(&drive)?;
+            Ok(cache)
+        };
+        let cache = open()?;
+        let root = drive.list("/")?;
+        let parent = &root["vault"].version.as_ref().unwrap().id;
+        let notes = drive.list("/vault")?;
+        cache.store_directory("/", &root)?;
+        cache.store_directory("/vault", &notes)?;
+        cache.queue_move("/vault/note", "/vault/part", &notes["note"], Some(parent))?;
+        assert!(cache.retarget_rename("/vault/part", "/vault/title")?);
+        drop(cache);
+
+        let cache = open()?;
+        let mut visible = notes.clone();
+        cache.overlay("/vault", &mut visible)?;
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible["title"].version, notes["note"].version);
+        assert_eq!(
+            cache.move_source("/vault/title")?.as_deref(),
+            Some("/vault/note")
+        );
+        fs::write(drive.0.join("vault/note"), "changed elsewhere")?;
+        assert!(cache.sync_move(&drive, "/vault/title").is_err());
+        assert_eq!(cache.pending_moves()?[0].state, "conflict");
+        assert_eq!(fs::read(drive.0.join("vault/note"))?, b"changed elsewhere");
+        assert!(!drive.0.join("vault/title").exists());
+        Ok(())
+    }
 
     #[test]
     fn crash_before_or_after_remote_move_recovers_the_same_item() -> Result<()> {

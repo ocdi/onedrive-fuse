@@ -2,6 +2,7 @@ use crate::cache::{Cache, Window};
 use crate::drive::Local;
 use crate::drive::{Drive, Item, Listing, Replacement, error, split, valid_name};
 use crate::local_only::{Overlay, Rules};
+use crate::logging::foreground::{TimedMutex, measure, request};
 use crate::writeback::{OfficeLock, WriteBack};
 use anyhow::{Context, Result, bail, ensure};
 use fuser::*;
@@ -35,6 +36,14 @@ mod upload_race_tests;
 const TTL: Duration = Duration::from_secs(1);
 pub const DEFAULT_CACHE_REFRESH_MIB: u32 = 5;
 const DIRECT: FopenFlags = FopenFlags::FOPEN_DIRECT_IO;
+
+// A refresh only suspects stale names. INVAL_ENTRY can detach a live
+// working directory even when the name still resolves to the same inode.
+// Older kernels without EXPIRE_ONLY fall back to the short lookup TTL.
+fn refresh_entry(notify: &Notifier, parent: INodeNo, name: &str, ino: INodeNo) {
+    let _ = notify.expire_entry(parent, OsStr::new(name));
+    let _ = notify.inval_inode(ino, -1, 0);
+}
 
 pub(crate) fn office_lock(path: &str) -> bool {
     split(path)
@@ -299,20 +308,29 @@ struct Live {
     working: Option<(tempfile::TempPath, Arc<File>)>,
 }
 
+#[derive(Default)]
+enum UploadSlot {
+    #[default]
+    Idle,
+    Sending,
+    Replaced(String),
+}
+
 struct Node {
     ino: INodeNo,
     path: String,
     unlinked: bool,
-    // Acquire before live for mutations through the shared writer handle.
-    // A write-back fsync can then drop live while readers inspect the file.
-    writer: Mutex<()>,
-    live: Mutex<Option<Live>>,
+    // Acquire before live for mutations and background uploads. Readers
+    // can then inspect the file during fsync and content transfer.
+    writer: Arc<TimedMutex<()>>,
+    upload: Mutex<UploadSlot>,
+    live: TimedMutex<Option<Live>>,
     refresh: Mutex<std::sync::Weak<PinFetch>>,
     released: Condvar,
     // Serialize foreground rechecks without locking out cached readdir.
-    recheck: Mutex<()>,
+    recheck: TimedMutex<()>,
     // A missing timestamp means the snapshot is for browsing only.
-    listing: Mutex<Option<(Option<Instant>, Listing)>>,
+    listing: TimedMutex<Option<(Option<Instant>, Listing)>>,
     // Also changes when delta invalidates an already-empty listing while
     // a background pin is fetching it without the namespace lock.
     invalidations: AtomicU64,
@@ -380,12 +398,13 @@ impl Index {
                     ino: INodeNo(self.nodes.len() as u64 + 1),
                     path,
                     unlinked: false,
-                    writer: Mutex::new(()),
-                    live: Mutex::new(None),
+                    writer: Arc::new(TimedMutex::new("inode_writer", ())),
+                    upload: Default::default(),
+                    live: TimedMutex::new("inode_live", None),
                     refresh: Mutex::default(),
                     released: Condvar::new(),
-                    recheck: Mutex::new(()),
-                    listing: Mutex::new(None),
+                    recheck: TimedMutex::new("recheck", ()),
+                    listing: TimedMutex::new("listing", None),
                     invalidations: AtomicU64::new(0),
                     verified_generation: AtomicU64::new(u64::MAX),
                     rejected_parent: Mutex::new(None),
@@ -409,6 +428,15 @@ impl Index {
     // stable for the moved tree. An overwritten inode can still have readers,
     // but must never resolve to the new occupant of the same name.
     fn relocate(&mut self, from: &str, to: Option<&str>) {
+        self.relocate_with_writer(from, to, None);
+    }
+
+    fn relocate_with_writer(
+        &mut self,
+        from: &str,
+        to: Option<&str>,
+        mut writer: Option<Arc<TimedMutex<()>>>,
+    ) {
         let prefix = format!("{from}/");
         let paths: Vec<_> = self
             .paths
@@ -425,12 +453,14 @@ impl Index {
                     |dest| format!("{dest}{}", &path[from.len()..]),
                 ),
                 unlinked: to.is_none(),
-                writer: Mutex::new(()),
-                live: Mutex::new(old.live.lock().take()),
+                writer: if path == from { writer.take() } else { None }
+                    .unwrap_or_else(|| Arc::new(TimedMutex::new("inode_writer", ()))),
+                upload: Default::default(),
+                live: TimedMutex::new("inode_live", old.live.lock().take()),
                 refresh: Mutex::default(),
                 released: Condvar::new(),
-                recheck: Mutex::new(()),
-                listing: Mutex::new(None),
+                recheck: TimedMutex::new("recheck", ()),
+                listing: TimedMutex::new("listing", None),
                 invalidations: AtomicU64::new(0),
                 verified_generation: AtomicU64::new(u64::MAX),
                 rejected_parent: Mutex::new(None),
@@ -700,8 +730,7 @@ impl Mount {
                         if !name.is_empty()
                             && let Some(parent) = parents.get(dir)
                         {
-                            let _ = notify.inval_entry(*parent, OsStr::new(name));
-                            let _ = notify.inval_inode(n.ino, -1, 0);
+                            refresh_entry(notify, *parent, name, n.ino);
                         }
                     }
                     for ino in parents.values() {
@@ -914,6 +943,7 @@ impl Mount {
                 let mut index = index.lock();
                 (index.register(path.into()), index.register(dir.into()))
             };
+            let writer = node.writer.lock();
             let mut live = node.live.lock();
             // A temporary name can be reused while the previous worker
             // is waiting for the namespace or inode.
@@ -929,18 +959,61 @@ impl Mount {
                 l.upload_deferred = l.failed || !job.defer_writing_temp();
                 return Ok(());
             }
-            if !cache.background_upload(&*drive, path)? || job.yield_if_paused() {
+            let timestamp = cache.queued_time(path)?;
+            let replaceable = if timestamp.is_none() {
+                let Some(entry) = cache.background_upload(&*drive, path)? else {
+                    return Ok(());
+                };
+                entry.state == "queued"
+            } else {
+                false
+            };
+            if job.yield_if_paused() {
                 return Ok(());
             }
             // Keep this inode stable during the upload. Do not block unrelated
             // names or hold the SQLite or directory lock over the network.
             drop(names);
-            let publish = || -> Result<()> {
-                let item = crate::writeback::with_queue_retry(|| cache.transfer(&*drive, path))?;
+            let mut replaced = false;
+            let mut publish = || -> Result<()> {
+                let item = if let Some(update) = &timestamp {
+                    cache.send_time(&*drive, path, update)?
+                } else {
+                    // The queued blob is complete and immutable. Keep writers
+                    // out but let stat/open/read use it during the network I/O.
+                    MutexGuard::unlocked(&mut live, || {
+                        // Offer only ordinary saves, never uncertain session
+                        // resumes or locked retries. Close the slot before
+                        // reacquiring live so relocation can take that lock.
+                        if replaceable {
+                            *node.upload.lock() = UploadSlot::Sending;
+                        }
+                        let result =
+                            crate::writeback::with_queue_retry(|| cache.transfer(&*drive, path));
+                        let slot = std::mem::take(&mut *node.upload.lock());
+                        if let UploadSlot::Replaced(blob) = slot {
+                            replaced = true;
+                            cache.cleanup_superseded(blob);
+                        }
+                        result
+                    })?
+                };
                 // Serialize publication with list refreshes and sibling
                 // uploads. Apply only this member to the persistent snapshot.
                 let mut cached = parent.listing.lock();
-                cache.commit_upload(path, &item)?;
+                if let Some(update) = &timestamp {
+                    cache.commit_modified(path, &update.version, &item)?;
+                    if let Some(Live {
+                        contents: Contents::Ranged(current, _),
+                        ..
+                    }) = live.as_mut()
+                        && current.version.as_ref() == Some(&update.version)
+                    {
+                        *current = item.clone();
+                    }
+                } else {
+                    cache.publish_transfer(path, &item, live.is_some(), replaced)?;
+                }
                 // A cold prefetch has no snapshot to patch or compare.
                 let old = member_changed(&parent);
                 if let Some((_, listing)) = cached.as_mut() {
@@ -959,9 +1032,12 @@ impl Mount {
                 Ok(())
             };
             if let Err(err) = publish() {
+                if timestamp.is_some() {
+                    return Err(err);
+                }
                 if let Some(deferred) = err.downcast_ref::<crate::drive::UploadDeferred>() {
                     job.reconnect(deferred.0);
-                    if !cache.background_upload(&*drive, path)? {
+                    if cache.background_upload(&*drive, path)?.is_none() {
                         return Err(err);
                     }
                     return Ok(());
@@ -979,6 +1055,7 @@ impl Mount {
             }
             job.uploaded();
             drop(live);
+            drop(writer);
             cache.evict()
         })?));
         if let Some(link) = self.drive.connectivity() {
@@ -991,14 +1068,24 @@ impl Mount {
 
     // Signal once per FUSE callback, before taking filesystem locks. Internal
     // work (including registering each entry in readdir) is not new activity.
-    fn request_activity(&self) {
+    fn request_activity(
+        &self,
+        operation: &'static str,
+    ) -> Option<crate::logging::foreground::Request> {
         if let Some(worker) = &self.delta {
             worker.activity();
         }
+        request(operation)
+    }
+
+    fn lock_index(&self) -> MutexGuard<'_, Index> {
+        measure("index", || self.index.lock())
     }
 
     fn node(&self, ino: INodeNo) -> Result<Arc<Node>> {
-        self.index.lock().node(ino)
+        let node = self.lock_index().node(ino)?;
+        crate::logging::foreground::names(&node.path, None);
+        Ok(node)
     }
 
     fn child(&self, parent: INodeNo, name: &OsStr) -> Result<Arc<Node>> {
@@ -1006,12 +1093,13 @@ impl Mount {
             .to_str()
             .filter(|s| valid_name(s))
             .ok_or_else(|| error(libc::EINVAL))?;
+        crate::logging::foreground::names(name, None);
         let dir = self.node(parent)?;
         if dir.unlinked {
             bail!(error(libc::ESTALE));
         }
         let path = format!("{}/{name}", dir.path.trim_end_matches('/'));
-        Ok(self.index.lock().register(path))
+        Ok(self.lock_index().register(path))
     }
 
     fn parent(&self, n: &Node) -> Arc<Node> {
@@ -1020,7 +1108,7 @@ impl Mount {
         } else {
             split(&n.path).0
         };
-        self.index.lock().register(parent.to_owned())
+        self.lock_index().register(parent.to_owned())
     }
 
     fn writable(&self) -> Result<()> {
@@ -1192,7 +1280,7 @@ impl Mount {
                         // A previously saved root may have been invalidated
                         // by a synchronous mutation while verification ran.
                         && self.cache.snapshot(&dir.path)?.is_none()
-                        && let Some(result) = refresh.queue.join(dir)
+                        && let Some(result) = measure("listing_join", || refresh.queue.join(dir))
                     {
                         let (items, links, id) = result?;
                         return Ok((items, self.shared.is_some().then_some(links), id));
@@ -1203,10 +1291,15 @@ impl Mount {
                         .filter(|_| browse)
                         .map(|r| r.queue.foreground());
                     if self.shared.is_some() {
-                        let (items, links) = self.drive.list_with_shortcuts(relative)?;
+                        let (items, links) =
+                            measure("listing_fetch", || self.drive.list_with_shortcuts(relative))?;
                         Ok((items, Some(links), None))
                     } else {
-                        Ok((self.drive.list(relative)?, None, None))
+                        Ok((
+                            measure("listing_fetch", || self.drive.list(relative))?,
+                            None,
+                            None,
+                        ))
                     }
                 };
                 let (mut items, mut links, folder_id) = if recheck.is_some() {
@@ -1345,11 +1438,22 @@ impl Mount {
 
     fn visible_attr(&self, n: &Node, browse: bool) -> Result<Option<FileAttr>> {
         let live = n.live.lock();
-        let item = match live.as_ref().map(|l| &l.contents) {
+        let mut item = match live.as_ref().map(|l| &l.contents) {
             Some(Contents::Ranged(item, _)) => Some(item.clone()),
             Some(Contents::Complete(file)) => Some(Item::local(file)?),
             None => self.item(n, browse)?,
         };
+        if let Some(item) = &mut item
+            && !item.folder
+            && !n.unlinked
+            && let Some(update) = self.cache.timestamp(&n.path)?
+            && (item.version.as_ref() == Some(&update.version)
+                || (item.version.is_none()
+                    && live.is_some()
+                    && self.cache.cached_version(&n.path).ok().as_ref() == Some(&update.version)))
+        {
+            item.modified = update.modified;
+        }
         drop(live);
         // Files also enumerates subdirectories just to count their entries.
         // Wait for a file lookup, but publish before GIO checks its cache.
@@ -1435,6 +1539,35 @@ impl Mount {
         }
     }
 
+    // Reads can use the journal overlay immediately. A write needs the
+    // version returned by the rename. Release the namespace for publication,
+    // then resolve the inode or name again in case it moved while we waited.
+    fn access_node(
+        &self,
+        write: bool,
+        resolve: impl Fn() -> Result<Arc<Node>>,
+    ) -> Result<(parking_lot::RwLockReadGuard<'_, ()>, Arc<Node>)> {
+        loop {
+            let guard = measure("namespace_read", || self.namespace.read());
+            let node = resolve()?;
+            if write
+                && let Some(uploads) = &self.uploads
+                && let Some(path) = self.cache.rename_destination(&node.path)?
+            {
+                drop(guard);
+                self.wait_for_rename(uploads, &path)?;
+                continue;
+            }
+            return Ok((guard, node));
+        }
+    }
+
+    fn wait_for_rename(&self, uploads: &WriteBack, path: &str) -> Result<()> {
+        measure("queued_rename", || uploads.wait_for_folder(path));
+        ensure!(self.cache.move_source(path)?.is_none(), error(libc::EBUSY));
+        Ok(())
+    }
+
     fn open_existing(&self, ino: INodeNo, flags: OpenFlags, pid: u32) -> Result<FileHandle> {
         if let Some(shared) = &self.shared
             && shared::virtual_ino(ino)
@@ -1450,8 +1583,7 @@ impl Mount {
         }
         let deadline = Instant::now() + Duration::from_millis(50);
         loop {
-            let names = self.namespace.read();
-            let node = self.node(ino)?;
+            let (names, node) = self.access_node(write, || self.node(ino))?;
             if write {
                 // close() waits for FLUSH, but RELEASE can still be queued
                 // when the same app immediately reopens for writing. Wait
@@ -1464,7 +1596,9 @@ impl Mount {
                     && Instant::now() < deadline
                 {
                     drop(names);
-                    node.released.wait_until(&mut live, deadline);
+                    measure("handle_release", || {
+                        node.released.wait_until(&mut live, deadline)
+                    });
                     continue;
                 }
             }
@@ -1480,8 +1614,7 @@ impl Mount {
     ) -> Result<(FileAttr, FileHandle)> {
         let mut retry = self.uploads.as_ref();
         loop {
-            let namespace = self.namespace.read();
-            let n = self.child(parent, name)?;
+            let (namespace, n) = self.access_node(true, || self.child(parent, name))?;
             if self.trash_probe(&n) || self.tracker_name(&n)? {
                 bail!(error(libc::EEXIST));
             }
@@ -1503,7 +1636,7 @@ impl Mount {
                         return Err(e);
                     }
                     drop(namespace);
-                    uploads.wait_for_publication(&n.path);
+                    measure("queued_delete", || uploads.wait_for_publication(&n.path));
                     // A successful delete evicts the cached name. Another
                     // editor may already have claimed it on OneDrive.
                     if self.cache.deleting(&n.path)? {
@@ -1513,7 +1646,7 @@ impl Mount {
                     if !matches!(occupied, Ok(false)) {
                         // A second CREATE must not reuse the deletion's cached
                         // absence, even if verification failed.
-                        let _guard = self.namespace.write();
+                        let _guard = measure("namespace_write", || self.namespace.write());
                         let dir = self.parent(&n);
                         dir.invalidations.fetch_add(1, Ordering::Relaxed);
                         *dir.listing.lock() = None;
@@ -1558,6 +1691,7 @@ impl Mount {
         } else if write {
             self.ordinary_write(n, false)?;
         }
+        let _writer = write.then(|| n.writer.lock());
         let mut guard = n.live.lock();
         let native = self.local.path(&n.path)?;
         if write && native.is_none() && self.uploads.is_none() {
@@ -1675,9 +1809,12 @@ impl Mount {
                     .open(path)?;
                 Contents::Complete(file.into())
             } else if create && write {
-                let staged = self
-                    .cache
-                    .stage_for(&*self.drive, &n.path, None, truncate, true)?;
+                let staged = if self.uploads.is_some() {
+                    measure("stage_creation", || self.cache.stage_creation())?
+                } else {
+                    self.cache
+                        .stage_for(&*self.drive, &n.path, None, truncate, true)?
+                };
                 Contents::Complete(Arc::new(self.cache.install_checked(
                     &n.path,
                     None,
@@ -1687,7 +1824,7 @@ impl Mount {
                 )?))
             } else if write {
                 Contents::Complete(Arc::new(acquire(item.as_ref())?))
-            } else if let Some(file) = self.cache.cached(&n.path, item.as_ref(), false)? {
+            } else if let Some(file) = self.cache.open_reader(&n.path, item.as_ref())? {
                 Contents::Complete(file.into())
             } else {
                 if let Some(watch) = &mut watch {
@@ -1972,6 +2109,101 @@ impl Mount {
         result
     }
 
+    // Linux permits two distinct spellings that resolve to one OneDrive
+    // name. Leave exact replacements and the source's own casing change
+    // to the normal rename checks. Include titles not yet on the server.
+    fn check_rename_case(&self, src: &Node, dst: &Node) -> Result<()> {
+        let (dir, name) = split(&dst.path);
+        let (origin, old) = split(&src.path);
+        let clashes = |other: &str| {
+            other != name
+                && !(origin == dir && other == old)
+                && if name.is_ascii() && other.is_ascii() {
+                    other.eq_ignore_ascii_case(name)
+                } else {
+                    caseless::default_caseless_match_str(other, name)
+                }
+        };
+        self.with_listing(
+            &self.parent(dst),
+            self.reconnecting(),
+            |items| -> Result<()> {
+                for other in items.keys().filter(|other| clashes(other)) {
+                    let path = format!("{}/{other}", dir.trim_end_matches('/'));
+                    if !matches!(
+                        self.cache.move_view(&path)?,
+                        Some(crate::moves::View::Hidden)
+                    ) && !self.cache.deleting(&path)?
+                    {
+                        bail!(error(libc::EEXIST));
+                    }
+                }
+                self.cache.check_pending_names(dir, clashes)
+            },
+        )?
+    }
+
+    // Called under the exclusive namespace. A closed new file can take
+    // over the destination while its previous contents are on the wire.
+    // Other mutations retain the ordinary wait and identity recheck.
+    fn replace_upload(&self, src: &Node, dst: &Node) -> Result<bool> {
+        let Some(uploads) = &self.uploads else {
+            return Ok(false);
+        };
+        let (from, to) = (src.path.as_str(), dst.path.as_str());
+        if !matches!(*dst.upload.lock(), UploadSlot::Sending)
+            || src.ino == dst.ino
+            || split(from).0 != split(to).0
+            || src.writer.try_lock().is_none()
+            || src.live.lock().is_some()
+            || dst.live.lock().as_ref().is_some_and(|l| {
+                l.writer || l.failed || l.dirty || !matches!(l.contents, Contents::Complete(_))
+            })
+            || self.local.path(from)?.is_some()
+            || self.local.path(to)?.is_some()
+            || self.local.contains_root(from)
+            || self.local.contains_root(to)
+            || !self
+                .cache
+                .queued(from)?
+                .is_some_and(|e| e.version.is_none() && e.state == "queued")
+        {
+            return Ok(false);
+        }
+        for n in [src, dst] {
+            if self.trash_probe(n)
+                || self.cache.timestamp(&n.path)?.is_some()
+                || self.cache.move_view(&n.path)?.is_some()
+                || self.cache.rename_destination(&n.path)?.is_some()
+            {
+                return Ok(false);
+            }
+            self.ordinary_write(n, true)?;
+        }
+        self.check_rename_case(src, dst)?;
+        let mut slot = dst.upload.lock();
+        if !matches!(*slot, UploadSlot::Sending) {
+            return Ok(false);
+        }
+        let Some(blob) = self.cache.replace_upload(from, to)? else {
+            return Ok(false);
+        };
+        *slot = UploadSlot::Replaced(blob);
+        // The moved inode inherits the destination writer until publication.
+        // Reads see the replacement immediately, later writers wait for the
+        // validator. Existing readers keep their old descriptor on the
+        // unlinked inode, even after the upload worker unlinks its blob.
+        let mut index = self.lock_index();
+        index.relocate(to, None);
+        index.relocate_with_writer(from, Some(to), Some(dst.writer.clone()));
+        drop(index);
+        uploads.forget_lock(from);
+        uploads.schedule(to);
+        uploads.renamed(from, to);
+        event!("replacement queued during destination upload");
+        Ok(true)
+    }
+
     /// Linux may queue RELEASE after close() has returned. Give queued closes
     /// a chance to finish, then resolve both names again under the write lock.
     /// Never retry a remote operation on the basis of a busy response.
@@ -1984,24 +2216,115 @@ impl Mount {
         self.writable()?;
         let deadline = Instant::now() + Duration::from_secs(1);
         let mut waited_for_parent = false;
-        loop {
-            let namespace = self.namespace.write();
+        let mut waiting_on = None;
+        'retry: loop {
+            let namespace = measure("namespace_write", || self.namespace.write());
             let dst = self.child(parent, name)?;
             let src = source
                 .map(|(p, s, flags)| self.child(p, s).map(|node| (node, flags)))
                 .transpose()?;
+            // Do not apply a delayed rename or unlink to a replacement inode.
+            let identities = (src.as_ref().map(|(n, _)| n.ino), dst.ino);
+            if waiting_on.is_some_and(|previous| previous != identities) {
+                bail!(error(libc::ESTALE));
+            }
             // Rename and unlink arrive by name, even for the virtual inode.
             // Check before a write-back move can claim an apparently free name.
             for n in std::iter::once(&dst).chain(src.as_ref().map(|(n, _)| n)) {
+                // A worker may be waiting on the network. Let unrelated
+                // names proceed, then resolve both inodes again. Once free,
+                // the exclusive namespace prevents another worker starting.
+                if n.writer.try_lock().is_none() {
+                    if n.ino == dst.ino
+                        && !waited_for_parent
+                        && let Some((source, flags)) = &src
+                        && flags.is_empty()
+                        && self.replace_upload(source, &dst)?
+                    {
+                        return Ok(());
+                    }
+                    waiting_on = Some(identities);
+                    drop(namespace);
+                    if src.is_some() {
+                        let wait = if n.ino == dst.ino {
+                            "rename_destination"
+                        } else {
+                            "rename_source"
+                        };
+                        measure(wait, || drop(n.writer.lock()));
+                    } else {
+                        drop(n.writer.lock());
+                    }
+                    continue 'retry;
+                }
                 self.ordinary_write(n, true)?;
                 if self.trash_probe(n) && self.visible_attr(n, false)?.is_none() {
                     bail!(error(libc::EPERM));
                 }
             }
+            if let Some((n, flags)) = &src
+                && n.ino != dst.ino
+                && (*flags - RenameFlags::RENAME_NOREPLACE).is_empty()
+                && self.local.path(&n.path)?.is_none()
+                && self.local.path(&dst.path)?.is_none()
+            {
+                self.check_rename_case(n, &dst)?;
+            }
+            if let Some(uploads) = &self.uploads {
+                // A move or delete must use the validator from the PATCH.
+                // Advance a dependent timestamp without holding the namespace.
+                let mut pending = None;
+                for n in std::iter::once(&dst).chain(src.as_ref().map(|(n, _)| n)) {
+                    if self.cache.queued_time(&n.path)?.is_some() {
+                        pending = Some(n.path.clone());
+                        break;
+                    }
+                }
+                if let Some(path) = pending {
+                    waiting_on = Some(identities);
+                    drop(namespace);
+                    measure("queued_timestamp", || uploads.wait_for_folder(&path));
+                    ensure!(self.cache.timestamp(&path)?.is_none(), error(libc::EBUSY));
+                    continue;
+                }
+                let target = self.cache.rename_destination(&dst.path)?;
+                let origin = match &src {
+                    Some((n, _)) => self.cache.rename_destination(&n.path)?,
+                    None => None,
+                };
+                if let Some(path) = target.or(origin) {
+                    // A worker already past its namespace check may have
+                    // sent the PATCH. Only fold names before that boundary.
+                    if let Some((n, flags)) = &src
+                        && path == n.path
+                        && (*flags - RenameFlags::RENAME_NOREPLACE).is_empty()
+                        && split(&path).0 == split(&dst.path).0
+                        && self.local.path(&dst.path)?.is_none()
+                        && !self.local.contains_root(&dst.path)
+                        && dst.live.lock().is_none()
+                        && self.cache.move_view(&dst.path)?.is_none()
+                        && self.lookup_item(&dst)?.is_none()
+                        && !uploads.running(&path)
+                        && self.cache.retarget_rename(&path, &dst.path)?
+                    {
+                        let mut index = self.lock_index();
+                        index.relocate(&dst.path, None);
+                        index.relocate(&path, Some(&dst.path));
+                        uploads.forget_lock(&path);
+                        uploads.schedule(&dst.path);
+                        uploads.renamed(&path, &dst.path);
+                        return Ok(());
+                    }
+                    waiting_on = Some(identities);
+                    drop(namespace);
+                    self.wait_for_rename(uploads, &path)?;
+                    continue;
+                }
+            }
             let blocker = if dst.live.lock().as_ref().is_some_and(|l| l.writer) {
                 Some(dst.clone())
             } else {
-                let index = self.index.lock();
+                let index = self.lock_index();
                 index.open_descendant(&dst.path).or_else(|| {
                     src.as_ref()
                         .and_then(|(n, _)| index.open_descendant(&n.path))
@@ -2046,7 +2369,7 @@ impl Mount {
                     // Re-resolve both names and check all guards after waiting.
                     drop(namespace);
                     event!("rename waiting for destination folder");
-                    uploads.wait_for_folder(dir);
+                    measure("queued_folder", || uploads.wait_for_folder(dir));
                     waited_for_parent = true;
                     continue;
                 }
@@ -2060,7 +2383,9 @@ impl Mount {
             }
             let mut live = blocker.live.lock();
             drop(namespace);
-            blocker.released.wait_until(&mut live, deadline);
+            measure("handle_release", || {
+                blocker.released.wait_until(&mut live, deadline)
+            });
         }
     }
 
@@ -2091,14 +2416,17 @@ impl Mount {
             if entry.state == "locked" || uploads.waiting_on_lock(&n.path) {
                 bail!(error(libc::EBUSY));
             }
-            crate::writeback::with_queue_retry(|| self.cache.upload(&*self.drive, &n.path))
-                .inspect_err(|err| {
-                    if let Some(deferred) = err.downcast_ref::<crate::drive::UploadDeferred>() {
-                        uploads.reconnect(&n.path, deferred.0);
-                    } else if let Some(lock) = err.downcast_ref::<crate::drive::UploadLocked>() {
-                        uploads.foreground_locked(&n.path, lock.0);
-                    }
-                })?;
+            crate::writeback::with_queue_retry(|| {
+                let item = self.cache.transfer(&*self.drive, &n.path)?;
+                self.cache.publish_upload(&n.path, &item, guard.is_some())
+            })
+            .inspect_err(|err| {
+                if let Some(deferred) = err.downcast_ref::<crate::drive::UploadDeferred>() {
+                    uploads.reconnect(&n.path, deferred.0);
+                } else if let Some(lock) = err.downcast_ref::<crate::drive::UploadLocked>() {
+                    uploads.foreground_locked(&n.path, lock.0);
+                }
+            })?;
             uploads.forget_lock(&n.path);
             *self.parent(n).listing.lock() = None;
         }
@@ -2172,7 +2500,7 @@ impl Mount {
         }
         self.cache.retarget(from, to, target.as_ref())?;
         uploads.forget_lock(from);
-        let mut index = self.index.lock();
+        let mut index = self.lock_index();
         index.relocate(to, None);
         index.relocate(from, Some(to));
         uploads.save(to, None, false);
@@ -2205,7 +2533,7 @@ impl Mount {
                     rustix::fs::RenameFlags::empty()
                 };
                 renameat_with(CWD, a, CWD, b, flag).map_err(io::Error::from)?;
-                let mut index = self.index.lock();
+                let mut index = self.lock_index();
                 index.relocate(to, None);
                 index.relocate(from, Some(to));
                 return Ok(true);
@@ -2220,14 +2548,13 @@ impl Mount {
             if uploads.reconnecting() {
                 bail!(error(libc::ENETDOWN));
             }
-            // A plain cross-directory move can return as soon as SQLite
-            // owns it. Keep open writers, replacements and directory moves
-            // on the synchronous path. Respect a known NOREPLACE collision.
+            // A plain file move can return as soon as SQLite owns it.
+            // Replacements need a complete source and both versions.
+            // Handle them below after preserving any open readers.
             if !self.drive.offline()
-                && split(from).0 != split(to).0
                 && !src.live.lock().as_ref().is_some_and(|l| l.writer)
                 && dst.live.lock().is_none()
-                && self.cache.unsynced(from)?.is_none()
+                && (split(from).0 == split(to).0 || self.cache.unsynced(from)?.is_none())
                 && let Some(item) = self.mutation_item(src, false)?
                 && !item.folder
             {
@@ -2248,14 +2575,23 @@ impl Mount {
                     &item,
                     parent.version.as_ref().map(|v| v.id.as_str()),
                 )?;
-                let mut index = self.index.lock();
-                index.relocate(to, None);
-                index.relocate(from, Some(to));
-                uploads.schedule_move(to);
+                self.publish_queued_move(from, to, uploads);
                 return Ok(true);
             }
         }
         Ok(false)
+    }
+
+    fn publish_queued_move(&self, from: &str, to: &str, uploads: &WriteBack) {
+        let mut index = self.lock_index();
+        index.relocate(to, None);
+        index.relocate(from, Some(to));
+        drop(index);
+        if split(from).0 == split(to).0 {
+            uploads.schedule(to);
+        } else {
+            uploads.schedule_move(to);
+        }
     }
 
     fn move_remote(&self, src: &Node, dst: &Node, flags: RenameFlags) -> Result<()> {
@@ -2282,12 +2618,33 @@ impl Mount {
                 }));
             }
             let target = target.version.as_ref().context("Missing target version")?;
-            temporary_pin = src.live.lock().is_none();
+            // An open writer can keep editing this inode after rename.
+            // It needs the new remote version before its next save.
+            let queue = {
+                let live = src.live.lock();
+                temporary_pin = live.is_none();
+                self.uploads
+                    .as_ref()
+                    .filter(|_| !live.as_ref().is_some_and(|l| l.writer))
+            };
             let file = self
                 .cache
                 .acquire(&*self.drive, from, Some(&source), false, true)?;
             if let Some(live) = src.live.lock().as_mut() {
                 live.contents = Contents::Complete(file.into());
+            }
+            if let Some(uploads) = queue {
+                if let Err(err) =
+                    self.cache
+                        .queue_replacement(from, to, &source, target, temporary_pin)
+                {
+                    if temporary_pin {
+                        self.cache.release_handle(from)?;
+                    }
+                    return Err(err);
+                }
+                self.publish_queued_move(from, to, uploads);
+                return Ok(());
             }
             let (pinned, contents) = self.cache.pinned(from)?;
             ensure!(&pinned == old, "Source cache version mismatch");
@@ -2299,18 +2656,20 @@ impl Mount {
         self.cache.invalidate(to)?;
         let source_path = self.cache.relative(from)?;
         let destination_path = self.cache.relative(to)?;
-        let moved = if source.folder {
-            self.drive.rename_folder(source_path, destination_path, old)
-        } else {
-            self.drive.rename(
-                source_path,
-                destination_path,
-                old,
-                replacement
-                    .as_ref()
-                    .map(|(target, contents)| Replacement { target, contents }),
-            )
-        };
+        let moved = measure("remote_rename", || {
+            if source.folder {
+                self.drive.rename_folder(source_path, destination_path, old)
+            } else {
+                self.drive.rename(
+                    source_path,
+                    destination_path,
+                    old,
+                    replacement
+                        .as_ref()
+                        .map(|(target, contents)| Replacement { target, contents }),
+                )
+            }
+        });
         // A transport error can also mean a lost response after a successful move.
         *self.parent(src).listing.lock() = None;
         *self.parent(dst).listing.lock() = None;
@@ -2329,7 +2688,7 @@ impl Mount {
             }
         }
         {
-            let mut index = self.index.lock();
+            let mut index = self.lock_index();
             index.relocate(to, None);
             index.relocate(from, Some(to));
         }
@@ -2365,7 +2724,7 @@ impl Mount {
             version,
             (!item.folder).then_some(item.size),
         )?;
-        self.index.lock().relocate(&n.path, None);
+        self.lock_index().relocate(&n.path, None);
         // Only schedule leaves. Otherwise the upload scheduler would give
         // a directory priority over its children, as it does for mkdir.
         if !item.folder && office_lock(&n.path) {
@@ -2380,7 +2739,7 @@ impl Mount {
     fn unlink_file(&self, n: &Node) -> Result<()> {
         if let Some(path) = self.local.path(&n.path)? {
             std::fs::remove_file(path)?;
-            self.index.lock().relocate(&n.path, None);
+            self.lock_index().relocate(&n.path, None);
             return Ok(());
         }
         if let Some(uploads) = &self.uploads
@@ -2391,7 +2750,7 @@ impl Mount {
         {
             // A replacement still targets the same ID. Keep any 423
             // deadline through both the delete and a subsequent recreation.
-            self.index.lock().relocate(&n.path, None);
+            self.lock_index().relocate(&n.path, None);
             uploads.schedule(&n.path);
             return Ok(());
         }
@@ -2399,7 +2758,7 @@ impl Mount {
             && self.cache.cancel_creation(&n.path)?
         {
             uploads.forget_lock(&n.path);
-            self.index.lock().relocate(&n.path, None);
+            self.lock_index().relocate(&n.path, None);
             return Ok(());
         }
         if let Some(uploads) = &self.uploads
@@ -2411,7 +2770,7 @@ impl Mount {
             self.cache.require_clean(&n.path)?;
             let version = self.cache.cached_version(&n.path)?;
             self.cache.queue_delete(&n.path, false, &version)?;
-            self.index.lock().relocate(&n.path, None);
+            self.lock_index().relocate(&n.path, None);
             uploads.schedule(&n.path);
             return Ok(());
         }
@@ -2451,20 +2810,20 @@ impl Mount {
         }
         *parent.listing.lock() = None;
         removed?;
-        Cache::completed_size(
+        self.cache.completed_size(
             &self.cache.db.lock(),
             "delete",
             &n.path,
             None,
             Some(item.size),
         );
-        self.index.lock().relocate(&n.path, None);
+        self.lock_index().relocate(&n.path, None);
         self.cache.discard(&n.path)?;
         event!("unlink committed");
         Ok(())
     }
 
-    fn set_modified(&self, n: &Node, time: SystemTime) -> Result<()> {
+    fn set_modified(&self, n: &Node, time: SystemTime) -> Result<Option<FileAttr>> {
         if n.unlinked {
             bail!(error(libc::ESTALE));
         }
@@ -2475,7 +2834,7 @@ impl Mount {
                 .custom_flags(libc::O_NOFOLLOW)
                 .open(path)?
                 .set_modified(time)?;
-            return Ok(());
+            return Ok(None);
         }
         let _writer = n.writer.lock();
         let mut guard = n.live.lock();
@@ -2487,7 +2846,7 @@ impl Mount {
                 && let Contents::Complete(file) = &live.contents
             {
                 file.set_modified(time)?;
-                return Ok(());
+                return Ok(None);
             }
         }
         // GIO can set the time by path after closing the destination. The
@@ -2496,18 +2855,43 @@ impl Mount {
             let file = File::open(self.cache.blobs.join(entry.blob))?;
             file.set_modified(time)?;
             file.sync_all()?;
-            return Ok(());
+            return Ok(None);
         }
-        self.cache.require_clean(&n.path)?;
+        // A closed file's queued timestamp is conditional on the version
+        // we saw. The worker verifies it before writing, so a stale positive
+        // lookup need not wait for a refresh or target a newer replacement.
+        let mut observed = None;
         let version = match guard.as_ref().map(|l| &l.contents) {
             Some(Contents::Ranged(item, _)) => item.version.clone(),
             Some(Contents::Complete(_)) => Some(self.cache.cached_version(&n.path)?),
-            None => self
-                .lookup_item(n)?
-                .filter(|i| !i.folder)
-                .and_then(|i| i.version),
+            None => {
+                let browse = self.uploads.is_some() && self.refresh.is_some();
+                let mut item = self.item(n, browse)?;
+                if browse
+                    && item
+                        .as_ref()
+                        .is_none_or(|i| i.folder || i.version.is_none())
+                {
+                    item = self.lookup_item(n)?;
+                }
+                observed = item.filter(|i| !i.folder);
+                observed.as_ref().and_then(|i| i.version.clone())
+            }
         }
         .ok_or_else(|| error(libc::EOPNOTSUPP))?;
+        if let Some(uploads) = &self.uploads {
+            if self.drive.offline() {
+                self.cache.queue_time(&n.path, &version, time)?;
+            } else {
+                self.cache.buffer_time(&n.path, &version, time)?;
+            }
+            uploads.save(&n.path, None, false);
+            return Ok(observed.map(|mut item| {
+                item.modified = time;
+                self.item_attr(n.ino, item)
+            }));
+        }
+        self.cache.require_clean(&n.path)?;
         let parent = self.parent(n);
         let result = self
             .drive
@@ -2520,7 +2904,7 @@ impl Mount {
         if let Some(Contents::Ranged(item, _)) = guard.as_mut().map(|l| &mut l.contents) {
             *item = saved;
         }
-        Ok(())
+        Ok(None)
     }
 
     fn write_at(&self, n: &Node, offset: u64, data: &[u8]) -> Result<()> {
@@ -2568,15 +2952,13 @@ impl Mount {
                 && !live.native
                 && !n.unlinked
                 && rewritten == Some(size)
-                && n.path
-                    .rsplit_once('.')
-                    .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("docx"))
+                && let Some(main_part) = onlyoffice::main_part(&n.path)
                 && self
                     .uploads
                     .as_ref()
                     .is_some_and(|u| u.office_open(&n.path))
                 && let Contents::Complete(file) = &live.contents
-                && onlyoffice::complete(file, size).is_ok()
+                && onlyoffice::complete(file, size, main_part).is_ok()
             {
                 self.commit(n, &mut guard)?;
             }
@@ -2627,7 +3009,7 @@ impl Filesystem for Mount {
     }
 
     fn statfs(&self, _: &Request, _: INodeNo, reply: ReplyStatfs) {
-        self.request_activity();
+        let _request = self.request_activity("statfs");
         let result = (|| -> Result<_> {
             let local = crate::drive::space(&self.cache.blobs)?;
             let (total, remaining) = if self.reconnecting() {
@@ -2653,7 +3035,7 @@ impl Filesystem for Mount {
     }
 
     fn rmdir(&self, _: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
-        self.request_activity();
+        let _request = self.request_activity("rmdir");
         if let Some(shared) = &self.shared
             && shared::virtual_ino(parent)
         {
@@ -2663,7 +3045,7 @@ impl Filesystem for Mount {
         // whether to descend. Fetch without holding the namespace lock.
         if self.uploads.is_some() {
             let prepare = (|| -> Result<()> {
-                let names = self.namespace.read();
+                let names = measure("namespace_read", || self.namespace.read());
                 let n = self.child(parent, name)?;
                 self.ordinary_write(&n, true)?;
                 if self.local.path(&n.path)?.is_none()
@@ -2686,14 +3068,14 @@ impl Filesystem for Mount {
                 return self.empty(reply, prepare);
             }
         }
-        let _guard = self.namespace.write();
+        let _guard = measure("namespace_write", || self.namespace.write());
         let result = (|| -> Result<()> {
             self.writable()?;
             let n = self.child(parent, name)?;
             self.ordinary_write(&n, true)?;
             if let Some(path) = self.local.path(&n.path)? {
                 self.local.rmdir(&self.cache, &n.path, &path)?;
-                self.index.lock().relocate(&n.path, None);
+                self.lock_index().relocate(&n.path, None);
                 return Ok(());
             }
             if self.local.contains_root(&n.path) {
@@ -2701,7 +3083,7 @@ impl Filesystem for Mount {
             }
             if self.uploads.is_some() && self.cache.cancel_folder(&n.path)? {
                 *self.parent(&n).listing.lock() = None;
-                self.index.lock().relocate(&n.path, None);
+                self.lock_index().relocate(&n.path, None);
                 return Ok(());
             }
             if let Some(uploads) = &self.uploads {
@@ -2726,7 +3108,7 @@ impl Filesystem for Mount {
                 if !children.is_empty() {
                     bail!(error(libc::ENOTEMPTY));
                 }
-                if self.index.lock().open_descendant(&n.path).is_some() {
+                if self.lock_index().open_descendant(&n.path).is_some() {
                     bail!(error(libc::EBUSY));
                 }
                 self.cache.require_no_edits(&n.path)?;
@@ -2735,7 +3117,7 @@ impl Filesystem for Mount {
             if self.drive.offline() || self.drive.disconnected() {
                 bail!(error(libc::ENETDOWN));
             }
-            if self.index.lock().open_descendant(&n.path).is_some() {
+            if self.lock_index().open_descendant(&n.path).is_some() {
                 bail!(error(libc::EBUSY));
             }
             self.cache.require_clean(&n.path)?;
@@ -2751,8 +3133,9 @@ impl Filesystem for Mount {
             *self.parent(&n).listing.lock() = None;
             *n.listing.lock() = None;
             removed?;
-            Cache::completed(&self.cache.db.lock(), "delete_folder", &n.path, None);
-            self.index.lock().relocate(&n.path, None);
+            self.cache
+                .completed(&self.cache.db.lock(), "delete_folder", &n.path, None);
+            self.lock_index().relocate(&n.path, None);
             event!("empty directory removed");
             Ok(())
         })();
@@ -2760,6 +3143,9 @@ impl Filesystem for Mount {
     }
 
     fn destroy(&self) {
+        if self.cache.flush_buffered_times().is_err() {
+            event!("timestamp batch failed during shutdown");
+        }
         if let Some(refresh) = &self.refresh {
             refresh.stop();
         }
@@ -2801,6 +3187,11 @@ impl Filesystem for Mount {
                     uploads.schedule(&job.path);
                 }
             }
+            for (path, state) in self.cache.pending_times().map_err(io::Error::other)? {
+                if state == "queued" {
+                    uploads.save(&path, None, false);
+                }
+            }
             self.schedule_saved_files(uploads)
                 .map_err(io::Error::other)?;
         }
@@ -2811,7 +3202,7 @@ impl Filesystem for Mount {
     }
 
     fn readlink(&self, _: &Request, ino: INodeNo, reply: ReplyData) {
-        self.request_activity();
+        let _request = self.request_activity("readlink");
         match self
             .shared
             .as_ref()
@@ -2824,7 +3215,7 @@ impl Filesystem for Mount {
     }
 
     fn lookup(&self, _: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
-        self.request_activity();
+        let _request = self.request_activity("lookup");
         let result = (|| {
             if let Some(shared) = &self.shared
                 && shared::virtual_ino(parent)
@@ -2835,7 +3226,7 @@ impl Filesystem for Mount {
                     name.to_str().ok_or_else(|| error(libc::EINVAL))?,
                 );
             }
-            let _guard = self.namespace.read();
+            let _guard = measure("namespace_read", || self.namespace.read());
             let n = self.child(parent, name)?;
             if let Some(shared) = &self.shared {
                 shared.guard_real(self.cache.relative(&n.path)?)?;
@@ -2872,7 +3263,7 @@ impl Filesystem for Mount {
     }
 
     fn getattr(&self, _: &Request, ino: INodeNo, _: Option<FileHandle>, reply: ReplyAttr) {
-        self.request_activity();
+        let _request = self.request_activity("getattr");
         if (ino == TRASH_MARKER && self.trash_probe.is_some())
             || (ino == TRACKER_MARKER && self.tracker_ignore)
         {
@@ -2886,7 +3277,7 @@ impl Filesystem for Mount {
                 Err(e) => reply.error(errno(e)),
             };
         }
-        let _guard = self.namespace.read();
+        let _guard = measure("namespace_read", || self.namespace.read());
         match self.node(ino).and_then(|n| {
             self.visible_attr(&n, true)?
                 .ok_or_else(|| error(libc::ENOENT))
@@ -2905,7 +3296,7 @@ impl Filesystem for Mount {
         _: bool,
         reply: ReplyAttr,
     ) {
-        self.request_activity();
+        let _request = self.request_activity("setattr");
         if let Some(shared) = &self.shared
             && shared::virtual_ino(ino)
         {
@@ -2914,8 +3305,8 @@ impl Filesystem for Mount {
                 Err(e) => reply.error(self.save_errno(e)),
             };
         }
-        let _guard = self.namespace.read();
-        let result = self.node(ino).and_then(|n| {
+        let result = (|| {
+            let (_guard, n) = self.access_node(true, || self.node(ino))?;
             self.ordinary_write(&n, false)?;
             if changes.mode.is_some() || changes.uid.is_some() || changes.gid.is_some() {
                 // Editors commonly restore the original mode and owner on
@@ -2941,11 +3332,13 @@ impl Filesystem for Mount {
             if let Some(size) = changes.size {
                 self.resize(&n, fh, size, Some((ino, req.pid())))?;
             }
-            if let Some(t) = modified {
-                self.set_modified(&n, t)?;
+            if let Some(t) = modified
+                && let Some(attr) = self.set_modified(&n, t)?
+            {
+                return Ok(attr);
             }
             self.attr(&n)
-        });
+        })();
         match result {
             Ok(attr) => reply.attr(&TTL, &attr),
             Err(e) => reply.error(self.save_errno(e)),
@@ -2970,7 +3363,7 @@ impl Filesystem for Mount {
         offset: u64,
         mut reply: ReplyDirectory,
     ) {
-        self.request_activity();
+        let _request = self.request_activity("readdir");
         // A refresh or rename between FUSE pages must not shift the
         // offsets in an already open enumeration. Rewinding reads anew.
         let page = if offset == 0 {
@@ -2992,7 +3385,7 @@ impl Filesystem for Mount {
             } else if let Some(page) = page {
                 page
             } else {
-                let _guard = self.namespace.read();
+                let _guard = measure("namespace_read", || self.namespace.read());
                 let n = self.node(ino)?;
                 // Keep the listing locked through the overlay. A worker may
                 // otherwise move a name from the journal to the listing in
@@ -3057,7 +3450,7 @@ impl Filesystem for Mount {
     }
 
     fn open(&self, req: &Request, ino: INodeNo, flags: OpenFlags, _: bool, reply: ReplyOpen) {
-        self.request_activity();
+        let _request = self.request_activity("open");
         match self.open_existing(ino, flags, req.pid()) {
             Ok(fh) => reply.opened(fh, DIRECT),
             Err(e) => reply.error(self.save_errno(e)),
@@ -3077,7 +3470,7 @@ impl Filesystem for Mount {
         _: &[SecurityContext<'_>],
         reply: ReplyCreate,
     ) {
-        self.request_activity();
+        let _request = self.request_activity("create");
         if let Some(shared) = &self.shared
             && shared::virtual_ino(parent)
         {
@@ -3103,7 +3496,7 @@ impl Filesystem for Mount {
         _: &[SecurityContext<'_>],
         reply: ReplyEntry,
     ) {
-        self.request_activity();
+        let _request = self.request_activity("mkdir");
         if let Some(shared) = &self.shared
             && shared::virtual_ino(parent)
         {
@@ -3112,7 +3505,7 @@ impl Filesystem for Mount {
                 Err(e) => reply.error(errno(e)),
             };
         }
-        let _guard = self.namespace.read();
+        let _guard = measure("namespace_read", || self.namespace.read());
         let result = self.child(parent, name).and_then(|n| {
             self.ordinary_write(&n, false)?;
             if self.trash_probe(&n) {
@@ -3166,7 +3559,8 @@ impl Filesystem for Mount {
                 self.cache.require_parent(&n.path)?;
                 self.cache.invalidate(&n.path)?;
                 self.drive.mkdir(self.cache.relative(&n.path)?)?;
-                Cache::completed(&self.cache.db.lock(), "folder", &n.path, None);
+                self.cache
+                    .completed(&self.cache.db.lock(), "folder", &n.path, None);
                 *self.parent(&n).listing.lock() = None;
             }
             drop(live);
@@ -3189,7 +3583,10 @@ impl Filesystem for Mount {
         _: Option<Owner>,
         reply: ReplyEmpty,
     ) {
-        self.request_activity();
+        let _request = self.request_activity("rename");
+        if let Some(name) = name.to_str() {
+            crate::logging::foreground::names(name, newname.to_str());
+        }
         if let Some(shared) = &self.shared
             && (shared::virtual_ino(parent) || shared::virtual_ino(newparent))
         {
@@ -3204,7 +3601,7 @@ impl Filesystem for Mount {
                 } else {
                     (parent, name)
                 };
-                let _guard = self.namespace.read();
+                let _guard = measure("namespace_read", || self.namespace.read());
                 if let Err(e) = self
                     .child(ordinary, child)
                     .and_then(|n| self.ordinary_write(&n, true))
@@ -3225,7 +3622,7 @@ impl Filesystem for Mount {
     }
 
     fn unlink(&self, _: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
-        self.request_activity();
+        let _request = self.request_activity("unlink");
         if let Some(shared) = &self.shared
             && shared::virtual_ino(parent)
         {
@@ -3245,7 +3642,7 @@ impl Filesystem for Mount {
         _: Option<LockOwner>,
         reply: ReplyData,
     ) {
-        self.request_activity();
+        let _request = self.request_activity("read");
         if ino == TRACKER_MARKER && self.tracker_ignore {
             return reply.data(&[]);
         }
@@ -3279,7 +3676,7 @@ impl Filesystem for Mount {
         _: Option<LockOwner>,
         reply: ReplyWrite,
     ) {
-        self.request_activity();
+        let _request = self.request_activity("write");
         if let Some(shared) = &self.shared
             && shared::virtual_ino(ino)
         {
@@ -3288,7 +3685,7 @@ impl Filesystem for Mount {
                 Err(e) => reply.error(self.save_errno(e)),
             };
         }
-        let _guard = self.namespace.read();
+        let _guard = measure("namespace_read", || self.namespace.read());
         let result = self.node(ino).and_then(|n| {
             if fh != WRITER {
                 bail!(error(libc::EBADF));
@@ -3302,7 +3699,7 @@ impl Filesystem for Mount {
     }
 
     fn flush(&self, _: &Request, ino: INodeNo, fh: FileHandle, _: LockOwner, reply: ReplyEmpty) {
-        self.request_activity();
+        let _request = self.request_activity("flush");
         if let Some(shared) = &self.shared
             && shared::virtual_ino(ino)
         {
@@ -3313,7 +3710,7 @@ impl Filesystem for Mount {
         if fh != WRITER {
             return reply.ok();
         }
-        let _guard = self.namespace.read();
+        let _guard = measure("namespace_read", || self.namespace.read());
         self.empty(
             reply,
             self.node(ino).and_then(|n| self.finish(&n, fh, false)),
@@ -3321,7 +3718,7 @@ impl Filesystem for Mount {
     }
 
     fn fsync(&self, _: &Request, ino: INodeNo, fh: FileHandle, _: bool, reply: ReplyEmpty) {
-        self.request_activity();
+        let _request = self.request_activity("fsync");
         if ino == TRACKER_MARKER && self.tracker_ignore {
             return reply.ok();
         }
@@ -3330,7 +3727,7 @@ impl Filesystem for Mount {
         {
             return self.empty(reply, shared.finish(self, ino, fh, false));
         }
-        let _guard = self.namespace.read();
+        let _guard = measure("namespace_read", || self.namespace.read());
         self.empty(
             reply,
             self.node(ino).and_then(|n| self.finish(&n, fh, false)),
@@ -3347,7 +3744,7 @@ impl Filesystem for Mount {
         _: bool,
         reply: ReplyEmpty,
     ) {
-        self.request_activity();
+        let _request = self.request_activity("release");
         if ino == TRACKER_MARKER && self.tracker_ignore {
             return reply.ok();
         }
@@ -3360,7 +3757,7 @@ impl Filesystem for Mount {
             return self.empty(reply, shared.finish(self, ino, fh, true));
         }
         self.reads.release(ino, fh);
-        let _guard = self.namespace.read();
+        let _guard = measure("namespace_read", || self.namespace.read());
         self.empty(
             reply,
             self.node(ino).and_then(|n| self.finish(&n, fh, true)),
