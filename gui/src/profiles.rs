@@ -39,6 +39,7 @@ impl Status {
 
 #[derive(Clone, Default, PartialEq)]
 pub struct Snapshot {
+    pub archived: BTreeSet<String>,
     pub migration: Option<String>,
     pub profiles: Vec<Profile>,
     pub folders: Vec<PathBuf>,
@@ -908,6 +909,7 @@ impl Paths {
         let config = self.config.join("pilvora");
         let state = self.override_state.as_ref().unwrap_or(&self.state);
         let mut names = BTreeSet::new();
+        let mut archived = BTreeSet::new();
         let migration = crate::profile_layout::check_legacy(&config, state)
             .err()
             .map(|e| e.to_string());
@@ -926,6 +928,13 @@ impl Paths {
                     };
                     stem
                 } else {
+                    if let Some(name) = name
+                        .strip_prefix(".archived-")
+                        .filter(|name| valid_name(name))
+                    {
+                        archived.insert(name.to_owned());
+                        continue;
+                    }
                     if !entry.path().join("index.sqlite").exists() {
                         continue;
                     }
@@ -957,6 +966,7 @@ impl Paths {
             })
             .collect();
         Snapshot {
+            archived,
             migration,
             profiles,
             folders: mounted_folders(),

@@ -406,7 +406,7 @@ fn state_path(base: Option<PathBuf>, profile: &str) -> Result<PathBuf> {
         Some(path) => path,
         None => settings::home()?.join(".local/state/pilvora"),
     };
-    profile_layout::check_archive(&state, profile)?;
+    settings::check_archive(&state, profile)?;
     Ok(state.join("profiles").join(profile))
 }
 
@@ -531,6 +531,19 @@ fn read_link() -> Result<String> {
     result
 }
 
+fn check_pending_migration(name: &str) -> Result<()> {
+    let config = settings::config_home()?.join("pilvora");
+    let record = config.join(profile_layout::MIGRATION);
+    if record.try_exists()? {
+        ensure!(
+            record.symlink_metadata()?.is_file()
+                && std::fs::read_to_string(record)?.lines().next() != Some(name),
+            "Resume the interrupted migration before using this profile."
+        );
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     if let Command::MigrateProfile { confirm } = cli.command {
@@ -549,14 +562,10 @@ fn main() -> Result<()> {
         .clone()
         .unwrap_or(settings::home()?.join(".local/state/pilvora"));
     if let Some(name) = &cli.profile {
-        let record = config.join(profile_layout::MIGRATION);
-        if record.try_exists()? {
-            ensure!(
-                record.symlink_metadata()?.is_file()
-                    && std::fs::read_to_string(record)?.lines().next() != Some(name),
-                "Resume the interrupted migration before using this profile."
-            );
+        if let Command::DesktopSetup { create } = cli.command {
+            return desktop_setup::run(name, create, cli.state);
         }
+        check_pending_migration(name)?;
     } else {
         profile_layout::check_legacy(&config, &base)?;
     }

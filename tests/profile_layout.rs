@@ -263,6 +263,10 @@ fn interrupted_migration_can_only_resume_with_the_original_files_and_name() -> R
             .status
             .success()
     );
+    let setup = client(root)
+        .args(["--profile", "home", "desktop-setup"])
+        .output()?;
+    assert!(String::from_utf8(setup.stdout)?.contains("Resume the interrupted migration"));
     assert!(migrate("home")?.status.success());
     assert!(!marker.exists());
     assert_eq!(
@@ -270,5 +274,31 @@ fn interrupted_migration_can_only_resume_with_the_original_files_and_name() -> R
         cfg.ino()
     );
     assert_eq!(target.join("index.sqlite").metadata()?.ino(), db.ino());
+    Ok(())
+}
+
+#[test]
+fn unmigrated_custom_state_blocks_named_removal_and_archival() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let root = home.path();
+    let config = root.join("config/pilvora");
+    let path = config.join("profiles/work.toml");
+    save(&path)?;
+    let state = root.join(".local/state/pilvora/profiles/work");
+    drop(Cache::open(&state, 0)?);
+    fs::write(
+        config.join("config.toml"),
+        "state = '~/.local/state/pilvora/profiles/work'\n",
+    )?;
+    for command in ["remove-profile", "archive-profile"] {
+        let output = client(root)
+            .args(["--profile", "work", command, "--confirm"])
+            .output()?;
+        assert!(String::from_utf8(output.stderr)?.contains("Migrate the unnamed profile"));
+        assert!(state.join("index.sqlite").is_file());
+        if path.exists() {
+            fs::remove_file(&path)?;
+        }
+    }
     Ok(())
 }

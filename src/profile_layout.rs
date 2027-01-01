@@ -88,15 +88,6 @@ pub fn legacy_service(config: &Path) -> Result<bool> {
     }
 }
 
-pub fn check_archive(base: &Path, name: &str) -> Result<()> {
-    let archive = base.join("profiles").join(format!(".archived-{name}"));
-    ensure!(
-        matches!(archive.symlink_metadata(), Err(e) if e.kind()==std::io::ErrorKind::NotFound),
-        "This profile name is reserved by archived data. Restore the archive or choose another name."
-    );
-    Ok(())
-}
-
 pub fn check_legacy(config: &Path, state: &Path) -> Result<()> {
     ensure!(
         !legacy_service(config)?,

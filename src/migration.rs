@@ -73,7 +73,7 @@ pub fn run(name: &str, state: Option<PathBuf>) -> Result<()> {
     let root = state
         .or(settings.state)
         .unwrap_or(settings::home()?.join(".local/state/pilvora"));
-    profile_layout::check_archive(&root, name)?;
+    settings::check_archive(&root, name)?;
     let profiles = root.join("profiles");
     let target = profiles.join(name);
     let journal = root.join("index.sqlite");

@@ -269,6 +269,7 @@ fn resolved_application_id_keeps_the_original_cache() {
 }
 
 fn session(profile: &str, create: bool, override_state: Option<PathBuf>) -> Result<()> {
+    super::check_pending_migration(profile)?;
     let path = settings::path(profile)?;
     let exists = path.try_exists()?;
     let service = Service::new(profile)?;

@@ -680,6 +680,7 @@ fn named_defaults_and_archived_profiles_follow_the_cli_layout() -> Result<()> {
     }
     let snapshot = paths.scan();
     assert_eq!(snapshot.profiles.len(), 3);
+    assert!(snapshot.archived.contains("other"));
     let selected = snapshot.profiles.iter().find(|p| p.is_default).unwrap();
     assert_eq!(selected.label(), "work");
     let actions = |p: &Profile| profile_actions(p, &snapshot);

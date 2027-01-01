@@ -131,6 +131,15 @@ pub fn config_home() -> Result<PathBuf> {
     }
 }
 
+pub fn check_archive(base: &Path, name: &str) -> Result<()> {
+    let archive = base.join("profiles").join(format!(".archived-{name}"));
+    ensure!(
+        matches!(archive.symlink_metadata(), Err(e) if e.kind()==std::io::ErrorKind::NotFound),
+        "This profile name is reserved by archived data. Restore the archive or choose another name."
+    );
+    Ok(())
+}
+
 pub fn path(profile: &str) -> Result<PathBuf> {
     let root = config_home()?.join("pilvora");
     Ok(root.join("profiles").join(format!("{profile}.toml")))

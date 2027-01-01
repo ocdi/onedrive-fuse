@@ -49,6 +49,12 @@ pub fn run(
 }
 
 fn check_exclusive_state(profile: &str, root: &Path) -> Result<()> {
+    // The old root configuration can point directly at a named state directory.
+    let legacy = settings::config_home()?.join("pilvora/config.toml");
+    ensure!(
+        matches!(legacy.symlink_metadata(),Err(e) if e.kind()==std::io::ErrorKind::NotFound),
+        "Migrate the unnamed profile before removing or archiving profiles."
+    );
     let target = root.metadata().context("Cannot verify profile state.")?;
     let check = |name: &str| -> Result<()> {
         let path = settings::path(name)?;
