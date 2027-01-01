@@ -1195,15 +1195,28 @@ impl Reader {
             ) {
                 return result;
             }
-            let timestamp = self.cache.time_in_flight(&n.path);
-            if !timestamp && self.cache.move_source(&n.path)?.is_none() {
-                return result;
-            }
-            drop(guard);
-            wanted()?;
-            uploads.wait_for_publication(&n.path);
-            if self.cache.move_source(&n.path)?.is_some() {
-                return result;
+            if let Contents::Ranged(item, _) = &live.contents
+                && let Some(version) = &item.version
+                && self.cache.time_in_flight_for(&n.path, version)
+            {
+                let version = version.clone();
+                drop(guard);
+                wanted()?;
+                if !uploads.wait_for_timestamp_publication(&n.path, || {
+                    self.cache.time_in_flight_for(&n.path, &version)
+                }) {
+                    return result;
+                }
+            } else {
+                if self.cache.move_source(&n.path)?.is_none() {
+                    return result;
+                }
+                drop(guard);
+                wanted()?;
+                uploads.wait_for_publication(&n.path);
+                if self.cache.move_source(&n.path)?.is_some() {
+                    return result;
+                }
             }
         }
     }

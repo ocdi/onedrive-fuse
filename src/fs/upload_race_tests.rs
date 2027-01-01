@@ -1417,6 +1417,7 @@ fn failed_time_publication_retries_locally_before_sending_latest() -> Result<()>
     let uploads = mount.uploads.as_ref().unwrap();
     let first = SystemTime::UNIX_EPOCH + Duration::from_secs(123456);
     let latest = first + Duration::from_secs(10);
+    let reader = mount.begin(&node, OpenFlags(libc::O_RDONLY), false)?;
     mount.set_modified(&node, first)?;
     uploads.rescheduler()("/object");
     reached.recv_timeout(TIMEOUT)?;
@@ -1431,7 +1432,12 @@ fn failed_time_publication_retries_locally_before_sending_latest() -> Result<()>
         .db
         .lock()
         .execute_batch("DROP TRIGGER reject_publication")?;
-    uploads.rescheduler()("/object");
+    // This read sees the old eTag. It must advance and wait for the
+    // queued local publication without sending the first update again.
+    let mut bytes = [0; 4];
+    assert_eq!(reads::read_prefix(&mount, node.ino, &mut bytes)?, 4);
+    assert_eq!(&bytes, b"data");
+    mount.finish(&node, reader, true)?;
     reached.recv_timeout(TIMEOUT)?;
     let next = mount.cache.queued_time("/object")?.unwrap();
     assert_eq!(next.modified, latest);

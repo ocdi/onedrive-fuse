@@ -18,6 +18,22 @@ pub(super) struct ActiveTime {
     reply: Option<Item>,
 }
 
+fn check_rfc3339_range(modified: SystemTime) -> Result<()> {
+    // Check before converting an extreme SystemTime to OffsetDateTime.
+    // Round down so even a fraction before year zero is rejected.
+    let seconds = match modified.duration_since(UNIX_EPOCH) {
+        Ok(age) => i128::from(age.as_secs()),
+        Err(err) => {
+            -i128::from(err.duration().as_secs()) - i128::from(err.duration().subsec_nanos() != 0)
+        }
+    };
+    ensure!(
+        (-62_167_219_200..253_402_300_800).contains(&seconds),
+        error(libc::EINVAL)
+    );
+    Ok(())
+}
+
 pub(super) struct TimeWrite {
     path: String,
     bytes: Vec<u8>,
@@ -84,6 +100,13 @@ impl Cache {
         self.active_times.lock().contains_key(path)
     }
 
+    pub(crate) fn time_in_flight_for(&self, path: &str, version: &Version) -> bool {
+        self.active_times
+            .lock()
+            .get(path)
+            .is_some_and(|active| active.latest.version == *version)
+    }
+
     pub(crate) fn end_time_request(&self, path: &str) -> Timestamp {
         self.active_times
             .lock()
@@ -131,19 +154,7 @@ impl Cache {
         modified: SystemTime,
     ) -> Result<()> {
         const LIMIT: usize = 256;
-        // RFC 3339 requires four year digits. Check before converting a
-        // potentially extreme SystemTime to OffsetDateTime.
-        let seconds = match modified.duration_since(UNIX_EPOCH) {
-            Ok(age) => i128::from(age.as_secs()),
-            Err(err) => {
-                -i128::from(err.duration().as_secs())
-                    - i128::from(err.duration().subsec_nanos() != 0)
-            }
-        };
-        ensure!(
-            (-62_167_219_200..253_402_300_800).contains(&seconds),
-            error(libc::EINVAL)
-        );
+        check_rfc3339_range(modified)?;
         if let Some(active) = self.active_times.lock().get_mut(path) {
             ensure!(active.latest.version == *version, error(libc::ESTALE));
             active.latest.modified = modified;
@@ -235,6 +246,7 @@ impl Cache {
         version: &Version,
         modified: SystemTime,
     ) -> Result<()> {
+        check_rfc3339_range(modified)?;
         let previous = self.queued_time(path)?;
         if let Some(previous) = &previous {
             ensure!(previous.version == *version, error(libc::ESTALE));
@@ -389,6 +401,31 @@ mod tests {
         cache.sync_time(&drive, "/valid")?;
         assert_eq!(fs::metadata(file)?.modified()?, valid);
         assert!(cache.pending_times()?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn offline_timestamp_rejects_out_of_range_values_before_journaling() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let cache = Cache::open(&tmp.path().join("state"), 0)?;
+        let version = Version {
+            id: "item".into(),
+            etag: "first".into(),
+        };
+        let stamp = UNIX_EPOCH + Duration::from_secs(12345);
+        cache.queue_time("/note", &version, stamp)?;
+        for invalid in [
+            UNIX_EPOCH + Duration::from_secs(31_600_000_000_000),
+            UNIX_EPOCH + Duration::from_secs(253_402_300_800),
+            UNIX_EPOCH - Duration::new(62_167_219_200, 1),
+        ] {
+            let err = cache.queue_time("/note", &version, invalid).unwrap_err();
+            assert_eq!(
+                err.downcast_ref::<io::Error>().unwrap().raw_os_error(),
+                Some(libc::EINVAL)
+            );
+        }
+        assert_eq!(cache.queued_time("/note")?.unwrap().modified, stamp);
         Ok(())
     }
 

@@ -558,6 +558,45 @@ impl WriteBack {
         }
     }
 
+    // The server can acknowledge a timestamp before its version is
+    // published locally. Advance a queued publication retry once, then
+    // wait only while the reader's version still needs publication.
+    pub fn wait_for_timestamp_publication(
+        &self,
+        path: &str,
+        still_pending: impl Fn() -> bool,
+    ) -> bool {
+        let until = Instant::now() + Duration::from_secs(30);
+        let mut state = self.queue.state.lock();
+        let mut advanced = false;
+        while still_pending() {
+            if state.stopping || state.disconnected || state.paused.is_some() {
+                break;
+            }
+            if !state.running.contains(path) {
+                let Some(&when) = state.deadlines.get(path) else {
+                    break;
+                };
+                if !advanced {
+                    if when > Instant::now() {
+                        state.schedule(path.into(), Instant::now());
+                        self.queue.changed.notify_one();
+                    }
+                    advanced = true;
+                }
+            }
+            if self
+                .queue
+                .finished
+                .wait_until(&mut state, until)
+                .timed_out()
+            {
+                break;
+            }
+        }
+        !still_pending()
+    }
+
     // Called without namespace or inode locks so a worker can publish the
     // folder. The caller rechecks the journal on completion or timeout.
     pub fn wait_for_folder(&self, path: &str) {
