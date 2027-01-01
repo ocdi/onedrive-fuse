@@ -90,6 +90,120 @@ for identical fixtures. The runner checks the video digest across runs.
   allocated state file growth in bytes. Runner peak includes fixture creation.
   Graph requests and wire traffic are unobserved.
 
+## Slow requests and priority
+
+**A new uncached read waited 1.20 seconds behind 24 other reads at
+250 ms per operation.** Allowing five bulk reads at once cut that wait
+to 251 ms. The bulk batch took 1.26 seconds instead of 1.01 seconds.
+At 500 ms, the same trade-off was 501 ms instead of 2.46 seconds for
+the new read, with the batch taking 2.51 seconds instead of 2.01 seconds.
+
+Pilvora has six workers for ordinary range reads. A worker takes the
+oldest queued request whose file is free. Cached window hits bypass the
+queue. Directory refresh has its own priorities, with browsing ahead of
+delta refresh, read-ahead and warming. In this test a cold listing stayed
+near one backend delay even when all six range workers were busy.
+
+The harness opens distinct 16 KiB files, warms one, releases the bulk
+readers together, then submits a cached read, an uncached read and an empty
+folder listing 50 ms later. Timings exclude file open. The harness limits
+only the competing readers **before** submitting them to FUSE. A limit of
+six keeps the backlog outside Pilvora, so the next free worker can serve
+the new read. Five leaves one worker available immediately. A dash in
+the limit column means unrestricted submission. Times are medians of
+three runs with the cold minimum and maximum in parentheses.
+
+## Parallel read timings
+
+| Delay ms | Bulk reads | Bulk limit | Cached ms | Cold ms (range) | List ms | Batch ms |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 250 | 0 | — | 0.21 | 251 (251–252) | 252 | — |
+| 250 | 4 | — | 0.41 | 252 (251–252) | 253 | 252 |
+| 250 | 8 | — | 0.34 | 452 (452–455) | 253 | 504 |
+| 250 | 24 | — | 0.42 | 1203 (1203–1205) | 253 | 1009 |
+| 250 | 24 | 6 | 0.51 | 452 (451–452) | 252 | 1256 |
+| 250 | 24 | 5 | 0.24 | 251 (251–252) | 253 | 1259 |
+| 500 | 0 | — | 0.57 | 502 (501–502) | 503 | — |
+| 500 | 4 | — | 0.48 | 502 (501–502) | 503 | 503 |
+| 500 | 8 | — | 0.42 | 954 (952–955) | 503 | 1004 |
+| 500 | 24 | — | 0.38 | 2455 (2455–2458) | 502 | 2010 |
+| 500 | 24 | 6 | 0.36 | 951 (951–953) | 502 | 2506 |
+| 500 | 24 | 5 | 0.34 | 501 (501–502) | 503 | 2512 |
+
+A scheduling change would need to distinguish background reads from
+interactive reads and keep both making progress. The experiment knows
+which requests belong to the batch. Pilvora receives ordinary file reads
+from both, and a single application can issue both kinds. The production
+scheduler is unchanged. Batch size matters here because 24 files fit
+exactly into four waves of six.
+
+## Where the delays accumulated
+
+These January 2027 runs used the local setup above. The benchmark build
+sleeps once per instrumented local backend call. Calls can overlap.
+Request counts record starts and content bytes record completed reads.
+A local operation can correspond to several Graph calls or none. The
+model omits bandwidth limits, retries, throttling, pagination and jitter.
+Some suites ran concurrently on the same host.
+
+- At 250 ms, listing 1,000 entries took 260 ms initially and 0.95 ms on
+  repeat. A 16 KiB read took 252 ms. The 32 video seeks shared one full
+  download (262 ms). Reading 64 MiB required 18 ranges and 4.66 seconds.
+  Decoding 100 JPEGs serially took 26.32 seconds including one listing
+  and 100 content reads.
+- After a 2.5-second pause at the root, opening three 1,000-entry folders
+  took 785 ms on demand and 244 ms with refresh enabled at 250 ms. At
+  500 ms the totals were 1,533 ms and 1,143 ms. Refresh started seven
+  listing calls at 250 ms versus four on demand, including the root and
+  parent checks. Neither retrieved file contents. This compares polling
+  and prefetch together (60-second polling versus disabled).
+- Ten synchronous renames at 250 ms took 4.78 seconds, with ten moves
+  and nine listings. Twenty synchronous saves took 5.06 seconds and 20
+  uploads. In a separate offline mount, 20 saves to one pinned file took
+  4.8 ms locally in the 250 ms series. After unmount, explicit sync and
+  byte verification took 264 ms at 250 ms or 515 ms at 500 ms. Each
+  delayed sync uploaded once. The backing file stayed unchanged until sync.
+
+## Desktop downloads
+
+Opening the photo folder in GNOME Files 51.0.1 with local thumbnails
+enabled fetched all 100 JPEGs (23,274,122 bytes) in every run. With
+thumbnails disabled, Files listed the folder and fetched **zero** file
+bytes. At 250 ms, all 100 thumbnails appeared in the private cache in a
+median 6.83 seconds (6.72–8.13), compared with 3.81 seconds (3.21–3.81)
+without a delay. Files could request several images concurrently. The local
+backend has no OneDrive thumbnail service.
+
+LocalSearch alone also triggered downloads when the mount root was
+explicitly indexed. With no delay it read all 100 JPEGs. At 250 ms it
+started 62 content requests and completed 60 (13,963,989 bytes) during
+the ten-second session in each run. This is a timed sample of an active
+crawl. Disabling thumbnails alone cannot prevent these reads.
+
+The desktop script needs GNOME Files, GTK 4 Broadway, dbus-run-session,
+GSettings and LocalSearch 3.11.2 with the Tracker3 schemas and the miner
+at `/usr/libexec/localsearch-3`. Each ten-second session uses a private
+home, D-Bus, XDG directories and keyfile settings. Files runs against the
+photo folder with indexing roots cleared. The harness polls thumbnail
+files every 100 ms from session launch, including startup. This measures
+cache population, not when pixels appeared on screen.
+
+## Reproduce the slow runs
+
+Use the same release build with the local-bench feature. The delayed
+suite reduces the write and rename batches to ten files. The other
+scripts run three repetitions per condition. The
+[raw results](https://github.com/ocdi/pilvora/tree/main/benchmarks/results)
+include individual timings and operation counts.
+
+    python3 benchmarks/run.py --pilvora --delay-ms 250 > delay-250.json
+    python3 benchmarks/summary.py < delay-250.json
+    python3 benchmarks/parallel.py > parallel.json
+    python3 benchmarks/summary.py < parallel.json
+    python3 benchmarks/browse.py > browse.json
+    python3 benchmarks/reconnect.py > reconnect.json
+    python3 benchmarks/desktop.py > desktop.json
+
 ## Remaining comparisons
 
 [Issue #32](https://github.com/ocdi/pilvora/issues/32) tracks these gaps.
@@ -98,13 +212,13 @@ bandwidth, cache state and desktop settings.
 
 - Compare Pilvora, onedriver and rclone mount on explicitly opted-in disposable
   cloud fixtures. Include abraunegg/onedrive only for equivalent sync jobs.
-  Separate metadata, content and Graph counts. Test listing prefetch on and
-  off independently ([#30](https://github.com/ocdi/pilvora/issues/30)).
+  Separate metadata, content and Graph counts. Isolate listing prefetch
+  from polling ([#30](https://github.com/ocdi/pilvora/issues/30)).
 - For reconnect and background uploads, record acknowledgement and time
   until an independent reader confirms the final remote bytes
   ([#8](https://github.com/ocdi/pilvora/issues/8)).
-- In private desktop sessions, vary thumbnails and indexing independently
-  in GNOME Files with Tracker/LocalSearch and Dolphin with Baloo. Compare
+- Test combined thumbnails and indexing in GNOME Files and compare with
+  Dolphin and Baloo in private desktop sessions. Compare
   idle, first open and repeat under normal and slow connectivity. Record
   responsiveness and cache churn. Never change global settings or clear a
   real cache. Track desktop reads in [#39](https://github.com/ocdi/pilvora/issues/39)

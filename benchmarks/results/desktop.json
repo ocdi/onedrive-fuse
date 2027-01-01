@@ -1,0 +1,206 @@
+{
+  "date": "2027-01-01",
+  "seconds": 10,
+  "repetitions": 3,
+  "samples": [
+    {
+      "mode": "never",
+      "delay_ms": 0,
+      "thumbnails": 0,
+      "desktop_cache_bytes": 1544192,
+      "backend_bytes": 0,
+      "backend_reads": 0
+    },
+    {
+      "mode": "local-only",
+      "delay_ms": 0,
+      "first_ms": 2908,
+      "all_ms": 3209,
+      "thumbnails": 100,
+      "desktop_cache_bytes": 13422592,
+      "backend_bytes": 23274122,
+      "backend_reads": 100
+    },
+    {
+      "mode": "index",
+      "delay_ms": 0,
+      "thumbnails": 0,
+      "desktop_cache_bytes": 9801728,
+      "backend_bytes": 23274122,
+      "backend_reads": 100
+    },
+    {
+      "mode": "never",
+      "delay_ms": 250,
+      "thumbnails": 0,
+      "desktop_cache_bytes": 1544192,
+      "backend_bytes": 0,
+      "backend_reads": 0,
+      "requests": {
+        "quota": 3,
+        "list": 1
+      }
+    },
+    {
+      "mode": "local-only",
+      "delay_ms": 250,
+      "first_ms": 2909,
+      "all_ms": 6828,
+      "thumbnails": 100,
+      "desktop_cache_bytes": 13422592,
+      "backend_bytes": 23274122,
+      "backend_reads": 100,
+      "requests": {
+        "quota": 3,
+        "list": 1,
+        "read_range": 100
+      }
+    },
+    {
+      "mode": "index",
+      "delay_ms": 250,
+      "thumbnails": 0,
+      "desktop_cache_bytes": 9785344,
+      "backend_bytes": 13963989,
+      "backend_reads": 60,
+      "requests": {
+        "quota": 6,
+        "list": 2,
+        "read_range": 62
+      }
+    },
+    {
+      "mode": "never",
+      "delay_ms": 0,
+      "thumbnails": 0,
+      "desktop_cache_bytes": 1544192,
+      "backend_bytes": 0,
+      "backend_reads": 0
+    },
+    {
+      "mode": "local-only",
+      "delay_ms": 0,
+      "first_ms": 3512,
+      "all_ms": 3812,
+      "thumbnails": 100,
+      "desktop_cache_bytes": 13422592,
+      "backend_bytes": 23274122,
+      "backend_reads": 100
+    },
+    {
+      "mode": "index",
+      "delay_ms": 0,
+      "thumbnails": 0,
+      "desktop_cache_bytes": 9801728,
+      "backend_bytes": 23274122,
+      "backend_reads": 100
+    },
+    {
+      "mode": "never",
+      "delay_ms": 250,
+      "thumbnails": 0,
+      "desktop_cache_bytes": 1544192,
+      "backend_bytes": 0,
+      "backend_reads": 0,
+      "requests": {
+        "quota": 3,
+        "list": 1
+      }
+    },
+    {
+      "mode": "local-only",
+      "delay_ms": 250,
+      "first_ms": 4111,
+      "all_ms": 8126,
+      "thumbnails": 100,
+      "desktop_cache_bytes": 13422592,
+      "backend_bytes": 23274122,
+      "backend_reads": 100,
+      "requests": {
+        "quota": 3,
+        "list": 1,
+        "read_range": 100
+      }
+    },
+    {
+      "mode": "index",
+      "delay_ms": 250,
+      "thumbnails": 0,
+      "desktop_cache_bytes": 9785344,
+      "backend_bytes": 13963989,
+      "backend_reads": 60,
+      "requests": {
+        "quota": 6,
+        "list": 2,
+        "read_range": 62
+      }
+    },
+    {
+      "mode": "never",
+      "delay_ms": 0,
+      "thumbnails": 0,
+      "desktop_cache_bytes": 1544192,
+      "backend_bytes": 0,
+      "backend_reads": 0
+    },
+    {
+      "mode": "local-only",
+      "delay_ms": 0,
+      "first_ms": 3510,
+      "all_ms": 3811,
+      "thumbnails": 100,
+      "desktop_cache_bytes": 13422592,
+      "backend_bytes": 23274122,
+      "backend_reads": 100
+    },
+    {
+      "mode": "index",
+      "delay_ms": 0,
+      "thumbnails": 0,
+      "desktop_cache_bytes": 9801728,
+      "backend_bytes": 23274122,
+      "backend_reads": 100
+    },
+    {
+      "mode": "never",
+      "delay_ms": 250,
+      "thumbnails": 0,
+      "desktop_cache_bytes": 1544192,
+      "backend_bytes": 0,
+      "backend_reads": 0,
+      "requests": {
+        "quota": 3,
+        "list": 1
+      }
+    },
+    {
+      "mode": "local-only",
+      "delay_ms": 250,
+      "first_ms": 2805,
+      "all_ms": 6718,
+      "thumbnails": 100,
+      "desktop_cache_bytes": 13422592,
+      "backend_bytes": 23274122,
+      "backend_reads": 100,
+      "requests": {
+        "quota": 3,
+        "list": 1,
+        "read_range": 100
+      }
+    },
+    {
+      "mode": "index",
+      "delay_ms": 250,
+      "thumbnails": 0,
+      "desktop_cache_bytes": 9785344,
+      "backend_bytes": 13963989,
+      "backend_reads": 60,
+      "requests": {
+        "quota": 6,
+        "list": 2,
+        "read_range": 62
+      }
+    }
+  ],
+  "version": "pilvora 0.8.0"
+}

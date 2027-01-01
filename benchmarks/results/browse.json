@@ -1,0 +1,292 @@
+{
+  "date": "2027-01-01",
+  "version": "pilvora 0.8.0",
+  "repetitions": 3,
+  "samples": [
+    {
+      "delay_ms": 250,
+      "refresh": false,
+      "ready_ms": 262.58,
+      "before": {
+        "backend_bytes": 0,
+        "backend_reads": 0,
+        "requests": {
+          "list": 1
+        }
+      },
+      "list_ms": [
+        261.667,
+        254.437,
+        269.211
+      ],
+      "during": {
+        "backend_bytes": 0,
+        "backend_reads": 0,
+        "requests": {
+          "list": 3
+        }
+      }
+    },
+    {
+      "delay_ms": 250,
+      "refresh": true,
+      "ready_ms": 258.628,
+      "before": {
+        "backend_bytes": 0,
+        "backend_reads": 0,
+        "requests": {
+          "list": 4,
+          "list_folder_id": 3
+        }
+      },
+      "list_ms": [
+        13.178,
+        10.04,
+        220.689
+      ],
+      "during": {
+        "backend_bytes": 0,
+        "backend_reads": 0
+      }
+    },
+    {
+      "delay_ms": 500,
+      "refresh": false,
+      "ready_ms": 512.517,
+      "before": {
+        "backend_bytes": 0,
+        "backend_reads": 0,
+        "requests": {
+          "list": 1
+        }
+      },
+      "list_ms": [
+        512.362,
+        509.936,
+        510.225
+      ],
+      "during": {
+        "backend_bytes": 0,
+        "backend_reads": 0,
+        "requests": {
+          "list": 3
+        }
+      }
+    },
+    {
+      "delay_ms": 500,
+      "refresh": true,
+      "ready_ms": 510.143,
+      "before": {
+        "backend_bytes": 0,
+        "backend_reads": 0,
+        "requests": {
+          "list": 2,
+          "list_folder_id": 2
+        }
+      },
+      "list_ms": [
+        9.457,
+        627.196,
+        506.127
+      ],
+      "during": {
+        "backend_bytes": 0,
+        "backend_reads": 0,
+        "requests": {
+          "list": 2
+        }
+      }
+    },
+    {
+      "delay_ms": 250,
+      "refresh": false,
+      "ready_ms": 262.07,
+      "before": {
+        "backend_bytes": 0,
+        "backend_reads": 0,
+        "requests": {
+          "list": 1
+        }
+      },
+      "list_ms": [
+        259.906,
+        260.602,
+        260.369
+      ],
+      "during": {
+        "backend_bytes": 0,
+        "backend_reads": 0,
+        "requests": {
+          "list": 3
+        }
+      }
+    },
+    {
+      "delay_ms": 250,
+      "refresh": true,
+      "ready_ms": 262.494,
+      "before": {
+        "backend_bytes": 0,
+        "backend_reads": 0,
+        "requests": {
+          "list": 4,
+          "list_folder_id": 3
+        }
+      },
+      "list_ms": [
+        10.558,
+        9.511,
+        229.44
+      ],
+      "during": {
+        "backend_bytes": 0,
+        "backend_reads": 0
+      }
+    },
+    {
+      "delay_ms": 500,
+      "refresh": false,
+      "ready_ms": 514.965,
+      "before": {
+        "backend_bytes": 0,
+        "backend_reads": 0,
+        "requests": {
+          "list": 1
+        }
+      },
+      "list_ms": [
+        504.764,
+        509.916,
+        504.41
+      ],
+      "during": {
+        "backend_bytes": 0,
+        "backend_reads": 0,
+        "requests": {
+          "list": 3
+        }
+      }
+    },
+    {
+      "delay_ms": 500,
+      "refresh": true,
+      "ready_ms": 511.936,
+      "before": {
+        "backend_bytes": 0,
+        "backend_reads": 0,
+        "requests": {
+          "list": 2,
+          "list_folder_id": 2
+        }
+      },
+      "list_ms": [
+        2.606,
+        626.863,
+        518.056
+      ],
+      "during": {
+        "backend_bytes": 0,
+        "backend_reads": 0,
+        "requests": {
+          "list": 2
+        }
+      }
+    },
+    {
+      "delay_ms": 250,
+      "refresh": false,
+      "ready_ms": 262.029,
+      "before": {
+        "backend_bytes": 0,
+        "backend_reads": 0,
+        "requests": {
+          "list": 1
+        }
+      },
+      "list_ms": [
+        268.234,
+        264.611,
+        255.521
+      ],
+      "during": {
+        "backend_bytes": 0,
+        "backend_reads": 0,
+        "requests": {
+          "list": 3
+        }
+      }
+    },
+    {
+      "delay_ms": 250,
+      "refresh": true,
+      "ready_ms": 260.74,
+      "before": {
+        "backend_bytes": 0,
+        "backend_reads": 0,
+        "requests": {
+          "list": 4,
+          "list_folder_id": 3
+        }
+      },
+      "list_ms": [
+        9.744,
+        8.983,
+        214.04
+      ],
+      "during": {
+        "backend_bytes": 0,
+        "backend_reads": 0
+      }
+    },
+    {
+      "delay_ms": 500,
+      "refresh": false,
+      "ready_ms": 511.707,
+      "before": {
+        "backend_bytes": 0,
+        "backend_reads": 0,
+        "requests": {
+          "list": 1
+        }
+      },
+      "list_ms": [
+        519.031,
+        509.757,
+        519.114
+      ],
+      "during": {
+        "backend_bytes": 0,
+        "backend_reads": 0,
+        "requests": {
+          "list": 3
+        }
+      }
+    },
+    {
+      "delay_ms": 500,
+      "refresh": true,
+      "ready_ms": 508.908,
+      "before": {
+        "backend_bytes": 0,
+        "backend_reads": 0,
+        "requests": {
+          "list": 2,
+          "list_folder_id": 2
+        }
+      },
+      "list_ms": [
+        6.711,
+        608.876,
+        510.351
+      ],
+      "during": {
+        "backend_bytes": 0,
+        "backend_reads": 0,
+        "requests": {
+          "list": 2
+        }
+      }
+    }
+  ]
+}

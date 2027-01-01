@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import tempfile
 import time
+from collections import Counter
 from contextlib import contextmanager
 from datetime import date
 from pathlib import Path
@@ -24,6 +25,12 @@ OPTIONS = ["--write", "--ttl", "60", "--delta-interval", "0", "--no-trash"]
 NAMES = [f"{i:04}.bin" for i in range(1000)]
 
 
+def photos(root, rng):
+    for i in range(100):
+        image = Image.frombytes("RGB", (640, 480), rng.randbytes(640 * 480 * 3))
+        image.save(root / "photos" / f"{i}.jpg", quality=85)
+
+
 def fixtures(root):
     root.mkdir()
     for folder in ("listing", "photos", "writes"):
@@ -31,9 +38,7 @@ def fixtures(root):
     for name in NAMES:
         (root / "listing" / name).write_bytes(name.encode())
     rng = random.Random(32)
-    for i in range(100):
-        image = Image.frombytes("RGB", (640, 480), rng.randbytes(640 * 480 * 3))
-        image.save(root / "photos" / f"{i}.jpg", quality=85)
+    photos(root, rng)
     block = rng.randbytes(MIB)
     for name, count in [("large.bin", 1024), ("stream.bin", 64)]:
         with (root / name).open("wb") as f:
@@ -80,8 +85,13 @@ def allocated(root):
 
 
 def content_counts(log):
-    reads = re.findall(rb" local-content bytes=(\d+)\n", log.read())
-    return {"backend_bytes": sum(map(int, reads)), "backend_reads": len(reads)}
+    events = log.read()
+    requests = re.findall(rb" local-request (\w+) delay_ms=\d+\n", events)
+    reads = re.findall(rb" local-content bytes=(\d+)\n", events)
+    counts = {"backend_bytes": sum(map(int, reads)), "backend_reads": len(reads)}
+    if requests:
+        counts["requests"] = dict(Counter(r.decode() for r in requests))
+    return counts
 
 
 def client_stats(pid):
@@ -110,10 +120,19 @@ def cleanup(tmp):
 
 
 @contextmanager
-def mount(tmp, binary):
+def mount(tmp, binary, delay_ms=0, *, offline=False, refresh=False):
     point = tmp / "mnt"
     point.mkdir()
     env = {"PATH": os.environ["PATH"], "HOME": str(tmp), "LANG": "C"}
+    env["PILVORA_BENCH_DELAY_MS"] = str(delay_ms)
+    options = (
+        ["--offline", "--write", "--write-back"]
+        if offline
+        else ["--local", tmp / "source", *OPTIONS]
+    )
+    if refresh:
+        options[options.index("--delta-interval") + 1] = "60"
+        options.append("--polling-only")
     start = time.perf_counter()
     with subprocess.Popen(
         [
@@ -124,9 +143,7 @@ def mount(tmp, binary):
             tmp / "events",
             "mount",
             point,
-            "--local",
-            tmp / "source",
-            *OPTIONS,
+            *options,
         ],
         env=env,
         stdout=subprocess.DEVNULL,
@@ -163,7 +180,7 @@ def save(path, payload):
         os.fsync(f.fileno())
 
 
-def workloads(root, source, data, measure):
+def workloads(root, source, data, measure, batch):
     block, video, offsets = data
     for phase in ("first", "repeat"):
         with measure("list_1000", phase):
@@ -199,11 +216,12 @@ def workloads(root, source, data, measure):
 
     out = root / "writes"
     backing = source / "writes"
-    payloads = {name: name.encode().ljust(4096, b".") for name in NAMES}
-    with measure("write_1000", "ack"):
+    names = NAMES[:batch]
+    payloads = {name: name.encode().ljust(4096, b".") for name in names}
+    with measure(f"write_{batch}", "ack"):
         for name, payload in payloads.items():
             save(out / name, payload)
-    with measure("write_1000", "verify"):
+    with measure(f"write_{batch}", "verify"):
         for name, payload in payloads.items():
             check((backing / name).read_bytes() == payload)
     with measure("save_20", "ack"):
@@ -211,16 +229,16 @@ def workloads(root, source, data, measure):
             save(out / "edit", bytes([i]) * 4096)
     with measure("save_20", "verify"):
         check((backing / "edit").read_bytes() == bytes([19]) * 4096)
-    with measure("rename_1000", "ack"):
-        for name in NAMES:
+    with measure(f"rename_{batch}", "ack"):
+        for name in names:
             (out / name).rename(out / (name + ".new"))
-    with measure("rename_1000", "verify"):
-        check(set(os.listdir(backing)) == {"edit", *(n + ".new" for n in NAMES)})
+    with measure(f"rename_{batch}", "verify"):
+        check(set(os.listdir(backing)) == {"edit", *(n + ".new" for n in names)})
         for name, payload in payloads.items():
             check((backing / (name + ".new")).read_bytes() == payload)
 
 
-def trial(tmp, binary, data):
+def trial(tmp, binary, data, delay_ms):
     source = tmp / "source"
     rows = []
     pid = None
@@ -248,7 +266,10 @@ def trial(tmp, binary, data):
         rows.append(row)
 
     if binary:
-        with mount(tmp, binary) as (point, pid, ready), (tmp / "events").open("rb") as log:
+        with (
+            mount(tmp, binary, delay_ms) as (point, pid, ready),
+            (tmp / "events").open("rb") as log,
+        ):
             rows.append(
                 dict(
                     workload="mount",
@@ -257,19 +278,43 @@ def trial(tmp, binary, data):
                     **content_counts(log),
                 )
             )
-            workloads(point, source, data, measure)
+            workloads(point, source, data, measure, 10 if delay_ms else 1000)
+            if delay_ms and not any(row.get("requests") for row in rows):
+                raise RuntimeError("Rebuild with delay support")
             if not any(row.get("backend_reads") for row in rows):
                 raise RuntimeError("Rebuild with --features local-bench")
     else:
-        workloads(source, source, data, measure)
+        workloads(source, source, data, measure, 1000)
     return rows
+
+
+def experiment(sample, cases, **metadata):
+    """Run a fixed matrix with an independent fixture per sample."""
+    binary = Path(__file__).resolve().parents[1] / "target/release/pilvora"
+    repetitions = 3
+    report = {
+        "date": date.today().isoformat(),
+        "version": subprocess.check_output([binary, "--version"], text=True).strip(),
+        "repetitions": repetitions,
+        **metadata,
+        "samples": [sample(binary, *case) for _ in range(repetitions) for case in cases],
+    }
+    print(json.dumps(report, indent=2))
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--pilvora", action="store_true", help="also test target/release/pilvora")
     parser.add_argument("--runs", type=int, default=3)
+    parser.add_argument(
+        "--delay-ms",
+        type=int,
+        default=0,
+        help="delay each local backend operation (1–1000 ms), run only Pilvora with smaller write and rename batches",
+    )
     args = parser.parse_args()
+    if not 0 <= args.delay_ms <= 1000 or (args.delay_ms and not args.pilvora):
+        parser.error("delay requires --pilvora and must be between 0 and 1000 ms")
     if args.runs < 1:
         parser.error("need at least one repetition")
     target = Path(__file__).resolve().parents[1] / "target"
@@ -302,14 +347,21 @@ def main():
             options=["--local", *OPTIONS],
             version=subprocess.check_output([binary, "--version"], text=True).strip(),
         )
+    clients = ["local", "pilvora"] if args.pilvora else ["local"]
+    if args.delay_ms:
+        clients = ["pilvora"]
+        del report["local"]
+        report["delay_ms"] = args.delay_ms
     for _ in range(args.runs):
         tmp = Path(tempfile.mkdtemp(dir=scratch))
         try:
             data = fixtures(tmp / "source")
             digest = hashlib.sha256(data[1]).hexdigest()
             check(report.setdefault("video_sha256", digest) == digest)
-            for client in ["local", "pilvora"] if args.pilvora else ["local"]:
-                report[client].append(trial(tmp, binary if client == "pilvora" else None, data))
+            for client in clients:
+                report[client].append(
+                    trial(tmp, binary if client == "pilvora" else None, data, args.delay_ms)
+                )
                 if client == "local" and args.pilvora:
                     shutil.rmtree(tmp / "source/writes")
                     (tmp / "source/writes").mkdir()

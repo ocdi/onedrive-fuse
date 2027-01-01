@@ -1,11 +1,35 @@
-"""Print a Markdown comparison from a run.py report."""
+"""Print a Markdown comparison from a run.py or parallel.py report."""
 
 import json
 import sys
 from statistics import median
 
 
+def parallel_table(report):
+    groups = {}
+    for row in report["samples"]:
+        key = row["delay_ms"], row["readers"], row["limit"]
+        groups.setdefault(key, []).append(row)
+
+    yield "| Delay ms | Bulk reads | Bulk limit | Cached ms | Cold ms (range) | List ms | Batch ms |"
+    yield "| ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
+    for (delay, readers, limit), rows in groups.items():
+        if len(rows) != report["repetitions"]:
+            raise ValueError("Incomplete repetitions")
+        cold = [r["cold_ms"] for r in rows]
+        cached = median(r["cached_ms"] for r in rows)
+        listing = median(r["list_ms"] for r in rows)
+        batch = f"{median(r['batch_ms'] for r in rows):.0f}" if readers else "—"
+        yield (
+            f"| {delay} | {readers} | {limit or '—'} | {cached:.2f} | "
+            f"{median(cold):.0f} ({min(cold):.0f}–{max(cold):.0f}) | {listing:.0f} | {batch} |"
+        )
+
+
 def summarize(report):
+    if "samples" in report:
+        yield from parallel_table(report)
+        return
     groups = {}
     for client in ("local", "pilvora"):
         for run in report.get(client, []):

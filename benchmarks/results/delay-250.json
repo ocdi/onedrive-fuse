@@ -1,0 +1,727 @@
+{
+  "schema": 1,
+  "date": "2027-01-01",
+  "arch": "x86_64",
+  "cpu_count": 32,
+  "ram_mib": 126179,
+  "kernel": "7.3.0",
+  "python": "3.14.8",
+  "pillow": "12.3.0",
+  "ffmpeg": "8.1.2-2ubuntu2",
+  "filesystem": "tmpfs",
+  "network": "none",
+  "desktop": "none",
+  "cache": "fresh fixture, OS cache retained",
+  "repetitions": 3,
+  "pilvora": [
+    [
+      {
+        "workload": "mount",
+        "phase": "first",
+        "elapsed_ms": 262.787,
+        "backend_bytes": 0,
+        "backend_reads": 0,
+        "requests": {
+          "list": 1
+        }
+      },
+      {
+        "workload": "list_1000",
+        "phase": "first",
+        "elapsed_ms": 260.2389,
+        "runner_cpu_ms": 0.3391,
+        "client_peak_kib": 15856,
+        "client_cpu_ms": 20,
+        "state_growth_bytes": 282624,
+        "backend_bytes": 0,
+        "backend_reads": 0,
+        "requests": {
+          "list": 1
+        }
+      },
+      {
+        "workload": "list_1000",
+        "phase": "repeat",
+        "elapsed_ms": 0.8685,
+        "runner_cpu_ms": 0.1135,
+        "client_peak_kib": 16240,
+        "client_cpu_ms": 0,
+        "state_growth_bytes": 0,
+        "backend_bytes": 0,
+        "backend_reads": 0
+      },
+      {
+        "workload": "idle_5s",
+        "phase": "idle",
+        "elapsed_ms": 5000.1957,
+        "runner_cpu_ms": 0.096,
+        "client_peak_kib": 16248,
+        "client_cpu_ms": 0,
+        "state_growth_bytes": 0,
+        "backend_bytes": 0,
+        "backend_reads": 0
+      },
+      {
+        "workload": "preview_100",
+        "phase": "first",
+        "elapsed_ms": 26286.8542,
+        "runner_cpu_ms": 850.8881,
+        "client_peak_kib": 20848,
+        "client_cpu_ms": 190,
+        "state_growth_bytes": 25542656,
+        "backend_bytes": 23274122,
+        "backend_reads": 100,
+        "requests": {
+          "list": 1,
+          "read_range": 100
+        }
+      },
+      {
+        "workload": "read_16k",
+        "phase": "first",
+        "first_ms": 251.2082,
+        "elapsed_ms": 251.4922,
+        "runner_cpu_ms": 0.2608,
+        "client_peak_kib": 20864,
+        "client_cpu_ms": 10,
+        "state_growth_bytes": 49152,
+        "backend_bytes": 16384,
+        "backend_reads": 1,
+        "requests": {
+          "read_range": 1
+        }
+      },
+      {
+        "workload": "seek_32",
+        "phase": "first",
+        "first_ms": 257.9258,
+        "elapsed_ms": 261.2932,
+        "runner_cpu_ms": 0.8537,
+        "client_peak_kib": 20868,
+        "client_cpu_ms": 10,
+        "state_growth_bytes": 9474048,
+        "backend_bytes": 9438747,
+        "backend_reads": 1,
+        "requests": {
+          "download": 1
+        }
+      },
+      {
+        "workload": "stream_64m",
+        "phase": "first",
+        "first_ms": 509.023,
+        "elapsed_ms": 4657.5544,
+        "runner_cpu_ms": 14.9256,
+        "client_peak_kib": 53112,
+        "client_cpu_ms": 130,
+        "state_growth_bytes": 67461120,
+        "backend_bytes": 67108864,
+        "backend_reads": 18,
+        "requests": {
+          "read_range": 18
+        }
+      },
+      {
+        "workload": "preview_100",
+        "phase": "repeat",
+        "elapsed_ms": 252.0988,
+        "runner_cpu_ms": 225.4284,
+        "client_peak_kib": 53116,
+        "client_cpu_ms": 40,
+        "state_growth_bytes": 1077248,
+        "backend_bytes": 0,
+        "backend_reads": 0
+      },
+      {
+        "workload": "read_16k",
+        "phase": "repeat",
+        "first_ms": 0.1249,
+        "elapsed_ms": 0.1349,
+        "runner_cpu_ms": 0.0276,
+        "client_peak_kib": 53116,
+        "client_cpu_ms": 0,
+        "state_growth_bytes": 0,
+        "backend_bytes": 0,
+        "backend_reads": 0
+      },
+      {
+        "workload": "seek_32",
+        "phase": "repeat",
+        "first_ms": 0.0928,
+        "elapsed_ms": 0.7579,
+        "runner_cpu_ms": 0.2747,
+        "client_peak_kib": 53116,
+        "client_cpu_ms": 0,
+        "state_growth_bytes": 0,
+        "backend_bytes": 0,
+        "backend_reads": 0
+      },
+      {
+        "workload": "stream_64m",
+        "phase": "repeat",
+        "first_ms": 0.3775,
+        "elapsed_ms": 16.961,
+        "runner_cpu_ms": 2.7683,
+        "client_peak_kib": 55888,
+        "client_cpu_ms": 10,
+        "state_growth_bytes": 0,
+        "backend_bytes": 0,
+        "backend_reads": 0
+      },
+      {
+        "workload": "write_10",
+        "phase": "ack",
+        "elapsed_ms": 2781.663,
+        "runner_cpu_ms": 3.8351,
+        "client_peak_kib": 56156,
+        "client_cpu_ms": 40,
+        "state_growth_bytes": 40960,
+        "backend_bytes": 0,
+        "backend_reads": 0,
+        "requests": {
+          "list": 1,
+          "upload": 10
+        }
+      },
+      {
+        "workload": "write_10",
+        "phase": "verify",
+        "elapsed_ms": 0.2974,
+        "runner_cpu_ms": 0.3058,
+        "client_peak_kib": 56156,
+        "client_cpu_ms": 0,
+        "state_growth_bytes": 0,
+        "backend_bytes": 0,
+        "backend_reads": 0
+      },
+      {
+        "workload": "save_20",
+        "phase": "ack",
+        "elapsed_ms": 5060.7067,
+        "runner_cpu_ms": 7.3634,
+        "client_peak_kib": 56160,
+        "client_cpu_ms": 50,
+        "state_growth_bytes": 4096,
+        "backend_bytes": 0,
+        "backend_reads": 0,
+        "requests": {
+          "upload": 20
+        }
+      },
+      {
+        "workload": "save_20",
+        "phase": "verify",
+        "elapsed_ms": 0.0703,
+        "runner_cpu_ms": 0.08,
+        "client_peak_kib": 56160,
+        "client_cpu_ms": 0,
+        "state_growth_bytes": 0,
+        "backend_bytes": 0,
+        "backend_reads": 0
+      },
+      {
+        "workload": "rename_10",
+        "phase": "ack",
+        "elapsed_ms": 4781.2285,
+        "runner_cpu_ms": 2.4372,
+        "client_peak_kib": 56160,
+        "client_cpu_ms": 30,
+        "state_growth_bytes": 0,
+        "backend_bytes": 0,
+        "backend_reads": 0,
+        "requests": {
+          "rename": 10,
+          "list": 9
+        }
+      },
+      {
+        "workload": "rename_10",
+        "phase": "verify",
+        "elapsed_ms": 0.3289,
+        "runner_cpu_ms": 0.3378,
+        "client_peak_kib": 56160,
+        "client_cpu_ms": 0,
+        "state_growth_bytes": 0,
+        "backend_bytes": 0,
+        "backend_reads": 0
+      }
+    ],
+    [
+      {
+        "workload": "mount",
+        "phase": "first",
+        "elapsed_ms": 261.8059,
+        "backend_bytes": 0,
+        "backend_reads": 0,
+        "requests": {
+          "list": 1
+        }
+      },
+      {
+        "workload": "list_1000",
+        "phase": "first",
+        "elapsed_ms": 259.6322,
+        "runner_cpu_ms": 0.2645,
+        "client_peak_kib": 15572,
+        "client_cpu_ms": 10,
+        "state_growth_bytes": 282624,
+        "backend_bytes": 0,
+        "backend_reads": 0,
+        "requests": {
+          "list": 1
+        }
+      },
+      {
+        "workload": "list_1000",
+        "phase": "repeat",
+        "elapsed_ms": 0.9518,
+        "runner_cpu_ms": 0.2195,
+        "client_peak_kib": 15956,
+        "client_cpu_ms": 0,
+        "state_growth_bytes": 0,
+        "backend_bytes": 0,
+        "backend_reads": 0
+      },
+      {
+        "workload": "idle_5s",
+        "phase": "idle",
+        "elapsed_ms": 5000.1055,
+        "runner_cpu_ms": 0.1741,
+        "client_peak_kib": 15988,
+        "client_cpu_ms": 10,
+        "state_growth_bytes": 0,
+        "backend_bytes": 0,
+        "backend_reads": 0
+      },
+      {
+        "workload": "preview_100",
+        "phase": "first",
+        "elapsed_ms": 26315.4796,
+        "runner_cpu_ms": 882.8217,
+        "client_peak_kib": 20576,
+        "client_cpu_ms": 200,
+        "state_growth_bytes": 25542656,
+        "backend_bytes": 23274122,
+        "backend_reads": 100,
+        "requests": {
+          "list": 1,
+          "read_range": 100
+        }
+      },
+      {
+        "workload": "read_16k",
+        "phase": "first",
+        "first_ms": 251.3895,
+        "elapsed_ms": 251.5279,
+        "runner_cpu_ms": 0.222,
+        "client_peak_kib": 20588,
+        "client_cpu_ms": 0,
+        "state_growth_bytes": 49152,
+        "backend_bytes": 16384,
+        "backend_reads": 1,
+        "requests": {
+          "read_range": 1
+        }
+      },
+      {
+        "workload": "seek_32",
+        "phase": "first",
+        "first_ms": 257.9965,
+        "elapsed_ms": 261.7836,
+        "runner_cpu_ms": 1.3268,
+        "client_peak_kib": 20596,
+        "client_cpu_ms": 10,
+        "state_growth_bytes": 9474048,
+        "backend_bytes": 9438747,
+        "backend_reads": 1,
+        "requests": {
+          "download": 1
+        }
+      },
+      {
+        "workload": "stream_64m",
+        "phase": "first",
+        "first_ms": 508.9158,
+        "elapsed_ms": 4655.4181,
+        "runner_cpu_ms": 14.8556,
+        "client_peak_kib": 53760,
+        "client_cpu_ms": 140,
+        "state_growth_bytes": 67457024,
+        "backend_bytes": 67108864,
+        "backend_reads": 18,
+        "requests": {
+          "read_range": 18
+        }
+      },
+      {
+        "workload": "preview_100",
+        "phase": "repeat",
+        "elapsed_ms": 254.9916,
+        "runner_cpu_ms": 233.3006,
+        "client_peak_kib": 53760,
+        "client_cpu_ms": 30,
+        "state_growth_bytes": 1077248,
+        "backend_bytes": 0,
+        "backend_reads": 0
+      },
+      {
+        "workload": "read_16k",
+        "phase": "repeat",
+        "first_ms": 0.1386,
+        "elapsed_ms": 0.1512,
+        "runner_cpu_ms": 0.0324,
+        "client_peak_kib": 53760,
+        "client_cpu_ms": 0,
+        "state_growth_bytes": 0,
+        "backend_bytes": 0,
+        "backend_reads": 0
+      },
+      {
+        "workload": "seek_32",
+        "phase": "repeat",
+        "first_ms": 0.1357,
+        "elapsed_ms": 0.8212,
+        "runner_cpu_ms": 0.2699,
+        "client_peak_kib": 53844,
+        "client_cpu_ms": 0,
+        "state_growth_bytes": 0,
+        "backend_bytes": 0,
+        "backend_reads": 0
+      },
+      {
+        "workload": "stream_64m",
+        "phase": "repeat",
+        "first_ms": 0.4766,
+        "elapsed_ms": 15.4954,
+        "runner_cpu_ms": 3.013,
+        "client_peak_kib": 54768,
+        "client_cpu_ms": 10,
+        "state_growth_bytes": 0,
+        "backend_bytes": 0,
+        "backend_reads": 0
+      },
+      {
+        "workload": "write_10",
+        "phase": "ack",
+        "elapsed_ms": 2782.2816,
+        "runner_cpu_ms": 3.7016,
+        "client_peak_kib": 55160,
+        "client_cpu_ms": 30,
+        "state_growth_bytes": 40960,
+        "backend_bytes": 0,
+        "backend_reads": 0,
+        "requests": {
+          "list": 1,
+          "upload": 10
+        }
+      },
+      {
+        "workload": "write_10",
+        "phase": "verify",
+        "elapsed_ms": 0.2927,
+        "runner_cpu_ms": 0.3046,
+        "client_peak_kib": 55160,
+        "client_cpu_ms": 0,
+        "state_growth_bytes": 0,
+        "backend_bytes": 0,
+        "backend_reads": 0
+      },
+      {
+        "workload": "save_20",
+        "phase": "ack",
+        "elapsed_ms": 5048.6199,
+        "runner_cpu_ms": 6.3264,
+        "client_peak_kib": 55164,
+        "client_cpu_ms": 40,
+        "state_growth_bytes": 4096,
+        "backend_bytes": 0,
+        "backend_reads": 0,
+        "requests": {
+          "upload": 20
+        }
+      },
+      {
+        "workload": "save_20",
+        "phase": "verify",
+        "elapsed_ms": 0.0598,
+        "runner_cpu_ms": 0.0682,
+        "client_peak_kib": 55164,
+        "client_cpu_ms": 0,
+        "state_growth_bytes": 0,
+        "backend_bytes": 0,
+        "backend_reads": 0
+      },
+      {
+        "workload": "rename_10",
+        "phase": "ack",
+        "elapsed_ms": 4779.1724,
+        "runner_cpu_ms": 2.3561,
+        "client_peak_kib": 55164,
+        "client_cpu_ms": 30,
+        "state_growth_bytes": 0,
+        "backend_bytes": 0,
+        "backend_reads": 0,
+        "requests": {
+          "rename": 10,
+          "list": 9
+        }
+      },
+      {
+        "workload": "rename_10",
+        "phase": "verify",
+        "elapsed_ms": 0.3128,
+        "runner_cpu_ms": 0.323,
+        "client_peak_kib": 55164,
+        "client_cpu_ms": 0,
+        "state_growth_bytes": 0,
+        "backend_bytes": 0,
+        "backend_reads": 0
+      }
+    ],
+    [
+      {
+        "workload": "mount",
+        "phase": "first",
+        "elapsed_ms": 262.1614,
+        "backend_bytes": 0,
+        "backend_reads": 0,
+        "requests": {
+          "list": 1
+        }
+      },
+      {
+        "workload": "list_1000",
+        "phase": "first",
+        "elapsed_ms": 264.1211,
+        "runner_cpu_ms": 0.6066,
+        "client_peak_kib": 15588,
+        "client_cpu_ms": 20,
+        "state_growth_bytes": 282624,
+        "backend_bytes": 0,
+        "backend_reads": 0,
+        "requests": {
+          "list": 1
+        }
+      },
+      {
+        "workload": "list_1000",
+        "phase": "repeat",
+        "elapsed_ms": 2.5093,
+        "runner_cpu_ms": 0.4829,
+        "client_peak_kib": 15968,
+        "client_cpu_ms": 0,
+        "state_growth_bytes": 0,
+        "backend_bytes": 0,
+        "backend_reads": 0
+      },
+      {
+        "workload": "idle_5s",
+        "phase": "idle",
+        "elapsed_ms": 5000.0785,
+        "runner_cpu_ms": 0.0493,
+        "client_peak_kib": 15976,
+        "client_cpu_ms": 0,
+        "state_growth_bytes": 0,
+        "backend_bytes": 0,
+        "backend_reads": 0
+      },
+      {
+        "workload": "preview_100",
+        "phase": "first",
+        "elapsed_ms": 26333.2408,
+        "runner_cpu_ms": 902.7549,
+        "client_peak_kib": 20620,
+        "client_cpu_ms": 200,
+        "state_growth_bytes": 25542656,
+        "backend_bytes": 23274122,
+        "backend_reads": 100,
+        "requests": {
+          "list": 1,
+          "read_range": 100
+        }
+      },
+      {
+        "workload": "read_16k",
+        "phase": "first",
+        "first_ms": 251.7172,
+        "elapsed_ms": 251.8663,
+        "runner_cpu_ms": 0.3391,
+        "client_peak_kib": 20636,
+        "client_cpu_ms": 10,
+        "state_growth_bytes": 49152,
+        "backend_bytes": 16384,
+        "backend_reads": 1,
+        "requests": {
+          "read_range": 1
+        }
+      },
+      {
+        "workload": "seek_32",
+        "phase": "first",
+        "first_ms": 258.2946,
+        "elapsed_ms": 263.8443,
+        "runner_cpu_ms": 1.4437,
+        "client_peak_kib": 20640,
+        "client_cpu_ms": 10,
+        "state_growth_bytes": 9474048,
+        "backend_bytes": 9438747,
+        "backend_reads": 1,
+        "requests": {
+          "download": 1
+        }
+      },
+      {
+        "workload": "stream_64m",
+        "phase": "first",
+        "first_ms": 508.0869,
+        "elapsed_ms": 4655.5927,
+        "runner_cpu_ms": 14.1095,
+        "client_peak_kib": 52780,
+        "client_cpu_ms": 130,
+        "state_growth_bytes": 67465216,
+        "backend_bytes": 67108864,
+        "backend_reads": 18,
+        "requests": {
+          "read_range": 18
+        }
+      },
+      {
+        "workload": "preview_100",
+        "phase": "repeat",
+        "elapsed_ms": 257.5529,
+        "runner_cpu_ms": 235.6693,
+        "client_peak_kib": 52784,
+        "client_cpu_ms": 30,
+        "state_growth_bytes": 1077248,
+        "backend_bytes": 0,
+        "backend_reads": 0
+      },
+      {
+        "workload": "read_16k",
+        "phase": "repeat",
+        "first_ms": 0.1744,
+        "elapsed_ms": 0.1837,
+        "runner_cpu_ms": 0.0288,
+        "client_peak_kib": 52784,
+        "client_cpu_ms": 0,
+        "state_growth_bytes": 0,
+        "backend_bytes": 0,
+        "backend_reads": 0
+      },
+      {
+        "workload": "seek_32",
+        "phase": "repeat",
+        "first_ms": 0.0907,
+        "elapsed_ms": 0.7488,
+        "runner_cpu_ms": 0.2637,
+        "client_peak_kib": 52784,
+        "client_cpu_ms": 0,
+        "state_growth_bytes": 0,
+        "backend_bytes": 0,
+        "backend_reads": 0
+      },
+      {
+        "workload": "stream_64m",
+        "phase": "repeat",
+        "first_ms": 0.3483,
+        "elapsed_ms": 15.4409,
+        "runner_cpu_ms": 2.8631,
+        "client_peak_kib": 55556,
+        "client_cpu_ms": 20,
+        "state_growth_bytes": 0,
+        "backend_bytes": 0,
+        "backend_reads": 0
+      },
+      {
+        "workload": "write_10",
+        "phase": "ack",
+        "elapsed_ms": 2780.0705,
+        "runner_cpu_ms": 3.5379,
+        "client_peak_kib": 55820,
+        "client_cpu_ms": 20,
+        "state_growth_bytes": 40960,
+        "backend_bytes": 0,
+        "backend_reads": 0,
+        "requests": {
+          "list": 1,
+          "upload": 10
+        }
+      },
+      {
+        "workload": "write_10",
+        "phase": "verify",
+        "elapsed_ms": 0.1118,
+        "runner_cpu_ms": 0.1172,
+        "client_peak_kib": 55820,
+        "client_cpu_ms": 0,
+        "state_growth_bytes": 0,
+        "backend_bytes": 0,
+        "backend_reads": 0
+      },
+      {
+        "workload": "save_20",
+        "phase": "ack",
+        "elapsed_ms": 5055.5597,
+        "runner_cpu_ms": 6.6384,
+        "client_peak_kib": 55824,
+        "client_cpu_ms": 50,
+        "state_growth_bytes": 4096,
+        "backend_bytes": 0,
+        "backend_reads": 0,
+        "requests": {
+          "upload": 20
+        }
+      },
+      {
+        "workload": "save_20",
+        "phase": "verify",
+        "elapsed_ms": 0.0276,
+        "runner_cpu_ms": 0.0335,
+        "client_peak_kib": 55824,
+        "client_cpu_ms": 0,
+        "state_growth_bytes": 0,
+        "backend_bytes": 0,
+        "backend_reads": 0
+      },
+      {
+        "workload": "rename_10",
+        "phase": "ack",
+        "elapsed_ms": 4781.4978,
+        "runner_cpu_ms": 2.4676,
+        "client_peak_kib": 55824,
+        "client_cpu_ms": 20,
+        "state_growth_bytes": 0,
+        "backend_bytes": 0,
+        "backend_reads": 0,
+        "requests": {
+          "rename": 10,
+          "list": 9
+        }
+      },
+      {
+        "workload": "rename_10",
+        "phase": "verify",
+        "elapsed_ms": 0.3332,
+        "runner_cpu_ms": 0.3416,
+        "client_peak_kib": 55824,
+        "client_cpu_ms": 0,
+        "state_growth_bytes": 0,
+        "backend_bytes": 0,
+        "backend_reads": 0
+      }
+    ]
+  ],
+  "options": [
+    "--local",
+    "--write",
+    "--ttl",
+    "60",
+    "--delta-interval",
+    "0",
+    "--no-trash"
+  ],
+  "version": "pilvora 0.8.0",
+  "delay_ms": 250,
+  "video_sha256": "56be08f89a9f34148ca910fa3a2aaefeebeaaae3efa80f58b73945836e8e7bba",
+  "runner_peak_kib": 52288
+}

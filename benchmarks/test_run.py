@@ -16,6 +16,16 @@ class Baseline(unittest.TestCase):
         self.assertEqual(run.content_counts(log), {"backend_bytes": 16, "backend_reads": 2})
         self.assertEqual(run.content_counts(log), {"backend_bytes": 0, "backend_reads": 0})
 
+    def test_started_requests_and_completed_payloads_are_separate(self):
+        log = io.BytesIO(
+            b"0 local-request list delay_ms=250\n1 local-request read_range delay_ms=250\n"
+            b"2 local-request read_range delay_ms=250\n3 local-content bytes=16\n"
+        )
+        self.assertEqual(
+            run.content_counts(log),
+            {"backend_bytes": 16, "backend_reads": 1, "requests": {"list": 1, "read_range": 2}},
+        )
+
     def test_fixtures_refuse_existing_directory(self):
         with tempfile.TemporaryDirectory() as tmp, self.assertRaises(FileExistsError):
             run.fixtures(Path(tmp))
@@ -31,8 +41,27 @@ class Baseline(unittest.TestCase):
 
     def test_guide_matches_recorded_runs(self):
         root = Path(__file__).parent
-        report = json.loads((root / "results/local.json").read_text())
-        self.assertIn("\n".join(summarize(report)), (root / "README.md").read_text())
+        for name in ("local", "parallel"):
+            report = json.loads((root / f"results/{name}.json").read_text())
+            self.assertIn("\n".join(summarize(report)), (root / "README.md").read_text())
+
+    def test_parallel_summary_separates_limits_and_rejects_incomplete_groups(self):
+        sample = {
+            "delay_ms": 250,
+            "readers": 24,
+            "limit": None,
+            "batch_ms": 1000,
+            "cold_ms": 1200,
+            "cached_ms": 0.1,
+            "list_ms": 251,
+        }
+        samples = [sample, {**sample, "limit": 5, "cold_ms": 251}]
+        rows = list(summarize({"repetitions": 1, "samples": samples}))
+        self.assertEqual(len(rows), 4)
+        self.assertIn("| 24 | — | 0.10 | 1200", rows[2])
+        self.assertIn("| 24 | 5 | 0.10 | 251", rows[3])
+        with self.assertRaises(ValueError):
+            list(summarize({"repetitions": 2, "samples": samples}))
 
     def test_summary_keeps_repeat_separate_and_missing_distinct_from_zero(self):
         def sample(phase, ms):
