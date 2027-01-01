@@ -3,7 +3,7 @@
 The package, command and Linux desktop app now share the name Pilvora.
 This is a breaking change for OneDrive Fuse installations. New installations
 can start with [setup](setup.md). Existing users should finish the steps
-below **before starting Pilvora**. There is no automatic migration.
+below **before mounting with Pilvora**. There is no automatic migration.
 
 ## What’s new
 
@@ -21,6 +21,9 @@ below **before starting Pilvora**. There is no automatic migration.
   changes, conflicts or local-only directories. Cloud files and the mount
   folder stay in place. [Review the removal checks](profiles.md#remove-a-profile)
   before using this option. Skip it when migrating.
+- **Choose your default profile.** All profiles have names. Change the
+  [default selection](profiles.md#find-your-profile) without restarting any
+  mount. If the settings file is missing, you can recover or archive its data.
 
 ## Moving from OneDrive Fuse
 
@@ -48,7 +51,9 @@ mv -T --no-clobber -- "$HOME/.local/state/onedrive-fuse" "$HOME/.local/state/pil
 
 Check that the old path is gone and the new directory contains your data.
 If you used a custom state base, keep it in place and pass `--state BASE`
-to `pilvora setup`. Named profiles still append `profiles/<name>`.
+to both migration and setup. Existing named profiles keep `profiles/<name>`.
+If you had an unnamed profile, migrate its journal after installing Pilvora
+and before running setup.
 
 ## Set up Pilvora
 
@@ -58,20 +63,50 @@ before installing their replacements. The new desktop ID is
 `io.github.ocdi.Pilvora`. The optional GNOME Shell extension is
 `pilvora-download@ocdi.github.io`. Sign out and back in to reload extensions.
 
+### Migrate an unnamed profile
+
+Skip this section if you only used named profiles. If you have an earlier
+Pilvora build with a root `config.toml`, first use that build to finish sync,
+uninstall the old `pilvora.service`, unmount, log out and quit the tray.
+Back up both the configuration and state directories. A saved sign-in is
+tied to its old state path.
+
+With the new CLI, choose an unused name. If `default` already exists,
+use another name such as `personal` throughout.
+
+```sh
+pilvora --profile default migrate-profile --confirm
+```
+
+The command moves the root journal, SQLite sidecars, cache and local-only
+data together. Other named profiles stay in place. It refuses an occupied
+destination or a busy journal. If settings publication was interrupted, rerun
+the same migration command with the original name. Keep the backup
+and any `.migrating` directory. Inspect both locations before continuing.
+Never combine journals or start the old client against a partial migration.
+
+An existing Pilvora `config.toml` moves to `profiles/default.toml` and the
+migrated profile becomes the default. Check the saved rules and sign in
+again. For OneDrive Fuse state without a Pilvora configuration, continue
+with setup using the chosen name. If you kept a custom state base without
+a Pilvora configuration, include `--state BASE` on both commands.
+
+### Restore account settings
+
 **During setup, answer no** if asked to install a systemd user service to
 mount now and at login. This starts the mount immediately if accepted.
 Wait until you have restored and checked your local-only rules before
 running the suggested mount command or installing the service.
 
-Reuse the same profile name, Microsoft account, drive, remote folder and mount location.
-In every command below, replace `work` with your profile name. For the
-default profile, omit `--profile work` throughout.
+Use the original Microsoft account, drive, remote folder and mount location.
+Replace `work` with the actual profile name in every command.
 
-- **OneDrive** — run `pilvora setup` for the default profile or `pilvora --profile work setup` for a named profile.
+- **OneDrive** — run `pilvora --profile work setup`.
 - **SharePoint** — run `pilvora --profile work setup --drive-id DRIVE_ID` using the old profile’s `drive_id`, or use `pilvora --profile work setup --sharepoint SITE_URL` and select the same document library.
 
-Sign in again when prompted. The old settings and keyring entries are not imported. Use the old
-configuration as a reference for access mode, indexing and offline settings.
+Sign in again when prompted. Pilvora does not import OneDrive Fuse settings
+or keyring entries. Use your backup as a reference for access mode, indexing
+and offline settings.
 
 **Before starting a writable mount or installing a login service**, restore
 any `local_only` and `ignore_file` settings from the old configuration in

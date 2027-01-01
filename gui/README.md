@@ -134,7 +134,7 @@ limit, remembered sign-in and **Skip Trash in GNOME Files** (`no_trash`) for
 future profiles. **Add profile** opens the setup wizard.
 
 Leave the application ID blank for automatic detection. The wizard checks
-`PILVORA_CLIENT_ID`, then `client_id` in the default profile (`config.toml`).
+`PILVORA_CLIENT_ID`, then `client_id` in the selected default profile.
 If neither is available, it reuses an ID only when the named profiles
 with valid IDs agree. Otherwise it uses the built-in Pilvora
 registration. No sign-in, tenant or file permissions are copied
@@ -207,7 +207,7 @@ the old sign-in. Use **Add profile** for another account or library.
 Use **Back** during sign-in to retry without losing your choices. If consent
 is blocked, ask your administrator to approve the application. If the
 keyring is unavailable, unlock it or clear **Remember sign-in**.
-If saving sign-in fails after the cache is created, use **Set up profile**
+If saving sign-in fails after the cache is created, use **Recover profile**
 on that entry in **Manage profiles** with the same drive and folder. This recovery
 path keeps the full setup steps so you can check the previous folder.
 
@@ -274,7 +274,11 @@ and keeps `common` for the saved sign-in.
   locally and unsynced. See [conflict recovery](../docs/recovery.md#review-file-conflicts)
   for manual recovery and terminal commands.
 
-The app discovers default and named profiles using the CLI's configuration
+Use **Set as default** to choose which profile terminal commands use when
+you omit `--profile`. A profile with **Missing settings** can be
+[recovered or archived](../docs/profiles.md#recover-or-archive-missing-settings).
+
+The app discovers named profiles using the CLI's configuration
 and state directories. While download progress is enabled or Sync status
 is open, it requests live transfer
 names and byte counts from the mount's private `transfers.sock`. It reads

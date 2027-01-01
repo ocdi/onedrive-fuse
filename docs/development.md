@@ -33,7 +33,7 @@ Use your regular user account.
 demo=$(mktemp -d)
 mkdir "$demo/remote" "$demo/mnt"
 echo "Hello from the drive" > "$demo/remote/notes.txt"
-target/debug/pilvora --state "$demo/state" mount "$demo/mnt" \
+XDG_CONFIG_HOME="$demo/config" target/debug/pilvora --state "$demo/state" mount "$demo/mnt" \
     --local "$demo/remote" --write &
 client=$!
 ```
@@ -42,15 +42,15 @@ After the mount starts, run these commands in the same shell:
 
 ```sh
 ls -l "$demo/mnt"
-ls -A "$demo/state/files"       # empty: listing fetched only metadata
+ls -A "$demo/state/profiles/default/files"       # empty: listing fetched only metadata
 cat "$demo/mnt/notes.txt"
-ls -A "$demo/state/files"       # one cached range
+ls -A "$demo/state/profiles/default/files"       # one cached range
 echo "Edited through FUSE" >> "$demo/mnt/notes.txt"
 mv "$demo/mnt/notes.txt" "$demo/mnt/ideas.txt"
 cat "$demo/remote/ideas.txt"
 fusermount3 -u "$demo/mnt"
 wait "$client"
-target/debug/pilvora --state "$demo/state" status
+XDG_CONFIG_HOME="$demo/config" target/debug/pilvora --state "$demo/state" status
 ```
 
 ## Run tests

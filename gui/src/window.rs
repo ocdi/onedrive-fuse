@@ -74,7 +74,10 @@ fn settings(
         note.set_max_width_chars(48);
         row.append(&note);
         for (title, _, action) in tray::profile_actions(p, state) {
-            if matches!(action, Action::Setup(_) | Action::RemoveProfile(..)) {
+            if matches!(
+                action,
+                Action::Setup(_) | Action::SetDefault(_) | Action::RemoveProfile(..)
+            ) {
                 let button = shortcut(title, action);
                 button.set_halign(Align::Start);
                 row.append(&button);
@@ -184,7 +187,14 @@ fn profile_row(p: &Profile, state: &Snapshot, events: &Sender, delta: &Label) ->
     heading.append(&badge);
     body.append(&heading);
 
-    let mut details = p.kind.to_string();
+    let mut details = if p.configured {
+        p.kind.to_string()
+    } else {
+        "Missing settings".into()
+    };
+    if p.is_default {
+        details.push_str("  ·  Default");
+    }
     if p.managed {
         details.push_str("  ·  Login service");
     }
@@ -358,6 +368,11 @@ impl View {
             self.rows.remove(&row);
         }
         self.delta_labels.clear();
+        if let Some(message) = &state.migration {
+            let warning = label(message, "warning");
+            warning.set_wrap(true);
+            self.rows.append(&warning);
+        }
         for p in &state.profiles {
             let delta = label("", "caption");
             self.rows.append(&profile_row(p, state, events, &delta));
@@ -670,7 +685,8 @@ pub fn run(app: &gtk::Application, show: bool, login: bool) {
                     let _ = wake.try_send(());
                 }
                 Event::Action(
-                    action @ (Action::RemoveProfile(..)
+                    action @ (Action::ArchiveProfile(..)
+                    | Action::RemoveProfile(..)
                     | Action::Service(_, "uninstall" | "confirm-update")),
                 ) => {
                     window.present();
@@ -698,11 +714,24 @@ pub fn run(app: &gtk::Application, show: bool, login: bool) {
                             }
                             (name, Some(p.removal_title()))
                         }
-                        Action::Service(name, _) => (name, None),
+                        Action::ArchiveProfile(name, _) | Action::Service(name, _) => (name, None),
                         _ => unreachable!(),
                     };
                     let profile = name.as_deref().unwrap_or("Default");
-                    let (title, detail, button, command) = if let Some(title) = removal_title {
+                    let archive_detail = format!(
+                        "All files, including pending edits, will stay in the hidden folder .archived-{profile} beside the original. Rename it back to {profile} to recover this profile. Cloud files and saved sign-in stay unchanged."
+                    );
+                    let (title, detail, button, command) = if matches!(
+                        action,
+                        Action::ArchiveProfile(..)
+                    ) {
+                        (
+                            format!("Archive local data for {profile}?"),
+                            archive_detail.as_str(),
+                            "Archive local data",
+                            action.clone(),
+                        )
+                    } else if let Some(title) = removal_title {
                         (
                             title,
                             "This checks sync again, then removes settings, saved sign-in and cached copies, including offline downloads. Your cloud files and mount folder stay in place.",

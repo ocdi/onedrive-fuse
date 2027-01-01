@@ -96,7 +96,7 @@ fn completion_history_survives_open_handles_and_reordered_reads() -> Result<()> 
         fs::write(remote.join(name), vec![42; 128 * 1024])?;
     }
     let _session = start_with_ttl(root, true, "60")?;
-    let db = rusqlite::Connection::open(root.join("state/index.sqlite"))?;
+    let db = rusqlite::Connection::open(root.join("state/profiles/default/index.sqlite"))?;
     let count = |path: &str| -> rusqlite::Result<i64> {
         db.query_row(
             "SELECT count(*) FROM sync_history WHERE operation='download' AND path=?",
@@ -155,7 +155,7 @@ fn completion_history_counts_full_read_ahead_without_duplicate_downloads() -> Re
         assert_eq!(fs::read(mount.join("notes"))?, contents);
         fs::write(mount.join("created"), b"saved")?;
     }
-    let db = rusqlite::Connection::open(root.join("state/index.sqlite"))?;
+    let db = rusqlite::Connection::open(root.join("state/profiles/default/index.sqlite"))?;
     let preview = || {
         db.query_row(
             "SELECT operation,size FROM sync_history WHERE path='/preview'",
@@ -339,7 +339,7 @@ fn search_exclusions_are_scoped_to_the_mount() -> Result<()> {
     let remote = root.join("remote");
     fs::create_dir(remote.join("nested"))?;
     let marker = m.join(".trackerignore");
-    let config = root.join("config/pilvora/config.toml");
+    let config = root.join("config/pilvora/profiles/default.toml");
     fs::create_dir_all(config.parent().unwrap())?;
     fs::write(&config, "local = '~/remote'\nprevent_indexing = true\n")?;
     fs::set_permissions(&config, fs::Permissions::from_mode(0o600))?;
@@ -397,7 +397,7 @@ fn no_trash_is_opt_in_and_never_uploads_a_marker() -> Result<()> {
     let remote = root.join("remote");
     let name = format!(".Trash-{}", rustix::process::geteuid().as_raw());
     let marker = m.join(&name);
-    let config = root.join("config/pilvora/config.toml");
+    let config = root.join("config/pilvora/profiles/default.toml");
     fs::create_dir_all(config.parent().unwrap())?;
     fs::write(&config, "local = '~/remote'\n")?;
     fs::set_permissions(&config, fs::Permissions::from_mode(0o600))?;
@@ -557,7 +557,7 @@ fn onlyoffice_truncate_publishes_complete_saves_before_close() -> Result<()> {
     assert_eq!(fs::read(&remote)?, original);
     // Keep status and Sync Now in-process until the writer closes: exec
     // could otherwise flush its inherited descriptor and mask a missed save.
-    let state = root.join("state");
+    let state = root.join("state/profiles/default");
     let document_state = || -> Result<Option<String>> {
         Ok(pilvora::cache::Cache::live_report(&state)?
             .files
@@ -1412,7 +1412,10 @@ fn move_into_new_folder_queues_and_preserves_unseen_files() -> Result<()> {
     assert_eq!(fs::read(remote.join("merge/notes"))?, b"theirs");
     assert_eq!(fs::read(remote.join("new/inner/notes"))?, b"before");
     assert!(!m.join("new/inner/notes").exists());
-    assert_eq!(fs::read_dir(root.join("state/files"))?.count(), 1);
+    assert_eq!(
+        fs::read_dir(root.join("state/profiles/default/files"))?.count(),
+        1
+    );
     let result = client(root)
         .arg("--state")
         .arg(root.join("state"))
@@ -1438,7 +1441,7 @@ fn review_is_scoped_to_current_conflicts_and_overwrite_checks_the_reviewed_versi
     let root = tmp.path();
     let remote = root.join("remote");
     let m = root.join("mnt");
-    let state = root.join("state");
+    let state = root.join("state/profiles/default");
     fs::create_dir(remote.join("to"))?;
     for name in ["a.txt", "b.txt", "c.txt"] {
         fs::write(remote.join(name), "ours")?;
@@ -1559,7 +1562,7 @@ fn missing_source_folder_and_busy_file_do_not_block_other_conflicts() -> Result<
     let root = tmp.path();
     let remote = root.join("remote");
     let m = root.join("mnt");
-    let state = root.join("state");
+    let state = root.join("state/profiles/default");
     fs::create_dir(remote.join("to"))?;
     fs::create_dir(remote.join("from"))?;
     for name in ["from/lost", "busy", "free"] {
@@ -1606,7 +1609,7 @@ fn overwrite_local_rechecks_both_copies_and_never_uploads() -> Result<()> {
     use serde_json::json;
     let tmp = write_back_fixture()?;
     let root = tmp.path();
-    let state = root.join("state");
+    let state = root.join("state/profiles/default");
     let remote = root.join("remote");
     let m = root.join("mnt");
     let session = start_cached(root)?;
@@ -1668,7 +1671,7 @@ fn overwrite_local_rechecks_both_copies_and_never_uploads() -> Result<()> {
     let resolve = |path: &str| {
         client(root)
             .arg("--state")
-            .arg(&state)
+            .arg(root.join("state"))
             .args(["resolve", path, "--overwrite-local"])
             .output()
     };
@@ -1679,7 +1682,7 @@ fn overwrite_local_rechecks_both_copies_and_never_uploads() -> Result<()> {
     drop(session);
     let mut cmd = client(root);
     cmd.arg("--state")
-        .arg(&state)
+        .arg(root.join("state"))
         .arg("mount")
         .arg(&m)
         .arg("--offline");
@@ -1727,7 +1730,7 @@ fn resolving_edit_conflicts_keeps_both_or_overwrites_only_the_selected_file() ->
 fn local_only_trees_survive_policy_changes_and_cache_clear() -> Result<()> {
     let tmp = write_back_fixture()?;
     let root = tmp.path();
-    let profile = root.join("config/pilvora/config.toml");
+    let profile = root.join("config/pilvora/profiles/default.toml");
     fs::create_dir_all(profile.parent().unwrap())?;
     let base = "local='~/remote'\nmountpoint='~/mnt'\nmode='write-back'\nstate='~/state'\n";
     fs::write(
@@ -1884,7 +1887,10 @@ fn pin_offline_edit_reconnect_and_unpin() -> Result<()> {
             .status()?
             .success()
     );
-    assert_eq!(fs::read_dir(root.join("state/files"))?.count(), 0);
+    assert_eq!(
+        fs::read_dir(root.join("state/profiles/default/files"))?.count(),
+        0
+    );
     Ok(())
 }
 
@@ -1964,12 +1970,11 @@ fn offline_folders_merge_safely_and_block_children_on_conflict() -> Result<()> {
 fn offline_conflict_preserves_both_versions_after_clear_and_rescue() -> Result<()> {
     let tmp = write_back_fixture()?;
     let root = tmp.path();
-    let state = root.join("state");
     let remote = root.join("remote");
     let mount = root.join("mnt");
     let cmd = |args: &[&str]| {
         let mut c = client(root);
-        c.arg("--state").arg(&state).args(args);
+        c.arg("--state").arg(root.join("state")).args(args);
         c
     };
     assert!(
@@ -2017,7 +2022,7 @@ fn monitor_can_inspect_an_editor_file_during_write_back_fsync() -> Result<()> {
 
     // Hold the journal writer so the save cannot complete until the monitor
     // has probed an unrelated path and inspected the editor's temporary file.
-    let mut db = rusqlite::Connection::open(root.join("state/index.sqlite"))?;
+    let mut db = rusqlite::Connection::open(root.join("state/profiles/default/index.sqlite"))?;
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     std::thread::scope(|s| -> Result<()> {
         let save = s.spawn(|| file.sync_all());
@@ -2346,15 +2351,20 @@ fn interrupt_unmounts_before_exiting() -> Result<()> {
 fn update_checks_open_handles_before_replacing_the_service() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let root = tmp.path();
-    for dir in ["remote", "mnt", "config/systemd/user", "config/pilvora"] {
+    for dir in [
+        "remote",
+        "mnt",
+        "config/systemd/user",
+        "config/pilvora/profiles",
+    ] {
         fs::create_dir_all(root.join(dir))?;
     }
     fs::write(root.join("remote/notes"), "test")?;
     let session = start(root, false)?;
-    let config = root.join("config/pilvora/config.toml");
+    let config = root.join("config/pilvora/profiles/default.toml");
     fs::write(&config, "mountpoint = '~/mnt'\nlocal = '~/remote'\n")?;
     fs::set_permissions(&config, fs::Permissions::from_mode(0o600))?;
-    let unit = root.join("config/systemd/user/pilvora.service");
+    let unit = root.join("config/systemd/user/pilvora@default.service");
     let marker = "# Managed by pilvora service install\n";
     fs::write(&unit, marker)?;
     let ctl = root.join("systemctl");
@@ -2401,7 +2411,7 @@ esac
     );
     assert!(
         fs::read_to_string(root.join("calls"))?
-            .contains("--user --no-pager try-restart pilvora.service")
+            .contains("--user --no-pager try-restart pilvora@default.service")
     );
     Ok(())
 }
@@ -2464,7 +2474,7 @@ fn kernel_mount() -> Result<()> {
     let root = tmp.path();
     let m = root.join("mnt");
     let r = root.join("remote");
-    let state = root.join("state");
+    let state = root.join("state/profiles/default");
     fs::create_dir(&m)?;
     fs::create_dir(&r)?;
     fs::write(r.join("notes"), "initial")?;
@@ -2509,7 +2519,7 @@ fn kernel_mount() -> Result<()> {
     let saved = root.join("saved");
     let status = client(root)
         .arg("--state")
-        .arg(state)
+        .arg(root.join("state"))
         .args(["rescue", "/notes"])
         .arg(&saved)
         .status()?;
@@ -2727,7 +2737,7 @@ fn preview_then_edit() -> Result<()> {
 
     let cached_bytes = || -> Result<u64> {
         let mut sum = 0;
-        for entry in fs::read_dir(root.join("state/files"))? {
+        for entry in fs::read_dir(root.join("state/profiles/default/files"))? {
             sum += entry?.metadata()?.len();
         }
         Ok(sum)

@@ -194,6 +194,7 @@ impl Wizard {
             .profiles
             .iter()
             .filter_map(|p| p.name.clone())
+            .chain(state.archived.iter().cloned())
             .collect();
         if create {
             form.new_profile(&existing);

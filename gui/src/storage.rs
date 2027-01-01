@@ -106,13 +106,9 @@ pub fn check_service(binary: &Path, saved: &Options, options: &Options) -> Resul
 impl ProfileFile {
     pub fn open(name: Option<&str>) -> Result<Self> {
         let root = config_home()?.join("pilvora");
-        let path = match name {
-            Some(name) => {
-                ensure!(valid_name(name), "Invalid profile name");
-                root.join(format!("profiles/{name}.toml"))
-            }
-            None => root.join("config.toml"),
-        };
+        let name = name.context("Missing profile name")?;
+        ensure!(valid_name(name), "Invalid profile name");
+        let path = root.join(format!("profiles/{name}.toml"));
         Self::load(path)
     }
 

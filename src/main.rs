@@ -1,6 +1,8 @@
 mod baloo;
 mod desktop_setup;
+mod migration;
 mod mountpoint;
+mod profile_layout;
 mod remove;
 mod service;
 mod settings;
@@ -33,7 +35,7 @@ struct Cli {
     /// Append diagnostic events to a private file (mode 0600).
     #[arg(long, global = true)]
     log_file: Option<PathBuf>,
-    /// Private directory for this drive's journal and cached files.
+    /// State base directory. Each profile uses profiles/NAME beneath it.
     #[arg(long, global = true, env = "PILVORA_STATE")]
     state: Option<PathBuf>,
     /// Soft limit on clean cached content, in MiB.
@@ -70,6 +72,20 @@ enum Command {
     DesktopSetup {
         #[arg(long)]
         create: bool,
+    },
+    /// Move a stopped unnamed profile into an unused named profile after backup.
+    MigrateProfile {
+        #[arg(long)]
+        confirm: bool,
+    },
+    /// Use this saved profile for commands without --profile.
+    SetDefault,
+    /// Move an unconfigured, stopped profile out of the profile list without deleting data.
+    ArchiveProfile {
+        #[arg(long)]
+        confirm: bool,
+        #[arg(long, hide = true)]
+        expected_profile: Option<String>,
     },
     /// Configure this profile interactively.
     Setup {
@@ -277,12 +293,7 @@ struct Source {
 }
 
 fn profile_name(name: &str) -> std::result::Result<String, String> {
-    if name.is_empty()
-        || name.len() > 64
-        || !name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-    {
+    if !profile_layout::valid_name(name) {
         return Err("Use 1-64 letters, digits, hyphens or underscores".into());
     }
     Ok(name.to_owned())
@@ -390,15 +401,13 @@ impl Source {
     }
 }
 
-fn state_path(base: Option<PathBuf>, profile: Option<&str>) -> Result<PathBuf> {
-    let mut state = match base {
+fn state_path(base: Option<PathBuf>, profile: &str) -> Result<PathBuf> {
+    let state = match base {
         Some(path) => path,
         None => settings::home()?.join(".local/state/pilvora"),
     };
-    if let Some(profile) = profile {
-        state = state.join("profiles").join(profile);
-    }
-    Ok(state)
+    settings::check_archive(&state, profile)?;
+    Ok(state.join("profiles").join(profile))
 }
 
 // Snapshot the previous unattended failure before a slow connection attempt
@@ -522,8 +531,59 @@ fn read_link() -> Result<String> {
     result
 }
 
+fn check_pending_migration(name: &str) -> Result<()> {
+    let config = settings::config_home()?.join("pilvora");
+    let record = config.join(profile_layout::MIGRATION);
+    if record.try_exists()? {
+        ensure!(
+            record.symlink_metadata()?.is_file()
+                && std::fs::read_to_string(record)?.lines().next() != Some(name),
+            "Resume the interrupted migration before using this profile."
+        );
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    if let Command::MigrateProfile { confirm } = cli.command {
+        ensure!(
+            confirm,
+            "Back up state and settings first, then pass --confirm."
+        );
+        return migration::run(
+            cli.profile.as_deref().context("Specify --profile NAME")?,
+            cli.state,
+        );
+    }
+    let config = settings::config_home()?.join("pilvora");
+    let base = cli
+        .state
+        .clone()
+        .unwrap_or(settings::home()?.join(".local/state/pilvora"));
+    if let Some(name) = &cli.profile {
+        if let Command::DesktopSetup { create } = cli.command {
+            return desktop_setup::run(name, create, cli.state);
+        }
+        check_pending_migration(name)?;
+    } else {
+        profile_layout::check_legacy(&config, &base)?;
+    }
+    if matches!(
+        cli.command,
+        Command::SetDefault | Command::ArchiveProfile { .. }
+    ) {
+        let name = cli.profile.as_deref().context("Specify --profile NAME")?;
+        if let Command::ArchiveProfile {
+            confirm,
+            expected_profile,
+        } = cli.command
+        {
+            ensure!(confirm, "Confirm archiving with --confirm.");
+            return remove::archive(name, cli.state, expected_profile.as_deref());
+        }
+        return settings::set_default(name);
+    }
     if let Command::MountLink {
         mountpoint,
         write,
@@ -535,7 +595,7 @@ fn main() -> Result<()> {
         pilvora::logging::init(cli.verbose, cli.log_file.as_deref())?;
         let mount = mountpoint::prepare(&mountpoint)?;
         if let Some(profile) = cli.profile.as_deref() {
-            let path = settings::path(Some(profile))?;
+            let path = settings::path(profile)?;
             let mut settings = Settings {
                 tenant,
                 client_id,
@@ -547,11 +607,11 @@ fn main() -> Result<()> {
                 cache_free_percent: cli.cache_free_percent,
                 ..Settings::default()
             };
-            let state = state_path(settings.state.clone(), Some(profile))?;
+            let state = state_path(settings.state.clone(), profile)?;
             ensure!(
                 !path.try_exists()?
                     && !state.join("index.sqlite").try_exists()?
-                    && !service::Service::new(Some(profile))?.managed()?,
+                    && !service::Service::new(profile)?.managed()?,
                 "Choose a new profile name for the shared folder"
             );
             separate(&mount, &state)?;
@@ -637,7 +697,11 @@ fn main() -> Result<()> {
         let fs = Mount::new(drive, cache, false, Duration::ZERO)?;
         return serve(fs, &mount, &state, false, Indexing::Allow, || {});
     }
-    let profile = cli.profile.as_deref();
+    let name = match cli.profile {
+        Some(name) => name,
+        None => profile_layout::selected(&config)?.unwrap_or_else(|| "default".into()),
+    };
+    let profile = name.as_str();
     if let Command::DesktopSetup { create } = cli.command {
         return desktop_setup::run(profile, create, cli.state);
     }
@@ -708,8 +772,7 @@ fn main() -> Result<()> {
             );
             settings.drive_id = drive_id;
             settings.tenant = "organizations".into();
-            settings.mountpoint =
-                Some(Path::new("~/SharePoint").join(profile.unwrap_or("Documents")));
+            settings.mountpoint = Some(Path::new("~/SharePoint").join(profile));
         }
         if let Some(id) = client_id {
             settings.client_id = Some(id);
@@ -733,10 +796,7 @@ fn main() -> Result<()> {
         )? {
             return service::Action::Install.run(profile);
         }
-        let arg = profile
-            .map(|p| format!(" --profile {p}"))
-            .unwrap_or_default();
-        println!("To mount: pilvora{arg} mount");
+        println!("To mount: pilvora --profile={profile} mount");
         return Ok(());
     }
     let use_log = matches!(cli.command, Command::Mount { .. } | Command::Sync(_));
@@ -987,6 +1047,9 @@ fn main() -> Result<()> {
         Command::MountLink { .. }
         | Command::DesktopSetup { .. }
         | Command::Setup { .. }
+        | Command::MigrateProfile { .. }
+        | Command::SetDefault
+        | Command::ArchiveProfile { .. }
         | Command::RemoveProfile { .. }
         | Command::Preview { .. }
         | Command::Status { .. }

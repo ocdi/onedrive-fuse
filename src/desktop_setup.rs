@@ -268,13 +268,14 @@ fn resolved_application_id_keeps_the_original_cache() {
     assert!(resolved.state.is_some() && resolved.client_id.is_some());
 }
 
-fn session(profile: Option<&str>, create: bool, override_state: Option<PathBuf>) -> Result<()> {
+fn session(profile: &str, create: bool, override_state: Option<PathBuf>) -> Result<()> {
+    super::check_pending_migration(profile)?;
     let path = settings::path(profile)?;
     let exists = path.try_exists()?;
     let service = Service::new(profile)?;
     let managed = service.managed()?;
     ensure!(
-        !create || (!exists && !managed && profile.is_some()),
+        !create || (!exists && !managed),
         "Profile already exists. Choose a new name."
     );
     let original = Settings::load(&path)?;
@@ -479,7 +480,7 @@ fn session(profile: Option<&str>, create: bool, override_state: Option<PathBuf>)
                 if settings.remember {
                     return graph.remember_after_bind(&state, write, save_profile).with_context(|| {
                         if !exists {
-                            "Could not save the profile or sign-in. Keep the cache. In Manage profiles choose Set up profile for this account, unlock the keyring or clear Remember sign-in, and use the same drive and folder."
+                            "Could not save the profile or sign-in. Keep the cache. In Manage profiles choose Recover profile for this account, unlock the keyring or clear Remember sign-in, and use the same drive and folder."
                         } else {
                             "Could not save the profile or sign-in. Check the configuration and keyring, then retry."
                         }
@@ -569,7 +570,7 @@ fn session(profile: Option<&str>, create: bool, override_state: Option<PathBuf>)
     })
 }
 
-pub fn run(profile: Option<&str>, create: bool, state: Option<PathBuf>) -> Result<()> {
+pub fn run(profile: &str, create: bool, state: Option<PathBuf>) -> Result<()> {
     if let Err(e) = session(profile, create, state) {
         reply(Reply::Error {
             message: format!("{e:#}"),

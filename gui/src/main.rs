@@ -12,6 +12,8 @@ mod icon;
 #[path = "../../src/online.rs"]
 mod online;
 mod preferences;
+#[path = "../../src/profile_layout.rs"]
+mod profile_layout;
 mod profiles;
 mod queue;
 #[path = "../../src/setup_protocol.rs"]
@@ -49,6 +51,8 @@ enum Action {
     Defaults,
     Setup(Option<String>),
     Mount(Option<String>),
+    SetDefault(String),
+    ArchiveProfile(Option<String>, String),
     RemoveProfile(Option<String>, String),
     Unmount(PathBuf),
     UnmountForRemount {
