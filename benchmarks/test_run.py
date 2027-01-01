@@ -1,9 +1,13 @@
 import io
 import json
+import signal
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
+import desktop
 import run
 from summary import summarize
 
@@ -15,6 +19,31 @@ class Baseline(unittest.TestCase):
         )
         self.assertEqual(run.content_counts(log), {"backend_bytes": 16, "backend_reads": 2})
         self.assertEqual(run.content_counts(log), {"backend_bytes": 0, "backend_reads": 0})
+
+    def test_split_event_counted_once_after_newline(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "events"
+            path.write_bytes(b"0 local-content bytes=4\n1 local-content bytes=16384")
+            with path.open("rb") as log:
+                self.assertEqual(run.content_counts(log), {"backend_bytes": 4, "backend_reads": 1})
+                self.assertEqual(run.content_counts(log)["backend_reads"], 0)
+                with path.open("ab") as writer:
+                    writer.write(b"\n")
+                self.assertEqual(
+                    run.content_counts(log), {"backend_bytes": 16384, "backend_reads": 1}
+                )
+                self.assertEqual(run.content_counts(log)["backend_reads"], 0)
+
+    def test_interrupted_visit_stops_private_session(self):
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            subprocess.Popen(["sleep", "3"], start_new_session=True) as session,
+            patch("desktop.subprocess.Popen", return_value=session),
+            patch("desktop.time.sleep", side_effect=KeyboardInterrupt),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            desktop.visit(Path(tmp), Path(tmp), "never")
+        self.assertEqual(session.returncode, -signal.SIGKILL)
 
     def test_started_requests_and_completed_payloads_are_separate(self):
         log = io.BytesIO(

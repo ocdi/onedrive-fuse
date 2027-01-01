@@ -2,9 +2,11 @@
 
 import os
 import random
+import signal
 import subprocess
 import tempfile
 import time
+from contextlib import suppress
 from pathlib import Path
 
 from run import allocated, cleanup, content_counts, experiment, mount, photos
@@ -74,19 +76,25 @@ def visit(tmp, point, mode):
         stderr=subprocess.DEVNULL,
         start_new_session=True,
     ) as session:
-        while session.poll() is None:
-            elapsed = time.perf_counter() - start
-            if elapsed > 35:
-                os.killpg(session.pid, 9)
-                raise TimeoutError("Private session stalled")
-            count = thumbnails()
-            if count:
-                times.setdefault("first_ms", round(elapsed * 1000))
-            if count == 100:
-                times.setdefault("all_ms", round(elapsed * 1000))
-            time.sleep(0.1)
-        if session.returncode:
-            raise RuntimeError("Private desktop session failed")
+        try:
+            while session.poll() is None:
+                elapsed = time.perf_counter() - start
+                if elapsed > 35:
+                    raise TimeoutError("Private session stalled")
+                count = thumbnails()
+                if count:
+                    times.setdefault("first_ms", round(elapsed * 1000))
+                if count == 100:
+                    times.setdefault("all_ms", round(elapsed * 1000))
+                time.sleep(0.1)
+            if session.returncode:
+                raise RuntimeError("Private desktop session failed")
+        finally:
+            # The private session does not receive the terminal's Ctrl-C.
+            if session.returncode != 0:
+                with suppress(ProcessLookupError):
+                    os.killpg(session.pid, signal.SIGKILL)
+                session.wait()
 
     return {**times, "thumbnails": thumbnails(), "desktop_cache_bytes": allocated(home / "cache")}
 

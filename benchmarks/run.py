@@ -86,6 +86,11 @@ def allocated(root):
 
 def content_counts(log):
     events = log.read()
+    # A concurrent append may have written the event but not its newline.
+    end = events.rfind(b"\n") + 1
+    if end < len(events):
+        log.seek(end - len(events), os.SEEK_CUR)
+        events = events[:end]
     requests = re.findall(rb" local-request (\w+) delay_ms=\d+\n", events)
     reads = re.findall(rb" local-content bytes=(\d+)\n", events)
     counts = {"backend_bytes": sum(map(int, reads)), "backend_reads": len(reads)}
