@@ -1577,7 +1577,7 @@ impl Graph {
         let mut request = self.request(Method::GET, url)?;
         if matches!(
             operation,
-            "check_upload" | "check_commit" | CHECK_NEW_UPLOAD | CHECK_LOCK
+            "check_upload" | "check_commit" | CHECK_NEW_UPLOAD | CHECK_LOCK | MOVE_PARENT
         ) {
             // Metadata must not inherit the large upload body timeout.
             request = request.timeout(Duration::from_secs(10));
