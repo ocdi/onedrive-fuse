@@ -69,15 +69,45 @@ pub fn selected(root: &Path) -> Result<Option<String>> {
     Ok(only)
 }
 
+pub const MIGRATION: &str = ".profile-migration";
+
+pub fn legacy_service(config: &Path) -> Result<bool> {
+    use std::io::Read;
+    let unit = config
+        .with_file_name("systemd")
+        .join("user/pilvora.service");
+    match unit.symlink_metadata() {
+        Ok(meta) if meta.is_file() => {
+            let mut prefix = Vec::new();
+            fs::File::open(unit)?.take(64).read_to_end(&mut prefix)?;
+            Ok(prefix.starts_with(b"# Managed by pilvora service install\n"))
+        }
+        Ok(_) => Ok(false),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+pub fn check_archive(base: &Path, name: &str) -> Result<()> {
+    let archive = base.join("profiles").join(format!(".archived-{name}"));
+    ensure!(
+        matches!(archive.symlink_metadata(), Err(e) if e.kind()==std::io::ErrorKind::NotFound),
+        "This profile name is reserved by archived data. Restore the archive or choose another name."
+    );
+    Ok(())
+}
+
 pub fn check_legacy(config: &Path, state: &Path) -> Result<()> {
+    ensure!(
+        !legacy_service(config)?,
+        "Uninstall the old login service before migration. See the release notes."
+    );
     for path in [
+        config.join(MIGRATION),
         config.join("config.toml"),
         state.join("index.sqlite"),
         state.join("removing.sqlite"),
         state.join(".migrating"),
-        config
-            .with_file_name("systemd")
-            .join("user/pilvora.service"),
     ] {
         match path.symlink_metadata() {
             Ok(_) => anyhow::bail!(

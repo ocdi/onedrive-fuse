@@ -80,7 +80,8 @@ pilvora --profile default migrate-profile --confirm
 
 The command moves the root journal, SQLite sidecars, cache and local-only
 data together. Other named profiles stay in place. It refuses an occupied
-destination or a busy journal. If migration is interrupted, keep the backup
+destination or a busy journal. If settings publication was interrupted, rerun
+the same migration command with the original name. Keep the backup
 and any `.migrating` directory. Inspect both locations before continuing.
 Never combine journals or start the old client against a partial migration.
 

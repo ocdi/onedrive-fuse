@@ -373,6 +373,7 @@ fn state_path(base: Option<PathBuf>, profile: &str) -> Result<PathBuf> {
         Some(path) => path,
         None => settings::home()?.join(".local/state/pilvora"),
     };
+    profile_layout::check_archive(&state, profile)?;
     Ok(state.join("profiles").join(profile))
 }
 
@@ -477,7 +478,18 @@ fn main() -> Result<()> {
         .state
         .clone()
         .unwrap_or(settings::home()?.join(".local/state/pilvora"));
-    profile_layout::check_legacy(&config, &base)?;
+    if let Some(name) = &cli.profile {
+        let record = config.join(profile_layout::MIGRATION);
+        if record.try_exists()? {
+            ensure!(
+                record.symlink_metadata()?.is_file()
+                    && std::fs::read_to_string(record)?.lines().next() != Some(name),
+                "Resume the interrupted migration before using this profile."
+            );
+        }
+    } else {
+        profile_layout::check_legacy(&config, &base)?;
+    }
     if matches!(
         cli.command,
         Command::SetDefault | Command::ArchiveProfile { .. }

@@ -46,8 +46,8 @@ startup and choose **Archive local data…** or run
 `pilvora --profile personal archive-profile --confirm`. This renames
 `profiles/personal` to `profiles/.archived-personal` under the state base.
 It preserves pending edits, cached files and keyring entries. It frees no
-disk space. To undo it, quit the tray and rename the directory back before
-reusing the name. Never merge directories or overwrite an existing profile.
+disk space. The archive reserves that name to protect the saved sign-in.
+To undo it, quit the tray and rename the directory back. Never merge directories or overwrite an existing profile.
 
 ## Remove a profile
 

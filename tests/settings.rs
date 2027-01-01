@@ -312,7 +312,7 @@ fn unsafe_or_misspelled_settings_fail_closed() -> Result<()> {
 }
 
 #[test]
-fn legacy_service_requires_migration_before_starting_named_profiles() -> Result<()> {
+fn legacy_service_does_not_block_explicit_named_service_controls() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let home = tmp.path();
     let unit = home.join("config/systemd/user/pilvora.service");
@@ -327,13 +327,22 @@ fn legacy_service_requires_migration_before_starting_named_profiles() -> Result<
     };
     assert!(run("stop")?.contains("Run service install first"));
     fs::write(&unit, "# unrelated unit\n")?;
+    let implicit = || {
+        Command::new(env!("CARGO_BIN_EXE_pilvora"))
+            .env_clear()
+            .env("HOME", home)
+            .env("XDG_CONFIG_HOME", home.join("config"))
+            .args(["cache", "list", "/"])
+            .output()
+    };
+    assert!(implicit()?.status.success());
     let contents = "# Managed by pilvora service install\n";
     fs::write(&unit, contents)?;
     for action in ["stop", "install", "update", "uninstall"] {
-        assert!(run(action)?.contains("migration"));
+        assert!(!run(action)?.contains("migration"));
         assert_eq!(fs::read_to_string(&unit)?, contents);
     }
-    assert!(!home.join("config/pilvora").exists());
+    assert!(String::from_utf8(implicit()?.stderr)?.contains("migration"));
     Ok(())
 }
 

@@ -119,7 +119,15 @@ fn archive_requires_stopped_orphan_and_never_overwrites_an_archive() -> Result<(
     assert!(!run(&["--confirm", "--expected-profile", "stale"])?);
     assert!(run(&["--confirm"])?);
     assert!(!state.exists());
-    drop(Cache::open(&state, 0)?);
+    for command in ["status", "setup"] {
+        let out = client(root)
+            .args(["--profile", "personal", command])
+            .output()?;
+        assert!(String::from_utf8(out.stderr)?.contains("reserved"));
+    }
+    assert!(!state.exists());
+    fs::create_dir(&state)?;
+    fs::write(state.join("index.sqlite"), "other")?;
     assert!(!run(&["--confirm"])?);
     assert_eq!(
         fs::read(profiles.join(".archived-personal/files/valuable"))?,
@@ -187,10 +195,80 @@ fn state_only_migration_keeps_the_custom_base_and_never_creates_settings() -> Re
     fs::create_dir(state.join(".migrating"))?;
     assert!(!run(&["migrate-profile", "--confirm"])?);
     fs::remove_dir(state.join(".migrating"))?;
-    assert!(run(&["migrate-profile", "--confirm"])?);
+    let migrated = client(root)
+        .arg("--state")
+        .arg(&state)
+        .args(["--profile", "personal", "migrate-profile", "--confirm"])
+        .output()?;
+    assert!(migrated.status.success());
+    assert!(String::from_utf8(migrated.stdout)?.contains("--state BASE"));
     assert!(state.join("profiles/personal/index.sqlite").is_file());
     assert!(!root.join("config/pilvora/profiles/personal.toml").exists());
-    assert!(run(&["status"])?);
+    use std::{io::Write, process::Stdio};
+    let mut setup = client(root)
+        .arg("--state")
+        .arg(&state)
+        .args(["--profile", "personal", "setup"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()?;
+    setup
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"\n\n/\n\n\nn\n\n-\n")?;
+    assert!(setup.wait()?.success());
+    let saved: toml::Value = toml::from_str(&fs::read_to_string(
+        root.join("config/pilvora/profiles/personal.toml"),
+    )?)?;
+    assert_eq!(saved["state"].as_str(), state.to_str());
+    assert!(client(root).arg("status").output()?.status.success());
     assert!(!state.join("index.sqlite").exists());
+    Ok(())
+}
+
+#[test]
+fn interrupted_migration_can_only_resume_with_the_original_files_and_name() -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let home = tempfile::tempdir()?;
+    let root = home.path();
+    let config = root.join("config/pilvora");
+    let old = config.join("config.toml");
+    save(&old)?;
+    let target = root.join(".local/state/pilvora/profiles/home");
+    drop(Cache::open(&target, 0)?);
+    let cfg = old.metadata()?;
+    let db = target.join("index.sqlite").metadata()?;
+    let marker = config.join(".profile-migration");
+    fs::write(
+        &marker,
+        format!(
+            "home\n{}:{}\n{}:{}\n",
+            cfg.dev(),
+            cfg.ino(),
+            db.dev(),
+            db.ino()
+        ),
+    )?;
+    let migrate = |name| {
+        client(root)
+            .args(["--profile", name, "migrate-profile", "--confirm"])
+            .output()
+    };
+    assert!(!migrate("wrong")?.status.success());
+    assert!(
+        !client(root)
+            .args(["--profile", "home", "status"])
+            .output()?
+            .status
+            .success()
+    );
+    assert!(migrate("home")?.status.success());
+    assert!(!marker.exists());
+    assert_eq!(
+        config.join("profiles/home.toml").metadata()?.ino(),
+        cfg.ino()
+    );
+    assert_eq!(target.join("index.sqlite").metadata()?.ino(), db.ino());
     Ok(())
 }

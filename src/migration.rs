@@ -1,10 +1,11 @@
 //! Explicit, offline upgrade of the old unnamed profile. Never open SQLite
 //! during the move, import credentials, or combine two profile directories.
-use crate::{Settings, service::Service, settings};
+use crate::{Settings, profile_layout, service::Service, settings};
 use anyhow::{Context, Result, ensure};
 use rustix::fs::{CWD, RenameFlags, renameat_with};
 use std::fs::{self, File};
 use std::io::ErrorKind;
+use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
@@ -27,7 +28,7 @@ pub fn run(name: &str, state: Option<PathBuf>) -> Result<()> {
     let old = config.join("config.toml");
     let dest = settings::path(name)?;
     ensure!(
-        !present(&home.join("systemd/user/pilvora.service"))? && !Service::new(name)?.managed()?,
+        !profile_layout::legacy_service(&config)? && !Service::new(name)?.managed()?,
         "Uninstall the old login service before migrating and choose an unused profile name."
     );
     let parent = Settings::prepare_directory(&dest)?;
@@ -39,8 +40,26 @@ pub fn run(name: &str, state: Option<PathBuf>) -> Result<()> {
     directory.try_lock().context("Configuration busy")?;
     let legacy = File::open(&config)?;
     legacy.try_lock().context("Configuration busy")?;
-    let saved = present(&old)?;
-    let settings = Settings::load(&old)?;
+    let record = config.join(profile_layout::MIGRATION);
+    let pending = if present(&record)? {
+        ensure!(
+            record.symlink_metadata()?.is_file(),
+            "Invalid migration record."
+        );
+        let text = fs::read_to_string(&record)?;
+        ensure!(
+            text.lines().next() == Some(name),
+            "Resume migration with the original profile name."
+        );
+        Some(text)
+    } else {
+        None
+    };
+    let published = pending.is_some() && !present(&old)?;
+    let source = if published { &dest } else { &old };
+    let saved = present(source)?;
+    let custom = state.is_some();
+    let settings = Settings::load(source)?;
     if let Some(path) = settings.mountpoint {
         ensure!(
             !crate::mountpoint::is_ours(&path)?,
@@ -54,6 +73,7 @@ pub fn run(name: &str, state: Option<PathBuf>) -> Result<()> {
     let root = state
         .or(settings.state)
         .unwrap_or(settings::home()?.join(".local/state/pilvora"));
+    profile_layout::check_archive(&root, name)?;
     let profiles = root.join("profiles");
     let target = profiles.join(name);
     let journal = root.join("index.sqlite");
@@ -63,11 +83,34 @@ pub fn run(name: &str, state: Option<PathBuf>) -> Result<()> {
         "Incomplete migration or removal. Inspect your backup before continuing."
     );
     ensure!(
-        !present(&dest)? && !present(&target)?,
+        (published || !present(&dest)?) && (pending.is_some() || !present(&target)?),
         "Profile already exists. Choose an unused name. No data was merged."
     );
     let has_state = present(&journal)?;
     ensure!(saved || has_state, "No unnamed profile to migrate.");
+    // Tie retries to both original files, even across a crash between renames.
+    let identity = |index: &Path| -> Result<String> {
+        let cfg = source.symlink_metadata()?;
+        let db = index.symlink_metadata()?;
+        Ok(format!(
+            "{name}\n{}:{}\n{}:{}\n",
+            cfg.dev(),
+            cfg.ino(),
+            db.dev(),
+            db.ino()
+        ))
+    };
+    if let Some(expected) = &pending {
+        let moved = target.join("index.sqlite");
+        ensure!(
+            !has_state || !present(&target)?,
+            "Conflicting migration destination."
+        );
+        ensure!(
+            identity(if has_state { &journal } else { &moved })? == *expected,
+            "Migration files changed. Check the backup before continuing."
+        );
+    }
     if has_state {
         let meta = root.symlink_metadata()?;
         ensure!(
@@ -117,6 +160,13 @@ pub fn run(name: &str, state: Option<PathBuf>) -> Result<()> {
                 entries.push(item);
             }
         }
+        if saved && pending.is_none() {
+            let mut file = tempfile::NamedTempFile::new_in(&config)?;
+            file.write_all(identity(&journal)?.as_bytes())?;
+            file.as_file().sync_all()?;
+            file.persist_noclobber(&record)?;
+            legacy.sync_all()?;
+        }
         fs::DirBuilder::new().mode(0o700).create(&staged)?;
         let mut moved = Vec::new();
         let result = (|| -> Result<()> {
@@ -140,17 +190,27 @@ pub fn run(name: &str, state: Option<PathBuf>) -> Result<()> {
         lifecycle.sync_all()?;
     }
     if saved {
-        move_entry(&old, &dest)
-            .context("Could not move settings. Check the named state before retrying.")?;
+        if !published {
+            move_entry(&old, &dest)
+                .context("Could not move settings. Retry migration with the same name.")?;
+        }
         directory.sync_all()?;
         legacy.sync_all()?;
         settings::write_selection(&config, name)?;
+        if pending.is_some() || has_state {
+            fs::remove_file(&record)?;
+            legacy.sync_all()?;
+        }
         println!(
             "Migrated the default profile to {name}. Sign in again before installing its service."
         );
     } else {
+        let base = if custom { " --state BASE" } else { "" };
+        if custom {
+            println!("Replace BASE with the same state directory you supplied for migration.");
+        }
         println!(
-            "Moved state to profile {name}. Run pilvora --profile={name} setup with the original account and folder."
+            "Moved state to profile {name}. Run pilvora{base} --profile={name} setup with the original account and folder."
         );
     }
     Ok(())
