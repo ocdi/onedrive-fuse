@@ -139,6 +139,10 @@ enum Command {
         /// Skip GNOME Trash on writable mounts unless a Trash folder already exists.
         #[arg(long)]
         no_trash: bool,
+        /// Enable the default Personal folder recycle fallback even if the profile disabled it.
+        /// Files added after the final empty check may also go to the Recycle Bin.
+        #[arg(long, conflicts_with_all = ["offline", "local"])]
+        recycle_empty_folders_without_ctag: bool,
         /// Allow desktop Trash even if the profile sets no_trash.
         #[arg(long, conflicts_with = "no_trash")]
         trash: bool,
@@ -398,6 +402,9 @@ impl Source {
                     "Use the same account and drive as the last mount"
                 );
                 graph.select_folder(folder)?;
+            }
+            if mount.is_some() && write && settings.recycle_empty_folders_without_ctag {
+                graph.allow_recycling_empty_folders_without_ctag();
             }
             Ok(Box::new(graph))
         }
@@ -1112,6 +1119,7 @@ fn main() -> Result<()> {
             delta_interval,
             polling_only,
             no_trash,
+            recycle_empty_folders_without_ctag,
             prevent_indexing,
             index_selected,
             allow_indexing,
@@ -1161,6 +1169,7 @@ fn main() -> Result<()> {
             let mount = mountpoint::prepare(mountpoint)?;
             separate(&state, &mount)?;
             settings.developer_compatibility |= developer_compatibility;
+            settings.recycle_empty_folders_without_ctag |= recycle_empty_folders_without_ctag;
             let rules = settings.rules()?;
             let unattended = source.non_interactive && !offline;
             let report = startup_reporter(&state, unattended);

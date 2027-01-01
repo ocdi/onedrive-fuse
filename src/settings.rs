@@ -42,6 +42,10 @@ fn default_cache_refresh(mib: &u32) -> bool {
     *mib == DEFAULT_CACHE_REFRESH_MIB
 }
 
+fn is_true(value: &bool) -> bool {
+    *value
+}
+
 #[derive(Clone, PartialEq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
@@ -65,6 +69,8 @@ pub struct Settings {
     pub polling_only: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub no_trash: bool,
+    #[serde(skip_serializing_if = "is_true")]
+    pub recycle_empty_folders_without_ctag: bool,
     #[serde(
         alias = "prevent_indexing",
         deserialize_with = "indexing",
@@ -107,6 +113,7 @@ impl Default for Settings {
             delta_interval: 30,
             polling_only: false,
             no_trash: false,
+            recycle_empty_folders_without_ctag: true,
             indexing: Indexing::Allow,
             shared_folders: false,
             cloud_thumbnails: false,
@@ -194,6 +201,18 @@ pub(crate) fn expand(p: &Path) -> Result<PathBuf> {
         p.display()
     );
     Ok(p.to_owned())
+}
+
+#[test]
+fn personal_folder_recycle_fallback_defaults_on_and_preserves_opt_out() -> Result<()> {
+    let existing: Settings = toml::from_str("mode = 'write-back'")?;
+    assert!(existing.recycle_empty_folders_without_ctag);
+    assert!(!toml::to_string(&existing)?.contains("recycle_empty_folders_without_ctag"));
+
+    let disabled: Settings = toml::from_str("recycle_empty_folders_without_ctag = false")?;
+    let reloaded: Settings = toml::from_str(&toml::to_string(&disabled)?)?;
+    assert!(!reloaded.recycle_empty_folders_without_ctag);
+    Ok(())
 }
 
 #[test]

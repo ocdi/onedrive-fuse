@@ -1283,49 +1283,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 
 [[package]]
-name = "pilvora"
-version = "0.8.0"
-dependencies = [
- "anyhow",
- "base64 0.22.1",
- "caseless",
- "clap",
- "ctrlc",
- "dbus",
- "dbus-secret-service-keyring-store",
- "fuser",
- "futures-util",
- "getrandom 0.4.4",
- "hashlink 0.11.1",
- "httparse",
- "icu_properties",
- "ignore",
- "image",
- "keyring-core",
- "libc",
- "md-5",
- "parking_lot",
- "percent-encoding",
- "png",
- "quickxorhash",
- "reqwest",
- "rusqlite",
- "rustix",
- "serde",
- "serde_json",
- "sha1",
- "sha2",
- "tempfile",
- "time",
- "tokio",
- "tokio-tungstenite",
- "toml",
- "unicode-normalization",
- "url",
- "zip",
-]
-
-[[package]]
 name = "openssl"
 version = "0.10.83"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1400,6 +1357,49 @@ name = "percent-encoding"
 version = "2.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
+
+[[package]]
+name = "pilvora"
+version = "0.8.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "caseless",
+ "clap",
+ "ctrlc",
+ "dbus",
+ "dbus-secret-service-keyring-store",
+ "fuser",
+ "futures-util",
+ "getrandom 0.4.4",
+ "hashlink 0.11.1",
+ "httparse",
+ "icu_properties",
+ "ignore",
+ "image",
+ "keyring-core",
+ "libc",
+ "md-5",
+ "parking_lot",
+ "percent-encoding",
+ "png",
+ "quickxorhash",
+ "reqwest",
+ "rusqlite",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha1",
+ "sha2",
+ "tempfile",
+ "time",
+ "tokio",
+ "tokio-tungstenite",
+ "toml",
+ "unicode-normalization",
+ "url",
+ "zip",
+]
 
 [[package]]
 name = "pin-project-lite"

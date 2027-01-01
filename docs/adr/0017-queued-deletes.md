@@ -20,12 +20,18 @@ and publish completion before scheduling a parent. An unvisited folder
 may need a listing to tell a recursive caller to descend.
 
 For an ordinary folder, request the cTag explicitly, confirm identity,
-child count and raw children, then condition the recycle on that cTag.
+child count and raw children, then prefer to condition the recycle on that cTag.
 Missing validators, conflicts and uncertain results cancel the request
 and its queued ancestors. Refresh affected listings and show recovery
 advice separately from pending work. Replay unstarted requests on sync
 or online write-back remount. Cancel interrupted requests on recovery:
 a lost response may precede a manual restore.
+
+Personal profiles default to using the folder eTag when the content tag
+is unavailable or unusable. The child count and raw listing must still show
+an empty folder. The eTag cannot guard against all new arrivals, so a child
+added after the final check can be recycled with its folder. A profile can
+disable this fallback to require a usable content tag.
 
 The separate **OneDrive → Recycle folder…** command in Nautilus explicitly
 includes unseen and newly arriving children. Bind a short-lived single-use
