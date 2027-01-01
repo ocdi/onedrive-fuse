@@ -177,14 +177,18 @@ Directory replacement and rename exchange are unsupported.
   `pilvora status` for [cancelled deletes](recovery.md#read-the-journal).
 - For `rmdir`, the client checks folder identity, child count and raw
   children and explicitly requests a content tag (`cTag`). A folder eTag
-  alone can stay unchanged when a file arrives. Without a usable cTag,
-  write-back restores the folder and synchronous deletion returns “Operation
-  not supported”. This can happen on Personal and is expected on Business
-  and SharePoint. Inspect the folder online before recycling it manually.
+  alone can stay unchanged when a file arrives. If OneDrive Personal omits
+  the cTag and identifies the parent, Pilvora retries once by folder ID.
+  The folder, parent and version must still match. On Personal, if the listing
+  confirms the folder is empty and there is no usable cTag, Pilvora defaults
+  to recycling with the folder eTag. A file added after the listing may go to
+  the OneDrive Recycle Bin with the folder. Business and SharePoint, and
+  [Personal profiles that require a cTag](profiles.md#profile-settings),
+  keep the folder when no usable cTag is available.
 - To deliberately recycle an entire tree, use **OneDrive → Recycle folder…**
   in [Nautilus](nautilus.md#right-click-menu). This separate confirmation
-  includes unseen files and late arrivals. Ordinary `rmdir` always retains
-  its empty-folder guard, including when called by Nautilus.
+  includes unseen files and late arrivals. Ordinary `rmdir` still requires
+  an empty listing, including when called by Nautilus.
 - Unsynced edits block removal, replacement and moves of containing folders.
   See [pending folder recovery](recovery.md#resolve-a-folder-collision) if
   a directory has yet to sync.

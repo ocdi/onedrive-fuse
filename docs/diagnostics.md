@@ -113,6 +113,12 @@ systemd journal can also expose private paths. Avoid forwarding all stderr.
   creating a file. Look for `upload committed` and confirm with `status`.
 - `itemNotFound` on an **existing** file can mean another device moved or
   deleted it. Check [the journal](recovery.md#read-the-journal).
+- `operation=check_folder ctag=missing retry_by_id=true` means Pilvora is
+  requesting the folder metadata again by ID. A final `ctag=missing` means
+  OneDrive omitted the content tag. `ctag=malformed` means the tag could
+  not safely guard deletion. Neither event records the tag or folder name.
+  `recycle_with_etag=true` means Pilvora used the Personal fallback and
+  attempted to recycle the folder with its eTag after an empty listing.
 - Compare `upload versions stage=check_upload` events for the same `item`
   before and after a lock. `expected_etag` is the saved base version;
   `etag` and `ctag` describe the remote item and its content. With

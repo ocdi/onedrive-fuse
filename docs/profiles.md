@@ -118,6 +118,13 @@ again; it rewrites the file after confirmation.
 - `no_trash = true` asks [GNOME Files to skip Trash](filesystem.md#skip-gnome-trash)
   on writable mounts. The default is `false`. An existing Trash directory
   takes precedence. Upgrade older service executables before adding this key.
+- Writable OneDrive Personal mounts can recycle a folder that OneDrive
+  reports as empty without a usable content tag. Files added after the
+  final check may go to the OneDrive Recycle Bin with the folder.
+  Set `recycle_empty_folders_without_ctag = false` to require a content tag.
+  Use `mount --recycle-empty-folders-without-ctag` to override that setting
+  for one mount. Remove the profile key before downgrading to a version
+  that does not support it.
 - `indexing` controls [background search indexing](#background-search-indexing).
   Setup defaults to `"exclude-all"` for new profiles. Existing profiles
   without the key keep their desktop settings.

@@ -503,6 +503,13 @@ fn session(profile: &str, create: bool, override_state: Option<PathBuf>) -> Resu
                 }
                 save_profile()
             })?;
+            if options.mount
+                && !options.login
+                && write
+                && settings.recycle_empty_folders_without_ctag
+            {
+                graph.allow_recycling_empty_folders_without_ctag();
+            }
             Box::new(graph)
         }
         Connection::Local => {

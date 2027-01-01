@@ -609,6 +609,8 @@ pub struct Graph {
     owner: Option<shared::Binding>,
     drive_id: String,
     work_drive: bool,
+    personal_drive: bool,
+    recycle_empty_folders_without_ctag: bool,
     library_user: Option<String>,
     drive_web_url: Option<String>,
     recycle_bin: Option<String>,
@@ -1348,6 +1350,7 @@ impl Graph {
             drive["driveType"].as_str(),
             Some("business" | "documentLibrary")
         );
+        graph.personal_drive = drive["driveType"] == "personal";
         graph.recycle_bin = recycle_bin_url(&drive);
         graph.library_user = user;
         graph.drive_id = text(&drive, "id")?.into();
@@ -1403,6 +1406,8 @@ impl Graph {
             owner: None,
             drive_id: String::new(),
             work_drive: false,
+            personal_drive: false,
+            recycle_empty_folders_without_ctag: false,
             library_user: None,
             drive_web_url: None,
             recycle_bin: None,
@@ -1469,6 +1474,12 @@ impl Graph {
 
     pub fn drive_id(&self) -> &str {
         &self.drive_id
+    }
+
+    /// Enable the eTag fallback on the signed-in Personal drive.
+    pub fn allow_recycling_empty_folders_without_ctag(&mut self) {
+        self.recycle_empty_folders_without_ctag =
+            self.personal_drive && self.owner.is_none() && self.link_root.is_none();
     }
 
     fn by_id(&self, id: &str) -> String {
@@ -1785,7 +1796,7 @@ fn quota(drive: &Value) -> Option<(u64, u64)> {
     Some((q["total"].as_u64()?, q["remaining"].as_u64()?))
 }
 
-fn empty_folder<'a>(row: &'a Value, children: &Value, expected: &Version) -> Result<&'a str> {
+fn check_empty_metadata(row: &Value, expected: &Version) -> Result<()> {
     let item = item(row)?;
     let current = item.version.context("Missing directory version")?;
     if !item.folder
@@ -1795,18 +1806,44 @@ fn empty_folder<'a>(row: &'a Value, children: &Value, expected: &Version) -> Res
     {
         bail!(error(libc::ESTALE));
     }
-    if row["folder"]["childCount"].as_u64() != Some(0)
-        || !children["value"].as_array().is_some_and(Vec::is_empty)
+    if row["folder"]["childCount"].as_u64() != Some(0) {
+        bail!(error(libc::ENOTEMPTY));
+    }
+    Ok(())
+}
+
+fn empty_folder<'a>(
+    row: &'a Value,
+    children: &Value,
+    expected: &Version,
+    allow_etag: bool,
+) -> Result<&'a str> {
+    check_empty_metadata(row, expected)?;
+    if !children["value"].as_array().is_some_and(Vec::is_empty)
         || !children["@odata.nextLink"].is_null()
     {
         bail!(error(libc::ENOTEMPTY));
     }
     // A folder eTag need not change when a child is added. Only the cTag
     // protects the observed empty contents against a concurrent insertion.
-    row["cTag"]
-        .as_str()
-        .filter(|tag| single_tag(tag))
-        .ok_or_else(|| error(libc::EOPNOTSUPP))
+    if let Some(tag) = row["cTag"].as_str().filter(|tag| single_tag(tag)) {
+        return Ok(tag);
+    }
+    let reason = if row["cTag"].is_null() {
+        "missing"
+    } else {
+        "malformed"
+    };
+    if allow_etag
+        && row["root"].is_null()
+        && row["specialFolder"].is_null()
+        && let Some(tag) = row["eTag"].as_str().filter(|tag| single_tag(tag))
+    {
+        event!("graph operation=check_folder ctag={reason} recycle_with_etag=true");
+        return Ok(tag);
+    }
+    event!("graph operation=check_folder ctag={reason}");
+    Err(error(libc::EOPNOTSUPP))
 }
 
 fn single_tag(tag: &str) -> bool {
@@ -1826,8 +1863,12 @@ fn empty_delete(
     row: &Value,
     children: &Value,
     expected: &Version,
+    allow_etag: bool,
 ) -> Result<RequestBuilder> {
-    Ok(request.header("If-Match", empty_folder(row, children, expected)?))
+    Ok(request.header(
+        "If-Match",
+        empty_folder(row, children, expected, allow_etag)?,
+    ))
 }
 
 fn confirmed_tree(row: &Value, drive: &str, path: &str, expected: &Version) -> Result<()> {
@@ -2083,18 +2124,40 @@ impl Drive for Graph {
     fn remove_dir(&self, path: &str, version: &Version) -> Result<()> {
         // Check raw children including types hidden by the mount. Graph can
         // otherwise recycle an entire tree with a single DELETE.
-        let url = endpoint(&self.root, path, "")
-            + "?$select=id,name,eTag,cTag,folder,size,lastModifiedDateTime,remoteItem,deleted,parentReference";
-        let row = self
-            .get("check_folder", &url)
-            .map_err(crate::drive::before_mutation)?;
-        if row["name"] != split(path).1 || row["id"] != version.id {
-            bail!(error(libc::ESTALE));
-        }
-        if self.shared_writes {
-            shared::check_member(&row, &self.drive_id, split(path).1)?;
-        }
+        const SELECT: &str = "?$select=id,name,eTag,cTag,folder,size,lastModifiedDateTime,remoteItem,deleted,parentReference,root,specialFolder";
+        let name = split(path).1;
+        let metadata = |url: &str| -> Result<Value> {
+            let row = self
+                .get("check_folder", &format!("{url}{SELECT}"))
+                .map_err(crate::drive::before_mutation)?;
+            if row["name"] != name || row["id"] != version.id {
+                bail!(error(libc::ESTALE));
+            }
+            if self.shared_writes {
+                shared::check_member(&row, &self.drive_id, name)?;
+            }
+            Ok(row)
+        };
+        let mut row = metadata(&endpoint(&self.root, path, ""))?;
         let url = self.by_id(&version.id);
+        // Personal may omit the content tag on a path lookup. Bind the
+        // second observation to the same location before listing children.
+        let parent = &row["parentReference"];
+        if row["cTag"].is_null()
+            && !self.work_drive
+            && parent["id"].as_str().is_some_and(|id| !id.is_empty())
+        {
+            check_empty_metadata(&row, version)?;
+            event!("graph operation=check_folder ctag=missing retry_by_id=true");
+            let fresh = metadata(&url)?;
+            if fresh["parentReference"]["id"] != parent["id"]
+                || fresh["parentReference"]["driveId"] != parent["driveId"]
+                || fresh["eTag"] != row["eTag"]
+            {
+                bail!(error(libc::ESTALE));
+            }
+            row = fresh;
+        }
         let children = self
             .get("check_empty", &format!("{url}/children?$top=1&$select=id"))
             .map_err(crate::drive::before_mutation)?;
@@ -2103,6 +2166,7 @@ impl Drive for Graph {
             &row,
             &children,
             version,
+            self.recycle_empty_folders_without_ctag && path != "/",
         )?;
         let result = self.send("recycle_folder", delete);
         self.move_parents.forget(path);
@@ -2429,6 +2493,8 @@ impl Drive for Graph {
             }),
             drive_id: link.drive.clone(),
             work_drive: self.work_drive,
+            personal_drive: false,
+            recycle_empty_folders_without_ctag: false,
             library_user: None,
             drive_web_url: None,
             recycle_bin: None,
@@ -3602,7 +3668,7 @@ mod tests {
             etag: "old".into(),
         };
         let assert_unsupported = |row: &Value| {
-            let err = empty_folder(row, &json!({"value":[]}), &version).unwrap_err();
+            let err = empty_folder(row, &json!({"value":[]}), &version, false).unwrap_err();
             assert_eq!(
                 err.downcast_ref::<std::io::Error>().unwrap().raw_os_error(),
                 Some(libc::EOPNOTSUPP)
@@ -3626,20 +3692,21 @@ mod tests {
         }
         row["cTag"] = json!("\"c:{content},1\"");
         assert_eq!(
-            empty_folder(&row, &json!({"value":[]}), &version).unwrap(),
+            empty_folder(&row, &json!({"value":[]}), &version, false).unwrap(),
             "\"c:{content},1\""
         );
-        assert!(empty_folder(&row, &json!({"value":[{"id":"hidden"}]}), &version).is_err());
+        assert!(empty_folder(&row, &json!({"value":[{"id":"hidden"}]}), &version, false).is_err());
         assert!(
             empty_folder(
                 &row,
                 &json!({"value":[],"@odata.nextLink":"more"}),
-                &version
+                &version,
+                false
             )
             .is_err()
         );
         version.id = "other".into();
-        assert!(empty_folder(&row, &json!({"value":[]}), &version).is_err());
+        assert!(empty_folder(&row, &json!({"value":[]}), &version, false).is_err());
     }
     #[test]
     fn delta_tombstones_and_untrusted_continuations() {

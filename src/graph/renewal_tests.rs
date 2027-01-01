@@ -118,6 +118,7 @@ fn empty_delete_conditions_on_contents_and_stops_on_a_late_arrival() -> Result<(
             &row,
             &json!({"value":[]}),
             &version,
+            false,
         )?;
         std::thread::scope(|s| -> Result<()> {
             let response = s.spawn(|| {
@@ -168,6 +169,8 @@ fn upload_fixture() -> Result<(TcpListener, Graph, Value)> {
         owner: None,
         drive_id: "test".into(),
         work_drive: false,
+        personal_drive: true,
+        recycle_empty_folders_without_ctag: false,
         library_user: None,
         drive_web_url: None,
         recycle_bin: None,
@@ -184,6 +187,123 @@ fn upload_fixture() -> Result<(TcpListener, Graph, Value)> {
     let row = json!({"id":"abc","eTag":"original","size":3,"file":{},
             "lastModifiedDateTime":"2026-01-01T00:00:00Z"});
     Ok((server, graph, row))
+}
+
+#[test]
+fn empty_folder_retries_only_missing_personal_tags_and_rechecks_contents() -> Result<()> {
+    for (case, expected) in [
+        ("recovered", None),
+        ("missing", Some(libc::EOPNOTSUPP)),
+        ("malformed", Some(libc::EOPNOTSUPP)),
+        ("business", Some(libc::EOPNOTSUPP)),
+        ("moved", Some(libc::ESTALE)),
+        ("changed", Some(libc::ESTALE)),
+        ("child", Some(libc::ENOTEMPTY)),
+        ("late", Some(libc::ESTALE)),
+        ("fallback", None),
+        ("fallback_malformed", None),
+        ("fallback_child", Some(libc::ENOTEMPTY)),
+        ("fallback_changed", Some(libc::ESTALE)),
+        ("fallback_bad_etag", Some(libc::EOPNOTSUPP)),
+        ("fallback_special", Some(libc::EOPNOTSUPP)),
+    ] {
+        let (server, mut graph, _) = upload_fixture()?;
+        graph.work_drive = case == "business";
+        graph.personal_drive = !graph.work_drive;
+        if case.starts_with("fallback") || matches!(case, "business" | "recovered" | "late") {
+            graph.allow_recycling_empty_folders_without_ctag();
+        }
+        let addr = server.local_addr()?;
+        let mut row = json!({"id":"abc","name":"Docs","eTag":"current","size":0,
+            "parentReference":{"driveId":"test","id":"parent"},
+            "folder":{"childCount":0},"lastModifiedDateTime":"2026-01-01T00:00:00Z"});
+        if matches!(case, "malformed" | "fallback_malformed") {
+            row["cTag"] = json!("*");
+        }
+        if case == "fallback_bad_etag" {
+            row["eTag"] = json!("*");
+        }
+        if case == "fallback_special" {
+            row["specialFolder"] = json!({"name":"documents"});
+        }
+        std::thread::scope(|scope| -> Result<()> {
+            let worker = scope.spawn(move || {
+                LOOPBACK.set(Some(addr));
+                graph.remove_dir(
+                    "/Docs",
+                    &Version {
+                        id: "abc".into(),
+                        etag: "original".into(),
+                    },
+                )
+            });
+            let get = |path, body: &Value| {
+                reply(receive(&server, path, Some("old"))?, 200, &body.to_string())
+            };
+            get("GET /v1.0/drives/test/root:/Docs", &row)?;
+            if !matches!(case, "malformed" | "fallback_malformed" | "business") {
+                if matches!(case, "recovered" | "moved" | "changed" | "child" | "late") {
+                    row["cTag"] = json!("\"c:contents,1\"");
+                }
+                match case {
+                    "moved" => row["parentReference"]["id"] = json!("elsewhere"),
+                    "changed" => row["eTag"] = json!("changed"),
+                    _ => {}
+                }
+                get("GET /v1.0/drives/test/items/abc", &row)?;
+            }
+            if !matches!(case, "moved" | "changed") {
+                let children = if matches!(case, "child" | "fallback_child") {
+                    json!([{"id":"new"}])
+                } else {
+                    json!([])
+                };
+                get(
+                    "GET /v1.0/drives/test/items/abc/children",
+                    &json!({"value":children}),
+                )?;
+            }
+            if matches!(
+                case,
+                "recovered" | "late" | "fallback" | "fallback_malformed" | "fallback_changed"
+            ) {
+                let (stream, headers, _) =
+                    read_request(&server, "DELETE /v1.0/drives/test/items/abc", Some("old"))?;
+                let tag = if case.starts_with("fallback") {
+                    "current"
+                } else {
+                    "\"c:contents,1\""
+                };
+                assert_eq!(headers.matches("\r\nif-match:").count(), 1);
+                assert!(headers.contains(&format!("\r\nif-match: {tag}\r\n")));
+                reply(
+                    stream,
+                    if matches!(case, "late" | "fallback_changed") {
+                        412
+                    } else {
+                        204
+                    },
+                    "",
+                )?;
+            }
+            let result = worker.join().unwrap();
+            if let Some(errno) = expected {
+                assert_eq!(
+                    result
+                        .unwrap_err()
+                        .downcast_ref::<io::Error>()
+                        .unwrap()
+                        .raw_os_error(),
+                    Some(errno),
+                    "{case}"
+                );
+            } else {
+                result?;
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
 }
 
 #[test]
