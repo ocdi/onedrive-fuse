@@ -1001,10 +1001,8 @@ fn main() -> Result<()> {
             println!("Saved {path:?} to {destination:?}");
         }
         Command::Sync(source) => {
-            ensure!(
-                settings.link_target.is_none() || settings.mode == Mode::Write,
-                "Enable immediate read/write access in this profile before syncing edits"
-            );
+            // A one-off mount --write can leave pending edits even when
+            // the saved mount mode is read-only. Sync requests its own access.
             let drive = source.connect(&settings, &state, None, true)?;
             cache.bind(&*drive)?;
             // Absolute paths sort parents before their descendants.

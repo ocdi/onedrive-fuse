@@ -35,8 +35,11 @@ Changes and deletions affect the owner's files. Pilvora requests
 `Files.ReadWrite.All` for writable access. Microsoft still checks permissions
 on each item, and may refuse writes to a view-only share. Saves wait for
 upload on sync or close. A failed upload stays in the profile cache. Check
-**Sync status** and [recover your edit](recovery.md) before removing the
-profile. Background uploads and offline edits are unavailable.
+**Sync status** and the remote file, then unmount and run
+`pilvora --profile shared sync` to [retry online](recovery.md#retry-online).
+This requests write access for the retry and leaves the saved mount mode
+unchanged, including after a one-off `mount --write`. Background uploads and
+offline edits are unavailable.
 
 Writable mounts require a named profile so unsynced edits survive unmounting.
 For a temporary read-only session, run `pilvora mount-link "$HOME/Shared"` without
