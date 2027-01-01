@@ -35,7 +35,7 @@ percent-encoding = "2"
 quickxorhash = "0.1"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
 rusqlite = { version = "0.41", features = ["bundled", "hooks"] }
-rustix = { version = "1", features = ["event", "fs", "net", "process", "time"] }
+rustix = { version = "1", features = ["event", "fs", "net", "process", "time", "termios"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha1 = "0.10"

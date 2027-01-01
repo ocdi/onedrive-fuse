@@ -2779,3 +2779,77 @@ fn preview_then_edit() -> Result<()> {
     assert_eq!(&buf, b"%EOF");
     Ok(())
 }
+
+#[test]
+fn mount_link_rejects_untrusted_input_without_using_profile_state() -> Result<()> {
+    use std::process::Stdio;
+    let tmp = tempfile::tempdir()?;
+    let mount = tmp.path().join("mount");
+    fs::create_dir(&mount)?;
+    let mut child = client(tmp.path())
+        .env("TMPDIR", tmp.path())
+        .arg("mount-link")
+        .arg(&mount)
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"https://1drv.ms.example.invalid/secret\n")?;
+    let result = child.wait_with_output()?;
+    let err = String::from_utf8(result.stderr)?;
+    assert!(!result.status.success());
+    assert!(err.contains("Expected an HTTPS"), "{err}");
+    assert!(!err.contains("secret"));
+    assert_eq!(fs::read_dir(tmp.path())?.count(), 1);
+    for flag in ["--write", "--write-back", "--offline", "--remember"] {
+        assert!(
+            !client(tmp.path())
+                .arg("mount-link")
+                .arg(&mount)
+                .arg(flag)
+                .output()?
+                .status
+                .success()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn explicit_sync_requests_write_access_without_changing_read_only_link_profile() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let config = tmp.path().join("config/pilvora/profiles/shared.toml");
+    fs::create_dir_all(config.parent().unwrap())?;
+    let original =
+        "mode = 'read-only'\n[link_target]\ndrive='owner'\nfolder='folder'\nuser='reader'\n";
+    fs::write(&config, original)?;
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o600))?;
+
+    // Stop at authentication without touching the keyring or contacting Graph.
+    let mount = tmp.path().join("mount");
+    fs::create_dir(&mount)?;
+    for (command, writable) in [("sync", true), ("mount", false)] {
+        let mut cmd = client(tmp.path());
+        cmd.args([
+            "--profile",
+            "shared",
+            "--verbose",
+            command,
+            "--non-interactive",
+            "--no-remember",
+        ]);
+        if command == "mount" {
+            cmd.arg(&mount);
+        }
+        let result = cmd.output()?;
+        assert!(!result.status.success());
+        let stderr = String::from_utf8(result.stderr)?;
+        assert!(stderr.contains(&format!("writable={writable}")), "{stderr}");
+        assert!(stderr.contains("No remembered sign-in"), "{stderr}");
+    }
+    assert_eq!(fs::read_to_string(config)?, original);
+    Ok(())
+}

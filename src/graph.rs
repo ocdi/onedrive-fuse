@@ -31,6 +31,8 @@ mod move_parents;
 mod renewal_tests;
 #[cfg(test)]
 pub(crate) use renewal_tests::LOOPBACK;
+mod link;
+pub use link::{LinkFolder, LinkSource, LinkTarget};
 mod shared;
 mod sharing;
 mod target;
@@ -375,7 +377,7 @@ impl Auth {
         client_id: String,
         tenant: &str,
         write: bool,
-        target: &Target<'_>,
+        scope: &'static str,
         open: impl FnOnce(bool) -> Result<Option<Credential>>,
         sign_in: SignIn,
     ) -> Result<Self> {
@@ -398,7 +400,6 @@ impl Auth {
             }
             _ => (write, sign_in),
         };
-        let scope = target.scope(write);
         let credential = open(slot).context(Issue::Keyring)?;
         let saved = match &credential {
             Some(store) if desktop => store.load_for_setup(&client_id, &saved_authority),
@@ -604,6 +605,7 @@ pub struct Graph {
     health: Arc<SessionHealth>,
     sharepoint: Arc<Mutex<Option<transfer::SharePoint>>>,
     shared_writes: bool,
+    link_root: Option<String>,
     owner: Option<shared::Binding>,
     drive_id: String,
     work_drive: bool,
@@ -1142,6 +1144,7 @@ fn send_checked(
     // for a diagnostic body with the transfer timeout while holding a save.
     if !status.is_success()
         && !unmodified
+        && operation != "preview_link"
         && status != StatusCode::TOO_MANY_REQUESTS
         && !(operation == "upload_chunk" && matches!(status.as_u16(), 408 | 500 | 502 | 503 | 504))
         && (graph_url(response.url().as_str())
@@ -1329,7 +1332,39 @@ impl Graph {
     ) -> Result<Self> {
         validate_settings(&client_id, tenant, folder)?;
         target.validate(tenant)?;
-        let sign_in = interactive.into();
+        let mut graph = Self::authenticate(
+            client_id,
+            tenant,
+            write,
+            target.scope(write),
+            remember_in,
+            interactive.into(),
+        )?;
+        graph.shared_writes = write && !matches!(target, Target::OneDrive);
+        let (drive, user) = target.resolve(|op, url| graph.get(op, url))?;
+        *graph.sharepoint.lock() = transfer::SharePoint::from_drive(&drive);
+        graph.drive_web_url = web_url(&drive);
+        graph.work_drive = matches!(
+            drive["driveType"].as_str(),
+            Some("business" | "documentLibrary")
+        );
+        graph.recycle_bin = recycle_bin_url(&drive);
+        graph.library_user = user;
+        graph.drive_id = text(&drive, "id")?.into();
+        graph.base = format!("{GRAPH}/drives/{}", encode(&graph.drive_id));
+        *graph.quota.get_mut() = (Instant::now(), quota(&drive));
+        graph.select_folder(folder)?;
+        Ok(graph)
+    }
+
+    fn authenticate(
+        client_id: String,
+        tenant: &str,
+        write: bool,
+        scope: &'static str,
+        remember_in: Option<&Path>,
+        sign_in: SignIn,
+    ) -> Result<Self> {
         // Verification only reads metadata. Avoid the long file-transfer
         // timeout on each attempt when a listing stalls.
         let timeout = if matches!(sign_in, SignIn::Verify { .. }) {
@@ -1348,7 +1383,7 @@ impl Graph {
             client_id,
             tenant,
             write,
-            &target,
+            scope,
             |slot| {
                 remember_in
                     .map(|state| Credential::new(state, slot))
@@ -1358,12 +1393,13 @@ impl Graph {
         )?;
         let sessions = Sessions::open(remember_in.filter(|_| write && auth.credential.is_some()))
             .context(Issue::Keyring)?;
-        let mut graph = Self {
+        Ok(Self {
             http,
             health: auth.health.clone(),
             auth: Arc::new(Mutex::new(auth)),
             sharepoint: Arc::new(Mutex::new(None)),
-            shared_writes: write && !matches!(target, Target::OneDrive),
+            shared_writes: false,
+            link_root: None,
             owner: None,
             drive_id: String::new(),
             work_drive: false,
@@ -1379,21 +1415,7 @@ impl Graph {
             no_read_batch: AtomicBool::new(false),
             move_parents: move_parents::MoveParents::default(),
             quota: Mutex::new((Instant::now(), None)),
-        };
-        let (drive, user) = target.resolve(|op, url| graph.get(op, url))?;
-        *graph.sharepoint.lock() = transfer::SharePoint::from_drive(&drive);
-        graph.drive_web_url = web_url(&drive);
-        graph.work_drive = matches!(
-            drive["driveType"].as_str(),
-            Some("business" | "documentLibrary")
-        );
-        graph.recycle_bin = recycle_bin_url(&drive);
-        graph.library_user = user;
-        graph.drive_id = text(&drive, "id")?.into();
-        graph.base = format!("{GRAPH}/drives/{}", encode(&graph.drive_id));
-        *graph.quota.get_mut() = (Instant::now(), quota(&drive));
-        graph.select_folder(folder)?;
-        Ok(graph)
+        })
     }
 
     /// Resolve a path from the drive root, even when changing an earlier choice.
@@ -1555,7 +1577,7 @@ impl Graph {
         let mut request = self.request(Method::GET, url)?;
         if matches!(
             operation,
-            "check_upload" | "check_commit" | CHECK_NEW_UPLOAD | CHECK_LOCK
+            "check_upload" | "check_commit" | CHECK_NEW_UPLOAD | CHECK_LOCK | MOVE_PARENT
         ) {
             // Metadata must not inherit the large upload body timeout.
             request = request.timeout(Duration::from_secs(10));
@@ -1594,6 +1616,12 @@ impl Graph {
         if observed.id != version.id || !row["remoteItem"].is_null() || !row["deleted"].is_null() {
             bail!(error(libc::ESTALE));
         }
+        if self.link_root.is_some() {
+            ensure!(
+                observed.etag == version.etag && single_tag(&version.etag),
+                error(libc::ESTALE)
+            );
+        }
         if let Some(before) = content
             && let Some(after) = after
         {
@@ -1614,6 +1642,19 @@ impl Graph {
     }
 
     fn move_parent(&self, path: &str, expected: Option<&str>) -> Result<String> {
+        // A shared destination may move outside the linked tree while an
+        // editor is open. Never use the short-lived move cache for these.
+        if let Some(root) = &self.link_root {
+            let row = self.get(MOVE_PARENT, &endpoint(&self.root, path, ""))?;
+            let id = text(&row, "id")?;
+            shared::check_folder(&row, &self.drive_id, expected.unwrap_or(id))?;
+            if path == "/" {
+                ensure!(id == root, error(libc::ESTALE));
+            } else {
+                shared::check_member(&row, &self.drive_id, split(path).1)?;
+            }
+            return Ok(id.into());
+        }
         self.move_parents.get(path, expected, |tag| {
             let url = endpoint(&self.root, path, "")
                 + "?$select=id,name,eTag,folder,remoteItem,deleted,parentReference";
@@ -2377,6 +2418,7 @@ impl Drive for Graph {
             health: self.health.clone(),
             sharepoint: self.sharepoint.clone(),
             shared_writes: true,
+            link_root: None,
             owner: Some(shared::Binding {
                 source: self.drive_id.clone(),
                 alias: alias.into(),
@@ -2589,6 +2631,17 @@ impl Drive for Graph {
         locked: Option<&UploadContent>,
         resume_only: bool,
     ) -> Result<Item> {
+        // Carry the verified destination through the final chunk of an
+        // exclusive creation, including creates in the linked root.
+        let linked_parent;
+        let parent_id = if self.link_root.is_some() && version.is_none() && parent_id.is_none() {
+            linked_parent = self
+                .move_parent(split(path).0, None)
+                .map_err(before_upload_commit)?;
+            Some(linked_parent.as_str())
+        } else {
+            parent_id
+        };
         let operation = if version.is_none() {
             CHECK_NEW_UPLOAD
         } else {
@@ -2845,7 +2898,9 @@ impl Drive for Graph {
             file.read_exact(&mut bytes)?;
             // Graph accepts If-Match at session creation. Recheck before
             // sending a committing chunk after a multi-part transfer.
-            if end == size && (offset > 0 || failures > 0 || parent_id.is_some()) {
+            if end == size
+                && (offset > 0 || failures > 0 || parent_id.is_some() || self.link_root.is_some())
+            {
                 self.check_commit(path, version, parent_id, content.as_ref())
                     .map_err(before_upload_commit)?;
             }
@@ -3001,7 +3056,7 @@ impl Drive for Graph {
                 .json(&json!({"name":name,"folder":{},"@microsoft.graph.conflictBehavior":"fail"})),
         )?;
         let row = response.json().map_err(reqwest::Error::without_url)?;
-        if self.owner.is_some() {
+        if self.owner.is_some() || self.link_root.is_some() {
             shared::check_member(&row, &self.drive_id, name)?;
         }
         matching_folder(&row, name)
@@ -3088,7 +3143,7 @@ impl Drive for Graph {
                 .send("rename", patch)?
                 .json()
                 .map_err(reqwest::Error::without_url)?;
-            if self.owner.is_some() {
+            if self.owner.is_some() || self.link_root.is_some() {
                 shared::check_member(&row, &self.drive_id, name)?;
             }
             ensure!(
@@ -3139,7 +3194,7 @@ impl Graph {
     }
 
     fn upload_result(&self, row: &Value, name: &str, version: Option<&Version>) -> Result<Item> {
-        if self.owner.is_some() {
+        if self.owner.is_some() || self.link_root.is_some() {
             shared::check_member(row, &self.drive_id, name)?;
             if !row["file"].is_object() || version.is_some_and(|v| row["id"] != v.id) {
                 bail!(error(libc::ESTALE));

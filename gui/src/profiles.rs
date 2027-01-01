@@ -583,6 +583,7 @@ struct Config {
     mountpoint: Option<PathBuf>,
     state: Option<PathBuf>,
     drive_id: Option<String>,
+    link_target: Option<toml::Table>,
     local: Option<PathBuf>,
     #[serde(default)]
     remember: bool,
@@ -807,12 +808,14 @@ impl Paths {
         };
         p.kind = if cfg.local.is_some() {
             "Local"
+        } else if cfg.link_target.is_some() {
+            "Shared folder"
         } else if cfg.drive_id.is_some() {
             "SharePoint"
         } else {
             "OneDrive"
         };
-        if p.configured && cfg.local.is_none() {
+        if p.configured && cfg.local.is_none() && cfg.link_target.is_none() {
             // Older mounts have no cached webUrl. Use the browser's session.
             p.web_url = Some(
                 match (cfg.drive_id.as_ref(), cfg.tenant.as_deref()) {

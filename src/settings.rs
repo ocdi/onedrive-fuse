@@ -49,6 +49,7 @@ pub struct Settings {
     pub client_id: Option<String>,
     pub tenant: String,
     pub drive_id: Option<String>,
+    pub link_target: Option<pilvora::graph::LinkTarget>,
     pub folder: String,
     pub remember: bool,
     pub mode: Mode,
@@ -93,6 +94,7 @@ impl Default for Settings {
             client_id: None,
             tenant: "common".into(),
             drive_id: None,
+            link_target: None,
             folder: "/".into(),
             remember: false,
             mode: Mode::ReadOnly,
@@ -319,6 +321,17 @@ impl Settings {
                     && config.folder == "/"),
             "A local test profile cannot use Microsoft credentials, a library or a remote folder"
         );
+        if config.link_target.is_some() {
+            ensure!(
+                config.mode != Mode::WriteBack
+                    && config.local.is_none()
+                    && config.drive_id.is_none()
+                    && config.folder == "/"
+                    && !config.shared_folders
+                    && !config.cloud_thumbnails,
+                "Shared folder profiles require the original folder and cannot use background uploads"
+            );
+        }
         if let Some(id) = &config.drive_id {
             Target::Library(id).validate(&config.tenant)?;
         }

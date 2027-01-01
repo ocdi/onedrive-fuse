@@ -724,3 +724,22 @@ fn named_defaults_and_archived_profiles_follow_the_cli_layout() -> Result<()> {
     assert!(paths.scan().migration.is_some());
     Ok(())
 }
+
+#[test]
+fn sharing_link_profile_has_its_own_kind_and_no_drive_root_link() {
+    let home = tempdir().unwrap();
+    let mut paths = paths(home.path());
+    write(
+        &paths.config.join("pilvora/profiles/shared.toml"),
+        "mountpoint='~/Shared'\nremember=true\n[link_target]\ndrive='owner'\nfolder='rootid'\nuser='reader'",
+    );
+    let snapshot = paths.scan();
+    let profile = snapshot
+        .profiles
+        .iter()
+        .find(|p| p.label() == "shared")
+        .unwrap();
+    assert_eq!(profile.kind, "Shared folder");
+    assert!(profile.web_url.is_none());
+    assert!(profile.can_install);
+}

@@ -68,6 +68,7 @@ organization. To create your own:
    | Target | Read-only | Writable |
    | --- | --- | --- |
    | OneDrive Personal or Business | `Files.Read` | `Files.ReadWrite` |
+   | [Shared folder link](sharing.md#mount-a-folder-from-a-link) | `Files.ReadWrite` for initial lookup, `Files.Read.All` for shared reads, `User.Read` for saved profiles | `User.Read`, `Files.ReadWrite.All` (immediate uploads only) |
    | OneDrive with [shared shortcuts](sharing.md) | `Files.Read.All` | `Files.ReadWrite.All` |
    | SharePoint library by drive ID | `User.Read`, `Files.Read.All` | `User.Read`, `Files.ReadWrite.All` |
    | SharePoint library by site URL | `User.Read`, `Files.Read.All`, `Sites.Read.All` | `User.Read`, `Files.ReadWrite.All`, `Sites.Read.All` |

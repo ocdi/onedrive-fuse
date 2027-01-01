@@ -92,6 +92,7 @@ run `pilvora --profile work status`.
 | Connect personal, work or SharePoint accounts | [Microsoft setup and permissions](docs/setup.md) |
 | Understand what the client stores and sends | [Privacy policy](PRIVACY.md) |
 | Inspect access, invite people or create a link | [Sharing](docs/sharing.md#inspect-and-add-access) |
+| Mount a shared folder link with optional immediate uploads | [Mount from a link](docs/sharing.md#mount-a-folder-from-a-link) |
 | Browse and edit shared folders added to My files | [Shared shortcuts](docs/sharing.md#incoming-shortcuts) |
 | Use the tray or monitor transfers | [Tray and Sync status](gui/README.md) |
 | Check status, pin files, free space or resolve conflicts in GNOME Files | [Nautilus emblems and menu](docs/nautilus.md) |

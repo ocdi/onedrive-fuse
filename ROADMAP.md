@@ -89,7 +89,8 @@ maintenance.
 - [x] Follow **Add shortcut to My files** folders in OneDrive. Track the
   owning drive and item ID separately from the shortcut. Protect shortcuts
   from deletion through the mount.
-- [ ] Mount a shared folder from a Microsoft sharing link. Investigate
+- [x] [Mount a shared folder with optional immediate uploads](docs/sharing.md#mount-a-folder-from-a-link) from a Microsoft sharing link and save it as a desktop profile.
+- [ ] Investigate
   discovery for **Shared with me** without the [retired Graph endpoint](https://learn.microsoft.com/graph/api/drive-sharedwithme).
   Detect duplicate shortcuts and loops, and isolate accounts.
 - [x] [Inspect permissions, invite people and create or copy links](docs/sharing.md#inspect-and-add-access)
