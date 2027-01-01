@@ -211,6 +211,18 @@ If saving sign-in fails after the cache is created, use **Recover profile**
 on that entry in **Manage profiles** with the same drive and folder. This recovery
 path keeps the full setup steps so you can check the previous folder.
 
+Under **Configure profile → Storage and startup → Local-only directories**,
+use **Add directory name** for each custom name. Edit a name in place or
+use its delete icon to remove it. **Choose…** selects a trusted local
+Git ignore file and **Clear** removes the selection. **Developer compatibility**
+adds `.git`, `node_modules`, `.venv`, `__pycache__` and `target`. It starts
+off and leaves custom names and the ignore file intact when turned off.
+
+After remounting, only newly created matching directories stay local.
+Existing synced directories keep syncing. Existing local-only directories
+stay local and have **no cloud backup**. See
+[local-only directories](../docs/cache.md#local-only-directories).
+
 For writable profiles, **Storage and startup** also offers
 [Skip Trash in GNOME Files](../docs/filesystem.md#skip-gnome-trash).
 An existing Trash folder takes precedence. Deleting local-only files

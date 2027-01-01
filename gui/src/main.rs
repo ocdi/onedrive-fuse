@@ -8,6 +8,8 @@ mod conflict_protocol;
 mod conflicts;
 #[path = "../../src/delete_status.rs"]
 mod delete_status;
+#[path = "../../src/directory_rules.rs"]
+mod directory_rules;
 mod icon;
 #[path = "../../src/online.rs"]
 mod online;

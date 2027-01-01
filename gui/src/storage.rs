@@ -31,6 +31,32 @@ pub fn changes(before: &(Account, Options), account: &Account, options: &Options
     }
 }
 
+impl Options {
+    // Only call from a worker. Reading a selected file may block.
+    pub fn check_ignore_file(&self) -> Result<()> {
+        if let Some(file) = self
+            .directory_rules
+            .as_ref()
+            .and_then(|r| r.ignore_file.as_deref())
+        {
+            crate::directory_rules::patterns(Some(file)).map_err(|_| {
+                anyhow::anyhow!("Choose a readable local file with valid Git ignore patterns.")
+            })?;
+        }
+        Ok(())
+    }
+
+    pub fn validate_directories(&self) -> Result<()> {
+        if let Some(rules) = &self.directory_rules {
+            crate::directory_rules::validate_names(&rules.local_only)?;
+            if let Some(path) = &rules.ignore_file {
+                ensure!(path.is_absolute(), "Choose a local ignore file.");
+            }
+        }
+        Ok(())
+    }
+}
+
 pub struct ProfileFile {
     path: PathBuf,
     original: String,
@@ -62,6 +88,17 @@ fn service_client<'a>(binary: &'a Path, package: &'a Path) -> Result<&'a Path> {
 // Check the installed service before adding settings an older client might reject.
 pub fn check_service(binary: &Path, saved: &Options, options: &Options) -> Result<()> {
     let required = [
+        (
+            options
+                .directory_rules
+                .as_ref()
+                .is_some_and(|r| r.developer_compatibility)
+                && !saved
+                    .directory_rules
+                    .as_ref()
+                    .is_some_and(|r| r.developer_compatibility),
+            "--developer-compatibility",
+        ),
         (saved.indexing != options.indexing, "--index-selected"),
         (
             saved.video_downloads != options.video_downloads,
@@ -136,6 +173,42 @@ impl ProfileFile {
             }
             doc[key] = Item::Value(value);
         };
+        if saved.directory_rules != options.directory_rules {
+            options.validate_directories()?;
+            let before = saved
+                .directory_rules
+                .as_ref()
+                .context("Missing saved directory settings")?;
+            let rules = options
+                .directory_rules
+                .as_ref()
+                .context("Missing directory settings")?;
+            options.check_ignore_file()?;
+            if before.local_only != rules.local_only {
+                set(
+                    "local_only",
+                    rules
+                        .local_only
+                        .iter()
+                        .map(String::as_str)
+                        .collect::<toml_edit::Array>()
+                        .into(),
+                );
+            }
+            if before.developer_compatibility != rules.developer_compatibility
+                && rules.developer_compatibility
+            {
+                set("developer_compatibility", true.into());
+            }
+            if before.ignore_file != rules.ignore_file
+                && let Some(path) = &rules.ignore_file
+            {
+                set(
+                    "ignore_file",
+                    path.to_str().context("Invalid ignore file path")?.into(),
+                );
+            }
+        }
         if saved.cache_mib != options.cache_mib {
             set("cache_mib", i64::from(options.cache_mib).into());
         }
@@ -188,6 +261,14 @@ impl ProfileFile {
             && let Some(percent) = options.cache_free_percent
         {
             set("cache_free_percent", i64::from(percent).into());
+        }
+        if let (Some(before), Some(rules)) = (&saved.directory_rules, &options.directory_rules) {
+            if before.developer_compatibility && !rules.developer_compatibility {
+                doc.remove("developer_compatibility");
+            }
+            if before.ignore_file.is_some() && rules.ignore_file.is_none() {
+                doc.remove("ignore_file");
+            }
         }
         if saved.indexing != options.indexing {
             doc.remove("prevent_indexing");
@@ -262,6 +343,62 @@ mod tests {
         fs::remove_file(&package)?;
         symlink(&other, &package)?;
         assert!(service_client(&link, &package).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn directory_edits_preserve_overlapping_names_and_clear_the_file() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("profile.toml");
+        let ignore = dir.path().join("ignore");
+        fs::write(&ignore, "output/")?;
+        fs::write(
+            &path,
+            "local_only = ['target', 'my, build'] # custom\nttl = 45\n",
+        )?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+        let (account, mut saved) = fixture();
+        saved.directory_rules = Some(crate::setup_protocol::DirectoryRules {
+            local_only: vec!["target".into(), "my, build".into()],
+            ..Default::default()
+        });
+        let mut enabled = saved.clone();
+        let rules = enabled.directory_rules.as_mut().unwrap();
+        rules.developer_compatibility = true;
+        rules.ignore_file = Some(ignore.clone());
+        assert_eq!(
+            changes(&(account.clone(), saved.clone()), &account, &enabled),
+            Change::Preferences
+        );
+        let binary = dir.path().join("service");
+        fs::write(&binary, "#!/bin/sh\necho --video-downloads\n")?;
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o700))?;
+        assert!(check_service(&binary, &saved, &enabled).is_err());
+        fs::write(&binary, "#!/bin/sh\necho --developer-compatibility\n")?;
+        check_service(&binary, &saved, &enabled)?;
+        let file = ProfileFile::load(path.clone())?;
+        fs::remove_file(&ignore)?;
+        assert!(file.save(&saved, &enabled).is_err());
+        file.check()?;
+        fs::write(&ignore, "output/")?;
+        file.save(&saved, &enabled)?;
+        let text = fs::read_to_string(&path)?;
+        assert!(text.contains("developer_compatibility = true"));
+        assert!(text.contains("ignore_file = "));
+        assert!(text.contains("['target', 'my, build'] # custom"));
+        let mut edited = saved.clone();
+        edited
+            .directory_rules
+            .as_mut()
+            .unwrap()
+            .local_only
+            .push("tmp".into());
+        ProfileFile::load(path.clone())?.save(&enabled, &edited)?;
+        let doc: toml::Value = toml::from_str(&fs::read_to_string(path)?)?;
+        assert!(doc.get("developer_compatibility").is_none() && doc.get("ignore_file").is_none());
+        assert_eq!(doc["local_only"].as_array().unwrap().len(), 3);
+        assert_eq!(doc["local_only"][0].as_str(), Some("target"));
+        assert_eq!(doc["ttl"].as_integer(), Some(45));
         Ok(())
     }
 

@@ -151,7 +151,8 @@ again; it rewrites the file after confirmation.
   The default of 30 seconds gives 15-minute reconciliation while WebSocket
   notifications are connected. `polling_only = true` disables notifications
   and uses adaptive polling (5 seconds during use and 5 minutes when idle).
-  `local_only` and `ignore_file` apply [directory rules](cache.md#local-only-directories).
+- `local_only`, `developer_compatibility` and `ignore_file` set
+  [local-only directory rules](cache.md#local-only-directories).
 - `verbose` and `log_file` enable [diagnostics](diagnostics.md#collect-a-private-log)
   for mounts and `sync`.
 

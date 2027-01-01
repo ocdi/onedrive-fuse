@@ -157,6 +157,9 @@ enum Command {
         /// Experimental: use OneDrive previews for supported files in GNOME Files and KDE Dolphin.
         #[arg(long, conflicts_with_all = ["offline", "local"])]
         cloud_thumbnails: bool,
+        /// Keep new .git, node_modules, .venv, __pycache__ and target directories local.
+        #[arg(long)]
+        developer_compatibility: bool,
         /// How to download unpinned videos (profile default: balanced).
         #[arg(long, value_enum)]
         video_downloads: Option<VideoDownloads>,
@@ -1115,6 +1118,7 @@ fn main() -> Result<()> {
             trash,
             shared_folders,
             cloud_thumbnails,
+            developer_compatibility,
             video_downloads,
             thumbnail_limit,
             offline,
@@ -1156,6 +1160,7 @@ fn main() -> Result<()> {
                 .context("Specify MOUNTPOINT or run setup first")?;
             let mount = mountpoint::prepare(mountpoint)?;
             separate(&state, &mount)?;
+            settings.developer_compatibility |= developer_compatibility;
             let rules = settings.rules()?;
             let unattended = source.non_interactive && !offline;
             let report = startup_reporter(&state, unattended);

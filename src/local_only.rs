@@ -4,7 +4,7 @@ use crate::{
     drive::{Listing, Local, error, split, valid_name},
 };
 use anyhow::{Result, bail, ensure};
-use ignore::gitignore::{Gitignore, GitignoreBuilder};
+use ignore::gitignore::Gitignore;
 use parking_lot::RwLock;
 use std::{
     collections::BTreeMap,
@@ -19,20 +19,10 @@ pub struct Rules {
 
 impl Rules {
     pub fn new(names: Vec<String>, file: Option<&Path>) -> Result<Self> {
-        ensure!(
-            names.iter().all(|s| valid_name(s)),
-            "local_only entries must be directory names"
-        );
-        let mut builder = GitignoreBuilder::new("/");
-        if let Some(file) = file {
-            // Explicit user-selected policy; never apply untrusted remote rules.
-            for line in fs::read_to_string(file)?.lines() {
-                builder.add_line(None, line)?;
-            }
-        }
+        crate::directory_rules::validate_names(&names)?;
         Ok(Self {
             names,
-            patterns: builder.build()?,
+            patterns: crate::directory_rules::patterns(file)?,
         })
     }
 

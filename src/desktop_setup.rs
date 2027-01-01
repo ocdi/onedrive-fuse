@@ -4,7 +4,7 @@ use crate::{
     mountpoint, separate, serve,
     service::Service,
     settings::{self, Mode, Settings},
-    setup_protocol::{Account, Options, Reply, Request},
+    setup_protocol::{self, Account, Options, Reply, Request},
     state_path,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -289,6 +289,11 @@ fn session(profile: &str, create: bool, override_state: Option<PathBuf>) -> Resu
         "This profile already has a cache. Choose a new name."
     );
     let saved = Options {
+        directory_rules: Some(setup_protocol::DirectoryRules {
+            local_only: settings.local_only.clone(),
+            developer_compatibility: settings.developer_compatibility,
+            ignore_file: settings.ignore_file.clone(),
+        }),
         folder: settings.folder.clone(),
         mountpoint: settings.mountpoint.clone().unwrap_or_default(),
         cache_mib: settings.cache_mib,
@@ -353,6 +358,7 @@ fn session(profile: &str, create: bool, override_state: Option<PathBuf>) -> Resu
         },
         supports_indexing: true,
         supports_video_downloads: true,
+        supports_directory_rules: true,
     })?;
     let unchanged = || -> Result<()> {
         ensure!(
@@ -402,6 +408,15 @@ fn session(profile: &str, create: bool, override_state: Option<PathBuf>) -> Resu
     };
     if options.login {
         service.check_install()?;
+    }
+    if let Some(rules) = options.directory_rules {
+        settings.local_only = rules.local_only;
+        settings.developer_compatibility = rules.developer_compatibility;
+        settings.ignore_file = rules
+            .ignore_file
+            .as_deref()
+            .map(settings::expand)
+            .transpose()?;
     }
     settings.folder = options.folder;
     settings.mountpoint = Some(mount.clone());
