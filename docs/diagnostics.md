@@ -64,7 +64,7 @@ successful online mount clears it. See [how recovery works](adr/0016-auth-recove
 
 ```sh
 pilvora service status
-journalctl --user -u pilvora.service -b -n 80 --no-pager
+journalctl --user -u pilvora@default.service -b -n 80 --no-pager
 ```
 
 `service status` reports the systemd unit. `status` reports the upload
@@ -72,7 +72,7 @@ journal. A foreground mount can be healthy without an installed service.
 
 - **No saved mountpoint or service not installed:** check the
   [profile name and configuration path](profiles.md#find-your-profile).
-  Omit `--profile` for `pilvora.service`, even for a personal account.
+  Replace `default` in the unit name with the actual profile name.
 - **Repeated startup failures:** check connectivity and unlock the desktop
   keyring. The service retries after 30 seconds and cannot prompt for sign-in.
   If consent expired or access changed, [refresh the sign-in](profiles.md#refresh-a-sign-in).
@@ -97,7 +97,7 @@ and run `pilvora service restart`. Remove that setting and restart
 again to stop logging. Log files do not rotate automatically.
 
 Log timestamps ending in `Z` are UTC. To match them with service messages,
-use `journalctl --user -u pilvora.service --utc -o short-iso`.
+use `journalctl --user -u pilvora@default.service --utc -o short-iso`.
 
 The file records operations, HTTP status, elapsed time, Graph error codes,
 cache activity and upload outcomes. It excludes file paths, HTTP bodies,

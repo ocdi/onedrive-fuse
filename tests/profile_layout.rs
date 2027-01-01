@@ -1,0 +1,196 @@
+use anyhow::Result;
+use pilvora::cache::Cache;
+use std::{fs, os::unix::fs::PermissionsExt, path::Path, process::Command};
+
+fn client(home: &Path) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_pilvora"));
+    cmd.env_clear()
+        .env("HOME", home)
+        .env("XDG_CONFIG_HOME", home.join("config"));
+    cmd
+}
+
+fn save(path: &Path) -> Result<()> {
+    fs::create_dir_all(path.parent().unwrap())?;
+    fs::write(path, "local = '~/source'\n")?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    Ok(())
+}
+
+#[test]
+fn implicit_profile_uses_named_paths_and_ambiguous_import_needs_a_choice() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let root = home.path();
+    let run = |args: &[&str]| {
+        client(root)
+            .args(args)
+            .output()
+            .map(|out| out.status.success())
+    };
+    let state = root.join(".local/state/pilvora");
+    let config = root.join("config/pilvora/profiles");
+    assert!(run(&["status"])?);
+    assert!(state.join("profiles/default/index.sqlite").is_file());
+    assert!(!state.join("index.sqlite").exists());
+    save(&config.join("work.toml"))?;
+    assert!(run(&["status"])?);
+    assert!(state.join("profiles/work/index.sqlite").is_file());
+    save(&config.join("default.toml"))?;
+    assert!(!run(&["status"])?);
+    assert!(!run(&["--profile", "missing", "set-default"])?);
+    assert!(run(&["--profile", "work", "set-default"])?);
+    let busy = Cache::open(&state.join("profiles/default"), 0)?;
+    assert!(run(&["status"])?);
+    assert!(run(&["--profile", "default", "set-default"])?);
+    assert!(!run(&["remove-profile", "--confirm"])?);
+    drop(busy);
+    assert!(run(&["remove-profile", "--confirm"])?);
+    assert!(run(&["status"])?);
+    assert!(!state.join("profiles/default/index.sqlite").exists());
+    assert!(!root.join("config/pilvora/default-profile").exists());
+    Ok(())
+}
+
+#[test]
+fn migration_refuses_collisions_and_busy_state_then_preserves_siblings() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let root = home.path();
+    let state = root.join(".local/state/pilvora");
+    let config = root.join("config/pilvora");
+    save(&config.join("config.toml"))?;
+    save(&config.join("profiles/default.toml"))?;
+    let busy = Cache::open(&state, 0)?;
+    fs::create_dir_all(state.join("profiles/other"))?;
+    fs::write(state.join("profiles/other/data"), "sibling")?;
+    fs::create_dir_all(state.join("local-only/dir"))?;
+    fs::write(state.join("local-only/dir/data"), "saved")?;
+    let migrate = |name| {
+        client(root)
+            .args(["--profile", name, "migrate-profile", "--confirm"])
+            .output()
+            .map(|out| out.status.success())
+    };
+    assert!(!client(root).arg("status").output()?.status.success());
+    assert!(!migrate("home")?);
+    drop(busy);
+    assert!(!migrate("default")?);
+    assert!(!migrate("other")?);
+    assert!(state.join("index.sqlite").is_file());
+    assert!(migrate("home")?);
+    assert!(!state.join("index.sqlite").exists());
+    assert!(!config.join("config.toml").exists());
+    assert!(config.join("profiles/home.toml").is_file());
+    assert!(state.join("profiles/home/index.sqlite").is_file());
+    assert_eq!(
+        fs::read(state.join("profiles/home/local-only/dir/data"))?,
+        b"saved"
+    );
+    assert_eq!(fs::read(state.join("profiles/other/data"))?, b"sibling");
+    assert_eq!(
+        fs::read_to_string(config.join("default-profile"))?.trim(),
+        "home"
+    );
+    assert!(client(root).arg("status").output()?.status.success());
+    Ok(())
+}
+
+#[test]
+fn archive_requires_stopped_orphan_and_never_overwrites_an_archive() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let root = home.path();
+    let profiles = root.join(".local/state/pilvora/profiles");
+    let state = profiles.join("personal");
+    let busy = Cache::open(&state, 0)?;
+    fs::write(state.join("files/valuable"), "unsynced")?;
+    let run = |args: &[&str]| {
+        client(root)
+            .args(["--profile", "personal", "archive-profile"])
+            .args(args)
+            .output()
+            .map(|out| out.status.success())
+    };
+    assert!(!run(&["--confirm"])?);
+    drop(busy);
+    let path = root.join("config/pilvora/profiles/personal.toml");
+    save(&path)?;
+    assert!(!run(&["--confirm"])?);
+    fs::remove_file(path)?;
+    assert!(!run(&[])?);
+    assert!(!run(&["--confirm", "--expected-profile", "stale"])?);
+    assert!(run(&["--confirm"])?);
+    assert!(!state.exists());
+    drop(Cache::open(&state, 0)?);
+    assert!(!run(&["--confirm"])?);
+    assert_eq!(
+        fs::read(profiles.join(".archived-personal/files/valuable"))?,
+        b"unsynced"
+    );
+    assert!(state.join("index.sqlite").exists());
+    Ok(())
+}
+
+#[test]
+fn setup_keeps_the_first_profile_selected_when_adding_a_second() -> Result<()> {
+    use std::io::Write;
+    use std::process::Stdio;
+    let home = tempfile::tempdir()?;
+    let root = home.path();
+    for name in ["work", "default"] {
+        let mut setup = client(root)
+            .args(["--profile", name, "setup"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()?;
+        setup
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"\n\n\n\n\n\n\n\n\n\n")?;
+        assert!(setup.wait()?.success());
+    }
+    let marker = root.join("config/pilvora/default-profile");
+    assert_eq!(fs::read_to_string(&marker)?.trim(), "work");
+    assert!(client(root).arg("status").output()?.status.success());
+    assert!(
+        root.join(".local/state/pilvora/profiles/work/index.sqlite")
+            .exists()
+    );
+    fs::write(&marker, "../escape")?;
+    assert!(!client(root).arg("status").output()?.status.success());
+    assert!(
+        client(root)
+            .args(["--profile", "default", "set-default"])
+            .output()?
+            .status
+            .success()
+    );
+    assert_eq!(fs::read_to_string(marker)?.trim(), "default");
+    Ok(())
+}
+
+#[test]
+fn state_only_migration_keeps_the_custom_base_and_never_creates_settings() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let root = home.path();
+    let state = root.join("custom");
+    drop(Cache::open(&state, 0)?);
+    let run = |args: &[&str]| {
+        client(root)
+            .arg("--state")
+            .arg(&state)
+            .args(["--profile", "personal"])
+            .args(args)
+            .output()
+            .map(|out| out.status.success())
+    };
+    assert!(!run(&["migrate-profile"])?);
+    fs::create_dir(state.join(".migrating"))?;
+    assert!(!run(&["migrate-profile", "--confirm"])?);
+    fs::remove_dir(state.join(".migrating"))?;
+    assert!(run(&["migrate-profile", "--confirm"])?);
+    assert!(state.join("profiles/personal/index.sqlite").is_file());
+    assert!(!root.join("config/pilvora/profiles/personal.toml").exists());
+    assert!(run(&["status"])?);
+    assert!(!state.join("index.sqlite").exists());
+    Ok(())
+}

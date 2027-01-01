@@ -129,12 +129,45 @@ pub fn config_home() -> Result<PathBuf> {
     }
 }
 
-pub fn path(profile: Option<&str>) -> Result<PathBuf> {
+pub fn path(profile: &str) -> Result<PathBuf> {
     let root = config_home()?.join("pilvora");
-    Ok(match profile {
-        Some(name) => root.join("profiles").join(format!("{name}.toml")),
-        None => root.join("config.toml"),
-    })
+    Ok(root.join("profiles").join(format!("{profile}.toml")))
+}
+
+pub(crate) fn write_selection(root: &Path, name: &str) -> Result<()> {
+    let mut tmp = NamedTempFile::new_in(root)?;
+    writeln!(tmp, "{name}")?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(root.join(crate::profile_layout::SELECTOR))?;
+    File::open(root)?.sync_all()?;
+    Ok(())
+}
+
+// Called under the profiles directory lock after removal or archival.
+pub fn clear_selection(path: &Path) -> Result<()> {
+    let Some(parent) = path.parent().filter(|p| p.ends_with("profiles")) else {
+        return Ok(());
+    };
+    let root = parent.parent().context("Missing configuration directory")?;
+    if let Ok(Some(name)) = crate::profile_layout::marker(root)
+        && Some(name.as_str()) == path.file_stem().and_then(|s| s.to_str())
+    {
+        fs::remove_file(root.join(crate::profile_layout::SELECTOR))?;
+        File::open(root)?.sync_all()?;
+    }
+    Ok(())
+}
+
+pub fn set_default(name: &str) -> Result<()> {
+    let path = path(name)?;
+    let dir = File::open(path.parent().unwrap()).context("No saved profiles")?;
+    dir.try_lock()
+        .context("Configuration busy. Try again later.")?;
+    ensure!(path.try_exists()?, "No saved profile with that name.");
+    Settings::load(&path)?;
+    write_selection(&config_home()?.join("pilvora"), name)?;
+    println!("Default profile is now {name}.");
+    Ok(())
 }
 
 pub(crate) fn expand(p: &Path) -> Result<PathBuf> {
@@ -337,6 +370,14 @@ impl Settings {
             );
             tmp.persist(path)?;
         } else {
+            // A lone profile is implicitly selected. Pin it before adding another.
+            if let Some(root) = parent.parent()
+                && parent.ends_with("profiles")
+                && !root.join(crate::profile_layout::SELECTOR).try_exists()?
+                && let Ok(Some(first)) = crate::profile_layout::selected(root)
+            {
+                write_selection(root, &first)?;
+            }
             tmp.persist_noclobber(path)?;
         }
         Ok(directory)
@@ -353,7 +394,7 @@ impl Settings {
     pub fn setup(
         &mut self,
         path: &Path,
-        profile: Option<&str>,
+        profile: &str,
         site: Option<&str>,
         advanced: bool,
         original: Option<&Self>,
@@ -432,10 +473,7 @@ impl Settings {
             &self.tenant,
             &self.folder,
         )?;
-        let suggested = match profile {
-            Some(name) => PathBuf::from(format!("~/OneDrive - {name}")),
-            None => PathBuf::from("~/OneDriveMount"),
-        };
+        let suggested = PathBuf::from(format!("~/OneDrive - {profile}"));
         let default = self.mountpoint.as_deref().unwrap_or(&suggested);
         let mount = expand(Path::new(&ask(
             "Local mount directory",

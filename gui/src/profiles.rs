@@ -39,6 +39,7 @@ impl Status {
 
 #[derive(Clone, Default, PartialEq)]
 pub struct Snapshot {
+    pub migration: Option<String>,
     pub profiles: Vec<Profile>,
     pub folders: Vec<PathBuf>,
 }
@@ -96,6 +97,9 @@ impl Snapshot {
     }
 
     pub fn status(&self) -> Status {
+        if self.migration.is_some() {
+            return Status::Error;
+        }
         let folders = if self.folders.is_empty() {
             Status::Stopped
         } else {
@@ -144,6 +148,7 @@ impl Snapshot {
 #[derive(Clone, Default, PartialEq)]
 pub struct Profile {
     pub name: Option<String>,
+    pub is_default: bool,
     pub configured: bool,
     pub removal_identity: String,
     pub managed: bool,
@@ -178,10 +183,7 @@ impl Profile {
     }
 
     pub fn removal_title(&self) -> String {
-        let mut title = match &self.name {
-            Some(name) => format!("Remove profile “{name}”?"),
-            None => "Remove the unnamed default profile?".into(),
-        };
+        let mut title = format!("Remove profile “{}”?", self.label());
         if let Some(folder) = &self.mount {
             title.push_str(&format!("\n{}", folder.display()));
         }
@@ -586,12 +588,7 @@ struct Config {
     remember: bool,
 }
 
-pub fn valid_name(name: &str) -> bool {
-    (1..=64).contains(&name.len())
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-}
+pub use crate::profile_layout::valid_name;
 
 pub(crate) fn private_file(path: &Path) -> Result<String> {
     Ok(read_private(path)?.0)
@@ -792,13 +789,9 @@ impl Paths {
 
     fn read_profile(&mut self, p: &mut Profile, package: Option<&Path>) -> Result<()> {
         let root = self.config.join("pilvora");
-        let (path, unit) = match &p.name {
-            Some(name) => (
-                root.join(format!("profiles/{name}.toml")),
-                format!("pilvora@{name}.service"),
-            ),
-            None => (root.join("config.toml"), "pilvora.service".into()),
-        };
+        let name = p.name.as_deref().context("Missing profile name")?;
+        let path = root.join(format!("profiles/{name}.toml"));
+        let unit = format!("pilvora@{name}.service");
         p.managed = private_file(&self.config.join("systemd/user").join(&unit))
             .is_ok_and(|s| s.starts_with("# Managed by pilvora service install\n"));
         p.kind = "Profile";
@@ -850,16 +843,14 @@ impl Paths {
             .map(|path| self.expand(path))
             .transpose()
             .context("Check state directory")?;
-        let mut state = self
+        let state = self
             .override_state
             .as_ref()
             .filter(|_| !p.managed)
             .or(configured.as_ref())
             .unwrap_or(&self.state)
-            .clone();
-        if let Some(name) = &p.name {
-            state = state.join("profiles").join(name);
-        }
+            .join("profiles")
+            .join(name);
         if state.try_exists().context("Check state directory")? {
             let dir = File::options()
                 .read(true)
@@ -878,6 +869,14 @@ impl Paths {
             }
             if p.live.is_none() && p.managed && cfg.local.is_none() {
                 p.startup_issue = auth_status::startup(&state);
+            }
+            // Archiving preserves the entire directory, including older journals
+            // that this version cannot query.
+            if !p.configured
+                && let Ok(index) = state.join("index.sqlite").symlink_metadata()
+                && index.is_file()
+            {
+                p.removal_identity = crate::profile_layout::archive_identity(&meta, &index);
             }
             let journal = self.journal(&state).context("Journal unavailable")?;
             p.shared_recovery = crate::shared_edits::retained(&state)
@@ -906,9 +905,10 @@ impl Paths {
         let config = self.config.join("pilvora");
         let state = self.override_state.as_ref().unwrap_or(&self.state);
         let mut names = BTreeSet::new();
-        if config.join("config.toml").exists() || state.join("index.sqlite").exists() {
-            names.insert(None);
-        }
+        let migration = crate::profile_layout::check_legacy(&config, state)
+            .err()
+            .map(|e| e.to_string());
+        let selected = crate::profile_layout::selected(&config).ok().flatten();
         for (root, configs) in [(&config, true), (state, false)] {
             let Ok(entries) = fs::read_dir(root.join("profiles")) else {
                 continue;
@@ -929,7 +929,7 @@ impl Paths {
                     &name
                 };
                 if valid_name(name) {
-                    names.insert(Some(name.to_owned()));
+                    names.insert(name.to_owned());
                 }
             }
         }
@@ -941,7 +941,8 @@ impl Paths {
             .into_iter()
             .map(|name| {
                 let mut p = Profile {
-                    name,
+                    is_default: selected.as_ref() == Some(&name),
+                    name: Some(name),
                     ..Default::default()
                 };
                 // A bad profile must not prevent the rest of the menu updating.
@@ -953,6 +954,7 @@ impl Paths {
             })
             .collect();
         Snapshot {
+            migration,
             profiles,
             folders: mounted_folders(),
         }

@@ -85,7 +85,7 @@ These are space checks, not a dedicated disk allocation. Active transfers
 in one mount share a budget. Other profiles, applications, quotas, filesystem
 overhead and in-flight operations can still exhaust space. Keep backups.
 
-The state directory defaults to `~/.local/state/pilvora`. Each mount
+The state directory defaults to `~/.local/state/pilvora/profiles/NAME`. Each mount
 needs exclusive access to its own state. SQLite records paths, OneDrive
 IDs, eTags and write states. The directory must be private (`0700`).
 **Cached contents and the journal are unencrypted.** Keep them on reliable

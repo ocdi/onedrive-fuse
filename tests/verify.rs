@@ -29,7 +29,7 @@ fn verify(root: &Path, target: &str, success: bool) -> Result<String> {
 fn cancelled_delete_is_history_but_pending_delete_needs_attention() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let root = tmp.path();
-    let state = root.join("state");
+    let state = root.join("state/profiles/default");
     let drive = Local(root.join("remote"));
     fs::create_dir_all(drive.0.join("docs/sub"))?;
     fs::write(drive.0.join("docs/file"), b"saved")?;
@@ -64,7 +64,7 @@ fn cancelled_delete_is_history_but_pending_delete_needs_attention() -> Result<()
 fn verifies_scoped_live_and_unmounted_cache_without_recovery() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let root = tmp.path();
-    let state = root.join("state");
+    let state = root.join("state/profiles/default");
     let drive = Local(root.join("remote"));
     fs::create_dir_all(drive.0.join("Docs/sub"))?;
     fs::create_dir_all(drive.0.join("Docs2"))?;
@@ -166,8 +166,11 @@ fn stopped_snapshot_reads_uncheckpointed_writes_without_creating_sidecars() -> R
     cache
         .acquire(&drive, "/saved", None, true, true)?
         .write_all(b"pending")?;
-    let state = root.join("state");
-    fs::DirBuilder::new().mode(0o700).create(&state)?;
+    let state = root.join("state/profiles/default");
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&state)?;
     fs::create_dir(state.join("files"))?;
     for name in ["index.sqlite", "index.sqlite-wal", "lock"] {
         fs::copy(live.join(name), state.join(name))?;
@@ -220,7 +223,7 @@ fn verification_rejects_log_file_before_opening_it() -> Result<()> {
 fn local_only_roots_hide_online_and_cached_descendants() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let root = tmp.path();
-    let state = root.join("state");
+    let state = root.join("state/profiles/default");
     let drive = Local(root.join("remote"));
     fs::create_dir_all(drive.0.join("shadow"))?;
     fs::write(drive.0.join("shadow/hidden"), b"online")?;
@@ -240,7 +243,7 @@ fn local_only_roots_hide_online_and_cached_descendants() -> Result<()> {
 fn reports_missing_stale_and_damaged_copies_and_rejects_wrong_drive() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let root = tmp.path();
-    let state = root.join("state");
+    let state = root.join("state/profiles/default");
     let drive = Local(root.join("remote"));
     fs::create_dir_all(drive.0.join("sub"))?;
     for name in ["stale", "gone", "short", "missing", "link"] {
@@ -293,7 +296,7 @@ fn reports_missing_stale_and_damaged_copies_and_rejects_wrong_drive() -> Result<
 fn verification_rejects_a_changed_journal_and_reports_conflicts() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let root = tmp.path();
-    let state = root.join("state");
+    let state = root.join("state/profiles/default");
     let drive = Local(root.join("remote"));
     fs::create_dir(&drive.0)?;
     let cache = Cache::open(&state, 0)?;

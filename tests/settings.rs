@@ -312,7 +312,7 @@ fn unsafe_or_misspelled_settings_fail_closed() -> Result<()> {
 }
 
 #[test]
-fn missing_named_service_explains_the_default_without_acting_on_it() -> Result<()> {
+fn legacy_service_requires_migration_before_starting_named_profiles() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let home = tmp.path();
     let unit = home.join("config/systemd/user/pilvora.service");
@@ -327,14 +327,10 @@ fn missing_named_service_explains_the_default_without_acting_on_it() -> Result<(
     };
     assert!(run("stop")?.contains("Run service install first"));
     fs::write(&unit, "# unrelated unit\n")?;
-    assert!(run("install")?.contains("Run setup first"));
     let contents = "# Managed by pilvora service install\n";
     fs::write(&unit, contents)?;
     for action in ["stop", "install", "update", "uninstall"] {
-        let message = run(action)?;
-        assert!(message.contains("pilvora@personal.service"));
-        assert!(message.contains("pilvora.service"));
-        assert!(message.contains("omit `--profile personal`"));
+        assert!(run(action)?.contains("migration"));
         assert_eq!(fs::read_to_string(&unit)?, contents);
     }
     assert!(!home.join("config/pilvora").exists());
@@ -544,8 +540,9 @@ fn remove_profile_requires_confirmation_and_a_verified_saved_journal() -> Result
             .success()
     );
     assert!(config.is_file() && root.join("index.sqlite").is_file());
-    let default = home.join("config/pilvora/config.toml");
-    std::os::unix::fs::symlink(&root, home.join("alias"))?;
+    let default = home.join("config/pilvora/profiles/default.toml");
+    fs::create_dir_all(home.join("alias/profiles"))?;
+    std::os::unix::fs::symlink(&root, home.join("alias/profiles/default"))?;
     fs::write(&default, "state = '~/alias'\n")?;
     fs::set_permissions(&default, fs::Permissions::from_mode(0o600))?;
     let blocked = remove()?;
@@ -556,7 +553,7 @@ fn remove_profile_requires_confirmation_and_a_verified_saved_journal() -> Result
     let blocked = remove()?;
     assert!(!blocked.status.success());
     let message = String::from_utf8_lossy(&blocked.stderr);
-    assert!(message.contains("unnamed default profile") && !message.contains("PRIVATE_SENTINEL"));
+    assert!(message.contains("profile “default”") && !message.contains("PRIVATE_SENTINEL"));
     fs::remove_file(default)?;
     let identity = || -> Result<String> {
         Ok(pilvora::setup_protocol::removal_identity(
@@ -599,14 +596,14 @@ fn removal_preserves_queued_data_in_another_profiles_linked_cache() -> Result<()
     let config = home.join("config/pilvora");
     fs::create_dir_all(config.join("profiles"))?;
     for path in [
-        config.join("config.toml"),
+        config.join("profiles/default.toml"),
         config.join("profiles/personal.toml"),
     ] {
         fs::write(&path, "local = '~/source'\n")?;
         fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
     }
-    let default = home.join(".local/state/pilvora");
-    let named = default.join("profiles/personal");
+    let default = home.join(".local/state/pilvora/profiles/default");
+    let named = home.join(".local/state/pilvora/profiles/personal");
     for root in [&default, &named] {
         drop(pilvora::cache::Cache::open(root, 0)?);
     }

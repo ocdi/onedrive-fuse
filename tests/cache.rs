@@ -22,13 +22,13 @@ fn ranges(state: &std::path::Path) -> Result<Vec<(u64, u64)>> {
 fn inventory_reads_live_and_stopped_cache_without_recovery_or_downloads() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let root = tmp.path();
-    let state = root.join("state");
+    let state = root.join("state/profiles/default");
     let list = |path: &str| -> Result<String> {
         let out = std::process::Command::new(env!("CARGO_BIN_EXE_pilvora"))
             .env("HOME", root)
             .env("XDG_CONFIG_HOME", root.join("config"))
             .arg("--state")
-            .arg(&state)
+            .arg(root.join("state"))
             .args(["cache", "list", path])
             .output()?;
         assert!(

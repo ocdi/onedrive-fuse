@@ -76,8 +76,10 @@ If you skip login startup, run `pilvora mount` and follow the device-code
 instructions. Close files and tabs before pressing Ctrl+C to unmount or
 running `pilvora service stop` for a service.
 
-Terminal setup uses the default profile. For a named profile, include its
-name on every command, for example `pilvora --profile work status`.
+Every profile has a name. The first one you save becomes the default.
+Use **Set as default** in **Manage profiles** or run
+`pilvora --profile work set-default`. To select a profile for one command,
+run `pilvora --profile work status`.
 
 ## Guides
 

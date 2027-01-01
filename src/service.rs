@@ -108,11 +108,8 @@ fn entry_exists(path: &Path) -> io::Result<bool> {
 }
 
 impl Service {
-    pub(crate) fn new(profile: Option<&str>) -> Result<Self> {
-        let name = match profile {
-            Some(name) => format!("pilvora@{name}"),
-            None => "pilvora".to_owned(),
-        };
+    pub(crate) fn new(profile: &str) -> Result<Self> {
+        let name = format!("pilvora@{profile}");
         let unit = format!("{name}.service");
         Ok(Self {
             file: settings::config_home()?.join("systemd/user").join(&unit),
@@ -121,12 +118,10 @@ impl Service {
         })
     }
 
-    fn definition(&self, profile: Option<&str>) -> String {
+    fn definition(&self, profile: &str) -> String {
         // Only a validated profile identifier reaches the unit. All filesystem
         // paths, options and the public client ID stay in the TOML file.
-        let arg = profile
-            .map(|p| format!(" --profile={p}"))
-            .unwrap_or_default();
+        let arg = format!(" --profile={profile}");
         let binary = self.unit.trim_end_matches(".service");
         format!(
             "{MARKER}[Unit]
@@ -164,19 +159,6 @@ WantedBy=default.target
         }
     }
 
-    // A named profile is always a separate installation. Point out the
-    // default unit when relevant, but never redirect a service action to it.
-    fn hint(profile: Option<&str>, fallback: &str) -> String {
-        if let Some(name) = profile
-            && Self::new(None).and_then(|s| s.managed()).unwrap_or(false)
-        {
-            return format!(
-                "To manage the installed default service (pilvora.service), omit `--profile {name}`."
-            );
-        }
-        fallback.to_owned()
-    }
-
     pub(crate) fn check_install(&self) -> Result<()> {
         let managed = self.managed()?;
         ensure!(
@@ -187,17 +169,14 @@ WantedBy=default.target
         Ok(())
     }
 
-    fn install(&self, profile: Option<&str>) -> Result<()> {
+    fn install(&self, profile: &str) -> Result<()> {
         self.check_install()?;
         let profile_path = settings::path(profile)?;
         let settings = Settings::load(&profile_path)?;
-        let path = settings.mountpoint.as_deref().with_context(|| {
-            format!(
-                "{} has no saved mountpoint. {}",
-                self.unit,
-                Self::hint(profile, "Run setup first.")
-            )
-        })?;
+        let path = settings
+            .mountpoint
+            .as_deref()
+            .with_context(|| format!("{} has no saved mountpoint. Run setup first.", self.unit))?;
         ensure!(
             settings.local.is_some() || settings.remember,
             "The Pilvora service requires remember = true. Run setup to enable keyring sign-in."
@@ -236,7 +215,7 @@ WantedBy=default.target
         Ok(())
     }
 
-    fn install_files(&self, profile: Option<&str>) -> Result<()> {
+    fn install_files(&self, profile: &str) -> Result<()> {
         self.check_install()?;
         install_file(&self.file, 0o600, &mut self.definition(profile).as_bytes())?;
         install_client(
@@ -291,7 +270,7 @@ WantedBy=default.target
         Ok(pid)
     }
 
-    fn update(&self, profile: Option<&str>) -> Result<()> {
+    fn update(&self, profile: &str) -> Result<()> {
         let settings = Settings::load(&settings::path(profile)?)?;
         let path = settings
             .mountpoint
@@ -345,7 +324,7 @@ WantedBy=default.target
     /// saved its credentials. Never start an interactive login in systemd.
     pub(crate) fn enable_verified(
         &self,
-        profile: Option<&str>,
+        profile: &str,
         now: bool,
         snapshot: &Settings,
     ) -> Result<()> {
@@ -368,16 +347,15 @@ WantedBy=default.target
 }
 
 impl Action {
-    pub fn run(self, profile: Option<&str>) -> Result<()> {
+    pub fn run(self, profile: &str) -> Result<()> {
         let service = Service::new(profile)?;
         if matches!(self, Self::Install) {
             return service.install(profile);
         }
         ensure!(
             service.managed()?,
-            "{} is not installed. {}",
-            service.unit,
-            Service::hint(profile, "Run service install first.")
+            "{} is not installed. Run service install first.",
+            service.unit
         );
         let action = match self {
             Self::Install => unreachable!(),
