@@ -1,5 +1,5 @@
 """Build from trusted repository Markdown and local assets."""
-from html import escape
+from html import escape, unescape
 from pathlib import Path
 import re
 from shutil import copy, copytree, rmtree
@@ -81,16 +81,26 @@ def guide_link(match):
     return f'href="{path}'
 
 
+def wrap_guide_tables(body, title):
+    label = escape(title)
+
+    def wrap(match):
+        nonlocal label
+        heading = match[1]
+        if heading is not None:
+            label = escape(unescape(re.sub(r"<[^>]*>", "", heading)))
+            return match[0]
+        return f'<div class="matrix" role="region" aria-label="{label}" tabindex="0">{match[0]}</div>'
+
+    return re.sub(r"<h[1-6](?: [^>]*)?>(.*?)</h[1-6]>|<table>.*?</table>", wrap, body, flags=re.S)
+
+
 for slug in guides:
     guide = "benchmarks/README.md" if slug == "benchmarks" else f"docs/{slug}.md"
     source = (root / guide).read_text()
     title = source.splitlines()[0].removeprefix("# ")
     body = markdown.markdown(source, extensions=["tables", "toc"]).replace('src="images/', 'src="/images/')
-    body = re.sub(
-        r"(<h2(?: [^>]*)?>([^<]+)</h2>)\s*(<table>.*?</table>)",
-        r'\1<div class="matrix" role="region" aria-label="\2" tabindex="0">\3</div>',
-        body, flags=re.S,
-    )
+    body = wrap_guide_tables(body, title)
     body = re.sub(r'href="([\w-]+)\.md(?=["#])', guide_link, body)
     page(slug, f"{title} · Pilvora", f"<article>{body}</article>")
 

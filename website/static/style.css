@@ -67,6 +67,7 @@ article {margin:70px auto 100px;width:min(89%,740px);overflow-wrap:anywhere}
 article h1 {font-size:clamp(36px,5vw,54px)}
 article h2 {margin:42px 0 16px}
 article li {margin:10px 0}
+article pre {overflow-x:auto}
 article img {display:block;max-width:100%;height:auto;margin:24px auto;border:1px solid #ccd8e5;border-radius:10px}
 .compare article {max-width:1060px;width:90%}
 .compare article p {max-width:74ch}

@@ -90,6 +90,7 @@ run `pilvora --profile work status`.
 | I want to… | Read |
 | --- | --- |
 | Choose between a mount and a local sync folder | [Compare Linux clients](docs/compare.md) |
+| See which Linux application workflows have been tested | [Application compatibility](docs/compatibility.md) |
 | Reproduce the local filesystem baseline | [Benchmarks](benchmarks/README.md) |
 | Try files on demand and prepare for a trip | [Offline walkthrough](docs/files-on-demand.md) |
 | Connect a SharePoint document library | [SharePoint on Linux](docs/sharepoint-linux.md) |
