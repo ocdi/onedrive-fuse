@@ -2,7 +2,7 @@
 
 ## Build the client
 
-Use Linux, Rust 1.89 or later, Cargo, a C compiler for bundled SQLite,
+Use Linux, Rust 1.95 or later, Cargo, a C compiler for bundled SQLite,
 `fusermount3` and access to `/dev/fuse`. On Debian and Ubuntu the system
 packages are `build-essential` and `fuse3`. From the repository root:
 

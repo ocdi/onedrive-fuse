@@ -2065,7 +2065,7 @@ impl Cache {
     fn memory_preview(&self, bytes: Vec<u8>) -> RangeData {
         let budget = self
             .preview_bytes
-            .fetch_update(Relaxed, Relaxed, |used| {
+            .try_update(Relaxed, Relaxed, |used| {
                 used.checked_add(bytes.capacity())
                     .filter(|n| *n <= 32 * 1024 * 1024)
             })

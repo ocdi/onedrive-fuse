@@ -98,7 +98,7 @@ impl Graph {
         #[cfg(test)]
         let request = super::renewal_tests::route(request)?;
         ACTIVE
-            .fetch_update(Relaxed, Relaxed, |n| (n < 8).then_some(n + 1))
+            .try_update(Relaxed, Relaxed, |n| (n < 8).then_some(n + 1))
             .map_err(|_| anyhow::anyhow!("Cleanup busy"))?;
         let slot = Slot;
         Ok(std::thread::Builder::new()
