@@ -735,7 +735,7 @@ impl Actions {
             }
             let bytes = &self.cache.staged_updates;
             if bytes
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
                     used.checked_add(item.size)
                         .filter(|total| *total <= self.cache.limit)
                 })
