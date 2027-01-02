@@ -30,7 +30,7 @@ descriptions = {
     "privacy": "Learn what Pilvora stores locally and sends to Microsoft.",
     "terms": "Read the terms for using Pilvora.",
     "404": "Find Pilvora downloads and documentation.",
-    "release-notes": "Move from OneDrive Fuse to Pilvora v0.8.0 and keep your cached files.",
+    "release-notes": "See what changed in Pilvora and how to upgrade from earlier versions or move from OneDrive Fuse.",
     "files-on-demand": "Pin a folder, check download progress and test offline access before you travel.",
     "sharepoint-linux": "Find your SharePoint site URL and mount a document library with a work or school account.",
     "compare": "Compare Pilvora, onedriver, rclone, abraunegg/onedrive and Insync for offline access, file caching and local sync on Linux.",
@@ -85,10 +85,10 @@ for slug in guides:
     guide = "benchmarks/README.md" if slug == "benchmarks" else f"docs/{slug}.md"
     source = (root / guide).read_text()
     title = source.splitlines()[0].removeprefix("# ")
-    body = markdown.markdown(source, extensions=["tables"]).replace('src="images/', 'src="/images/')
+    body = markdown.markdown(source, extensions=["tables", "toc"]).replace('src="images/', 'src="/images/')
     body = re.sub(
-        r"<h2>([^<]+)</h2>\s*(<table>.*?</table>)",
-        r'<h2>\1</h2><div class="matrix" role="region" aria-label="\1" tabindex="0">\2</div>',
+        r"(<h2(?: [^>]*)?>([^<]+)</h2>)\s*(<table>.*?</table>)",
+        r'\1<div class="matrix" role="region" aria-label="\2" tabindex="0">\3</div>',
         body, flags=re.S,
     )
     body = re.sub(r'href="([\w-]+)\.md(?=["#])', guide_link, body)

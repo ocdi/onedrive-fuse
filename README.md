@@ -1,6 +1,6 @@
 # <img src="gui/pilvora.svg" width="56" alt=""> Pilvora — OneDrive and SharePoint for Linux
 
-**Upgrading from OneDrive Fuse?** Read the [v0.8 migration guide](docs/release-notes.md) before starting Pilvora. The package and commands have new names, and existing state must be moved manually.
+**Upgrading from OneDrive Fuse?** Read the [migration guide](docs/release-notes.md#moving-from-onedrive-fuse) before starting Pilvora. The package and commands have new names, and existing state must be moved manually.
 
 [![Latest release](https://img.shields.io/github/v/release/ocdi/pilvora)](https://github.com/ocdi/pilvora/releases/latest)
 [![Release downloads](https://img.shields.io/github/downloads/ocdi/pilvora/total)](https://github.com/ocdi/pilvora/releases)
@@ -32,6 +32,10 @@ Use [OneDrive on the web](https://onedrive.live.com/) to unlock it.
 
 ## Install
 
+If you used an unnamed Pilvora profile, follow the
+[v0.8 upgrade steps](docs/release-notes.md#upgrading-from-pilvora-v080)
+before replacing the package or updating a service.
+
 Choose the [latest release](https://github.com/ocdi/pilvora/releases/latest)
 for your architecture (`uname -m`). The `.deb`, `.rpm`, `.pkg.tar.zst` and
 `.tar.gz` packages include the CLI, the **Pilvora** desktop app and the optional
@@ -50,8 +54,8 @@ sudo apt install ./pilvora-*-linux-"$(uname -m)".deb
 
 You can also [build from source](docs/development.md) or
 [try a local mount without a Microsoft account](docs/development.md#try-a-local-mount).
-Package upgrades take effect on the next service start.
-[Update existing Pilvora services](docs/profiles.md#upgrade-an-installed-service)
+For named profiles, package upgrades take effect on the next service start.
+[Update or restart the mount services](docs/profiles.md#upgrade-an-installed-service)
 and choose **Quit tray** before reopening Pilvora.
 
 ## Quick setup

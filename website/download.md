@@ -1,6 +1,6 @@
 # Download Pilvora
 
-**Upgrading from OneDrive Fuse?** [Move your state before starting Pilvora](/release-notes). Version 0.8 changes package names, settings, login services and desktop extensions.
+**Upgrading from OneDrive Fuse?** [Move your state before starting Pilvora](/release-notes#moving-from-onedrive-fuse). Version 0.8 changes package names, settings, login services and desktop extensions.
 
 Choose a Linux package from the [latest GitHub release](https://github.com/ocdi/pilvora/releases/latest).
 Each includes the command-line client, the Pilvora desktop app and the optional GNOME Files extension.
@@ -31,9 +31,9 @@ The optional [KDE Dolphin plugins](docs/dolphin.md) require a separate build fro
 
 <h2 id="upgrade">Upgrade an existing installation</h2>
 
-For `onedrive-fuse` packages, follow the [one-time migration steps](/release-notes) first. If the latest release still lists only `onedrive-fuse` files, use the [v0.7 instructions](https://github.com/ocdi/pilvora/blob/v0.7.0/README.md) until v0.8 is published.
+For `onedrive-fuse` packages, follow the [one-time migration steps](/release-notes#moving-from-onedrive-fuse) first.
 
-For an existing `pilvora` installation, finish transfers and close open files. Install the new package, restart the tray and [restart each mount service](docs/profiles.md#upgrade-an-installed-service). Run `nautilus -q` to close all GNOME Files windows and reopen Files to load the updated extension.
+For an existing `pilvora` installation, [check the release notes](/release-notes#upgrading-from-pilvora-v080) before replacing the package, especially if you used an unnamed profile.
 
 ## First mount
 

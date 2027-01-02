@@ -7,7 +7,10 @@ never contain account settings, credentials or sockets. Installation
 doesn't start a mount or enable a service. For a new installation, see the
 [quick setup guide](../README.md#quick-setup). Services linked to
 `/usr/bin/pilvora` pick up upgrades on their next start.
-For pre-0.8 installations, [follow the manual migration guide](../docs/release-notes.md) first.
+If you used an unnamed Pilvora v0.8 profile, follow the
+[v0.8 upgrade steps](../docs/release-notes.md#upgrading-from-pilvora-v080)
+before replacing the package. For OneDrive Fuse, follow the
+[one-time migration steps](../docs/release-notes.md#moving-from-onedrive-fuse).
 Packaged guides are under `/usr/share/doc/pilvora/docs/`.
 All four formats include the [MIT License](../LICENSE) alongside the packaged
 README at `share/doc/pilvora/LICENSE` under the installation prefix.
