@@ -277,12 +277,18 @@ unlocked Secret Service keyring. It does not require `sudo`.
 
 ## Upgrade an installed service
 
+If you used an unnamed Pilvora v0.8 profile, follow the
+[v0.8 upgrade steps](release-notes.md#upgrading-from-pilvora-v080)
+before replacing the package. Uninstall the old `pilvora.service` with v0.8
+and reinstall the service under the profile's new name after migration.
+For OneDrive Fuse installations, use the
+[separate migration steps](release-notes.md#moving-from-onedrive-fuse).
+
 Services installed with `/usr/bin/pilvora` link to that executable
 under `~/.local/lib/pilvora/`. Each package upgrade takes effect on
 the next service start. Running mounts stay on the previous version until
 restarted. Removing the package prevents linked services from starting.
 
-For pre-0.8 services, follow the [migration guide](release-notes.md) instead.
 The Pilvora package’s tray offers **Update service…**
 for a managed profile with a private copy or an older running executable.
 Reopen the tray after upgrading. Confirm the update to switch that profile

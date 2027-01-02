@@ -1,31 +1,59 @@
-# Pilvora v0.8.0 (beta)
+# Pilvora v0.9.0 (beta)
 
-The package, command and Linux desktop app now share the name Pilvora.
-This is a breaking change for OneDrive Fuse installations. New installations
-can start with [setup](setup.md). Existing users should finish the steps
-below **before mounting with Pilvora**. There is no automatic migration.
+Pilvora can mount a shared folder from a link, show sync activity across
+profiles and reduce waits when editors and Git save or rename files.
 
 ## What’s new
 
-- **Resume interrupted uploads.** After a crash, remount online with
-  write-back and remembered sign-in enabled. Pilvora can continue a large
-  upload from the point OneDrive confirms if the saved session still matches
-  the file and destination. If it cannot verify the next step, Pilvora keeps
-  the local copy for [recovery](recovery.md).
-- **Avoid repeat downloads.** When only a file’s metadata changes, Pilvora
-  can verify and reuse a complete cached copy instead of downloading it
-  again. This works even for large videos and leaves unsynced edits alone.
-- **Remove a stopped profile.** In **Manage profiles**, choose **Remove
-  profile…** to clear local settings, saved sign-in and cached copies,
-  including offline downloads. Pilvora blocks removal if it finds pending
-  changes, conflicts or local-only directories. Cloud files and the mount
-  folder stay in place. [Review the removal checks](profiles.md#remove-a-profile)
-  before using this option. Skip it when migrating.
-- **Choose your default profile.** All profiles have names. Change the
-  [default selection](profiles.md#find-your-profile) without restarting any
-  mount. If the settings file is missing, you can recover or archive its data.
+- **Mount shared folders from links.** Paste a Microsoft folder link into a
+  [new shared profile](sharing.md#mount-a-folder-from-a-link). It opens
+  read-only by default. Choose immediate uploads if you need to edit and your
+  account has write access. Shared-link profiles require an online connection.
+- **Manage profiles and activity together.** Choose a
+  [default from your named profiles](profiles.md#find-your-profile) and use
+  Sync status to see activity across mounts, including move details.
+- **Keep build and dependency folders local.** Set up
+  [local-only directories](cache.md#local-only-directories) in the profile
+  editor. The rules apply when creating new directories. Existing synced
+  directories keep syncing.
+- **Save and rename with fewer waits.** Write-back can coalesce updates while
+  an upload is running, and pending folder edits survive renames and listing
+  refreshes. Completed ONLYOFFICE XLSX and PPTX saves can queue for upload
+  while the editor stays open. [Tested application workflows](compatibility.md)
+- **Recycle empty OneDrive Personal folders.** If Graph omits the content tag,
+  Pilvora retries by folder ID and uses the folder’s eTag by default after
+  confirming it is empty. A file added after the final check may go to the
+  OneDrive Recycle Bin with the folder. Set
+  `recycle_empty_folders_without_ctag = false` to require a content tag.
+  [Folder removal behavior](filesystem.md#remove-files-and-folders)
+
+## Upgrading from Pilvora v0.8.0
+
+Close open files and finish transfers before upgrading. If you used an unnamed
+profile, quit the tray, stop mounts, uninstall its login service if installed
+and sign out of any remembered login while v0.8.0 is still installed. Back up
+settings and state. Install the new package, then
+[migrate the unnamed profile](#migrate-an-unnamed-profile) before mounting again.
+
+If all your profiles already had names, install the matching package, restart
+the tray and [update or restart each mount service](profiles.md#upgrade-an-installed-service).
+For GNOME Files, run `nautilus -q` to close its windows, then reopen Files to
+load the extension.
+
+## Beta verification
+
+Manual connection checks passed for OneDrive for Business and a SharePoint
+document library. End-to-end transfers with pre-authentication disabled,
+delta propagation and recovery on live tenants are pending.
+The new ONLYOFFICE XLSX and PPTX save detection has been tested on local
+mounts. [Tenant verification](https://github.com/ocdi/pilvora/issues/10) ·
+[Application compatibility](compatibility.md)
 
 ## Moving from OneDrive Fuse
+
+Pilvora uses new package and command names. Follow the steps below to move your
+state and restore your settings before starting the new client. For a fresh
+installation, follow the [setup guide](setup.md).
 
 1. With the old client, close open files and wait for transfers to finish.
    Run `onedrive-fuse status --details` for every profile. Add
@@ -67,7 +95,8 @@ before installing their replacements. The new desktop ID is
 
 Skip this section if you only used named profiles. If you have an earlier
 Pilvora build with a root `config.toml`, first use that build to finish sync,
-uninstall the old `pilvora.service`, unmount, log out and quit the tray.
+uninstall the old `pilvora.service` with `pilvora service uninstall` if you
+installed it, unmount, log out and quit the tray.
 Back up both the configuration and state directories. A saved sign-in is
 tied to its old state path.
 
@@ -86,10 +115,15 @@ and any `.migrating` directory. Inspect both locations before continuing.
 Never combine journals or start the old client against a partial migration.
 
 An existing Pilvora `config.toml` moves to `profiles/default.toml` and the
-migrated profile becomes the default. Check the saved rules and sign in
-again. For OneDrive Fuse state without a Pilvora configuration, continue
-with setup using the chosen name. If you kept a custom state base without
-a Pilvora configuration, include `--state BASE` on both commands.
+migrated profile becomes the default. If the profile had Pilvora settings,
+check the saved access mode and exclusions before mounting. Run
+`pilvora --profile default mount` to sign in and mount manually, or use
+`pilvora --profile default service install` to sign in, restore login startup
+and start the mount. Substitute the name you chose for `default`.
+
+For OneDrive Fuse state without a Pilvora configuration, continue with setup
+using the chosen name. If you kept a custom state base without a Pilvora
+configuration, include `--state BASE` on both commands.
 
 ### Restore account settings
 

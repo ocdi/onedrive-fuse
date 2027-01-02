@@ -4,6 +4,26 @@ Keep personal, work and SharePoint libraries separate. Fetch file contents
 on demand and preserve unsynced changes through crashes, conflicts and cache
 maintenance.
 
+## Next priorities
+
+1. Verify OneDrive for Business and SharePoint transfers with pre-authentication
+   disabled before Microsoft starts retiring the affected URLs on April 1,
+   2027. Use a disposable tenant to check range reads, upload sessions, delta,
+   competing edits and revoked access. Reuse the same fixtures to verify that
+   editor saves preserve item identity, version history and sharing.
+   [Tenant verification](https://github.com/ocdi/pilvora/issues/10) ·
+   [Editor saves](https://github.com/ocdi/pilvora/issues/35) ·
+   [Sharing permissions](https://github.com/ocdi/pilvora/issues/4) ·
+   [Microsoft's timeline](https://devblogs.microsoft.com/microsoft365dev/pre-authenticated-tempauth-urls-are-retiring-move-to-microsoft-entra-id-tokens-before-april-1-2027/)
+2. Test disk exhaustion and interrupted cache upgrades in disposable local
+   fixtures. Verify that queued edits, conflict copies, pinned files and
+   local-only data survive. [Cache recovery tests](https://github.com/ocdi/pilvora/issues/38)
+3. Publish the existing benchmark and compatibility guides and verify their
+   public routes. Follow up on the extra original-file read at 192 px in
+   Dolphin and compare live Baloo indexing with GNOME LocalSearch.
+   [Website publication](https://github.com/ocdi/pilvora/issues/41) ·
+   [Desktop reads](https://github.com/ocdi/pilvora/issues/39)
+
 ## v0.2.0
 
 1. [x] Show live status emblems and an optional OneDrive column in
@@ -70,19 +90,68 @@ maintenance.
 4. [x] Show availability and manage offline files in [KDE Dolphin](docs/dolphin.md)
    with optional plugins built from source.
 
+## v0.7.0 (beta)
+
+1. [x] Show download progress, cancel individual transfers and choose how much
+   of a video to download before playback.
+2. [x] Reopen ordinary pinned files offline, reduce requests for small shared
+   files and verify shared copies online before reusing them after a remount.
+3. [x] Retry queued uploads after an online lock clears and upload completed
+   ONLYOFFICE DOCX saves while the document stays open.
+4. [x] Edit saved profiles in tray settings and review changes before restarting
+   a mount. [Release notes](https://github.com/ocdi/pilvora/blob/v0.7.0/docs/release-notes.md)
+
+## v0.8.0 (beta)
+
+1. [x] Rename the package, command and desktop app to Pilvora. Document the
+   [manual migration](docs/release-notes.md#moving-from-onedrive-fuse).
+2. [x] Resume large uploads after a crash when the saved session still matches.
+   Reuse verified cached files after metadata-only changes.
+3. [x] Remove stopped profiles after checking for pending changes, conflicts and
+   local-only data.
+
+## v0.9.0 (beta)
+
+- [x] Choose a default from named profiles and see combined sync activity with
+  move details. [Default profile](https://github.com/ocdi/pilvora/pull/85) ·
+  [Sync activity](https://github.com/ocdi/pilvora/pull/86)
+- [x] Mount shared folders from links, configure local-only developer folders
+  and reduce delays during saves and renames.
+  [Shared links](https://github.com/ocdi/pilvora/pull/84) ·
+  [Local-only settings](https://github.com/ocdi/pilvora/pull/87) ·
+  [Save and rename latency](https://github.com/ocdi/pilvora/pull/88)
+- [x] Preserve pending folder edits across renames and listing refreshes.
+  Recycle empty OneDrive Personal folders when Graph omits the content tag.
+  [Folder edits](https://github.com/ocdi/pilvora/pull/83) ·
+  [Empty Personal folders](https://github.com/ocdi/pilvora/pull/89)
+- [x] Document the [upgrade for unnamed profiles](docs/release-notes.md#migrate-an-unnamed-profile)
+  and publish a reproducible [local benchmark baseline](benchmarks/README.md)
+  in the repository.
+
 ## Everyday Linux desktop use
 
 - [x] Select a SharePoint Online document library by site URL or drive ID.
   Reuse the selected ID across logins and isolate cached data by user.
-- [ ] Verify library discovery, range reads, delta updates and uploads on a
-  test tenant, including transfers with pre-authentication disabled. Test
-  concurrent edits, a locked Office file and revoked access.
-- [ ] Keep the same mount alive across suspend and network loss. Allow
-  cached reads and queued saves, then check remote versions before uploading
-  on reconnect. Distinguish lost connectivity from access being denied.
-- [ ] Measure requests, transferred bytes and latency for a cold and warm
-  folder listing, thumbnail previews, sequential reads and editor saves.
-  Include idle traffic with multiple libraries mounted.
+- [x] Connect to OneDrive for Business and a SharePoint Online document
+  library in a manual live check. [Tenant verification](https://github.com/ocdi/pilvora/issues/10)
+- [x] [Reconnect without remounting](docs/cache.md#work-offline-and-reconnect).
+  Keep cached reads and queued edits available for supported operations.
+  [Simulated suspend tests](docs/development.md#interrupted-editor-saves)
+  cover version checks and revoked access.
+- [ ] Repeat reconnect and queued-save checks through a real desktop suspend
+  and network change. Verify final bytes and recovery of competing edits on a
+  live test drive. [Recovery verification](https://github.com/ocdi/pilvora/issues/8)
+- [x] Record a [reproducible local baseline](benchmarks/README.md) for cold and
+  warm listings, previews, reads, saves and renames, including short idle runs
+  and simulated latency.
+- [ ] Measure live Graph requests, network bytes, latency and time to confirm
+  remote saves. Compare clients on equivalent workloads and include extended
+  idle traffic with multiple libraries mounted.
+  [Benchmark tracker](https://github.com/ocdi/pilvora/issues/32)
+- [ ] Complete [application compatibility checks](https://github.com/ocdi/pilvora/issues/36),
+  including live ONLYOFFICE XLSX and PPTX saves, independent remount checks and
+  offline recovery. The [compatibility guide](docs/compatibility.md) records
+  the workflows tested so far.
 
 ## Sharing and shared folders
 
@@ -90,9 +159,6 @@ maintenance.
   owning drive and item ID separately from the shortcut. Protect shortcuts
   from deletion through the mount.
 - [x] [Mount a shared folder with optional immediate uploads](docs/sharing.md#mount-a-folder-from-a-link) from a Microsoft sharing link and save it as a desktop profile.
-- [ ] Investigate
-  discovery for **Shared with me** without the [retired Graph endpoint](https://learn.microsoft.com/graph/api/drive-sharedwithme).
-  Detect duplicate shortcuts and loops, and isolate accounts.
 - [x] [Inspect permissions, invite people and create or copy links](docs/sharing.md#inspect-and-add-access)
   through **Share…** in Nautilus and `share` in the CLI. Confirm the
   audience and view or edit access before granting access.
@@ -119,8 +185,9 @@ maintenance.
   interrupted polls. Refresh affected listings and invalidate kernel caches.
 - [x] Verify the Graph delta baseline and next poll on a personal folder
   binding with the [live test](docs/development.md#live-graph-delta-test).
-- [ ] Verify the same round trip on a work drive. Check changes from a
-  second device on both account types, including a conflicting pending edit.
+- [ ] Verify the same round trip on a work drive and SharePoint. Check changes
+  from a second device, including a conflicting pending edit.
+  [Tenant verification](https://github.com/ocdi/pilvora/issues/10)
 
 ## 2. Visibility and recovery
 
@@ -163,3 +230,17 @@ maintenance.
   including interoperability and safe handling of links from remote devices.
   See [Linux metadata and interoperability](docs/filesystem.md#linux-metadata-and-interoperability)
   for the supported subset and rationale.
+
+## Other follow-ups
+
+- [ ] Review the signed APT prototype and agree on package hosting and signing
+  ownership before publication. [Linux package repositories](https://github.com/ocdi/pilvora/issues/34)
+- [ ] Use desktop and live transfer measurements to prioritize configurable
+  [bandwidth limits](https://github.com/ocdi/pilvora/issues/6).
+- [ ] After live Office lock and recovery checks, evaluate optional
+  [Graph beta lock details](https://github.com/ocdi/pilvora/issues/74) for
+  explaining why an upload is waiting.
+- [ ] Revisit **Shared with me** discovery when a supported Graph path is
+  available. Check for duplicate shortcuts, loops and account isolation.
+- [Personal Vault](https://github.com/ocdi/pilvora/issues/2) remains a known
+  limitation. Use OneDrive on the web for access.

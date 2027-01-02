@@ -24,6 +24,10 @@ these at their filenames without `.md` and links other guides to GitHub main.
 The benchmarks page shares `benchmarks/README.md` with the repository.
 It also generates canonical URLs, social previews, `robots.txt` and a sitemap.
 
+After a release, update `docs/compatibility.md` and `benchmarks/README.md`
+with any newly verified results. Keep the tested version, environment and
+limitations with each result, then rebuild the site from those guides.
+
 ## Cloudflare Workers Builds
 
 Connect this repository in Workers & Pages, choose `main` as the production
@@ -47,6 +51,8 @@ npx wrangler@4 deploy --dry-run --config website/wrangler.jsonc
 
 After deployment, check that `https://onedrive-fuse.ocdi.au/download` redirects
 to `https://pilvora.ocdi.au/download`. Also verify `https://pilvora.ocdi.au/`, `/privacy`,
-`/terms` and an unknown path over HTTPS. Keep analytics and third-party
+`/terms` and an unknown path over HTTPS. Open `/docs` and follow the links to
+`/compatibility` and `/benchmarks`. Both guides should return HTTP 200.
+Keep analytics and third-party
 script injection disabled. The site needs no Microsoft credentials and
 does not handle OAuth callbacks.
